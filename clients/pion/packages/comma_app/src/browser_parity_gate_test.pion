@@ -1,0 +1,646 @@
+// The Chat Sidebar's browser as a person uses it (RightSidebarBrowserToolbar.tsx, RightSidebarBrowserControlToolbar.tsx,
+// ChatSidebar.tsx's browser panel, SettingsPanel's Browser), over a host scripted here: its toolbar drives the page and
+// follows it, a tab keeps its page, the page's title names its tab, More actions hands the page to the system's browser
+// and reads and keeps what its site may use, the control strip while an Agent works in it, and Settings' clear.
+
+import "comma_app_state"
+import "comma_i18n"
+import "signals"
+import "ui"
+import "view"
+
+// What the scripted host was asked, and what it says.
+struct ScriptedBrowser {
+  pages : signals::Signal[Array[(Int, BrowserNow)]]
+  mounts : Array[(Int, String)]
+  loads : Array[(Int, String)]
+  steps : Array[(Int, BrowserGo)]
+  sites : Array[SiteNow]
+  sets : Array[(String, String, String)]
+  resets : Array[String]
+  clears : Array[Bool]
+}
+
+fn bg_at(url : String) -> BrowserNow {
+  BrowserNow::{ url, title: "", icon: "", can_back: false, can_forward: false, loading: false, progress: 1.0, error: "" }
+}
+
+// (the origin of an https address, as the host keys what a site may use)
+fn bg_origin(url : String) -> String {
+  if !url.starts_with("https://") {
+    return ""
+  }
+  let rest = url.slice(8, url.length())
+  let slash = rest.index_of("/")
+  "https://" + (if slash >= 0 { rest.slice(0, slash) } else { rest })
+}
+
+fn ScriptedBrowser::says(self : ScriptedBrowser, tab : Int, now : BrowserNow) -> Unit {
+  let next : Array[(Int, BrowserNow)] = []
+  for p in signals::untracked(fn() { self.pages.get() }) {
+    if p.0 != tab {
+      next.push(p)
+    }
+  }
+  next.push((tab, now))
+  self.pages.set(next)
+}
+
+fn ScriptedBrowser::site(self : ScriptedBrowser, origin : String) -> SiteNow {
+  for s in self.sites {
+    if s.origin == origin {
+      return s
+    }
+  }
+  SiteNow::{ origin, microphone: "ask", camera: "ask" }
+}
+
+fn ScriptedBrowser::keep(self : ScriptedBrowser, now : SiteNow) -> Unit {
+  let rest : Array[SiteNow] = []
+  for s in self.sites {
+    if s.origin != now.origin {
+      rest.push(s)
+    }
+  }
+  self.sites.clear()
+  for s in rest {
+    self.sites.push(s)
+  }
+  self.sites.push(now)
+}
+
+// (a host scripted: `clears` whether its clear does)
+fn bg_host(clears~ : Bool = true) -> ScriptedBrowser {
+  let h = ScriptedBrowser::{ pages: signals::signal([]), mounts: [], loads: [], steps: [], sites: [], sets: [], resets: [], clears: [] }
+  set_browser_view(Some(BrowserPort::{
+    mount: fn(slot : view::View, tab : Int, url : String) -> Bool {
+      h.mounts.push((tab, url))
+      let mut there = false
+      for p in signals::untracked(fn() { h.pages.get() }) {
+        if p.0 == tab {
+          there = true
+        }
+      }
+      if !there {
+        h.says(tab, bg_at(url))
+      }
+      let _ = slot.box(fn(v : view::View) -> Unit {
+        let _ = v.fill().says(view::Live::Is(Some(view::said(view::Role::Group, label="web view \{tab}"))))
+      })
+      true
+    },
+    load: fn(tab : Int, url : String) {
+      // (as the desktop's: never for the page's own word of where it went coming back)
+      for p in signals::untracked(fn() { h.pages.get() }) {
+        if p.0 == tab && p.1.url == url {
+          return
+        }
+      }
+      h.loads.push((tab, url))
+      h.says(tab, bg_at(url))
+    },
+    now: fn(tab : Int) -> Option[BrowserNow] {
+      for p in h.pages.get() {
+        if p.0 == tab {
+          return Some(p.1)
+        }
+      }
+      None
+    },
+    go: fn(tab : Int, step : BrowserGo) { h.steps.push((tab, step)) },
+    site: fn(url : String) -> Option[SiteNow] {
+      let origin = bg_origin(url)
+      if origin == "" { None } else { Some(h.site(origin)) }
+    },
+    set_site: fn(url : String, kind : String, choice : String) {
+      h.sets.push((url, kind, choice))
+      let s = h.site(bg_origin(url))
+      h.keep(if kind == "camera" { SiteNow::{ ..s, camera: choice } } else { SiteNow::{ ..s, microphone: choice } })
+    },
+    reset_site: fn(url : String) {
+      h.resets.push(url)
+      h.keep(SiteNow::{ origin: bg_origin(url), microphone: "ask", camera: "ask" })
+    },
+    site_enforced: false,
+    clear_logins: fn() -> Bool {
+      h.clears.push(clears)
+      clears
+    },
+    imports: false,
+  }))
+  h
+}
+
+fn bg_tab(m : comma_app_state::AppModel) -> comma_app_state::BrowserTab {
+  let at = m.ui.browser_at.get()
+  for t in m.ui.browser_tabs.get() {
+    if t.id == at {
+      return t
+    }
+  }
+  comma_app_state::BrowserTab::{ id: 0, url: "", title: "" }
+}
+
+fn bg_button(t : ui::Tester, label : String) -> ui::SemNode {
+  t.get(view::Role::Button, label~)
+}
+
+// (the browser's toolbar, and a button of its own: the shell has a Back and a Forward too)
+fn bg_bar(t : ui::Tester) -> ui::SemNode {
+  t.get(view::Role::Toolbar, label="Browser navigation")
+}
+
+fn bg_nav(t : ui::Tester, label : String) -> ui::SemNode {
+  t.get(view::Role::Button, label~, within=bg_bar(t))
+}
+
+fn bg_press(t : ui::Tester, label : String) -> Unit {
+  t.click(view::Role::Button, label~, within=bg_bar(t))
+}
+
+fn bg_chosen(t : ui::Tester, label : String) -> Bool {
+  match t.query(view::Role::Radio, label~) {
+    Some(n) => n.check == Some(view::Check::On) || n.selected == Some(true)
+    None => false
+  }
+}
+
+test "browser P1-177: Back and Forward follow the page's history, Reload turns to Stop while it loads, its load shown on the toolbar's rule" {
+  let host = bg_host()
+  let m = comma_app_state::AppModel::new()
+  rs_page(m, "https://shop.example/a")
+  let t = page(m)
+  t.run_shown(400.0)
+  let id = bg_tab(m).id
+  debug_assert(host.mounts == [(id, "https://shop.example/a")], "the host shows the tab's page: \{host.mounts.length()}")
+  let bar = t.get(view::Role::Toolbar, label="Browser navigation")
+  debug_assert((bar.rect.3 - browser_toolbar_height).abs() < 0.5, "h-10: \{bar.rect.3}")
+  debug_assert(bg_nav(t, "Back").disabled && bg_nav(t, "Forward").disabled && !bg_nav(t, "Reload").disabled, "a first page: nowhere to go but again")
+  debug_assert(t.query(view::Role::Group, label="Loading page") is None, "at rest: no load shown")
+  // (a link followed to B, still loading)
+  host.says(id, BrowserNow::{ ..bg_at("https://shop.example/b"), can_back: true, loading: true, progress: 0.5 })
+  t.run_shown(200.0)
+  debug_assert(!bg_nav(t, "Back").disabled && bg_nav(t, "Forward").disabled, "Back once a link was followed")
+  debug_assert(t.query(view::Role::Button, label="Reload", within=bg_bar(t)) is None && !bg_nav(t, "Stop loading").disabled, "Stop while it loads")
+  let track = t.get(view::Role::Group, label="Loading page").rect
+  debug_assert((track.3 - 2.0).abs() < 0.01 && (track.2 - bar.rect.2).abs() < 0.5 && (track.1 + track.3 - (bar.rect.1 + bar.rect.3) - 1.0).abs() < 0.6, "2px across the toolbar's rule: \{track.1} \{track.2} \{track.3}")
+  bg_press(t, "Stop loading")
+  t.run_shown(100.0)
+  debug_assert(host.steps == [(id, BrowserGo::GoStop)], "stopped")
+  host.says(id, BrowserNow::{ ..bg_at("https://shop.example/b"), can_back: true })
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::Group, label="Loading page") is None, "loaded: its bar gone")
+  bg_press(t, "Reload")
+  bg_press(t, "Back")
+  t.run_shown(100.0)
+  debug_assert(host.steps == [(id, BrowserGo::GoStop), (id, BrowserGo::GoReload), (id, BrowserGo::GoBack)], "loaded again, then back")
+  host.says(id, BrowserNow::{ ..bg_at("https://shop.example/a"), can_forward: true })
+  t.run_shown(200.0)
+  debug_assert(bg_nav(t, "Back").disabled && !bg_nav(t, "Forward").disabled, "back at A: Forward")
+  bg_press(t, "Forward")
+  debug_assert(host.steps.length() == 4 && host.steps[3] == (id, BrowserGo::GoForward), "forward")
+  debug_assert(host.loads.length() == 0, "the page's own moves are never sent back to it as an address")
+  t.dispose()
+  set_browser_view(None)
+}
+
+test "browser P2-374: a page that goes on names its tab by its title and shows its address; an address typed is the host's to go to" {
+  let host = bg_host()
+  let m = comma_app_state::AppModel::new()
+  rs_page(m, "https://shop.example/a")
+  let t = page(m)
+  t.run_shown(400.0)
+  let id = bg_tab(m).id
+  debug_assert(rs_named(t, "shop.example").length() == 1, "named by its host before its title is known")
+  host.says(id, BrowserNow::{ ..bg_at("https://shop.example/b"), title: "Order 42", can_back: true })
+  t.run_shown(300.0)
+  debug_assert(bg_tab(m) == comma_app_state::BrowserTab::{ id, url: "https://shop.example/b", title: "Order 42" }, "the tab is where its page is")
+  debug_assert(rs_named(t, "Order 42").length() == 1 && rs_named(t, "shop.example").length() == 0, "its tab named by its title")
+  debug_assert(t.get(view::Role::TextField, label=msg("chat_browser_open"), within=bg_bar(t)).value == "https://shop.example/b", "the address bar says where it is")
+  debug_assert(host.loads.length() == 0, "told, not sent there again")
+  m.act(surface(comma_app_state::SurfaceAct::BrowseTo(id, "example.org/docs")))
+  t.run_shown(300.0)
+  debug_assert(host.loads == [(id, "https://example.org/docs")], "an address typed: the same view taken there")
+  debug_assert(host.mounts.length() == 1, "no other view made")
+  debug_assert(rs_named(t, "example.org").length() == 1, "the page left's title is not this one's")
+  t.dispose()
+  set_browser_view(None)
+}
+
+test "browser P1-293: going to another tab and back shows the same tab's view again, nothing loaded" {
+  let host = bg_host()
+  let m = comma_app_state::AppModel::new()
+  rs_page(m, "https://example.com/form")
+  let a = bg_tab(m).id
+  rs_page(m, "https://example.org/")
+  let b = bg_tab(m).id
+  let t = page(m)
+  t.run_shown(400.0)
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SelectTab("page:\{a}")))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Group, label="web view \{a}") is Some(_) && t.query(view::Role::Group, label="web view \{b}") is None, "A's view shows")
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SelectTab("page:\{b}")))
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SelectTab("page:\{a}")))
+  t.run_shown(300.0)
+  debug_assert(host.loads.length() == 0 && host.steps.length() == 0, "no page sent anywhere or loaded again")
+  for mt in host.mounts {
+    debug_assert(mt == (a, "https://example.com/form") || mt == (b, "https://example.org/"), "each tab's own view asked for by its id")
+  }
+  t.dispose()
+  set_browser_view(None)
+}
+
+test "browser P1-292: a page that did not load says why over its view, with Try again and the system's browser; never a blank" {
+  let host = bg_host()
+  let m = comma_app_state::AppModel::new()
+  let fx = effects_of(m)
+  rs_page(m, "https://intranet.example/")
+  let t = page(m)
+  t.run_shown(400.0)
+  let id = bg_tab(m).id
+  debug_assert(t.query(view::Role::Group, label="This page didn't load") is None, "loaded: nothing over it")
+  host.says(id, BrowserNow::{ ..bg_at("https://intranet.example/"), loading: true, error: "the server could not be found" })
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::Group, label="This page didn't load") is None, "still loading: not said failed yet")
+  host.says(id, BrowserNow::{ ..bg_at("https://intranet.example/"), error: "the server could not be found" })
+  t.run_shown(200.0)
+  let over = t.get(view::Role::Group, label="This page didn't load").rect
+  let view = t.get(view::Role::Group, label="web view \{id}").rect
+  debug_assert((over.0 - view.0).abs() < 0.5 && (over.1 - view.1).abs() < 0.5 && (over.2 - view.2).abs() < 0.5 && (over.3 - view.3).abs() < 0.5, "over the whole view")
+  debug_assert(shows(t, "the server could not be found"), "the host's why")
+  t.click(view::Role::Button, label="Try again")
+  debug_assert(host.steps == [(id, BrowserGo::GoReload)], "loaded again")
+  t.click(view::Role::Button, label=msg("chat_open_in_default_browser"))
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl("https://intranet.example/"))), "or handed to the system's browser")
+  host.says(id, bg_at("https://intranet.example/"))
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::Group, label="This page didn't load") is None, "loaded: gone")
+  t.dispose()
+  set_browser_view(None)
+}
+
+test "browser P2-275: More actions hands the page shown to the system's browser" {
+  let _host = bg_host()
+  let m = comma_app_state::AppModel::new()
+  let fx = effects_of(m)
+  rs_page(m, "https://example.com/docs")
+  let t = page(m)
+  t.run_shown(400.0)
+  t.click(view::Role::Button, label=msg("browser_more_actions"))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("chat_open_in_default_browser"))
+  t.run_shown(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl("https://example.com/docs"))), "the page's address to the system")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_open_in_default_browser")) is None, "the popup closed")
+  t.dispose()
+  set_browser_view(None)
+}
+
+test "browser P1-294, P1-298: what a site may use is read from the host, kept as chosen with no ask waiting, and reset" {
+  let host = bg_host()
+  host.keep(SiteNow::{ origin: "https://meet.google.com", microphone: "allow", camera: "ask" })
+  let m = comma_app_state::AppModel::new()
+  rs_page(m, "https://meet.google.com/abc-defg")
+  let a = bg_tab(m).id
+  let t = page(m)
+  t.run_shown(400.0)
+  t.click(view::Role::Button, label=msg("browser_more_actions"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "https://meet.google.com"), "its origin named")
+  debug_assert(bg_chosen(t, "Microphone: Allow") && bg_chosen(t, "Camera: Ask") && !bg_chosen(t, "Microphone: Ask"), "as the host keeps it, the first time it opens")
+  t.click(view::Role::Radio, label="Microphone: Block")
+  t.run_shown(200.0)
+  debug_assert(host.sets == [("https://meet.google.com/abc-defg", "microphone", "block")], "kept at once, no ask waiting")
+  debug_assert(bg_chosen(t, "Microphone: Block") && !bg_chosen(t, "Microphone: Allow"), "and shown")
+  t.click(view::Role::Radio, label="Camera: Allow")
+  t.run_shown(200.0)
+  debug_assert(host.site("https://meet.google.com") == SiteNow::{ origin: "https://meet.google.com", microphone: "block", camera: "allow" }, "both kept")
+  // (another tab and back: read from the host again, not a switch's own memory)
+  t.key(ui::key_escape)
+  t.run_shown(300.0)
+  rs_page(m, "https://example.org/")
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SelectTab("page:\{a}")))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("browser_more_actions"))
+  t.run_shown(300.0)
+  debug_assert(bg_chosen(t, "Microphone: Block") && bg_chosen(t, "Camera: Allow"), "as kept, after the tab was left")
+  t.click(view::Role::Button, label="Reset permissions")
+  t.run_shown(200.0)
+  debug_assert(host.resets == ["https://meet.google.com/abc-defg"] && bg_chosen(t, "Microphone: Ask") && bg_chosen(t, "Camera: Ask"), "both asked again")
+  debug_assert(bg_button(t, "Reset permissions").disabled, "nothing left to reset")
+  t.dispose()
+  set_browser_view(None)
+}
+
+test "browser P2-277: a page an Agent works in shows who drives it, 40 high under the toolbar; Take control and Return to agent" {
+  let _host = bg_host()
+  let m = comma_app_state::AppModel::new()
+  rs_page(m, "https://example.com/")
+  let id = bg_tab(m).id
+  let t = page(m)
+  t.run_shown(400.0)
+  let bar = t.get(view::Role::Toolbar, label="Browser navigation").rect
+  debug_assert(t.query(view::Role::Toolbar, label=msg("chat_browser_status_agent")) is None && t.query(view::Role::Toolbar, label=msg("chat_browser_status_human")) is None, "no Agent in the page: no strip")
+  let view_before = t.get(view::Role::Group, label="web view \{id}").rect
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::PageControl(id, Some(comma_app_state::BrowserControl::ByAgent))))
+  t.run_shown(300.0)
+  let strip = t.get(view::Role::Toolbar, label=msg("chat_browser_status_agent")).rect
+  debug_assert((strip.3 - 40.0).abs() < 0.5 && (strip.1 - (bar.1 + bar.3)).abs() < 0.5 && (strip.2 - bar.2).abs() < 0.5, "h-10 under the toolbar, as wide: \{strip.1} \{strip.3}")
+  let view_under = t.get(view::Role::Group, label="web view \{id}").rect
+  debug_assert((view_under.1 - (strip.1 + strip.3)).abs() < 0.5 && (view_before.3 - view_under.3 - 40.0).abs() < 0.5, "the page under it")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_browser_return_control")) is None, "the Agent's: only Take control")
+  t.click(view::Role::Button, label=msg("chat_browser_take_control"))
+  t.run_shown(300.0)
+  debug_assert(m.browser_control(id) == Some(comma_app_state::BrowserControl::ByHuman), "taken")
+  debug_assert(t.query(view::Role::Toolbar, label=msg("chat_browser_status_human")) is Some(_) && shows(t, msg("chat_browser_status_human")) && t.query(view::Role::Button, label=msg("chat_browser_take_control")) is None, "You're in control")
+  t.click(view::Role::Button, label=msg("chat_browser_return_control"))
+  t.run_shown(300.0)
+  debug_assert(m.browser_control(id) == Some(comma_app_state::BrowserControl::ByAgent) && t.query(view::Role::Button, label=msg("chat_browser_take_control")) is Some(_), "handed back")
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::PageControl(id, None)))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Toolbar, label=msg("chat_browser_status_agent")) is None, "the Agent done: no strip")
+  t.dispose()
+  set_browser_view(None)
+}
+
+test "browser P1-193, P1-194: Settings clears the saved sign-ins only once confirmed and says so only once the host did; no import it cannot do" {
+  let host = bg_host()
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Browser)
+  debug_assert(shows(t, msg("settings_browser_storage_description")) && !shows(t, msg("settings_browser_storage_success")), "nothing cleared yet")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_browser_import_button")) is None && !shows(t, msg("settings_browser_import_title")), "no import offered by a host that has none")
+  t.click(view::Role::Button, label=msg("settings_browser_storage_clear"))
+  t.run_shown(300.0)
+  debug_assert(host.clears.length() == 0 && shows(t, msg("settings_browser_storage_warning")) && !shows(t, msg("settings_browser_storage_success")), "asked first: nothing cleared, nothing said cleared")
+  t.click(view::Role::Button, label=msg("chat_browser_clear_cancel"))
+  t.run_shown(300.0)
+  debug_assert(host.clears.length() == 0 && shows(t, msg("settings_browser_storage_description")), "called off")
+  t.click(view::Role::Button, label=msg("settings_browser_storage_clear"))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("settings_browser_storage_confirm"))
+  t.run_shown(300.0)
+  debug_assert(host.clears == [true] && shows(t, msg("settings_browser_storage_success")), "cleared by the host, then said")
+  debug_assert(!m.pref_on("browserStorageCleared", false), "no flag of the page's own stands for it")
+  // (P1-195: off until turned on; the browser's partitions follow it)
+  let toggle = t.get(view::Role::Switch, label="Separate sign-ins per Task")
+  debug_assert(toggle.check != Some(view::Check::On), "shared as the Electron app's until turned on")
+  t.click(view::Role::Switch, label="Separate sign-ins per Task")
+  t.run_shown(300.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::SetPref("browserIsolated", "true")) && m.pref_on("browserIsolated", false), "kept on this device")
+  t.dispose()
+  // (a host whose clear fails says so, never "cleared")
+  let failing = bg_host(clears=false)
+  let (_m2, t2, _fx2) = opened(comma_app_state::SettingsTab::Browser)
+  t2.click(view::Role::Button, label=msg("settings_browser_storage_clear"))
+  t2.run_shown(300.0)
+  t2.click(view::Role::Button, label=msg("settings_browser_storage_confirm"))
+  t2.run_shown(300.0)
+  debug_assert(failing.clears == [false] && shows(t2, msg("settings_browser_storage_failed")) && !shows(t2, msg("settings_browser_storage_success")), "said failed")
+  t2.dispose()
+  // (no browser of the host's: nothing to clear)
+  set_browser_view(None)
+  let (_m3, t3, _fx3) = opened(comma_app_state::SettingsTab::Browser)
+  debug_assert(bg_button(t3, msg("settings_browser_storage_clear")).disabled, "not offered where the host has no browser")
+  t3.dispose()
+}
+
+test "browser tab favicon: renders site icon from page_icon once fetched and falls back to globe when absent or refused" {
+  let host = bg_host()
+  let m = comma_app_state::AppModel::new()
+  let asked : Array[String] = []
+  m.on_effect(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia(k)) => asked.push(k)
+      _ => ()
+    }
+  })
+  rs_page(m, "https://docs.example/guide")
+  let t = page(m)
+  t.run_shown(300.0)
+  let id = bg_tab(m).id
+  // Without an icon URL, no favicon media load is triggered and no favicon image node is rendered.
+  debug_assert(t.query(view::Role::Group, label="browser-tab-favicon") is None && asked.length() == 0, "defaults to globe when icon empty")
+
+  // Once NativeView::page_icon reports an https favicon, the tab requests LoadMedia(web:<url>).
+  let fav_url = "https://docs.example/favicon.png"
+  let fav_key = web_picture_key(fav_url)
+  host.says(id, BrowserNow::{ ..bg_at("https://docs.example/guide"), title: "Docs", icon: fav_url })
+  t.run_shown(100.0)
+  debug_assert(asked.contains(fav_key), "requests credential-free web picture load for favicon")
+
+  // Corrupt / non-decodable favicon bytes (or truncated PNG header) stay on GlobeIcon fallback.
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(fav_key, comma_app_state::MediaState::MediaHere("not-a-valid-png".to_bytes(), "image/png")))))
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Group, label="browser-tab-favicon") is None, "corrupt favicon bytes fall back to globe")
+  let trunc_png = Bytes::new(8)
+  trunc_png[0] = 0x89.to_byte()
+  trunc_png[1] = 0x50.to_byte()
+  trunc_png[2] = 0x4E.to_byte()
+  trunc_png[3] = 0x47.to_byte()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(fav_key, comma_app_state::MediaState::MediaHere(trunc_png, "image/png")))))
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Group, label="browser-tab-favicon") is None, "truncated PNG header falls back to globe")
+
+  // Delivering real decodable PNG bytes renders the site favicon node.
+  let png_bytes = pixels::png(2, 2, FixedArray::make(16, b'\xFF'))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(fav_key, comma_app_state::MediaState::MediaHere(png_bytes, "image/png")))))
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Group, label="browser-tab-favicon") is Some(_), "renders favicon image node once decodable PNG is loaded")
+
+  // Real ICO (PNG-in-ICO) is accepted by comma_protocol::web_image_type and rendered as favicon.
+  let ico_png = Bytes::new(22 + png_bytes.length())
+  ico_png[2] = 1.to_byte()
+  ico_png[4] = 1.to_byte()
+  ico_png[6] = 2.to_byte()
+  ico_png[7] = 2.to_byte()
+  ico_png[14] = (png_bytes.length() & 0xFF).to_byte()
+  ico_png[15] = ((png_bytes.length() >> 8) & 0xFF).to_byte()
+  ico_png[18] = 22.to_byte()
+  for i in 0..<png_bytes.length() {
+    ico_png[22 + i] = png_bytes[i]
+  }
+  let ico_url = "https://docs.example/favicon.ico"
+  let ico_key = web_picture_key(ico_url)
+  host.says(id, BrowserNow::{ ..bg_at("https://docs.example/guide"), title: "Docs", icon: ico_url })
+  t.run_shown(100.0)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(ico_key, comma_app_state::MediaState::MediaHere(ico_png, "image/x-icon")))))
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Group, label="browser-tab-favicon") is Some(_), "renders PNG-in-ICO favicon")
+
+  // Real ICO (32bpp BMP DIB 2x2) is decoded to PNG and rendered as favicon.
+  let dib_size = 40 + 16 + 8
+  let ico_dib = Bytes::new(22 + dib_size)
+  ico_dib[2] = 1.to_byte()
+  ico_dib[4] = 1.to_byte()
+  ico_dib[6] = 2.to_byte()
+  ico_dib[7] = 2.to_byte()
+  ico_dib[14] = (dib_size & 0xFF).to_byte()
+  ico_dib[18] = 22.to_byte()
+  ico_dib[22] = 40.to_byte()
+  ico_dib[26] = 2.to_byte()
+  ico_dib[30] = 4.to_byte() // height = 2 * 2 (XOR + AND)
+  ico_dib[34] = 1.to_byte() // planes = 1
+  ico_dib[36] = 32.to_byte() // bpp = 32
+  for i in 0..<16 {
+    ico_dib[62 + i] = 0xFF.to_byte()
+  }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(ico_key, comma_app_state::MediaState::MediaHere(ico_dib, "image/x-icon")))))
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Group, label="browser-tab-favicon") is Some(_), "renders BMP-DIB 32bpp ICO favicon")
+
+  // Corrupt / out-of-bounds ICO falls back cleanly to GlobeIcon.
+  let bad_ico = Bytes::new(22)
+  bad_ico[2] = 1.to_byte()
+  bad_ico[4] = 1.to_byte()
+  bad_ico[14] = 99.to_byte()
+  bad_ico[18] = 22.to_byte()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(ico_key, comma_app_state::MediaState::MediaHere(bad_ico, "image/x-icon")))))
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Group, label="browser-tab-favicon") is None, "corrupt ICO falls back to globe")
+
+  // PNG-in-ICO with oversized IHDR (4096x4096 bomb) is rejected BEFORE decoding and falls back to GlobeIcon.
+  let bomb_png = Bytes::new(33)
+  bomb_png[0] = 0x89.to_byte()
+  bomb_png[1] = 0x50.to_byte()
+  bomb_png[2] = 0x4E.to_byte()
+  bomb_png[3] = 0x47.to_byte()
+  bomb_png[4] = 0x0D.to_byte()
+  bomb_png[5] = 0x0A.to_byte()
+  bomb_png[6] = 0x1A.to_byte()
+  bomb_png[7] = 0x0A.to_byte()
+  bomb_png[11] = 13.to_byte() // IHDR length = 13
+  bomb_png[12] = 0x49.to_byte() // 'I'
+  bomb_png[13] = 0x48.to_byte() // 'H'
+  bomb_png[14] = 0x44.to_byte() // 'D'
+  bomb_png[15] = 0x52.to_byte() // 'R'
+  bomb_png[18] = 0x10.to_byte() // width = 4096
+  bomb_png[22] = 0x10.to_byte() // height = 4096
+  let bomb_ico = Bytes::new(22 + bomb_png.length())
+  bomb_ico[2] = 1.to_byte()
+  bomb_ico[4] = 1.to_byte()
+  bomb_ico[6] = 0.to_byte() // 256
+  bomb_ico[7] = 0.to_byte() // 256
+  bomb_ico[14] = bomb_png.length().to_byte()
+  bomb_ico[18] = 22.to_byte()
+  for i in 0..<bomb_png.length() {
+    bomb_ico[22 + i] = bomb_png[i]
+  }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(ico_key, comma_app_state::MediaState::MediaHere(bomb_ico, "image/x-icon")))))
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Group, label="browser-tab-favicon") is None, "oversized 4096x4096 PNG-in-ICO rejected pre-decode")
+
+  // PNG-in-ICO whose IHDR dimensions (4x4) disagree with ICO directory entry (2x2) is rejected.
+  let png_4x4 = pixels::png(4, 4, FixedArray::make(64, b'\xFF'))
+  let mismatch_ico = Bytes::new(22 + png_4x4.length())
+  mismatch_ico[2] = 1.to_byte()
+  mismatch_ico[4] = 1.to_byte()
+  mismatch_ico[6] = 2.to_byte()
+  mismatch_ico[7] = 2.to_byte()
+  mismatch_ico[14] = (png_4x4.length() & 0xFF).to_byte()
+  mismatch_ico[15] = ((png_4x4.length() >> 8) & 0xFF).to_byte()
+  mismatch_ico[18] = 22.to_byte()
+  for i in 0..<png_4x4.length() {
+    mismatch_ico[22 + i] = png_4x4[i]
+  }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(ico_key, comma_app_state::MediaState::MediaHere(mismatch_ico, "image/x-icon")))))
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Group, label="browser-tab-favicon") is None, "IHDR vs ICO directory dimension mismatch rejected")
+
+  // Multi-candidate ICO (16x16 + 32x32 + 128x128) selects the optimal <=64x64 entry (32x32) directly by metadata ranking.
+  let png_16 = pixels::png(16, 16, FixedArray::make(16 * 16 * 4, b'\xAA'))
+  let png_32 = pixels::png(32, 32, FixedArray::make(32 * 32 * 4, b'\xBB'))
+  let png_128 = pixels::png(128, 128, FixedArray::make(128 * 128 * 4, b'\xCC'))
+  let off1 = 6 + 3 * 16
+  let off2 = off1 + png_16.length()
+  let off3 = off2 + png_32.length()
+  let multi_ico = Bytes::new(off3 + png_128.length())
+  multi_ico[2] = 1.to_byte()
+  multi_ico[4] = 3.to_byte()
+  // Entry 0: 16x16
+  multi_ico[6] = 16.to_byte()
+  multi_ico[7] = 16.to_byte()
+  multi_ico[12] = 32.to_byte()
+  multi_ico[14] = (png_16.length() & 0xFF).to_byte()
+  multi_ico[15] = ((png_16.length() >> 8) & 0xFF).to_byte()
+  multi_ico[18] = (off1 & 0xFF).to_byte()
+  multi_ico[19] = ((off1 >> 8) & 0xFF).to_byte()
+  // Entry 1: 128x128
+  multi_ico[22] = 128.to_byte()
+  multi_ico[23] = 128.to_byte()
+  multi_ico[28] = 32.to_byte()
+  multi_ico[30] = (png_128.length() & 0xFF).to_byte()
+  multi_ico[31] = ((png_128.length() >> 8) & 0xFF).to_byte()
+  multi_ico[34] = (off3 & 0xFF).to_byte()
+  multi_ico[35] = ((off3 >> 8) & 0xFF).to_byte()
+  // Entry 2: 32x32 (optimal <=64x64)
+  multi_ico[38] = 32.to_byte()
+  multi_ico[39] = 32.to_byte()
+  multi_ico[44] = 32.to_byte()
+  multi_ico[46] = (png_32.length() & 0xFF).to_byte()
+  multi_ico[47] = ((png_32.length() >> 8) & 0xFF).to_byte()
+  multi_ico[50] = (off2 & 0xFF).to_byte()
+  multi_ico[51] = ((off2 >> 8) & 0xFF).to_byte()
+  for i in 0..<png_16.length() {
+    multi_ico[off1 + i] = png_16[i]
+  }
+  for i in 0..<png_32.length() {
+    multi_ico[off2 + i] = png_32[i]
+  }
+  for i in 0..<png_128.length() {
+    multi_ico[off3 + i] = png_128[i]
+  }
+  match decode_ico_to_png(multi_ico) {
+    Some(picked) =>
+      match pixels::decode_png(picked) {
+        Some((w, h, _)) => debug_assert(w == 32 && h == 32, "multi-candidate ICO picks 32x32 optimal entry, got " + w.to_string() + "x" + h.to_string())
+        None => debug_assert(false, "picked ICO entry must be valid PNG")
+      }
+    None => debug_assert(false, "multi-candidate ICO must decode")
+  }
+
+  // Refused favicon fetch gracefully falls back to the globe icon.
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(ico_key, comma_app_state::MediaState::MediaRefused("404")))))
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Group, label="browser-tab-favicon") is None, "falls back to globe on refused favicon")
+  t.dispose()
+  set_browser_view(None)
+}
+
+test "web guest mode UI: login offers Try as guest and handoff notice; signed-in guest sees persistent sign-up banner" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
+  let cmds : Array[comma_app_state::MoreCmd] = []
+  m.on_effect(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::More(c) => cmds.push(c)
+      _ => ()
+    }
+  })
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::web_sign_in]))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::GuestState(true, false, true))))
+  let t = ui::Tester::tree(fn(root : view::View) { login_page(root, m) }, w=1280.0, h=820.0, theme=comma_ui::ui_theme)
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Status, label=msg("auth_guest_handoff_notice")) is Some(_), "handoff notice shown on login")
+  t.click(view::Role::Button, label=msg("auth_guest_try"))
+  t.run_shown(100.0)
+  debug_assert(cmds.contains(comma_app_state::MoreCmd::StartGuest), "Try as guest dispatches StartGuest")
+  t.dispose()
+
+  // Signed-in guest shell renders persistent top sign-up banner and dispatches BeginGuestSignUp.
+  let m2 = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
+  let cmds2 : Array[comma_app_state::MoreCmd] = []
+  m2.on_effect(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::More(c) => cmds2.push(c)
+      _ => ()
+    }
+  })
+  m2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::GuestState(true, true, false))))
+  let t2 = ui::Tester::tree(fn(root : view::View) { app_root(root, m2) }, w=1280.0, h=820.0, theme=comma_ui::ui_theme)
+  t2.run_shown(300.0)
+  debug_assert(t2.query(view::Role::Status, label=msg("guest_banner_message")) is Some(_), "guest banner visible in shell")
+  t2.click(view::Role::Button, label=msg("guest_banner_sign_up"))
+  t2.run_shown(100.0)
+  debug_assert(cmds2.contains(comma_app_state::MoreCmd::BeginGuestSignUp), "Sign up button dispatches BeginGuestSignUp")
+  t2.dispose()
+}

@@ -5,6 +5,7 @@
  * production bundles never include it.
  */
 
+import { locale } from "./messages";
 import { mockUsage } from "./usageMock";
 import type {
   BftAlwaysOnSandboxes,
@@ -259,6 +260,50 @@ function mockRole(): "owner" | "admin" | "member" {
   return params.has("billing-preview") && params.has("member") ? "member" : "owner";
 }
 
+const mockWhatsNew =
+  locale === "zh_Hans"
+    ? [
+        {
+          id: "2026-12-08-5f2c81aa",
+          title: "新增 Token 用量、定时任务总览和对话访问控制",
+          items: [
+            "新增“Token 用量”页面，可按模型、对话等查看 Agent Swarm 的估算费用和 Token 用量，管理员还可查看整个组织的用量，并支持导出图片。",
+            "新增“定时任务”页面，汇总各 Agent Swarm 的定时计划和循环任务，支持搜索和筛选；有权限时还可暂停、恢复、改时间、删除或结束。",
+            "飞书和 Lark 现在可以拦截外部人员，或仅允许名单内的部门和人员对话。组织所有者和管理员还能查看待审批申请和最近被拦截的人。",
+            "模型设置现在按厂商展示可用模型，并提供添加账户的快捷入口。还可设置在订阅额度用完后，自动改用按量付费的 API 密钥。",
+            "现在每个 Agent Swarm 连接一个 Monoid 工作区，还可以将它用作 Router，负责回复群聊和派发任务。",
+            "管理员可在新的“常驻沙箱”页面查看席位占用和各沙箱的到期时间，并释放符合条件的常驻沙箱。",
+          ],
+        },
+        {
+          id: "2026-12-03-9b01d3e4",
+          title: "已覆盖群聊",
+          items: ["新增「已覆盖群聊」页面，能看到你的 Agent Swarm 能触达哪些群聊。"],
+        },
+      ]
+    : [
+        {
+          id: "2026-12-08-5f2c81aa",
+          title:
+            "Token usage, all schedules in one place, and control over who can talk to bots",
+          items: [
+            "A new Token usage page shows estimated cost and tokens by model, conversation and more, for an Agent Swarm or, for admins, the organization. You can export it as an image.",
+            "A new Schedules page lists schedules and Loops across your Agent Swarms. You can search and filter them, and where you have permission, pause, resume, change times, delete or end them.",
+            "For Feishu and Lark, you can now block external users or allow only listed departments and people. Owners and admins can also see pending requests and recently blocked people.",
+            "Model settings now group available models by vendor and offer quick ways to add accounts. You can also switch to pay-per-use API keys when a subscription runs out.",
+            "An Agent Swarm now connects one Monoid workspace, which you can also use as the Router to answer group chats and hand out Tasks.",
+            "Admins have a new Always-on sandboxes page showing seats in use and each sandbox's expiry, where eligible ones can be released.",
+          ],
+        },
+        {
+          id: "2026-12-03-9b01d3e4",
+          title: "Covered groups",
+          items: [
+            "The new Covered groups page shows which group chats your Agent Swarms can reach.",
+          ],
+        },
+      ];
+
 function context(slug: string) {
   const org = orgs.find((candidate) => candidate.slug === slug);
   if (!org) return undefined;
@@ -270,6 +315,7 @@ function context(slug: string) {
     user: preview ? billingDemoPeople[0] : user,
     orgs: preview ? [previewOrg] : orgs,
     org: { ...(preview ? previewOrg : org), role },
+    whats_new: mockWhatsNew,
     capabilities: {
       operations: true,
       usage: !member,
@@ -607,6 +653,10 @@ function health(slug: string) {
 }
 
 const auditActions: [string, string, string][] = [
+  ["lin@example.com", "inbound_whitelist.member_added", "Support Desk"],
+  ["Feishu lead (card)", "inbound_whitelist.request_approved", "Support Desk"],
+  ["lin@example.com", "inbound_whitelist.deny_external_enabled", "Support Desk"],
+  ["zhao@example.com", "inbound_whitelist.disabled", "Support Desk"],
   ["Maya Chen", "member.invited", "li.wei@acme-robotics.com"],
   ["Li Wei", "project.updated", "Support Desk"],
   ["Maya Chen", "integration.connected", "Slack workspace acme-robotics"],
@@ -616,7 +666,8 @@ const auditActions: [string, string, string][] = [
 ];
 
 /** 20 entries for Acme in pages of 8; Globex has none. */
-function audit(slug: string, cursor: string | null) {
+
+function audit(slug: string, cursor: string | null, prefix: string | null = null) {
   if (!orgs.some((org) => org.slug === slug)) return undefined;
   const all =
     slug === "globex"
@@ -634,11 +685,14 @@ function audit(slug: string, cursor: string | null) {
             result: index % 7 === 3 ? "denied" : "success",
           };
         });
+  const shown = prefix
+    ? all.filter((entry) => entry.action.startsWith(`${prefix}.`))
+    : all;
   const start = cursor ? Number(cursor) : 0;
   const end = start + 8;
   return {
-    entries: all.slice(start, end),
-    next_cursor: end < all.length ? String(end) : null,
+    entries: shown.slice(start, end),
+    next_cursor: end < shown.length ? String(end) : null,
   };
 }
 
@@ -1657,6 +1711,7 @@ const settings = {
     servable_status: "ok",
     catalog: mockCatalog,
     allowed_models: mockCatalog.slice(0, 2),
+    pay_per_use_fallback: false,
     default_router_model: null as MockModelOption | null,
     default_task_model: mockCatalog[0] as MockModelOption | null,
     default_options: {
@@ -1804,7 +1859,8 @@ const modelState = {
       provider: "claude",
       email: "research-team-shared-subscription@acme-robotics.com",
       name: null,
-      status: "active",
+      // Shows the console's warning tag ("reauthorization required").
+      status: "reauthorization_required",
       disabled: false,
       quota: {
         plan_type: "ultra",
@@ -2169,7 +2225,13 @@ function requestsReply(
   });
 }
 
+const mockTaskHandoff = { allow_cft_to_personal: true, allow_personal_to_cft: false };
+
 function settingsReply(method: string, rest: string, body: Record<string, unknown>) {
+  if (rest === "/task-handoff") {
+    if (method === "PUT") Object.assign(mockTaskHandoff, body);
+    return reply(200, { ok: true, data: mockTaskHandoff });
+  }
   if (rest === "/swarm-governance") {
     if (method === "PUT") {
       if (mockRole() !== "owner") {
@@ -2215,6 +2277,8 @@ function settingsReply(method: string, rest: string, body: Record<string, unknow
       models.default_router_model = option(body.default_router_model);
     if ("default_task_model" in body)
       models.default_task_model = option(body.default_task_model);
+    if (typeof body.pay_per_use_fallback === "boolean")
+      models.pay_per_use_fallback = body.pay_per_use_fallback;
     const offered =
       models.allowed_models.length > 0 ? models.allowed_models : models.catalog;
     const withDefault = (current: MockModelOption | null) =>
@@ -4264,8 +4328,14 @@ const skillState: Record<string, MockSkill[]> = {};
 const listedSkills = (skills: MockSkill[]) =>
   skills.map(({ content: _content, ...fields }) => fields);
 
-/** The swarm's still.fail stations: two workspaces, one connected (DashboardSwarmStillfail). */
-const stillfailSeed = [
+/** The swarm's one still.fail station, connected (DashboardSwarmStillfail). */
+const stillfailSeed: Array<{
+  id: string;
+  name: string | null;
+  workspace_id: string | null;
+  connected: boolean;
+  connected_at: number | null;
+}> = [
   {
     id: "dev_stillfail_1",
     name: "Hypershell · Tokyo server",
@@ -4273,17 +4343,13 @@ const stillfailSeed = [
     connected: true,
     connected_at: Date.UTC(2026, 9, 29, 6, 20),
   },
-  {
-    id: "dev_stillfail_2",
-    name: "Design studio · Office Mac",
-    workspace_id: "ws_design",
-    connected: false,
-    connected_at: Date.UTC(2026, 9, 27, 2, 5),
-  },
 ];
 
 // Each swarm's stations, changed by its disconnects.
 const stillfailState: Record<string, typeof stillfailSeed> = {};
+const stillfailTakeover: Record<string, string | null> = {};
+// A new line's station "connects" a few seconds after it is made, as if pasted into Monoid.
+const stillfailPasted: Record<string, number> = {};
 
 const stillfailUsage: Record<string, BftSwarmStillfail["usage"]> = {
   dev_stillfail_1: [
@@ -4388,16 +4454,73 @@ function swarmStillfailReply(
   projectId: string,
   rest: string,
   method: string,
-  url: URL
+  url: URL,
+  body: Record<string, unknown>
 ) {
   const ok = (data: unknown) => reply(200, { ok: true, data });
   if (!orgs.some((org) => org.slug === slug)) return notFound();
   const swarm = projectOverview(slug, projectId);
   if (!swarm) return notFound("project_not_found", "Agent Swarm not found.");
-  if (rest === "/line" && method === "POST")
-    return ok({ line: "comma https://comma.example salix_conn_mockline0001" });
   const stations = (stillfailState[projectId] ??= [...stillfailSeed]);
+  if (rest === "/line" && method === "POST") {
+    // A swarm connects one Monoid workspace: its line's station is listed at once.
+    if (stations.length > 0)
+      return failure(
+        409,
+        "too_many_stillfail_stations",
+        "This Agent Swarm already has a Monoid station. Disconnect it before you add another."
+      );
+    const id = `dev_stillfail_${Date.now()}`;
+    stations.push({
+      id,
+      name: null,
+      workspace_id: null,
+      connected: false,
+      connected_at: null,
+    });
+    stillfailPasted[id] = Date.now();
+    return ok({ line: "comma https://comma.example salix_conn_mockline0001" });
+  }
+  const takeover = () => {
+    const device = stillfailTakeover[projectId] ?? null;
+    return {
+      enabled: device !== null,
+      device_id: device,
+      ready: device !== null,
+      station_ready: stations.length === 1 && stations[0]!.connected,
+    };
+  };
+  if (rest === "/takeover" && method === "PUT") {
+    if (body.enabled !== true) {
+      stillfailTakeover[projectId] = null;
+      return ok({
+        notice: "This Agent Swarm's Router runs in the cloud again.",
+        takeover: takeover(),
+      });
+    }
+    const station = stations.find((candidate) => candidate.id === body.device_id);
+    if (!station)
+      return notFound("not_found", "This Agent Swarm has no such still.fail station.");
+    if (stations.length > 1)
+      return failure(
+        409,
+        "too_many_stillfail_stations",
+        "This Agent Swarm has more than one Monoid station. Keep one and disconnect the others, then try again."
+      );
+    if (!station.connected)
+      return failure(
+        409,
+        "monoid_not_ready",
+        "This Monoid station cannot take over yet. Connect it and update Monoid, then try again."
+      );
+    stillfailTakeover[projectId] = station.id;
+    return ok({
+      notice: "Monoid now runs this Agent Swarm as its Router.",
+      takeover: takeover(),
+    });
+  }
   if (rest === "/stations" && method === "DELETE") {
+    stillfailTakeover[projectId] = null;
     stations.splice(0);
     return ok({ notice: "This Agent Swarm no longer has still.fail stations." });
   }
@@ -4407,8 +4530,22 @@ function swarmStillfailReply(
     );
     if (at < 0)
       return notFound("not_found", "This Agent Swarm has no such Monoid station.");
+    if (stillfailTakeover[projectId] === stations[at]?.id)
+      stillfailTakeover[projectId] = null;
     stations.splice(at, 1);
     return ok({ notice: "The Monoid station was disconnected." });
+  }
+  for (const station of stations) {
+    const made = stillfailPasted[station.id];
+    if (made !== undefined && Date.now() - made > 8_000) {
+      delete stillfailPasted[station.id];
+      Object.assign(station, {
+        name: "Hypershell · Tokyo server",
+        workspace_id: "ws_hypershell",
+        connected: true,
+        connected_at: Date.now(),
+      });
+    }
   }
   const device = url.searchParams.get("device_id");
   const kept = new Set(stations.map((station) => station.id));
@@ -4420,6 +4557,7 @@ function swarmStillfailReply(
     },
     days: 30,
     stations,
+    takeover: takeover(),
     tasks: stillfailTasks.filter((task) =>
       device
         ? task.device_id === device
@@ -4737,18 +4875,46 @@ const dataPolicy = {
   },
   supervisors: [{ connect_id: "slack-main", id: "U01CEO" }],
   inbound_whitelist: {
-    restricted: false,
-    deny_external: false,
+    restricted: true,
+    deny_external: true,
     locked: false,
-    members: [] as { connect_id: string; id: string }[],
-    departments: [] as {
+    members: [{ connect_id: "feishu-cn", id: "ou_lin" }] as {
+      connect_id: string;
+      id: string;
+    }[],
+    departments: [
+      { connect_id: "feishu-cn", department_id: "od_eng", include_children: true },
+      { connect_id: "feishu-cn", department_id: "od_des", include_children: false },
+    ] as {
       connect_id: string;
       department_id: string;
       include_children: boolean;
     }[],
   },
   lead_principals: [{ connect_id: "feishu-cn", id: "U01MAYA" }],
-  department_principals_count: 0,
+  department_principals_count: 18,
+  // The last department sync: one department read, one that failed.
+  inbound_sync: {
+    synced_at: Date.parse(minutesAgo(12)),
+    unresolved: 1,
+    truncated: false,
+    departments: [
+      {
+        connect_id: "feishu-cn",
+        department_id: "od_eng",
+        count: 18,
+        status: "ok",
+        reason: "",
+      },
+      {
+        connect_id: "feishu-cn",
+        department_id: "od_des",
+        count: 0,
+        status: "failed",
+        reason: "directory_incomplete",
+      },
+    ],
+  },
   connects: [
     { connect_id: "slack-main", provider: "slack", name: "Acme Robotics" },
     { connect_id: "feishu-cn", provider: "feishu", name: "Acme China" },
@@ -5028,7 +5194,58 @@ function meetingsReply(
   return reply(200, { ok: true, data });
 }
 
+/** Who the inbound gate refused lately: metadata only (no message text). */
+const mockRecentBlocks = [
+  ["ou_zhao", false, "p2p", "not_in_inbound_whitelist", "deny", 3, 8],
+  ["ou_ext_7f3a", true, "p2p", "external_sender", "deny", 1, 26],
+  ["ou_lin", false, "group", "chat_not_authorized", "deny", 2, 95],
+  ["ou_qian", false, "group", "not_in_inbound_whitelist", "observe_only", 5, 240],
+  ["ou_sun", false, "p2p", "not_in_inbound_whitelist", "deny", 1, 300],
+  ["ou_ext_91c2", true, "group", "external_sender", "deny", 4, 410],
+  ["ou_li", false, "p2p", "not_in_inbound_whitelist", "deny", 1, 600],
+].map(([id, external, chat_type, reason, decision, count, minutes]) => ({
+  at: Date.parse(minutesAgo(minutes as number)),
+  first_at: Date.parse(minutesAgo((minutes as number) + 60)),
+  count,
+  provider: "feishu",
+  connect_id: "feishu-cn",
+  id,
+  external,
+  chat_type,
+  reason,
+  decision,
+}));
+
+/** Whitelist requests waiting for a lead, one of each grade and more. */
+const mockPendingRequests = [
+  ["ou_zhou", "high", "no_department", null, 15],
+  ["ou_wu", "high", "external_chat", "市场部", 50],
+  ["ou_zheng", "attention", "other_department", "财务部", 120],
+  ["ou_feng", "normal", "in_department", "Engineering", 30],
+  ["ou_chen", "normal", "in_department", "Engineering", 300],
+  ["ou_han", "attention", "other_department", "法务部", 600],
+].map(([id, level, reason, department, minutes]) => ({
+  connect_id: "feishu-cn",
+  id,
+  via: "p2p",
+  level,
+  reason,
+  department,
+  created_at: Date.parse(minutesAgo(minutes as number)),
+}));
+
 const mockPeople = [
+  { id: "ou_zhou", name: "周舟", email: "zhou@example.com" },
+  { id: "ou_wu", name: "吴迪", email: "wu@example.com" },
+  { id: "ou_zheng", name: "郑好", email: "zheng@example.com" },
+  { id: "ou_feng", name: "冯晨", email: "feng@example.com" },
+  { id: "ou_chen", name: "陈默", email: "chen@example.com" },
+  { id: "ou_han", name: "韩梅", email: "han@example.com" },
+  { id: "ou_lin", name: "林一", email: "lin@example.com" },
+  { id: "ou_zhao", name: "赵晴", email: "zhao@example.com" },
+  { id: "ou_qian", name: "钱多多", email: "qian@example.com" },
+  { id: "ou_sun", name: "孙悦", email: "sun@example.com" },
+  { id: "ou_li", name: "李雷", email: "li@example.com" },
   { id: "U01CEO", name: "Daniel Okafor", email: "daniel@acme-robotics.com" },
   { id: "U01MAYA", name: "Maya Chen", email: "maya@acme-robotics.com" },
   { id: "U03MAYB", name: "Maya Brooks", email: "maya.brooks@acme-robotics.com" },
@@ -5047,6 +5264,12 @@ function dataPolicyReply(
   body: Record<string, unknown>,
   url?: URL
 ) {
+  if (method === "GET" && rest === "/pending-requests") {
+    return reply(200, { ok: true, data: { requests: mockPendingRequests } });
+  }
+  if (method === "GET" && rest === "/recent-blocks") {
+    return reply(200, { ok: true, data: { blocks: mockRecentBlocks } });
+  }
   if (method === "GET" && rest.endsWith("/departments")) {
     return reply(200, {
       ok: true,
@@ -7620,7 +7843,7 @@ export const mockFetch: typeof fetch = async (input, init) => {
     });
   }
   const stillfail =
-    /^\/dashboard\/api\/v1\/orgs\/([^/]+)\/projects\/([^/]+)\/stillfail(\/line|\/stations(?:\/[^/]+)?)?$/.exec(
+    /^\/dashboard\/api\/v1\/orgs\/([^/]+)\/projects\/([^/]+)\/stillfail(\/line|\/takeover|\/stations(?:\/[^/]+)?)?$/.exec(
       url.pathname
     );
   if (stillfail)
@@ -7629,7 +7852,8 @@ export const mockFetch: typeof fetch = async (input, init) => {
       decodeURIComponent(stillfail[2] ?? ""),
       stillfail[3] ?? "",
       method,
-      url
+      url,
+      payload
     );
   const swarmCatalog =
     /^\/dashboard\/api\/v1\/orgs\/([^/]+)\/projects\/([^/]+)(\/(plugins|skills)(?:\/[^/]+){0,4})$/.exec(
@@ -7811,7 +8035,7 @@ export const mockFetch: typeof fetch = async (input, init) => {
       : match[2] === "health"
         ? health(slug)
         : match[2] === "audit"
-          ? audit(slug, url.searchParams.get("cursor"))
+          ? audit(slug, url.searchParams.get("cursor"), url.searchParams.get("action"))
           : overview(slug);
   return data ? reply(200, { ok: true, data }) : notFound();
 };

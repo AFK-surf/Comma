@@ -1,0 +1,92 @@
+// Plugins' Skills end to end over the demo core (comma_core's `FakeHost`, the scripted API): the catalog read for the
+// tab (every skill, its family), a failed read said as one and read again, a skill's page (`GET skills/<id>`, its
+// SKILL.md and files) and one of its files (`GET skills/<id>/file?path=`), read once and let go with the page.
+
+import "comma_app_state"
+import "comma_core"
+
+let SKILLS_TAB_JSON : String = "{\"data\":[{\"skill_id\":\"c1\",\"name\":\"Weekly notes\",\"description\":\"Sum up the week\",\"location\":\"/skills/c1/SKILL.md\",\"source\":\"custom\"},{\"skill_id\":\"s1\",\"name\":\"Every message\",\"location\":\"/skills/s1\",\"source\":\"system\",\"activation\":\"per-message\"}],\"has_more\":false,\"next_cursor\":null}"
+
+let SKILL_C1_JSON : String = "{\"skill_id\":\"c1\",\"name\":\"Weekly notes\",\"description\":\"Sum up the week\",\"location\":\"/skills/c1/SKILL.md\",\"source\":\"custom\",\"content\":\"---\\nname: c1\\n---\\nSum it up.\",\"files\":[\"SKILL.md\",\"references/a.md\"]}"
+
+fn skp_do(r : Run, c : comma_app_state::MoreCmd) -> Unit {
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c)))
+}
+
+fn skp_status(m : comma_app_state::AppModel) -> Option[comma_app_state::SkillsStatus] {
+  match m.more.skill_page.get() {
+    Some(p) => Some(p.status)
+    None => None
+  }
+}
+
+fn skp_file(m : comma_app_state::AppModel) -> Option[comma_app_state::SkillFileState] {
+  match m.more.skill_page.get() {
+    Some(p) => Some(p.file)
+    None => None
+  }
+}
+
+test "skills tab: every skill with its family; a failed read is said and read again; a page and its file read once each" {
+  let hold = Hold::{ on: false }
+  let r = held_question(hold)
+  let m = r.b.model
+  hold.on = true
+  skp_do(r, comma_app_state::MoreCmd::OpenSkills)
+  debug_assert(r.app.host.respond("GET", "/v1/comma/workspaces/ws_demo/skills", 500, "{\"error\":{\"code\":\"internal\",\"message\":\"boom\"}}"), "the catalog read")
+  r.app.settle()
+  debug_assert(m.more.skills_status.get() == comma_app_state::SkillsStatus::SkillsFailed, "a failed read with none kept is said as one")
+  skp_do(r, comma_app_state::MoreCmd::RefreshSkills)
+  debug_assert(r.app.host.respond("GET", "/v1/comma/workspaces/ws_demo/skills", 200, SKILLS_TAB_JSON), "read again")
+  r.app.settle()
+  debug_assert(m.more.skills_status.get() == comma_app_state::SkillsStatus::SkillsReady, "read")
+  let ids : Array[String] = []
+  for s in m.more.skill_catalog.get() {
+    ids.push(s.id + ":" + s.source)
+  }
+  debug_assert(ids == ["c1:custom", "s1:system"], "every skill, those activated on each message too: " + ids.join(","))
+  skp_do(r, comma_app_state::MoreCmd::OpenSkill("c1"))
+  debug_assert(r.app.host.respond("GET", "/v1/comma/workspaces/ws_demo/skills/c1", 200, SKILL_C1_JSON), "GET skills/c1")
+  r.app.settle()
+  match m.more.skill_page.get() {
+    Some(p) => debug_assert(p.status == comma_app_state::SkillsStatus::SkillsReady && p.files == ["SKILL.md", "references/a.md"] && p.file == comma_app_state::SkillFileState::SkillFileShown("---\nname: c1\n---\nSum it up."), "its words and files")
+    None => debug_assert(false, "its page")
+  }
+  skp_do(r, comma_app_state::MoreCmd::OpenSkillFile("references/a.md"))
+  debug_assert(r.app.host.respond("GET", "/v1/comma/workspaces/ws_demo/skills/c1/file?path=references%2Fa.md", 200, "{\"path\":\"references/a.md\",\"content\":\"Reference body\"}"), "GET skills/c1/file?path=references%2Fa.md")
+  r.app.settle()
+  debug_assert(skp_file(m) == Some(comma_app_state::SkillFileState::SkillFileShown("Reference body")), "the file's words")
+  // (back to SKILL.md and to the file again: nothing read again)
+  skp_do(r, comma_app_state::MoreCmd::OpenSkillFile("SKILL.md"))
+  skp_do(r, comma_app_state::MoreCmd::OpenSkillFile("references/a.md"))
+  r.app.settle()
+  debug_assert(!r.app.host.respond("GET", "/v1/comma/workspaces/ws_demo/skills/c1/file?path=references%2Fa.md", 200, "{\"path\":\"references/a.md\",\"content\":\"again\"}"), "read once")
+  debug_assert(skp_file(m) == Some(comma_app_state::SkillFileState::SkillFileShown("Reference body")), "kept")
+  skp_do(r, comma_app_state::MoreCmd::OpenSkill(""))
+  r.app.settle()
+  debug_assert(m.more.skill_page.get() is None, "let go with the page")
+}
+
+test "skills tab: a skill page refused says so; a file refused says so and is read again when chosen again" {
+  let hold = Hold::{ on: false }
+  let r = held_question(hold)
+  let m = r.b.model
+  hold.on = true
+  skp_do(r, comma_app_state::MoreCmd::OpenSkills)
+  debug_assert(r.app.host.respond("GET", "/v1/comma/workspaces/ws_demo/skills", 200, SKILLS_TAB_JSON), "the catalog")
+  skp_do(r, comma_app_state::MoreCmd::OpenSkill("s1"))
+  debug_assert(r.app.host.respond("GET", "/v1/comma/workspaces/ws_demo/skills/s1", 404, "{\"error\":{\"code\":\"not_found\",\"message\":\"gone\"}}"), "GET skills/s1")
+  r.app.settle()
+  debug_assert(skp_status(m) == Some(comma_app_state::SkillsStatus::SkillsFailed), "refused")
+  skp_do(r, comma_app_state::MoreCmd::OpenSkill("c1"))
+  debug_assert(r.app.host.respond("GET", "/v1/comma/workspaces/ws_demo/skills/c1", 200, SKILL_C1_JSON), "GET skills/c1")
+  skp_do(r, comma_app_state::MoreCmd::OpenSkillFile("references/a.md"))
+  debug_assert(r.app.host.respond("GET", "/v1/comma/workspaces/ws_demo/skills/c1/file?path=references%2Fa.md", 500, "{\"error\":{\"code\":\"internal\",\"message\":\"boom\"}}"), "the file")
+  r.app.settle()
+  debug_assert(skp_file(m) == Some(comma_app_state::SkillFileState::SkillFileFailed), "the file refused")
+  skp_do(r, comma_app_state::MoreCmd::OpenSkillFile("SKILL.md"))
+  skp_do(r, comma_app_state::MoreCmd::OpenSkillFile("references/a.md"))
+  debug_assert(r.app.host.respond("GET", "/v1/comma/workspaces/ws_demo/skills/c1/file?path=references%2Fa.md", 200, "{\"path\":\"references/a.md\",\"content\":\"Now\"}"), "read again")
+  r.app.settle()
+  debug_assert(skp_file(m) == Some(comma_app_state::SkillFileState::SkillFileShown("Now")), "and shown")
+}

@@ -1,0 +1,725 @@
+// A Task's work between the pages and the core (comma_app_state task_work.pion over comma_core task_work.pion): what the
+// details and the sidebar's tabs ask becomes comma_core's `TaskWorkCmd`s; the sandbox, changes and pull request of the
+// Tasks shown, the folders and people of those together and the links read become the model's, fed only as they change;
+// what ended is told once. And the Task whose conversation the sidebar shows beside the route's
+// (ChatSidebar.tsx ChatSidebarConversation): kept open in the core as the route's is, its thread, cards and details fed.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "signals"
+
+///|
+/// What the bridge last saw of it.
+struct WorkLink {
+  // The core's versions and the Tasks shown its work was last read at, and what was last fed.
+  mut at : (Array[String], Int, Int, Int, Array[Bool])
+  mut me : String
+  mut coding : Array[comma_app_state::CodingTask]
+  mut folders : Array[comma_app_state::TaskFilesView]
+  mut people : Array[comma_app_state::TaskPeople]
+  mut links : Array[(String, comma_app_state::LinkView)]
+  mut review : Option[comma_app_state::ChangeReview]
+  mut repos : comma_app_state::RepoChoices
+  // The branches asked for (`owner/name`), "" none: the repositories are an import's to choose from.
+  mut repos_for : String
+  mut repos_asked : Bool
+  // The coding Tasks shown, whose pull requests the core follows.
+  mut watched : Array[String]
+  // Board cards whose collaborative HoverCard is currently open (subscribed to live task members).
+  mut people_watched : Array[String]
+  // The last end told.
+  mut done : Int
+  // The changes of a Task's people asked for: (the core's key, what it is, task, who, what to say of it).
+  mut asked : Array[(String, String, String, String, String)]
+  // The Task beside the route's: kept open in the core, its thread, cards' marks and details as last fed.
+  mut side : String
+  mut side_chat : Array[comma_app_state::Message]
+  mut side_marks : Array[comma_app_state::CardMark]
+  mut side_at : (String, Int, Int, Int, String)
+  mut side_watch : (String, String)
+  mut side_loading : Bool
+  mut side_detail : Option[comma_app_state::TaskDetail]
+  mut side_files : Array[comma_app_state::ChatFile]
+}
+
+fn WorkLink::new() -> WorkLink {
+  WorkLink::{
+    at: ([], -1, -1, -1, []),
+    me: "",
+    coding: [],
+    folders: [],
+    people: [],
+    links: [],
+    review: None,
+    repos: comma_app_state::repo_choices_none,
+    repos_for: "",
+    repos_asked: false,
+    watched: [],
+    people_watched: [],
+    done: 0,
+    asked: [],
+    side: "",
+    side_chat: [],
+    side_marks: [],
+    side_at: ("", -1, -1, -1, ""),
+    side_watch: ("", ""),
+    side_loading: false,
+    side_detail: None,
+    side_files: [],
+  }
+}
+
+fn WorkLink::forget(self : WorkLink) -> Unit {
+  self.at = ([], -1, -1, -1, [])
+  self.me = ""
+  self.coding = []
+  self.folders = []
+  self.people = []
+  self.links = []
+  self.review = None
+  self.repos = comma_app_state::repo_choices_none
+  self.repos_for = ""
+  self.repos_asked = false
+  self.watched = []
+  self.people_watched = []
+  self.asked = []
+  self.side = ""
+  self.side_chat = []
+  self.side_marks = []
+  self.side_at = ("", -1, -1, -1, "")
+  self.side_watch = ("", "")
+  self.side_loading = false
+  self.side_detail = None
+  self.side_files = []
+}
+
+fn Bridge::work_fed(self : Bridge, f : comma_app_state::WorkFeed) -> Unit {
+  self.fed(comma_app_state::MoreFeed::Work(f))
+}
+
+// What a Task's details or a tab asks, carried to the core.
+fn Bridge::task_work_effect(self : Bridge, c : comma_app_state::WorkCmd) -> Unit {
+  let core = self.ports.core
+  let go = fn(k : comma_core::TaskWorkCmd) { (self.ports.dispatch)(comma_core::CoreCmd::TaskWork(k)) }
+  let people = fn(k : comma_core::ChatMoreCmd) { (self.ports.dispatch)(comma_core::CoreCmd::ChatMore(k)) }
+  let w = self.wire.work
+  let (ws, _) = self.ws_group()
+  match c {
+    comma_app_state::WorkCmd::ReadTask(t) => go(comma_core::TaskWorkCmd::ReadTask(t))
+    comma_app_state::WorkCmd::ReadChanges(t, of) => go(comma_core::TaskWorkCmd::ReadChanges(t, of))
+    comma_app_state::WorkCmd::OpenPull(t, draft) => go(comma_core::TaskWorkCmd::OpenPull(t, draft))
+    comma_app_state::WorkCmd::UpdatePull(t, title, body, ready) => go(comma_core::TaskWorkCmd::UpdatePull(t, title, body, ready))
+    comma_app_state::WorkCmd::MergePull(t, n, head) => go(comma_core::TaskWorkCmd::MergePull(t, n, head))
+    comma_app_state::WorkCmd::OpenTerminal(t) => go(comma_core::TaskWorkCmd::OpenTerminal(t))
+    comma_app_state::WorkCmd::OpenScreen(t) => go(comma_core::TaskWorkCmd::OpenScreen(t))
+    // (a Task together keeps its files in its own folder)
+    comma_app_state::WorkCmd::ReadFiles(t) => if core.together_role(t) != "" { go(comma_core::TaskWorkCmd::ReadFolder(t)) } else { (self.ports.dispatch)(comma_core::CoreCmd::LoadTaskFiles(t)) }
+    comma_app_state::WorkCmd::ReadRepos => {
+      w.repos_asked = true
+      (self.ports.dispatch)(comma_core::CoreCmd::ReadCodingRepos)
+    }
+    comma_app_state::WorkCmd::ReadBranches(owner, name) => {
+      w.repos_for = owner + "/" + name
+      (self.ports.dispatch)(comma_core::CoreCmd::ReadCodingBranches(owner, name))
+    }
+    comma_app_state::WorkCmd::ImportRepo(t, owner, repo, reference, _) => go(comma_core::TaskWorkCmd::ImportRepo(t, owner, repo, reference))
+    comma_app_state::WorkCmd::RemoveRepo(t, r) => go(comma_core::TaskWorkCmd::RemoveRepo(t, r.slug))
+    comma_app_state::WorkCmd::ImportDoc(t, url, _) => go(comma_core::TaskWorkCmd::ImportDoc(t, url))
+    comma_app_state::WorkCmd::RemoveDoc(t, slug) => go(comma_core::TaskWorkCmd::RemoveDoc(t, slug))
+    comma_app_state::WorkCmd::ReviewChange(t, slug, sha, changes, deleted) => {
+      // (the model let go of the one before: the next is fed even where it reads the same)
+      w.review = None
+      go(comma_core::TaskWorkCmd::PreviewChange(t, slug, sha, changes, deleted))
+    }
+    comma_app_state::WorkCmd::OpenChange(t, slug, sha, change, proposal, branch, title, body) => go(comma_core::TaskWorkCmd::OpenChange(t, slug, sha, change.0, change.1, proposal, branch, title, body))
+    comma_app_state::WorkCmd::ReadPeople(t) => if core.together_role(t) == "host" { people(comma_core::ChatMoreCmd::ReadMembers(ws, t)) }
+    comma_app_state::WorkCmd::WatchPeople(t, on) =>
+      if on {
+        if !w.people_watched.contains(t) {
+          w.people_watched.push(t)
+          // Force work_from_core to re-evaluate people for the newly watched task.
+          w.at = ([], -1, -1, -1, [])
+        }
+        if ws != "" && t != "" {
+          people(comma_core::ChatMoreCmd::ReadMembers(ws, t))
+        }
+      } else {
+        let kept : Array[String] = []
+        for id in w.people_watched {
+          if id != t {
+            kept.push(id)
+          }
+        }
+        w.people_watched = kept
+      }
+    comma_app_state::WorkCmd::RemovePerson(t, who, name) => {
+      w.asked.push(("remove:" + ws + "/" + t + "/" + who, "person_remove", t, who, name))
+      people(comma_core::ChatMoreCmd::RemoveMember(ws, t, who))
+    }
+    comma_app_state::WorkCmd::ResendInvite(t, seat, email) => {
+      w.asked.push(("resend:" + ws + "/" + t + "/" + seat, "person_resend", t, seat, email))
+      people(comma_core::ChatMoreCmd::ResendInvite(ws, t, seat))
+    }
+    comma_app_state::WorkCmd::AddPeople(t, ids) => {
+      w.asked.push(("add:" + ws + "/" + t, "person_add", t, "", ids.length().to_string()))
+      people(comma_core::ChatMoreCmd::AddPeople(ws, t, ids.to_imm()))
+    }
+    comma_app_state::WorkCmd::LeaveTask(_, membership) => go(comma_core::TaskWorkCmd::LeaveTask(membership))
+    comma_app_state::WorkCmd::StoreFile(id, t, message, index) => go(comma_core::TaskWorkCmd::StoreFile(id.to_string(), t, message, index))
+    comma_app_state::WorkCmd::ReadLink(href, source, again) => go(comma_core::TaskWorkCmd::ReadLink(href, source, again))
+  }
+}
+
+// --- As the model has it ------------------------------------------------------------------------------------------
+
+fn pull_view(p : comma_protocol::CodingPull) -> comma_app_state::PullView {
+  comma_app_state::PullView::{
+    url: p.url,
+    number: p.number,
+    title: p.title.unwrap_or(""),
+    body: p.body.unwrap_or(""),
+    head: p.head_sha.unwrap_or(""),
+    state: p.state,
+    mergeable: p.mergeable,
+    checks: match p.checks { Some(c) => Some(comma_app_state::PullChecks::{ passed: c.passed, failed: c.failed, skipped: c.skipped, total: c.total }); None => None },
+    new_commits: p.new_commits,
+  }
+}
+
+fn opt_pull(p : Option[comma_protocol::CodingPull]) -> Option[comma_app_state::PullView] {
+  match p {
+    Some(x) => Some(pull_view(x))
+    None => None
+  }
+}
+
+fn changes_view(c : comma_protocol::CodingChanges) -> comma_app_state::ChangesView {
+  let files : Array[comma_app_state::ChangedFile] = []
+  for f in c.files {
+    files.push(comma_app_state::ChangedFile::{ path: f.path, status: f.status, additions: f.additions, deletions: f.deletions, binary: false, truncated: false, patch: f.patch })
+  }
+  let commits : Array[comma_app_state::ChangeCommit] = []
+  for k in c.commits {
+    commits.push(comma_app_state::ChangeCommit::{ sha: k.sha, title: k.title, author: k.author, at_ms: k.at_ms })
+  }
+  comma_app_state::ChangesView::{ github: c.source == "github", base: c.base, branch: c.branch, files, commits, uncommitted: c.uncommitted }
+}
+
+// (whether the Task's Agent is in a turn: its participants, or the open conversation's status)
+fn Bridge::task_working(self : Bridge, task : String) -> Bool {
+  for p in self.ports.core.task_participants(task) {
+    if p.state == "active" {
+      return true
+    }
+  }
+  match self.ports.core.chat_view(task) {
+    Some(v) => match v.participant_status { Some(p) => p.state == "active"; None => false }
+    None => false
+  }
+}
+
+fn Bridge::coding_of(self : Bridge, task : String, working : Bool) -> Option[comma_app_state::CodingTask] {
+  let core = self.ports.core
+  let sandbox = match core.task_edit(task).run {
+    Some(r) =>
+      match r.sandbox {
+        Some(s) => Some(comma_app_state::SandboxView::{ owner: s.owner, name: s.name, base: s.base_ref, branch: s.branch, state: s.state, reason: s.reason, screen_owner: s.screen_owner, totals: s.changes, pull: opt_pull(s.pull) })
+        None => None
+      }
+    None => None
+  }
+  let w = core.coding_work(task)
+  if sandbox is None && w == comma_core::coding_work_none {
+    return None
+  }
+  Some(comma_app_state::CodingTask::{
+    task,
+    sandbox,
+    working,
+    changes: match w.changes { Some(c) => Some(changes_view(c)); None => None },
+    failed: w.failed,
+    scoped: match w.scoped { Some((s, c)) => Some((s, changes_view(c))); None => None },
+    scope_failed: w.scope_failed,
+    scope_gone: w.scope_gone,
+    pull_known: w.pull_known,
+    pull: opt_pull(w.pull),
+    busy: w.busy,
+    opening: w.opening,
+  })
+}
+
+fn folder_row(f : comma_protocol::FolderFile) -> comma_app_state::TaskFileRow {
+  let low = comma_protocol::ascii_lower(f.name)
+  // (task-files.ts `IMAGE`)
+  let image = low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".gif") || low.ends_with(".webp")
+  comma_app_state::TaskFileRow::{ key: "file:" + f.path, message: "", index: -1, name: f.name, mime: "", image, size: f.size, at_ms: 0L }
+}
+
+// A file its Agents attached, as the details list it.
+fn attached_row(f : comma_protocol::TaskFile) -> comma_app_state::TaskFileRow {
+  comma_app_state::TaskFileRow::{
+    key: comma_app_state::task_file_key(f.message_id, f.index.to_int()),
+    message: f.message_id,
+    index: f.index.to_int(),
+    name: f.file_name,
+    mime: f.mime_type.unwrap_or(""),
+    image: f.kind == "image",
+    size: f.size,
+    at_ms: if f.created_at > 0L && f.created_at < 100000000000L { f.created_at * 1000L } else { f.created_at },
+  }
+}
+
+fn Bridge::folder_view(self : Bridge, task : String) -> Option[comma_app_state::TaskFilesView] {
+  let core = self.ports.core
+  let f = match core.task_folder(task) { Some(f) => f; None => return None }
+  let me = core.user_id()
+  let files : Array[comma_app_state::TaskFileRow] = []
+  for x in f.files {
+    files.push(folder_row(x))
+  }
+  let repos : Array[comma_app_state::RepoSnapshotRow] = []
+  for r in f.repos {
+    repos.push(comma_app_state::RepoSnapshotRow::{ slug: r.slug, owner: r.owner, repo: r.repo, reference: r.reference, sha: r.base_sha, size: r.size, removable: f.host || r.imported_by == me, file: folder_row(r.file) })
+  }
+  let docs : Array[comma_app_state::DocSnapshotRow] = []
+  for d in f.docs {
+    docs.push(comma_app_state::DocSnapshotRow::{ slug: d.slug, provider: d.provider, title: d.title, source: d.source_url, removable: f.host || (d.imported_by != "" && d.imported_by == me), file: folder_row(d.file) })
+  }
+  Some(comma_app_state::TaskFilesView::{ task, status: if f.read { "ready" } else if f.failed { "error" } else { "" }, files, team: f.team, repos, docs, changes: f.changes, busy: f.busy })
+}
+
+fn member_row(m : comma_protocol::CollabMember, seat_no : Int, host : Bool) -> Option[comma_app_state::TaskPerson] {
+  match m.person {
+    Some(p) => return Some(comma_app_state::TaskPerson::{ id: p.id, name: p.name.unwrap_or(""), email: "", seat: "", at_sign: false, guest: false, role: m.status })
+    None => ()
+  }
+  let guest = m.guest_name.unwrap_or("")
+  if !host {
+    // (a seat the host gave someone by email: everyone sees it is there, only the host whose)
+    return Some(comma_app_state::TaskPerson::{ id: "seat-" + seat_no.to_string(), name: guest, email: "", seat: "", at_sign: guest == "", guest: guest != "", role: m.status })
+  }
+  let address = m.invited_email.unwrap_or("")
+  if address == "" {
+    return None
+  }
+  Some(comma_app_state::TaskPerson::{ id: address, name: if guest != "" { guest } else { address }, email: if guest != "" { address } else { "" }, seat: m.id.unwrap_or(""), at_sign: guest == "", guest: guest != "", role: m.status })
+}
+
+// (a Task together's people, the host first; who declined, left or was taken out is not among them)
+fn Bridge::people_of_task(self : Bridge, task : String) -> Option[comma_app_state::TaskPeople] {
+  let core = self.ports.core
+  let people : Array[comma_app_state::TaskPerson] = []
+  let add = fn(members : Array[comma_protocol::CollabMember], host : Bool) {
+    for i, m in members {
+      if m.status == "active" || m.status == "invited" {
+        match member_row(m, i, host) {
+          Some(p) => people.push(p)
+          None => ()
+        }
+      }
+    }
+  }
+  match core.membership_of(task) {
+    Some(m) => {
+      match m.host {
+        Some(h) => people.push(comma_app_state::TaskPerson::{ id: h.id, name: h.name.unwrap_or(""), email: "", seat: "", at_sign: false, guest: false, role: "host" })
+        None => ()
+      }
+      add(m.members, false)
+      return Some(comma_app_state::TaskPeople::{ task, role: "member", membership: m.id, people, open: false, limit: 0, count: 0 })
+    }
+    None => ()
+  }
+  if core.together_role(task) != "host" {
+    return None
+  }
+  let (ws, _) = self.ws_group()
+  match core.roster(ws, task) {
+    Some(r) => {
+      if r.members.length() > 0 {
+        people.push(comma_app_state::TaskPerson::{ id: core.user_id(), name: "", email: "", seat: "", at_sign: false, guest: false, role: "host" })
+      }
+      add(r.members, true)
+      Some(comma_app_state::TaskPeople::{ task, role: "host", membership: "", people, open: r.open, limit: r.limit.to_int(), count: r.count.to_int() })
+    }
+    None => None
+  }
+}
+
+fn link_view_of(st : Option[comma_core::LinkTabState]) -> comma_app_state::LinkView {
+  match st {
+    Some(comma_core::LinkTabState::LinkReady(comma_protocol::LinkTabPreview::MailTab(m))) => {
+      let body : Array[Array[(Bool, Array[comma_app_state::MailRun])]] = []
+      for p in comma_protocol::mail_text_quote(m.body, m.href) {
+        let lines : Array[(Bool, Array[comma_app_state::MailRun])] = []
+        for l in p {
+          let runs : Array[comma_app_state::MailRun] = []
+          for r in l.runs {
+            runs.push(comma_app_state::MailRun::{ text: r.text, href: r.href.unwrap_or("") })
+          }
+          lines.push((l.list_item, runs))
+        }
+        body.push(lines)
+      }
+      comma_app_state::LinkView::LinkMail(comma_app_state::MailView::{ href: m.href, title: m.title, sender: m.sender, recipients: m.recipients, at_ms: m.at_ms, body })
+    }
+    Some(comma_core::LinkTabState::LinkReady(comma_protocol::LinkTabPreview::StillfailTab(s))) => {
+      let messages : Array[comma_app_state::StillfailRow] = []
+      for x in s.messages {
+        messages.push(comma_app_state::StillfailRow::{ seq: x.seq, person: x.person, text: x.text, at_ms: x.at_ms, card: x.card })
+      }
+      comma_app_state::LinkView::LinkStillfail(comma_app_state::StillfailView::{ href: s.href, title: s.title, station: s.station, status: s.status, note: s.note, offline: s.offline, messages })
+    }
+    Some(comma_core::LinkTabState::LinkMissing) => comma_app_state::LinkView::LinkGone
+    _ => comma_app_state::LinkView::LinkLoading
+  }
+}
+
+fn end_of(d : comma_core::WorkDone) -> comma_app_state::WorkEnd {
+  comma_app_state::WorkEnd::{ op: d.op, task: d.task, key: d.key, ok: d.ok, code: d.code, status: d.status, says: d.says.copy(), words: "" }
+}
+
+fn Bridge::review_of(self : Bridge) -> Option[comma_app_state::ChangeReview] {
+  let p = match self.ports.core.change_preview() { Some(p) => p; None => return None }
+  let files : Array[comma_app_state::ChangedFile] = []
+  let (proposal, base, sha) = match p.read {
+    Some(r) => {
+      for f in r.files {
+        files.push(comma_app_state::ChangedFile::{ path: f.path, status: f.status, additions: f.additions, deletions: f.deletions, binary: f.binary, truncated: f.truncated, patch: f.patch })
+      }
+      (r.proposal, r.base_ref, r.base_sha)
+    }
+    None => ("", "", "")
+  }
+  Some(comma_app_state::ChangeReview::{
+    task: p.task,
+    slug: p.slug,
+    changes: p.changes,
+    loading: p.loading,
+    proposal,
+    base,
+    sha,
+    files,
+    refused: if p.code == "" { None } else { Some(comma_app_state::WorkEnd::{ op: "change_preview", task: p.task, key: p.slug, ok: false, code: p.code, status: p.status, says: p.says, words: "" }) },
+  })
+}
+
+fn Bridge::repo_choices(self : Bridge) -> comma_app_state::RepoChoices {
+  let core = self.ports.core
+  let v = core.coding_repos()
+  let repos : Array[(String, String, String)] = []
+  for r in v.repos.unwrap_or([]) {
+    repos.push((r.owner, r.name, r.default_branch))
+  }
+  let status = match (v.repos, v.error) {
+    (Some(_), _) => "ready"
+    (None, Some((code, _))) => if code == "github_not_connected" { "unconnected" } else { "failed" }
+    _ => "loading"
+  }
+  let of = self.wire.work.repos_for
+  let slash = of.index_of("/")
+  comma_app_state::RepoChoices::{ status, repos, branches_for: of, branches: if slash > 0 { core.coding_branches(of.slice(0, slash), of.slice(slash + 1, of.length())) } else { None } }
+}
+
+// --- As it changes --------------------------------------------------------------------------------------------------
+
+// The Tasks whose details or work a surface shows: the route's, the one beside it, and those whose changes have a tab.
+fn Bridge::work_shown(self : Bridge) -> Array[String] {
+  let out : Array[String] = []
+  let add = fn(id : String) {
+    if id != "" && !out.contains(id) {
+      out.push(id)
+    }
+  }
+  match self.model.route.get() {
+    comma_app_state::Route::Tasks(_, _, Some(id)) => add(id)
+    comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, _, None) =>
+      match self.model.split.selected.get() {
+        Some(id) => add(id)
+        None => ()
+      }
+    comma_app_state::Route::InboxOpen(id) => if comma_app_state::inbox_request_of(id) is None { add(id) }
+    _ => ()
+  }
+  add(self.wire.work.side)
+  for t in self.model.sidebar.tabs.get() {
+    match t {
+      comma_app_state::SideTab::Changes(c) => add(c.task)
+      _ => ()
+    }
+  }
+  out
+}
+
+fn Bridge::task_work_from_core(self : Bridge) -> Unit {
+  let core = self.ports.core
+  let w = self.wire.work
+  if core.user_id() != w.me {
+    w.me = core.user_id()
+    self.work_fed(comma_app_state::WorkFeed::Me(w.me))
+  }
+  self.side_chat_from_core()
+  let shown = self.work_shown()
+  let working : Array[Bool] = []
+  for t in shown {
+    working.push(self.task_working(t))
+  }
+  let at = (shown, core.version_task_work(), core.version_task_edits(), core.version_chat_more() + self.tasks_ver, working)
+  if at != w.at {
+    let moved = at.1 != w.at.1
+    w.at = at
+    let coding : Array[comma_app_state::CodingTask] = []
+    let folders : Array[comma_app_state::TaskFilesView] = []
+    let people : Array[comma_app_state::TaskPeople] = []
+    for i, t in shown {
+      match self.coding_of(t, working[i]) {
+        Some(c) => coding.push(c)
+        None => ()
+      }
+      match self.folder_view(t) {
+        Some(f) => folders.push(f)
+        None => ()
+      }
+      match self.people_of_task(t) {
+        Some(p) => people.push(p)
+        None => ()
+      }
+    }
+    for t in w.people_watched {
+      if !shown.contains(t) {
+        match self.people_of_task(t) {
+          Some(p) => people.push(p)
+          None => ()
+        }
+      }
+    }
+    if coding != w.coding {
+      w.coding = coding
+      self.work_fed(comma_app_state::WorkFeed::Coding(coding))
+    }
+    let watched : Array[String] = []
+    for c in coding {
+      if (match c.sandbox { Some(s) => s.repo() != ""; None => false }) {
+        watched.push(c.task)
+      }
+    }
+    for t in w.watched {
+      if !watched.contains(t) {
+        (self.ports.dispatch)(comma_core::CoreCmd::TaskWork(comma_core::TaskWorkCmd::WatchPull(t, false)))
+      }
+    }
+    for t in watched {
+      if !w.watched.contains(t) {
+        (self.ports.dispatch)(comma_core::CoreCmd::TaskWork(comma_core::TaskWorkCmd::WatchPull(t, true)))
+      }
+    }
+    w.watched = watched
+    if folders != w.folders {
+      w.folders = folders
+      self.work_fed(comma_app_state::WorkFeed::Folders(folders))
+    }
+    if people != w.people {
+      w.people = people
+      self.work_fed(comma_app_state::WorkFeed::People(people))
+    }
+    if moved {
+      let review = self.review_of()
+      if review != w.review {
+        w.review = review
+        self.work_fed(comma_app_state::WorkFeed::Review(review))
+      }
+      self.work_ends()
+    }
+    self.people_ends()
+  }
+  let links : Array[(String, comma_app_state::LinkView)] = []
+  for t in self.model.sidebar.tabs.get() {
+    match t {
+      comma_app_state::SideTab::Link(l) => links.push((l.href, link_view_of(core.link_tab(l.href, ""))))
+      _ => ()
+    }
+  }
+  if links != w.links {
+    w.links = links
+    self.work_fed(comma_app_state::WorkFeed::Links(links))
+  }
+  if w.repos_asked {
+    let repos = self.repo_choices()
+    if repos != w.repos {
+      w.repos = repos
+      self.work_fed(comma_app_state::WorkFeed::Repos(repos))
+    }
+  }
+}
+
+// (a repository's slug as its name: `owner__repo`, `owner/repo`)
+fn slug_name(slug : String) -> String {
+  let at = slug.index_of("__")
+  if at > 0 { slug.slice(0, at) + "/" + slug.slice(at + 2, slug.length()) } else { slug }
+}
+
+// What ended since the last look, told once.
+fn Bridge::work_ends(self : Bridge) -> Unit {
+  let w = self.wire.work
+  for d in self.ports.core.work_done_since(w.done) {
+    w.done = d.serial
+    let e = end_of(d)
+    match d.op {
+      // (an app with no web view of its own opens a terminal in the browser outside)
+      "terminal" if d.ok && !comma_app::browser_hosted() => {
+        (self.ports.open_url)(e.said("url"))
+        continue
+      }
+      "repo_import" | "repo_remove" => e.says.push(("name", slug_name(d.key)))
+      "doc_import" => {
+        let mut link = d.key
+        for f in w.folders {
+          if f.task == d.task {
+            for x in f.docs {
+              if x.slug == d.key {
+                link = x.source
+              }
+            }
+          }
+        }
+        e.says.push(("link", link))
+      }
+      _ => ()
+    }
+    self.work_fed(comma_app_state::WorkFeed::Ended(if d.op == "doc_import" && !d.ok { comma_app_state::WorkEnd::{ ..e, words: comma_app::doc_import_words(e) } } else { e }))
+  }
+}
+
+fn Bridge::people_ends(self : Bridge) -> Unit {
+  let w = self.wire.work
+  if w.asked.length() == 0 {
+    return
+  }
+  let wait : Array[(String, String, String, String, String)] = []
+  let ends : Array[comma_app_state::WorkEnd] = []
+  for a in w.asked {
+    let (key, op, task, who, says) = a
+    let end = fn(ok : Bool, code : String) { ends.push(comma_app_state::WorkEnd::{ op, task, key: who, ok, code, status: 0, says: [("name", says), ("count", says)], words: "" }) }
+    match self.ports.core.collaboration_change(key) {
+      Some(comma_core::SendState::Sent) => end(true, "")
+      Some(comma_core::SendState::SendFailed(code)) => end(false, code)
+      _ => wait.push(a)
+    }
+  }
+  w.asked = wait
+  for e in ends {
+    self.work_fed(comma_app_state::WorkFeed::Ended(e))
+  }
+}
+
+// The source of a file no message of the route's conversation carries: a message's of the Task beside it, or one the
+// details list from messages not read (TaskFilePreviewCard.tsx `taskFileSource`).
+fn Bridge::beside_media_source(self : Bridge, key : String) -> Option[comma_protocol::FileSource] {
+  let w = self.wire.work
+  for f in w.side_files {
+    if comma_app_state::chat_file_key(f) == key && f.index >= 0 && w.side != "" {
+      return Some(comma_protocol::FileSource::Attachment(self.group_of(w.side), w.side, f.message, f.index))
+    }
+  }
+  for t in self.work_shown() {
+    for f in self.ports.core.task_edit(t).files {
+      if comma_app_state::task_file_key(f.message_id, f.index.to_int()) == key {
+        return Some(comma_protocol::FileSource::Attachment(self.group_of(t), t, f.message_id, f.index.to_int()))
+      }
+    }
+  }
+  None
+}
+
+// --- The Task beside the route's ------------------------------------------------------------------------------------
+
+// The Task the sidebar shows, kept open in the core while it does (the route's own, where it is the same, stays the
+// route's), its thread with its cards, and what became of them, given as the route's are.
+fn Bridge::side_chat_from_core(self : Bridge) -> Unit {
+  let core = self.ports.core
+  let w = self.wire.work
+  let m = self.model
+  let asked = m.side_task()
+  let routed = match m.route.get() {
+    comma_app_state::Route::Tasks(_, _, Some(id)) | comma_app_state::Route::Chat(id) | comma_app_state::Route::InboxOpen(id) => id
+    comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, _, None) =>
+      match m.split.selected.get() {
+        Some(id) => id
+        None => ""
+      }
+    _ => ""
+  }
+  let want = if asked == routed { "" } else { asked }
+  if want != w.side {
+    // (closed, unless the route took it over)
+    if w.side != "" && w.side != routed && w.side != self.open_conv {
+      (self.ports.dispatch)(comma_core::CoreCmd::CloseChat(w.side))
+    }
+    w.side = want
+    w.side_chat = []
+    w.side_marks = []
+    w.side_files = []
+  }
+  // (opened once the route's chat, where it was the route's a moment ago, is closed: it closes as its own)
+  if want != "" && want != self.open_conv && !core.chat_open(want) {
+    (self.ports.dispatch)(comma_core::CoreCmd::OpenTask(want))
+  }
+  // (its Agent's requests followed, as the route's are)
+  let group = if want == "" { "" } else { match core.chat_view(want) { Some(v) => v.group_id; None => "" } }
+  let watch = if group == "" { ("", "") } else { (group, want) }
+  if watch != w.side_watch {
+    if w.side_watch.1 != "" && w.side_watch != self.watching && w.side_watch != self.home_watching && w.side_watch.1 != routed {
+      (self.ports.dispatch)(comma_core::CoreCmd::UnwatchRequests(w.side_watch.0, w.side_watch.1))
+    }
+    w.side_watch = watch
+    if watch.1 != "" {
+      (self.ports.dispatch)(comma_core::CoreCmd::WatchRequests(watch.0, watch.1))
+    }
+  }
+  // (the route's cards forgotten as it went to another conversation: this one's are noted again)
+  let at = (want, core.version_chats() + self.ports.signals.cards_version.get(), core.version_task_edits(), core.version_chat_more(), self.watching.1)
+  if at == w.side_at {
+    return
+  }
+  w.side_at = at
+  let detail = if want == "" { None } else { Some(self.detail_of_task(want)) }
+  if detail != w.side_detail {
+    w.side_detail = detail
+    self.work_fed(comma_app_state::WorkFeed::SideDetail(detail))
+  }
+  let loading = want != "" && (match core.chat_view(want) { Some(v) => !v.history_known && v.error.is_none(); None => true })
+  if loading != w.side_loading {
+    w.side_loading = loading
+    self.work_fed(comma_app_state::WorkFeed::SideLoading(loading))
+  }
+  if want == "" {
+    return
+  }
+  match core.chat_view(want) {
+    Some(v) => {
+      let files = chat_files_of_view(v)
+      if files != w.side_files {
+        w.side_files = files
+        // (a message's file is found by its message wherever its conversation shows)
+        self.wire.files_for = ""
+      }
+    }
+    None => ()
+  }
+  let th = self.chat_with_cards(want, self.card_refs)
+  if th != w.side_chat {
+    w.side_chat = th
+    self.model_do(comma_app_state::AppAction::ChatLoaded(want, th))
+  }
+  let title = core.chat_title(want)
+  if title != "" && m.thread_title(want) != title {
+    self.model_do(comma_app_state::AppAction::ThreadTitleLoaded(want, title))
+  }
+  let marks = self.marks_of(want, self.card_refs)
+  if marks != w.side_marks {
+    w.side_marks = marks
+    self.model_do(comma_app_state::AppAction::CardsLoaded(marks))
+  }
+}

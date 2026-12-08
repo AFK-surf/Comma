@@ -25,7 +25,8 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
     Onboarding,
     Orgs,
     Projects,
-    Sites
+    Sites,
+    WhatsNew
   }
 
   alias BridgeForTeamsWeb.{
@@ -268,8 +269,11 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
     with {:ok, org, role} <- member_org(slug, user) do
       admin? = role in @admin_roles
 
+      :ok = WhatsNew.ensure_current()
+
       send_ok(conn, %{
         "user" => public_user(user),
+        "whats_new" => WhatsNew.list(conn.assigns.locale),
         "orgs" => public_orgs(conn),
         "org" => %{"slug" => org.slug, "name" => org.name, "role" => role},
         "capabilities" => %{
@@ -432,7 +436,9 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
 
     with {:ok, org, role} <- admin_org_role(slug, user) do
       cursor = if is_binary(params["cursor"]), do: params["cursor"]
-      send_ok(conn, DashboardHealth.audit_page(org, user, cursor, role))
+      # `action=inbound_whitelist` keeps the `inbound_whitelist.*` rows.
+      action = if is_binary(params["action"]), do: params["action"]
+      send_ok(conn, DashboardHealth.audit_page(org, user, cursor, role, action))
     else
       :not_found -> org_not_found(conn)
     end
@@ -565,6 +571,10 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
 
   def connect_project_stillfail(conn, %{"org" => slug, "id" => id} = params),
     do: swarm_action(conn, slug, id, &DashboardSwarmStillfail.connect(&1, &2, &3, &4, params))
+
+  def set_project_stillfail_takeover(conn, %{"org" => slug, "id" => id} = params),
+    do:
+      swarm_action(conn, slug, id, &DashboardSwarmStillfail.set_takeover(&1, &2, &3, &4, params))
 
   def disconnect_project_stillfail(conn, %{"org" => slug, "id" => id}),
     do: swarm_action(conn, slug, id, &DashboardSwarmStillfail.disconnect/4)
@@ -1467,6 +1477,21 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
         data_policy_action(conn, slug, fn org, user ->
           DashboardDataPolicy.departments(org, user, id, connect_id)
         end)
+
+  # Browser only (`DashboardRouter`): a BFT CLI session, and so no agent or
+  # MCP tool, reads it.
+  def data_policy_recent_blocks(conn, %{"org" => slug, "project_id" => id}),
+    do:
+      data_policy_action(conn, slug, fn org, user ->
+        DashboardDataPolicy.recent_blocks(org, user, id)
+      end)
+
+  # Browser only, as the recent blocks.
+  def data_policy_pending_requests(conn, %{"org" => slug, "project_id" => id}),
+    do:
+      data_policy_action(conn, slug, fn org, user ->
+        DashboardDataPolicy.pending_requests(org, user, id)
+      end)
 
   def update_data_policy(conn, %{"org" => slug, "project_id" => id} = params) do
     data_policy_action(conn, slug, fn org, user ->

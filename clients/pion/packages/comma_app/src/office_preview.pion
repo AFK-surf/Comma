@@ -1,16 +1,24 @@
 // An Office document read and drawn natively in Drive's preview (FilePreviewPanel's Office preview): the OOXML package
 // opened with pion-packages' `zip` and its parts read with `xml`. A Word document (`word/document.xml`) as its
-// headings, paragraphs, list items and tables; a workbook (`xl/workbook.xml`, `xl/_rels/workbook.xml.rels`,
+// headings, paragraphs, list items and tables (a long one's blocks made only as they come into view:
+// `word_blocks_whole_max`); a workbook (`xl/workbook.xml`, `xl/_rels/workbook.xml.rels`,
 // `xl/sharedStrings.xml`, `xl/worksheets/*.xml`) as its sheets' grids; a presentation (`ppt/presentation.xml` and its
 // rels, `ppt/slides/slide*.xml`) as one card per slide, its title over its text. The old binary formats (.doc, .xls,
 // .ppt) are not read.
 //
 // Bounds: the package at most 10 MB (Drive's preview read), each part inflated to at most 16 MB; a sheet's first
-// `sheet_rows_max` rows and `sheet_cols_max` columns; at most `slides_max` slides.
+// `sheet_rows_max` rows and `sheet_cols_max` columns, streamed (`xml::Reader`) and neither inflated nor read further
+// (`part_start`, office_inflate.pion), and only the shared strings they show kept; at most `slides_max` slides.
+//
+// A document is read off the render thread where the host has one to read it on (`set_office_reader`: the desktop's files
+// worker); the view shows the loading glyph meanwhile, and one let go of before it is read is not read on. Elsewhere (the
+// browser, the tests) it is read in place. The reading says no words: those are the render thread's.
 
+import "comma_app_state"
 import "comma_tokens"
 import "comma_ui"
 import "ooxml_zip"
+import "signals"
 import "ui"
 import "view"
 import "xml"
@@ -83,6 +91,66 @@ fn part(z : ooxml_zip::ZipReader, name : String) -> Option[String] {
         }
         None => None
       }
+  }
+}
+
+// (the least of a long part made at first; four times more each time it was not enough)
+let part_step : Int = 1048576
+
+// (what was asked for is let go: nothing more is read)
+fn never() -> Bool {
+  false
+}
+
+// The part `name` of the package `data` as far as `read` goes: handed more and more of its start (and whether that is all
+// of it) till it answers true, or there is no more of it (`part_max` at most). A part of a step or less, or needed whole, is made by the package's own
+// reader, its checksum held.
+fn part_start(z : ooxml_zip::ZipReader, data : Bytes, name : String, read : (String, Bool) -> Bool, gone : () -> Bool) -> Unit {
+  let e = match z.find_index(name) {
+    Some(i) => match z.entry_at(i) { Some(e) => e; None => return }
+    None => return
+  }
+  let whole = e.uncompressed_size
+  let mut most = part_step
+  while !gone() {
+    if whole <= most.to_int64() {
+      match part(z, name) {
+        Some(s) => { let _ = read(s, true) }
+        None => ()
+      }
+      return
+    }
+    let src = match entry_start(data, e, most) {
+      Some(b) => b.to_string()
+      None => return
+    }
+    if read(src, false) || most >= part_max {
+      return
+    }
+    most = if most * 4 < part_max { most * 4 } else { part_max }
+  }
+}
+
+// The first `most` bytes of entry `e`; None where it is not read (encrypted, another method, damaged).
+fn entry_start(data : Bytes, e : ooxml_zip::ZipEntry, most : Int) -> Option[Bytes] {
+  let at = e.local_header_offset
+  if (e.flags & ooxml_zip::flag_encrypted) != 0U || at < 0L || at + 30L > data.length().to_int64() {
+    return None
+  }
+  let h = at.to_int()
+  let two = fn(i : Int) -> Int { data[h + i].to_int() | (data[h + i + 1].to_int() << 8) }
+  let from = at + 30L + two(26).to_int64() + two(28).to_int64()
+  let end = from + e.compressed_size
+  if two(0) != 0x4B50 || two(2) != 0x0403 || e.compressed_size < 0L || end > data.length().to_int64() {
+    return None
+  }
+  let (from, end) = (from.to_int(), end.to_int())
+  if e.method == ooxml_zip::method_store() {
+    Some(data.slice(from, if from + most < end { from + most } else { end }))
+  } else if e.method == ooxml_zip::method_deflate() {
+    inflate_start(data, from, end, most)
+  } else {
+    None
   }
 }
 
@@ -161,27 +229,180 @@ fn words_in(n : xml::Node) -> String {
 ///|
 /// The document `data` (the file named `name`) read.
 pub fn read_office(name : String, data : Bytes) -> OfficeDoc {
+  match office_read(name, data, never) {
+    Ok(d) => d
+    Err(old) => OfficeDoc::OfficeUnread(msg(if old { "file_preview_unavailable" } else { "file_preview_failed" }))
+  }
+}
+
+// (as `read_office`, given up once `gone`, saying no words: Err where it is not read, whether it is one of the old formats)
+fn office_read(name : String, data : Bytes, gone : () -> Bool) -> Result[OfficeDoc, Bool] {
   let l = lower_ascii(name)
   if l.ends_with(".doc") || l.ends_with(".xls") || l.ends_with(".ppt") {
-    return OfficeDoc::OfficeUnread(msg("file_preview_unavailable"))
+    return Err(true)
   }
   let z = match ooxml_zip::ZipReader::open(data) {
     Ok(z) => z
-    Err(_) => return OfficeDoc::OfficeUnread(msg("file_preview_failed"))
+    Err(_) => return Err(false)
   }
-  let doc = if z.find_index("word/document.xml") != None {
+  let doc = if gone() {
+    None
+  } else if z.find_index("word/document.xml") != None {
     read_word(z)
   } else if z.find_index("xl/workbook.xml") != None {
-    read_workbook(z)
+    read_workbook(z, data, gone)
   } else if z.find_index("ppt/presentation.xml") != None {
-    read_slides(z)
+    read_slides(z, gone)
   } else {
     None
   }
   match doc {
-    Some(d) => d
-    None => OfficeDoc::OfficeUnread(msg("file_preview_failed"))
+    Some(d) => Ok(d)
+    None => Err(false)
   }
+}
+
+// ---- Read on another thread
+
+///|
+/// A document to read on another thread: its file's name, its bytes, and whether what asked for it let it go (`gone`, not
+/// 0).
+pub struct OfficeAsk {
+  name : String
+  data : String
+  gone : AtomicInt
+}
+
+///|
+/// A document read, as it crosses back (OfficeDoc's arrays do not): a Word document's blocks (a heading's level, 0 a
+/// paragraph, -1 an item, -2 a table; its words; its rows), a workbook's sheets, the slides, or not read (whether it is one
+/// of the old formats).
+pub enum OfficeSaid {
+  WordSaid(ImmArray[(Int, String, ImmArray[ImmArray[String]])])
+  SheetSaid(ImmArray[(String, ImmArray[ImmArray[String]], Bool)])
+  SlideSaid(ImmArray[(String, ImmArray[String])])
+  UnreadSaid(Bool)
+}
+
+fn rows_said(rows : Array[Array[String]]) -> ImmArray[ImmArray[String]] {
+  let out : Array[ImmArray[String]] = []
+  for r in rows {
+    out.push(r.to_imm())
+  }
+  out.to_imm()
+}
+
+fn rows_heard(rows : ImmArray[ImmArray[String]]) -> Array[Array[String]] {
+  let out : Array[Array[String]] = []
+  for r in rows {
+    out.push(r.to_array())
+  }
+  out
+}
+
+///|
+/// It read (any thread: nothing of the render thread's is touched).
+pub fn OfficeAsk::read(self : OfficeAsk) -> OfficeSaid {
+  let gone = fn() -> Bool { self.gone.load() != 0 }
+  if gone() {
+    return OfficeSaid::UnreadSaid(false)
+  }
+  match office_read(self.name, self.data.to_bytes(), gone) {
+    Ok(OfficeDoc::WordDoc(blocks)) => {
+      let out : Array[(Int, String, ImmArray[ImmArray[String]])] = []
+      for b in blocks {
+        out.push(match b {
+          WordBlock::WordHeading(l, w) => (l, w, rows_said([]))
+          WordBlock::WordPara(w) => (0, w, rows_said([]))
+          WordBlock::WordItem(w) => (-1, w, rows_said([]))
+          WordBlock::WordTable(rows) => (-2, "", rows_said(rows))
+        })
+      }
+      OfficeSaid::WordSaid(out.to_imm())
+    }
+    Ok(OfficeDoc::SheetDoc(sheets)) => {
+      let out : Array[(String, ImmArray[ImmArray[String]], Bool)] = []
+      for s in sheets {
+        out.push((s.name, rows_said(s.rows), s.cut))
+      }
+      OfficeSaid::SheetSaid(out.to_imm())
+    }
+    Ok(OfficeDoc::SlideDoc(slides)) => {
+      let out : Array[(String, ImmArray[String])] = []
+      for s in slides {
+        out.push((s.title, s.lines.to_imm()))
+      }
+      OfficeSaid::SlideSaid(out.to_imm())
+    }
+    Ok(OfficeDoc::OfficeUnread(_)) => OfficeSaid::UnreadSaid(false)
+    Err(old) => OfficeSaid::UnreadSaid(old)
+  }
+}
+
+///|
+/// The document said, on the render thread.
+pub fn OfficeSaid::doc(self : OfficeSaid) -> OfficeDoc {
+  match self {
+    OfficeSaid::WordSaid(blocks) => {
+      let out : Array[WordBlock] = []
+      for b in blocks {
+        let (k, w, rows) = b
+        out.push(if k > 0 { WordBlock::WordHeading(k, w) } else if k == 0 { WordBlock::WordPara(w) } else if k == -1 { WordBlock::WordItem(w) } else { WordBlock::WordTable(rows_heard(rows)) })
+      }
+      OfficeDoc::WordDoc(out)
+    }
+    OfficeSaid::SheetSaid(sheets) => {
+      let out : Array[SheetGrid] = []
+      for s in sheets {
+        out.push(SheetGrid::{ name: s.0, rows: rows_heard(s.1), cut: s.2 })
+      }
+      OfficeDoc::SheetDoc(out)
+    }
+    OfficeSaid::SlideSaid(slides) => {
+      let out : Array[SlideText] = []
+      for s in slides {
+        out.push(SlideText::{ title: s.0, lines: s.1.to_array() })
+      }
+      OfficeDoc::SlideDoc(out)
+    }
+    OfficeSaid::UnreadSaid(old) => OfficeDoc::OfficeUnread(msg(if old { "file_preview_unavailable" } else { "file_preview_failed" }))
+  }
+}
+
+let office_reader : signals::Ref[Option[(OfficeAsk, (OfficeSaid) -> Unit) -> Unit]] = signals::ref_new(None)
+
+///|
+/// How the host reads documents off the render thread: what is asked, and where its answer goes on the render thread (None:
+/// each is read in place).
+pub fn set_office_reader(read : Option[(OfficeAsk, (OfficeSaid) -> Unit) -> Unit]) -> Unit {
+  office_reader.v = read
+}
+
+///|
+/// The Office file `name` drawn in `parent` once it is read, the loading glyph meanwhile; `parent` let go, or the host's
+/// answer come after that, nothing is drawn.
+pub fn office_file_node(parent : view::View, name : String, data : Bytes) -> Unit {
+  let read = match office_reader.v {
+    Some(f) => f
+    None => {
+      office_node(parent, read_office(name, data))
+      return
+    }
+  }
+  let got : signals::Signal[Option[OfficeDoc]] = signals::signal(None)
+  let gone = AtomicInt::new(0)
+  let _ = parent.owns(fn() { gone.store(1) })
+  read(OfficeAsk::{ name, data: data.to_string(), gone }, fn(said : OfficeSaid) {
+    if gone.load() == 0 {
+      got.set(Some(said.doc()))
+    }
+  })
+  parent.switch_by(fn() { got.get() is Some(_) }, fn(slot : view::View, _here : Bool) -> Unit {
+    match signals::untracked(fn() { got.get() }) {
+      Some(d) => office_node(slot, d)
+      None => preview_loading(slot)
+    }
+  })
 }
 
 let upper_letters : String = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -311,25 +532,72 @@ fn rels(z : ooxml_zip::ZipReader, path : String, base : String) -> Array[(String
   out
 }
 
-fn shared_strings(z : ooxml_zip::ZipReader) -> Array[String] {
-  let out : Array[String] = []
-  let d = match part(z, "xl/sharedStrings.xml") { Some(s) => match parse(s) { Some(d) => d; None => return out }; None => return out }
-  for si in children_named(d.root_element(), "si") {
-    // (rich runs' `t` too, not their phonetic `rPh`)
-    let sb = StringBuilder()
-    for c in si.children() {
-      if !c.is_element() {
-        continue
-      }
-      if local(c) == "t" {
-        match c.text() { Some(t) => sb.write_string(t); None => () }
-      } else if local(c) == "r" {
-        match child(c, "t") { Some(t) => match t.text() { Some(x) => sb.write_string(x); None => () }; None => () }
-      }
+// (an element's local name: `x:row` is `row`)
+fn local_of(name : String) -> String {
+  let i = name.index_of(":")
+  if i >= 0 { name.slice(i + 1, name.length()) } else { name }
+}
+
+// (a streamed element's attribute by its local name, whatever its prefix)
+fn raw_attr(e : xml::StartElement, name : String) -> String {
+  for a in e.attributes() {
+    if local_of(a.name) == name {
+      return a.value
     }
-    out.push(sb.to_string())
   }
-  out
+  ""
+}
+
+// (a shared string's words open: its own `t`, or a rich run's (`r`) `t`)
+fn string_words_open(open : Array[String]) -> Bool {
+  open.length() == 2 && open[1] == "t" || open.length() == 3 && open[1] == "r" && open[2] == "t"
+}
+
+// (the shared strings at the indices `wanted` holds, streamed: what the shown cells use, the rest passed over; rich
+// runs' `t` too, not their phonetic `rPh`)
+// Whether all of them are in `src`, the part's start.
+fn shared_strings(src : String, wanted : Map[Int, String], last : Int) -> Bool {
+  let r = xml::Reader::new(src)
+  let mut at = -1
+  let mut keep = false
+  // (the elements open within the string: `t`, or `r` then `t`, hold its words)
+  let open : Array[String] = []
+  let sb = StringBuilder()
+  while true {
+    match r.next_event() {
+      Ok(xml::Event::StartElement(e)) => {
+        let l = local_of(e.name())
+        if l == "si" && open.length() == 0 {
+          at = at + 1
+          if at > last {
+            return true
+          }
+          keep = wanted.get(at) != None
+          sb.reset()
+          open.push(l)
+        } else if open.length() > 0 {
+          open.push(l)
+        }
+      }
+      Ok(xml::Event::EndElement(_)) =>
+        if open.length() > 0 {
+          if open.length() == 1 && keep {
+            wanted.set(at, sb.to_string())
+          }
+          let _ = open.pop()
+        }
+      Ok(xml::Event::EmptyElement(e)) =>
+        if open.length() == 0 && local_of(e.name()) == "si" {
+          at = at + 1
+        }
+      Ok(xml::Event::Text(t)) => if keep && string_words_open(open) { sb.write_string(t) }
+      Ok(xml::Event::CData(t)) => if keep && string_words_open(open) { sb.write_string(t) }
+      Ok(xml::Event::Eof) => return true
+      Err(_) => return false
+      Ok(_) => ()
+    }
+  }
+  false
 }
 
 ///|
@@ -362,62 +630,161 @@ pub fn column_name(i : Int) -> String {
   s
 }
 
-fn sheet_grid(z : ooxml_zip::ZipReader, name : String, path : String, strings : Array[String]) -> SheetGrid {
-  let rows : Array[Array[String]] = []
-  let mut cut = false
-  let d = match part(z, path) { Some(s) => parse(s); None => None }
-  match d {
-    None => ()
-    Some(d) =>
-      match child(d.root_element(), "sheetData") {
-        None => ()
-        Some(data) => {
-          for row in children_named(data, "row") {
-            if rows.length() >= sheet_rows_max {
-              cut = true
-              break
-            }
-            // (a row's number: rows skipped show empty)
-            let at = match int_of(attr(row, "r")) { Some(v) => v; None => rows.length() + 1 }
-            while rows.length() + 1 < at && rows.length() < sheet_rows_max {
-              rows.push([])
-            }
-            let cells : Array[String] = []
-            for c in children_named(row, "c") {
-              let col = { let k = column_of(attr(c, "r")); if k < 0 { cells.length() } else { k } }
-              if col >= sheet_cols_max {
-                cut = true
-                continue
-              }
-              let t = attr(c, "t")
-              let v = match child(c, "v") { Some(v) => match v.text() { Some(x) => x; None => "" }; None => "" }
-              let shown = if t == "s" {
-                match int_of(v) { Some(i) => if i >= 0 && i < strings.length() { strings[i] } else { "" }; None => "" }
-              } else if t == "inlineStr" {
-                match child(c, "is") { Some(inl) => words_in(inl); None => "" }
-              } else if t == "b" {
-                if v == "1" { "TRUE" } else { "FALSE" }
-              } else {
-                v
-              }
-              while cells.length() < col {
-                cells.push("")
-              }
-              cells.push(shown)
-            }
-            rows.push(cells)
-          }
-        }
-      }
+// (a cell's words as shown, by its type `t`: a shared string's index read later, an inline string's words, a boolean,
+// else its value as written)
+fn cell_words(t : String, v : String, inline : String) -> String {
+  if t == "inlineStr" {
+    inline
+  } else if t == "b" {
+    if v == "1" { "TRUE" } else { "FALSE" }
+  } else if t == "s" {
+    ""
+  } else {
+    v
   }
-  SheetGrid::{ name, rows, cut }
 }
 
-fn read_workbook(z : ooxml_zip::ZipReader) -> Option[OfficeDoc] {
+// (a sheet's first `sheet_rows_max` rows streamed, never the whole part as a tree: a sheet of a million cells is read
+// as far as it is shown and no further. Its cells that show a shared string are said by their row, column and
+// string's index, filled in once the strings are read. Whether its rows end, or the last one shown does, in `src`, the
+// part's start.)
+fn sheet_grid(src : String, name : String, refs : Array[(Int, Int, Int)]) -> (SheetGrid, Bool) {
+  let rows : Array[Array[String]] = []
+  let r = xml::Reader::new(src)
+  let mut cut = false
+  let mut in_data = false
+  // (the row being read: its cells; the cell being read: its column, type, value and inline words)
+  let mut row : Option[Array[String]] = None
+  let mut col = -1
+  let mut t = ""
+  let v = StringBuilder()
+  let inline = StringBuilder()
+  let mut in_v = false
+  let mut in_is = false
+  let mut in_t = false
+  let cell_ends = fn(cells : Array[String]) {
+    while cells.length() < col {
+      cells.push("")
+    }
+    let shown = cell_words(t, v.to_string(), inline.to_string())
+    if t == "s" {
+      match int_of(v.to_string()) {
+        Some(i) => refs.push((rows.length(), cells.length(), i))
+        None => ()
+      }
+    }
+    cells.push(shown)
+  }
+  let starts = fn(e : xml::StartElement, empty : Bool) -> Bool {
+    let l = local_of(e.name())
+    if !in_data {
+      in_data = l == "sheetData" && !empty
+      return true
+    }
+    match row {
+      None =>
+        if l == "row" {
+          if rows.length() >= sheet_rows_max {
+            cut = true
+            return false
+          }
+          // (a row's number: rows skipped show empty)
+          let at = match int_of(raw_attr(e, "r")) { Some(n) => n; None => rows.length() + 1 }
+          while rows.length() + 1 < at && rows.length() < sheet_rows_max {
+            rows.push([])
+          }
+          if rows.length() >= sheet_rows_max {
+            cut = true
+            return false
+          }
+          if empty { rows.push([]) } else { row = Some([]) }
+        }
+      Some(cells) =>
+        if l == "c" && col < 0 {
+          let k = column_of(raw_attr(e, "r"))
+          let c = if k < 0 { cells.length() } else { k }
+          if c >= sheet_cols_max {
+            cut = true
+            // (passed over: its value read into nothing)
+            col = sheet_cols_max
+          } else {
+            col = c
+          }
+          t = raw_attr(e, "t")
+          v.reset()
+          inline.reset()
+          if empty {
+            if col < sheet_cols_max {
+              cell_ends(cells)
+            }
+            col = -1
+          }
+        } else if col >= 0 {
+          if l == "v" && !in_is {
+            in_v = !empty
+          } else if l == "is" {
+            in_is = !empty
+          } else if in_is && l == "t" {
+            in_t = !empty
+          } else if in_is && l == "tab" {
+            inline.write_string("\t")
+          } else if in_is && (l == "br" || l == "cr") {
+            inline.write_string("\n")
+          }
+        }
+    }
+    true
+  }
+  let mut going = true
+  let mut ended = true
+  while going {
+    match r.next_event() {
+      Ok(xml::Event::StartElement(e)) => going = starts(e, false)
+      Ok(xml::Event::EmptyElement(e)) => going = starts(e, true)
+      Ok(xml::Event::Text(x)) => if in_v { v.write_string(x) } else if in_t { inline.write_string(x) }
+      Ok(xml::Event::CData(x)) => if in_v { v.write_string(x) } else if in_t { inline.write_string(x) }
+      Ok(xml::Event::EndElement(e)) => {
+        let l = local_of(e.name())
+        if l == "v" {
+          in_v = false
+        } else if l == "t" {
+          in_t = false
+        } else if l == "is" {
+          in_is = false
+        } else if l == "c" && col >= 0 {
+          match row {
+            Some(cells) => if col < sheet_cols_max { cell_ends(cells) }
+            None => ()
+          }
+          col = -1
+        } else if l == "row" {
+          match row {
+            Some(cells) => rows.push(cells)
+            None => ()
+          }
+          row = None
+        } else if l == "sheetData" {
+          going = false
+        }
+      }
+      Ok(xml::Event::Eof) => going = false
+      // (a part not well formed, or no more of it here: what was read before it shows)
+      Err(_) => {
+        going = false
+        ended = false
+      }
+      Ok(_) => ()
+    }
+  }
+  (SheetGrid::{ name, rows, cut }, ended)
+}
+
+fn read_workbook(z : ooxml_zip::ZipReader, data : Bytes, gone : () -> Bool) -> Option[OfficeDoc] {
   let d = parse(part(z, "xl/workbook.xml")?)?
   let links = rels(z, "xl/_rels/workbook.xml.rels", "xl/")
-  let strings = shared_strings(z)
   let sheets : Array[SheetGrid] = []
+  // (each sheet's cells that show a shared string: row, column, the string's index)
+  let refs : Array[Array[(Int, Int, Int)]] = []
   match child(d.root_element(), "sheets") {
     Some(ss) => {
       for s in children_named(ss, "sheet") {
@@ -429,11 +796,45 @@ fn read_workbook(z : ooxml_zip::ZipReader) -> Option[OfficeDoc] {
           }
         }
         if path != "" {
-          sheets.push(sheet_grid(z, attr(s, "name"), path, strings))
+          let named = attr(s, "name")
+          let mut grid = SheetGrid::{ name: named, rows: [], cut: false }
+          let mut mine : Array[(Int, Int, Int)] = []
+          part_start(z, data, path, fn(src : String, whole : Bool) -> Bool {
+            mine = []
+            let (g, ended) = sheet_grid(src, named, mine)
+            // (rows past the most of it that is read)
+            grid = SheetGrid::{ ..g, cut: g.cut || !ended && !whole }
+            ended
+          }, gone)
+          sheets.push(grid)
+          refs.push(mine)
         }
       }
     }
     None => ()
+  }
+  // (only the strings the shown cells use read: the rest of a large workbook's passed over)
+  let wanted : Map[Int, String] = Map::new()
+  let mut last = -1
+  for mine in refs {
+    for x in mine {
+      wanted.set(x.2, "")
+      if x.2 > last {
+        last = x.2
+      }
+    }
+  }
+  if last >= 0 {
+    part_start(z, data, "xl/sharedStrings.xml", fn(src : String, _whole : Bool) -> Bool { shared_strings(src, wanted, last) }, gone)
+  }
+  for i, mine in refs {
+    let rows = sheets[i].rows
+    for x in mine {
+      // (a row cut short by a part not well formed was never kept)
+      if x.0 < rows.length() && x.1 < rows[x.0].length() {
+        rows[x.0][x.1] = wanted.get(x.2).unwrap_or("")
+      }
+    }
   }
   Some(OfficeDoc::SheetDoc(sheets))
 }
@@ -476,14 +877,14 @@ fn slide_text(z : ooxml_zip::ZipReader, path : String) -> SlideText {
   SlideText::{ title, lines }
 }
 
-fn read_slides(z : ooxml_zip::ZipReader) -> Option[OfficeDoc] {
+fn read_slides(z : ooxml_zip::ZipReader, gone : () -> Bool) -> Option[OfficeDoc] {
   let d = parse(part(z, "ppt/presentation.xml")?)?
   let links = rels(z, "ppt/_rels/presentation.xml.rels", "ppt/")
   let slides : Array[SlideText] = []
   match child(d.root_element(), "sldIdLst") {
     Some(ids) => {
       for s in children_named(ids, "sldId") {
-        if slides.length() >= slides_max {
+        if slides.length() >= slides_max || gone() {
           break
         }
         let id = rel_id(s)
@@ -501,14 +902,40 @@ fn read_slides(z : ooxml_zip::ZipReader) -> Option[OfficeDoc] {
 
 // ---- Drawn
 
-// (a table of words: the header row bold on bg-secondary, cells `px-md py-sm` text-sm, 0.5px border-secondary rules)
-fn grid_node(parent : view::View, rows : Array[Array[String]], heads~ : Bool = false) -> Unit {
+// (how many cells of a grid are made in one frame: a sheet's thousands at once would hold it up)
+let grid_cells_a_frame : Int = 400
+
+// (how many of `total` cells are made by now: `grid_cells_a_frame` at once, as many more each frame after)
+fn cells_made(owner : view::View, total : Int) -> () -> Int {
+  let made : signals::Signal[Int] = signals::signal(grid_cells_a_frame)
+  if total > grid_cells_a_frame {
+    let hook : signals::Ref[Int] = signals::ref_new(0)
+    hook.v = ui::on_before_frame(fn() {
+      let n = signals::untracked(fn() { made.get() }) + grid_cells_a_frame
+      made.set(n)
+      if n < total { ui::wake_after(1.0) } else { ui::remove_before_frame(hook.v) }
+    })
+    let _ = owner.owns(fn() { ui::remove_before_frame(hook.v) })
+    ui::wake_after(1.0)
+  }
+  fn() { made.get() }
+}
+
+fn grid_cols(rows : Array[Array[String]]) -> Int {
   let mut cols = 0
   for r in rows {
     if r.length() > cols {
       cols = r.length()
     }
   }
+  cols
+}
+
+// (a table of words: the header row bold on bg-secondary, cells `px-md py-sm` text-sm, 0.5px border-secondary rules)
+// (`from`: how many cells of the document come before it, its rows made as `made` reaches them; on its own, as many a
+// frame)
+fn grid_node(parent : view::View, rows : Array[Array[String]], heads~ : Bool = false, from~ : Int = 0, made? : () -> Int) -> Unit {
+  let cols = grid_cols(rows)
   if cols == 0 {
     return
   }
@@ -542,16 +969,66 @@ fn grid_node(parent : view::View, rows : Array[Array[String]], heads~ : Bool = f
             }
             let _ = col.box(fn(r : view::View) -> Unit { line(r, names, true, "") })
           }
-          for ri, r in rows {
-            let _ = col.box(fn(rule : view::View) -> Unit {
-              let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
-            })
-            let _ = col.box(fn(rv : view::View) -> Unit { line(rv, r, !heads && ri == 0, "\{ri + 1}") })
-          }
+          let made = match made { Some(f) => f; None => cells_made(col, rows.length() * cols) }
+          // (a batch of rows a frame's worth of cells)
+          let batch = if cols < grid_cells_a_frame { grid_cells_a_frame / cols } else { 1 }
+          col.each(fn() {
+            let out : Array[Int] = []
+            let left = made() - from
+            while out.length() * batch < rows.length() && out.length() * batch * cols < left {
+              out.push(out.length())
+            }
+            out
+          }, fn(i : Int) { i }, fn(some : view::View, i : signals::Signal[Int]) -> Unit {
+            let first = signals::untracked(fn() { i.get() }) * batch
+            for ri in first..<(if first + batch < rows.length() { first + batch } else { rows.length() }) {
+              let _ = some.box(fn(rule : view::View) -> Unit {
+                let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+              })
+              let _ = some.box(fn(rv : view::View) -> Unit { line(rv, rows[ri], !heads && ri == 0, "\{ri + 1}") })
+            }
+          }, at_once=true)
         })
       }, slop=ui::touch_slop(), bar=ui::tree_scroll_bar())
     })
   })
+}
+
+///|
+/// A Word document's blocks drawn as one page at most; a longer one's page is a list of its own, its blocks made only
+/// as they come into view.
+pub let word_blocks_whole_max : Int = 200
+
+// (how many of a Word document's blocks were made (word_block_node): what the tests count)
+let word_blocks_made : signals::Ref[Int] = signals::ref_new(0)
+
+// (a long document's page: as tall as Drive's preview below its bars (drive_document_height's), from the window's height)
+fn word_page_height(v : view::View) -> Double {
+  let h = v.window_h() - comma_app_state::window_bar_height - comma_tokens::space_xs - 2.0 * comma_ui::tw(11.0)
+  if h < comma_ui::tw(72.0) { comma_ui::tw(72.0) } else { h }
+}
+
+// (a block of a Word document: a heading, a paragraph, a list item, a table)
+fn word_block_node(parent : view::View, blk : WordBlock) -> Unit {
+  word_blocks_made.v = word_blocks_made.v + 1
+  match blk {
+    WordBlock::WordHeading(level, w) => {
+      let role = if level <= 1 { comma_tokens::type_large } else if level == 2 { comma_tokens::type_regular } else { comma_tokens::type_small }
+      let _ = words_node(parent, fn() { w }, role, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, wrap=true)
+    }
+    WordBlock::WordPara(w) => { let _ = words_node(parent, fn() { w }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true) }
+    WordBlock::WordItem(w) => {
+      let _ = parent.box(fn(li : view::View) -> Unit {
+        let _ = li.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
+        let _ = words_node(li, fn() { "•" }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+        let _ = li.box(fn(t : view::View) -> Unit {
+          let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = words_node(t, fn() { w }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+        })
+      })
+    }
+    WordBlock::WordTable(rows) => grid_node(parent, rows)
+  }
 }
 
 ///|
@@ -569,31 +1046,36 @@ pub fn office_node(parent : view::View, doc : OfficeDoc) -> Unit {
         // (a page: bg-primary, 0.5px border-secondary, `p-xl`)
         let _ = b.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
         comma_ui::face(b, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) })
-        for blk in blocks {
-          match blk {
-            WordBlock::WordHeading(level, w) => {
-              let role = if level <= 1 { comma_tokens::type_large } else if level == 2 { comma_tokens::type_regular } else { comma_tokens::type_small }
-              let _ = words_node(b, fn() { w }, role, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, wrap=true)
-            }
-            WordBlock::WordPara(w) => { let _ = words_node(b, fn() { w }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true) }
-            WordBlock::WordItem(w) => {
-              let _ = b.box(fn(li : view::View) -> Unit {
-                let _ = li.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
-                let _ = words_node(li, fn() { "•" }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
-                let _ = li.box(fn(t : view::View) -> Unit {
-                  let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                  let _ = words_node(t, fn() { w }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
-                })
-              })
-            }
-            WordBlock::WordTable(rows) => grid_node(b, rows)
+        if blocks.length() <= word_blocks_whole_max {
+          for blk in blocks {
+            word_block_node(b, blk)
           }
+        } else {
+          // (a long document: the page as tall as the preview below its bars, its blocks a list of its own, only those
+          // in view made as it scrolls)
+          let _ = b.height(view::Live::By(fn() { Some(word_page_height(b)) }))
+          let _ = b.box(fn(lane : view::View) -> Unit {
+            let _ = lane.fill().clips(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::ScrollArea, label="office-preview-pages"))))
+            let keys : Array[Int] = []
+            for i in 0..<blocks.length() {
+              keys.push(i)
+            }
+            let _ = lane.scrolls_window(view::Scroll::list(), fn() { keys }, fn(row : view::View, i : Int) -> Unit {
+              word_block_node(row, blocks[i])
+            }, est=comma_tokens::space_4xl, gap=comma_tokens::space_md, at_once=true, slop=ui::touch_slop(), bar=ui::tree_scroll_bar())
+          })
         }
       }
       OfficeDoc::SheetDoc(sheets) => {
         if sheets.length() == 0 {
           let _ = words_node(b, fn() { msg("file_preview_sheet_empty") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
         }
+        let mut cells = 0
+        for s in sheets {
+          cells += s.rows.length() * grid_cols(s.rows)
+        }
+        let made = cells_made(b, cells)
+        cells = 0
         for s in sheets {
           // (the sheet's name as its tab, then its grid with the column letters and row numbers)
           let _ = b.box(fn(tab : view::View) -> Unit {
@@ -604,7 +1086,8 @@ pub fn office_node(parent : view::View, doc : OfficeDoc) -> Unit {
           if s.rows.length() == 0 {
             let _ = words_node(b, fn() { msg("file_preview_sheet_empty") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
           } else {
-            grid_node(b, s.rows, heads=true)
+            grid_node(b, s.rows, heads=true, from=cells, made~)
+            cells += s.rows.length() * grid_cols(s.rows)
           }
           if s.cut {
             let _ = words_node(b, fn() { msg("file_preview_sheet_cut", args=[("rows", "\{sheet_rows_max}"), ("columns", "\{sheet_cols_max}")]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)

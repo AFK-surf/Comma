@@ -513,6 +513,8 @@ defmodule SystemsObservability.DomainRuntimeMetricsTest do
     Salix.Telemetry.emit_connector_pending_rpc(hostile, hostile)
     Salix.Telemetry.emit_connector_read_stream(hostile, hostile)
     Salix.Telemetry.emit_connector_write_stream(hostile, hostile)
+    Salix.Telemetry.emit_session_store_checkout_retry(50, 1, hostile)
+    Salix.Telemetry.emit_session_store_archive_rebase(hostile)
 
     SystemsRuntime.Telemetry.execute(
       [:salix, :runtime_probe, :stop],
@@ -555,6 +557,9 @@ defmodule SystemsObservability.DomainRuntimeMetricsTest do
 
     assert scrape =~
              ~s(salix_runtime_probes_total{outcome="other",provider="other",trigger="other"} 1)
+
+    assert scrape =~ ~s(salix_session_store_pg_checkout_retries_total{reason="other"} 1)
+    assert scrape =~ ~s(salix_session_store_pg_archive_rebases_total{outcome="other"} 1)
 
     refute scrape =~ "tenant-123"
     refute scrape =~ "token=secret"
@@ -821,5 +826,51 @@ defmodule SystemsObservability.DomainRuntimeMetricsTest do
     refute scrape =~ "15551234567"
     refute scrape =~ "SECRETCALLID"
     refute scrape =~ "PIN"
+  end
+
+  test "session store PG checkout retries and archive rebases scrape with zero series and bounded labels" do
+    metrics = SystemsObservability.Metrics.enabled_metrics([:salix])
+    zero_reporter = Module.concat(__MODULE__, SessionStoreZeroReporter)
+
+    start_supervised!(%{
+      id: zero_reporter,
+      start:
+        {SystemsObservability.Runtime, :start_prometheus,
+         [
+           [
+             name: zero_reporter,
+             metrics: Enum.reject(metrics, &match?(%Telemetry.Metrics.Distribution{}, &1)),
+             start_async: false
+           ]
+         ]}
+    })
+
+    initial_scrape = TelemetryMetricsPrometheus.Core.scrape(zero_reporter)
+
+    assert initial_scrape =~
+             ~s(salix_session_store_pg_checkout_retries_total{reason="queue_timeout"} 0)
+
+    assert initial_scrape =~ ~s(salix_session_store_pg_checkout_retries_total{reason="error"} 0)
+
+    assert initial_scrape =~
+             ~s(salix_session_store_pg_archive_rebases_total{outcome="incremental"} 0)
+
+    assert initial_scrape =~
+             ~s(salix_session_store_pg_archive_rebases_total{outcome="fallback"} 0)
+
+    Salix.Telemetry.emit_session_store_checkout_retry(50, 1, :queue_timeout)
+    Salix.Telemetry.emit_session_store_archive_rebase(:incremental)
+    Salix.Telemetry.emit_session_store_archive_rebase(:fallback)
+
+    after_scrape = TelemetryMetricsPrometheus.Core.scrape(zero_reporter)
+
+    assert after_scrape =~
+             ~s(salix_session_store_pg_checkout_retries_total{reason="queue_timeout"} 1)
+
+    assert after_scrape =~
+             ~s(salix_session_store_pg_archive_rebases_total{outcome="incremental"} 1)
+
+    assert after_scrape =~
+             ~s(salix_session_store_pg_archive_rebases_total{outcome="fallback"} 1)
   end
 end

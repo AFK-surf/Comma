@@ -1,0 +1,29 @@
+// Shell chrome state gates: recent tasks fall back to workspace tasks ordered by last updated (P1-299), and the Inbox
+// list page keeps its left rail down to its 320px floor while an open conversation needs 560px (P2-079).
+
+test "recent tasks: workspace tasks by updated_ms desc even before any are opened" {
+  let m = AppModel::new(tasks=[
+    TaskItem::{ id: "t-old", title: "Older task", state: TaskState::Done, assignee: "", priority: 0, updated_ms: 1000L, report: "" },
+    TaskItem::{ id: "t-new", title: "Newest task", state: TaskState::InProgress, assignee: "", priority: 0, updated_ms: 3000L, report: "" },
+    TaskItem::{ id: "t-mid", title: "Middle task", state: TaskState::NeedsReview, assignee: "", priority: 0, updated_ms: 2000L, report: "" },
+  ])
+  // Before any task is opened in this session, recent_tasks lists workspace tasks by updated_ms desc.
+  let rec = m.recent_tasks()
+  debug_assert(rec.length() == 3, "lists all three workspace tasks")
+  debug_assert(rec[0].id == "t-new" && rec[1].id == "t-mid" && rec[2].id == "t-old", "sorted by updated_ms desc")
+  // Opening t-old puts it first without duplicating it in the fallback tail.
+  m.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, Some("t-old")))) |> ignore
+  let rec2 = m.recent_tasks()
+  debug_assert(rec2.length() == 3 && rec2[0].id == "t-old" && rec2[1].id == "t-new" && rec2[2].id == "t-mid", "opened first, then remaining by updated_ms desc")
+}
+
+test "Inbox breakpoint: list page keeps left rail at 560px; open item hides rail until 628px" {
+  debug_assert(Route::Place(Nav::Inbox).content_min_width() == inbox_conversation_rail_width, "Inbox list min width is 320")
+  debug_assert(Route::InboxOpen("req-1").content_min_width() == inbox_conversation_rail_width + default_primary_content_min_width, "InboxOpen min width is 560")
+  let m = AppModel::new(route=Route::Place(Nav::Inbox), w=560.0, h=800.0)
+  debug_assert(m.rail_shown(), "at 560px, Inbox list still has room for the 68px rail + 320px list")
+  m.dispatch(AppAction::Navigate(Route::InboxOpen("req-1"))) |> ignore
+  debug_assert(!m.rail_shown(), "at 560px, InboxOpen (320+240) hides the rail")
+  m.dispatch(AppAction::Resized(left_rail_width + inbox_conversation_rail_width + default_primary_content_min_width, 800.0, 0.0)) |> ignore
+  debug_assert(m.rail_shown(), "at 628px, InboxOpen shows the rail again")
+}

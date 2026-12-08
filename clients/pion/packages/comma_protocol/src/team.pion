@@ -390,11 +390,18 @@ pub struct TeamOverview {
   pub name : String
   pub slug : String
   pub default_locale : Option[String]
+  // `has_icon`, `icon_hash`: the organization's own icon and the revision it is read at (`team-admin/icon?v=`).
+  pub has_icon : Bool
   pub icon_hash : Option[String]
   pub my_role : String
   pub member_count : Int64
   pub seat_limit : Option[Int64]
   pub cft_dashboard_url : Option[String]
+  // `seats`: the seats bought (None: not sold by the seat; 0: none bought), those taken, and whether more are taken
+  // than bought (`BridgeForTeams.TeamWorkspaceAdminRead.seats/3`).
+  pub purchased_seats : Option[Int64]
+  pub occupied_seats : Int64
+  pub over_purchased_seats : Bool
   pub capabilities : TeamCapabilities
   // The model policy (None: not the viewer's to see): allowed models, default Router and Task models, as given.
   pub allowed_models : Option[Array[json::Json]]
@@ -474,6 +481,14 @@ pub fn decode_team_overview(v : json::Json, path : String) -> Result[TeamOvervie
       })
     }
   }
+  let (purchased_seats, occupied_seats, over_purchased_seats) = match v.get("seats") {
+    None | Some(json::Json::Null) => (None, 0L, false)
+    Some(s) => {
+      let stp = path + ".seats"
+      let _ = obj_of(s, stp)?
+      (nullish_int(s, "purchased_seats", stp)?, nullish_int(s, "occupied_seats", stp)?.unwrap_or(0L), opt_bool(s, "over_purchased_seats", stp)?.unwrap_or(false))
+    }
+  }
   let sp = path + ".security"
   let sso_enabled = req_bool(security, "sso_enabled", sp)?
   let allowed_domains : Array[String] = []
@@ -508,11 +523,15 @@ pub fn decode_team_overview(v : json::Json, path : String) -> Result[TeamOvervie
     name: req_str(g, "name", gp)?,
     slug: req_str(g, "slug", gp)?,
     default_locale: nullish_str(g, "default_locale", gp)?,
+    has_icon: opt_bool(g, "has_icon", gp)?.unwrap_or(false),
     icon_hash: nullish_str(g, "icon_hash", gp)?,
     my_role: req_enum(g, "my_role", gp, TEAM_ROLES)?,
     member_count: req_int(g, "member_count", gp)?,
     seat_limit: nullish_int(g, "seat_limit", gp)?,
     cft_dashboard_url: nullish_str(g, "cft_dashboard_url", gp)?,
+    purchased_seats,
+    occupied_seats,
+    over_purchased_seats,
     capabilities: TeamCapabilities::{
       can_update_org: req_bool(caps, "can_update_org", cp)?,
       can_manage_members: req_bool(caps, "can_manage_members", cp)?,
@@ -537,11 +556,15 @@ pub struct TeamMember {
   pub name : Option[String]
   pub email : Option[String]
   pub role : String
+  pub joined_at : Option[String]
   pub is_self : Bool
   pub binding_id : Option[String]
   pub binding_status : Option[String]
   pub cap_credits : Option[Int64]
+  pub cap_is_custom : Bool
   pub monthly_used_credits : Option[Int64]
+  // Their Comma avatar, where their Team Workspace is active: (that workspace, the avatar's id).
+  pub avatar : Option[(String, String)]
 }
 
 pub struct TeamMemberPage {
@@ -549,7 +572,20 @@ pub struct TeamMemberPage {
   pub view : String
   pub members : Array[TeamMember]
   pub total : Int64
+  pub limit : Int64
+  pub offset : Int64
   pub next_offset : Option[Int64]
+  pub query : Option[String]
+}
+
+///|
+/// A member's avatar as a file the core reads (team-admin.ts `memberPage`): the viewer's own as their profile avatar, a
+/// colleague's through their active Team Workspace, read from the viewer's `workspace`.
+pub fn team_member_avatar_source(workspace : String, m : TeamMember) -> Option[FileSource] {
+  match m.avatar {
+    None => None
+    Some((colleague, revision)) => if m.is_self { Some(FileSource::Avatar(revision)) } else { Some(FileSource::ColleagueAvatar(workspace, colleague, revision)) }
+  }
 }
 
 pub fn decode_team_members(v : json::Json, path : String) -> Result[TeamMemberPage, DecodeError] {
@@ -562,27 +598,37 @@ pub fn decode_team_members(v : json::Json, path : String) -> Result[TeamMemberPa
       None | Some(json::Json::Null) => (None, None)
       Some(b) => (Some(req_str(b, "binding_id", p + ".binding")?), Some(req_str(b, "binding_status", p + ".binding")?))
     }
-    let (cap_credits, used) = match r.get("usage") {
-      None | Some(json::Json::Null) => (None, None)
-      Some(u) => (nullish_int(u, "cap_credits", p + ".usage")?, Some(req_int(u, "monthly_used_credits", p + ".usage")?))
+    let (cap_credits, cap_is_custom, used) = match r.get("usage") {
+      None | Some(json::Json::Null) => (None, false, None)
+      Some(u) => (nullish_int(u, "cap_credits", p + ".usage")?, opt_bool(u, "cap_is_custom", p + ".usage")?.unwrap_or(false), Some(req_int(u, "monthly_used_credits", p + ".usage")?))
+    }
+    let avatar = match r.get("avatar") {
+      None | Some(json::Json::Null) => None
+      Some(a) => Some((req_str(a, "workspace_id", p + ".avatar")?, req_str(a, "avatar_id", p + ".avatar")?))
     }
     out.push(TeamMember::{
       bft_user_id: req_str(r, "bft_user_id", p)?,
       name: nullish_str(r, "name", p)?,
       email: nullish_str(r, "email", p)?,
       role: req_enum(r, "role", p, TEAM_ROLES)?,
+      joined_at: nullish_str(r, "joined_at", p)?,
       is_self: req_bool(r, "is_self", p)?,
       binding_id,
       binding_status,
       cap_credits,
+      cap_is_custom,
       monthly_used_credits: used,
+      avatar,
     })
   }
   Ok(TeamMemberPage::{
     view: req_enum(v, "view", path, ["admin", "directory"])?,
     members: out,
     total: req_int(v, "total", path)?,
+    limit: req_int(v, "limit", path)?,
+    offset: req_int(v, "offset", path)?,
     next_offset: nullish_int(v, "next_offset", path)?,
+    query: nullish_str(v, "query", path)?,
   })
 }
 
@@ -618,6 +664,22 @@ pub fn team_general_body(name : Option[String], slug : Option[String], default_l
     return Err("nothing to save")
   }
   Ok(jobj(pairs))
+}
+
+// `generalBody`'s icon (team-admin.ts:353): an image data URL (`Organization.@max_icon_chars`, 512 000 at most), or null to
+// remove it.
+pub let TEAM_ICON_MAX_CHARS : Int = 512000
+
+pub fn team_icon_body(icon : Option[String]) -> Result[json::Json, String] {
+  match icon {
+    None => Ok(jobj([("icon", json::Json::Null)]))
+    Some(u) =>
+      if !u.starts_with("data:image/") || u.length() > TEAM_ICON_MAX_CHARS {
+        Err("icon is an image data URL or null")
+      } else {
+        Ok(jobj([("icon", jstr(u))]))
+      }
+  }
 }
 
 // `modelsBody`: the allowed models and the defaults, as the overview gave them (each `choice` the server's own).

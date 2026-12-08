@@ -1,0 +1,321 @@
+// Business behavior tests for Settings Models (masked API key, blur/eye race, error retention, subscription sign-in),
+// Voice destructive confirmations, About auto-update toast, Plugins account labels, and workspace switch / sign-out.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn sms_setup(tab : comma_app_state::SettingsTab) -> (comma_app_state::AppModel, ui::Tester) {
+  let m = comma_app_state::AppModel::new(w=1440.0, h=900.0)
+  let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(tab))
+  let t = page(m)
+  t.run_shown(200.0)
+  (m, t)
+}
+
+test "models API key input masks plaintext, handles eye-toggle blur race, and re-masks on blur/reopen" {
+  let (m, t) = sms_setup(comma_app_state::SettingsTab::Models)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::AddProvider)))
+  t.run_shown(120.0)
+  let key_label = msg("settings_providers_key")
+  let name_label = msg("settings_providers_profile_name")
+  t.click(view::Role::TextField, label=key_label)
+  t.run_shown(30.0)
+  t.type_text("sk-abc")
+  t.run_shown(40.0)
+  // Masked by default: plaintext must not appear in drawn text or accessibility snapshot.
+  let masked_val = t.get(view::Role::TextField, label=key_label).value
+  debug_assert(!shows(t, "sk-abc") && !masked_val.contains("sk-abc"), "masked API key must not expose plaintext: " + masked_val)
+  // Clicking eye toggle while input is focused reveals the key without blur immediately re-masking it.
+  let show_lbl = en_zh("Show API key", "显示 API 密钥")
+  let hide_lbl = en_zh("Hide API key", "隐藏 API 密钥")
+  t.click(view::Role::Button, label=show_lbl)
+  t.run_shown(40.0)
+  let revealed_val = t.get(view::Role::TextField, label=key_label).value
+  debug_assert(revealed_val == "sk-abc", "toggling eye reveals typed API key: " + revealed_val)
+  debug_assert(t.query(view::Role::Button, label=hide_lbl) is Some(_), "eye button switches to Hide label")
+  // Clicking eye toggle again hides it cleanly.
+  t.click(view::Role::Button, label=hide_lbl)
+  t.run_shown(40.0)
+  debug_assert(!t.get(view::Role::TextField, label=key_label).value.contains("sk-abc"), "second eye click re-masks key")
+  // Reveal again, focus input, then blur to profile name field -> auto re-masks.
+  t.click(view::Role::Button, label=show_lbl)
+  t.run_shown(40.0)
+  t.click(view::Role::TextField, label=key_label)
+  t.run_shown(30.0)
+  t.click(view::Role::TextField, label=name_label)
+  t.run_shown(40.0)
+  debug_assert(!t.get(view::Role::TextField, label=key_label).value.contains("sk-abc"), "blurring key field re-masks key")
+  // Reopening dialog resets mask to hidden.
+  t.click(view::Role::Button, label=show_lbl)
+  t.run_shown(40.0)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::NoDialog)))
+  t.run_shown(60.0)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::AddProvider)))
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Button, label=show_lbl) is Some(_), "reopen restores masked state")
+  t.dispose()
+}
+
+test "models AddProvider keeps dialog open with key and error on 422 rejection, clears stale error on reopen, and closes on success" {
+  let (m, t) = sms_setup(comma_app_state::SettingsTab::Models)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::AddProvider)))
+  t.run_shown(250.0)
+  t.click(view::Role::TextField, label=msg("settings_providers_key"))
+  t.type_text("sk-bad-key")
+  t.run_shown(100.0)
+  // Submitting enters busy state without closing the dialog.
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::AddProfile("openai", "sk-bad-key", ""))))
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::AddProvider, "dialog stays open while saving")
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    busy: ["model:profile"],
+  })))
+  t.run_shown(100.0)
+  // Server rejects with 422 key_rejected: dialog stays open and displays rejection error.
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    failed: Some(("model:profile", "key_rejected")),
+  })))
+  t.run_shown(150.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::AddProvider, "dialog remains open on 422")
+  debug_assert(shows(t, msg("settings_providers_key_error", args=[("name", "OpenAI")])), "displays provider key rejection error")
+  // Closing and reopening AddProvider clears the stale failed("model:profile") error.
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::NoDialog)))
+  t.run_shown(150.0)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::AddProvider)))
+  t.run_shown(200.0)
+  debug_assert(m.settings_feed.get().failed.is_none(), "reopening AddProvider clears stale model:profile failure")
+  // Retrying and succeeding closes the dialog.
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    busy: ["model:profile"],
+  })))
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+  })))
+  t.run_shown(200.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "dialog closes on success")
+  t.dispose()
+}
+
+test "models subscription sign-in covers presets, device/callback modes, and clears state on ManageProfile close" {
+  // Preset subscriptionSource table matches React knownPresets.
+  debug_assert(provider_subscription_source("openai") == Some("codex"), "openai -> codex")
+  debug_assert(provider_subscription_source("anthropic") == Some("claude"), "anthropic -> claude")
+  debug_assert(provider_subscription_source("xai") == Some("grok"), "xai -> grok")
+  debug_assert(provider_subscription_source("moonshotai") == Some("kimi-code"), "moonshotai -> kimi-code")
+  debug_assert(provider_subscription_source("github-copilot") == Some("github-copilot"), "github-copilot")
+  debug_assert(provider_subscription_source("opencode-go") == Some("opencode-go"), "opencode-go")
+  debug_assert(provider_subscription_source("google") is None, "google has no subscription source")
+
+  let (m, t) = sms_setup(comma_app_state::SettingsTab::Models)
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::AddProvider)))
+  t.run_shown(250.0)
+  // Switch to subscription sign-in mode and feed device-code OAuth attempt (no manual code input).
+  t.click(view::Role::Button, label=msg("settings_providers_signin"))
+  t.run_shown(120.0)
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    sign_in: Some(comma_app_state::SubscriptionSignInView::{
+      id: "att-dev",
+      url: "https://auth.example.test/device",
+      mode: "device",
+      user_code: "ABCD-1234",
+      provider: "codex",
+    }),
+  })))
+  t.run_shown(150.0)
+  debug_assert(shows(t, msg("settings_providers_device_waiting")), "device flow shows waiting status")
+  debug_assert(t.query(view::Role::TextField, label=msg("settings_providers_callback_code")) is None, "device flow does not ask user to paste code")
+  // Callback mode shows manual code input.
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    sign_in: Some(comma_app_state::SubscriptionSignInView::{
+      id: "att-cb",
+      url: "https://auth.example.test/oauth",
+      mode: "callback",
+      user_code: "",
+      provider: "claude",
+    }),
+  })))
+  t.run_shown(150.0)
+  debug_assert(t.query(view::Role::TextField, label=msg("settings_providers_callback_code")) is Some(_), "callback code input shown")
+  // Expired subscription in ManageProfile offers Sign in re-authorization and clears sign-in on close.
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    models: Some(comma_app_state::ModelsView::{
+      router: ("", "", "", false),
+      task: ("", "", "", false),
+      place: "salix",
+      sandboxes: false,
+      reply_style: "default",
+      listed: true,
+      profiles: [comma_app_state::ProfileRow::{
+        id: "pf-exp",
+        name: "Claude Pro",
+        provider: "Claude",
+        source: "claude",
+        subscription: true,
+        plan: "pro",
+        key_hint: "",
+        disabled: false,
+        status: "expired",
+        windows: [],
+        models: [],
+      }],
+      models: [],
+    }),
+  })))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::ManageProfile("pf-exp"))))
+  t.run_shown(250.0)
+  debug_assert(t.query(view::Role::Button, label=msg("settings_providers_signin")) is Some(_), "expired subscription shows Sign in button")
+  fx.clear()
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::NoDialog)))
+  t.run_shown(150.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SignInClear)), "closing ManageProfile emits SignInClear")
+  t.dispose()
+}
+
+test "voice remove number and delete key require destructive confirmation with zero pre-confirm DELETE" {
+  let (m, t) = sms_setup(comma_app_state::SettingsTab::Voice)
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    voice: Some(comma_app_state::VoiceView::{
+      ..comma_app_state::voice_view_empty,
+      lines: ["+15550100100"],
+      numbers: [("+15550100200", true, true)],
+      keys: [("vk-1", "CLI Key", "cvk_1234", true)],
+      ready: true,
+      call_ready: true,
+    }),
+  })))
+  t.run_shown(200.0)
+  fx.clear()
+  // Clicking Remove number opens confirmation dialog with zero DELETE dispatched.
+  t.click(view::Role::Button, label=msg("settings_voice_remove_number"))
+  t.run_shown(200.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::VoiceRemoveNumber("+15550100200"), "remove number opens confirmation")
+  debug_assert(shows(t, msg("settings_voice_remove_number_title")), "remove number title shown")
+  debug_assert(!fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::RemoveVoiceNumber("+15550100200"))), "zero RemoveVoiceNumber before confirm")
+  t.key(ui::key_escape)
+  t.run_shown(200.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "Escape cancels remove number")
+  debug_assert(!fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::RemoveVoiceNumber("+15550100200"))), "still zero RemoveVoiceNumber after Escape")
+  // Clicking Delete key opens confirmation dialog with zero DELETE before confirm; confirming emits single DeleteVoiceKey.
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_inbound_api_delete"))
+  t.run_shown(200.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::VoiceDeleteKey("vk-1", "CLI Key"), "delete key opens confirmation")
+  debug_assert(shows(t, msg("settings_voice_key_delete_title")), "delete key title shown")
+  debug_assert(!fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::DeleteVoiceKey("vk-1"))), "zero DeleteVoiceKey before confirm")
+  // 500 failure keeps dialog open with error.
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..m.settings_feed.get(),
+    busy: ["voicekey:vk-1"],
+  })))
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..m.settings_feed.get(),
+    busy: [],
+    failed: Some(("voicekey:vk-1", "http_500")),
+  })))
+  t.run_shown(150.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::VoiceDeleteKey("vk-1", "CLI Key"), "delete key dialog stays open on failure")
+  debug_assert(shows(t, msg("settings_voice_save_failed")), "voice delete failure shown inside dialog")
+  t.dispose()
+}
+
+test "about update ready shows toast Restart now and clicking it emits ApplyUpdate" {
+  let (m, t) = sms_setup(comma_app_state::SettingsTab::About)
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::Downloading("0.2.0", 42)))
+  t.run_shown(200.0)
+  debug_assert(shows(t, "Downloading update… 42%"), "downloading progress shown in toast")
+  let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::ReadyOnRestart("0.2.0")))
+  t.run_shown(250.0)
+  debug_assert(shows(t, msg("settings_about_check_updates")), "About button stays Check for Updates")
+  debug_assert(shows(t, msg("update_ready_title")), "update ready toast shown")
+  // Actually click the toast's Restart now button.
+  t.click(view::Role::Button, label=msg("update_restart_now"))
+  t.run_shown(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::ApplyUpdate), "clicking toast Restart now emits ApplyUpdate")
+  t.dispose()
+}
+
+test "plugins personal source shows ready account labels" {
+  set_locale(comma_i18n::Locale::En)
+  let google = comma_app_state::Plugin::{
+    id: "google",
+    name: "Google",
+    summary: "Gmail & Calendar",
+    description: "Gmail & Calendar",
+    icon: "brand:google",
+    kind: comma_app_state::PluginKind::Mcp,
+    category: "plugins_category_integrations",
+    status: comma_app_state::PluginStatus::Connected,
+    tools: [],
+    mcp_ids: [],
+    skills: [],
+    stations: false,
+    tool_groups: false,
+    locked: false,
+    credential: "",
+  }
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Plugins), plugins=[google], w=1440.0, h=900.0)
+  let _ = m.dispatch(comma_app_state::AppAction::OpenPlugin(Some("google")))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginDetail(comma_app_state::PluginDetailFeed::{
+    plugin_id: "google",
+    stations: [],
+    stations_loaded: true,
+    stations_error: "",
+    stations_busy: false,
+    tool_groups: [],
+    tool_groups_error: "",
+    tool_groups_busy: false,
+    sources: [comma_app_state::PluginSourceRow::{
+      connection_id: "conn-gmail",
+      binding_id: "bind-gmail",
+      toolkit: "gmail",
+      kind: "composio",
+      state: "ready",
+      selected_account_id: "acc-1",
+      account_labels: ["lin@example.com"],
+      candidates: ["acc-1"],
+      mcp_ids: [],
+      missing_scopes: [],
+    }],
+    sources_error: "",
+    sources_busy: "",
+    confirmation: None,
+    sources_pending: None,
+  }))))
+  let t = page(m)
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("plugins_personal_source_ready") + " · lin@example.com"), "ready personal source shows account label")
+  t.dispose()
+}
+
+test "workspace switch and sign-out clear sign-in and settings dialogs" {
+  let m = comma_app_state::AppModel::new(w=1440.0, h=900.0)
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    sign_in: Some(comma_app_state::SubscriptionSignInView::{ id: "a1", url: "https://x.test", mode: "callback", user_code: "", provider: "claude" }),
+    sign_in_error: "authorization_expired",
+  })))
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::VoiceDeleteKey("k1", "CLI"))))
+  // Switch workspace clears all workspace-scoped settings state.
+  let _ = m.dispatch(comma_app_state::AppAction::WorkspaceSwitched)
+  debug_assert(m.settings_feed.get().sign_in.is_none(), "workspace switch clears sign_in")
+  // Sign out clears dialogs and settings state.
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::AddProvider)))
+  let _ = m.dispatch(comma_app_state::AppAction::SignedOut)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "sign-out clears settings dialog")
+  debug_assert(m.settings_feed.get().sign_in.is_none(), "sign-out clears sign_in")
+}

@@ -1,0 +1,78 @@
+// A running Task's progress line (TaskProgressText.tsx, `.comma-shiny-text`): its first words at rest; new words
+// rising in only once the old have left upward, never both seen in one place; its ink going toward text-primary and
+// back while work runs, its own alone where motion is reduced; and a Loop's glyphs.
+
+import "comma_icons"
+import "comma_tokens"
+import "signals"
+import "ui"
+import "view"
+
+fn tp_line(t : ui::Tester, words : String) -> (Int64, Double, Double) {
+  let mut out = (0L, -1.0, 0.0)
+  for d in t.drawn() {
+    if d.words == words {
+      out = (d.ink, d.alpha, d.y)
+    }
+  }
+  out
+}
+
+test "task progress: the old words leave upward, then the new rise in; the line's ink shimmers, never where motion is reduced" {
+  let words = signals::signal("In progress")
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(row : view::View) -> Unit {
+      let _ = row.row(view::Live::Is(true)).width(view::Live::Is(Some(240.0)))
+      let _ = task_progress_text_node(row, fn() { words.get() }, comma_tokens::type_small, fn() { colors().text_quaternary }, shine=true)
+    })
+  })
+  t.run_shown(100.0)
+  let rest = tp_line(t, "In progress")
+  debug_assert(rest.1 > 0.99, "the first words at rest: \{rest.1}")
+  cause(fn() { words.set("Running tests") })
+  t.run_shown(50.0)
+  let old = tp_line(t, "In progress")
+  let fresh = tp_line(t, "Running tests")
+  debug_assert(old.1 > 0.0 && old.1 < 1.0 && old.2 < rest.2, "half way out, the old words fade upward: \{old.1}, \{old.2} from \{rest.2}")
+  debug_assert(fresh.1 <= 0.0, "the new ones not over them: \{fresh.1}")
+  t.run_shown(100.0)
+  let come = tp_line(t, "Running tests")
+  debug_assert(come.1 > 0.0 && come.1 < 1.0 && come.2 > rest.2 && tp_line(t, "In progress").1 <= 0.01, "then the new rise in from below, the old gone: \{come.1}, \{come.2}")
+  t.run_shown(300.0)
+  let there = tp_line(t, "Running tests")
+  debug_assert(there.1 > 0.99 && (there.2 - rest.2).abs() <= 0.5, "at rest where the old stood: \{there.1}, \{there.2}")
+  let inks : Array[Int64] = []
+  for i in 0..<32 {
+    ignore(i)
+    let _ = t.frames(1, ms=100.0)
+    let k = tp_line(t, "Running tests").0
+    if !inks.contains(k) {
+      inks.push(k)
+    }
+  }
+  debug_assert(inks.length() > 2 && inks.contains(colors().text_quaternary), "its ink goes toward text-primary and back: \{inks.length()} inks")
+  ui::set_motion_chosen(Some(true))
+  t.run_shown(100.0)
+  for i in 0..<16 {
+    ignore(i)
+    let _ = t.frames(1, ms=100.0)
+    debug_assert(tp_line(t, "Running tests").0 == colors().text_quaternary, "motion reduced: its own ink alone")
+  }
+  words.set("Reading the plan")
+  t.run_shown(30.0)
+  debug_assert(tp_line(t, "Reading the plan").1 > 0.99, "motion reduced: new words at once")
+  ui::set_motion_chosen(None)
+  t.dispose()
+}
+
+test "shine_share: the band's mean over the line, none before or past it" {
+  debug_assert(shine_share(0.0) == 0.0 && shine_share(0.2) == 0.0 && shine_share(0.8) == 0.0 && shine_share(1.0) == 0.0, "before and past the line")
+  debug_assert((shine_share(0.5) - 0.4).abs() < 0.000001, "its middle on the line's: two fifths")
+  debug_assert(shine_share(0.3) > 0.0 && shine_share(0.3) < shine_share(0.4) && (shine_share(0.3) - shine_share(0.7)).abs() < 0.000001, "coming on as it goes off")
+}
+
+test "loop glyphs: each state's icon and colour" {
+  debug_assert(LoopGlyph::LoopScheduled.glyph().svg == comma_icons::outlined_calendar_days.svg && LoopGlyph::LoopWatching.glyph().svg == comma_icons::outlined_eye_open.svg && LoopGlyph::LoopPending.glyph().svg == comma_icons::outlined_circle_dashed.svg, "standing: the calendar, the eye, the dashed circle")
+  debug_assert(LoopGlyph::LoopFailed.glyph().svg == comma_icons::outlined_exclamation_triangle.svg && LoopGlyph::LoopFailed.ink() == colors().fg_error_primary, "stopped on an error: the triangle in error")
+  debug_assert(LoopGlyph::LoopPaused.glyph().svg == comma_icons::filled_pause.svg && LoopGlyph::LoopPaused.ink() == colors().fg_warning_primary && LoopGlyph::LoopScheduled.ink() == colors().sidebar_icon_secondary, "paused: the pause in warning")
+}

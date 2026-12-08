@@ -11,7 +11,7 @@ defmodule CommaWeb.ProactiveNotebook do
   render it lazily on read while the owner is the Workspace's only member.
   """
 
-  alias CommaWeb.{HomeMail, Proactive, ProactiveWatch}
+  alias CommaWeb.{HomeMail, Proactive, ProactiveWatch, ProactiveWeakSignals}
   alias SalixIM.{Conversations, MailInteraction}
 
   @path "/Comma/Notebook.md"
@@ -68,6 +68,9 @@ defmodule CommaWeb.ProactiveNotebook do
             CommaWeb.MemberPortrait.statements(workspace)
           end)
 
+        recent_pool =
+          if profile, do: Comma.MemberSourceItems.current_recent(profile.id, 120), else: []
+
         facts = %{
           now: now,
           locale: Comma.Accounts.locale(owner),
@@ -83,6 +86,7 @@ defmodule CommaWeb.ProactiveNotebook do
           sources: if(profile, do: Comma.MemberSourceItems.states(profile.id), else: []),
           judged:
             if(profile, do: Comma.MemberSourceItems.judged(profile.id, @judged_limit), else: []),
+          weak_signals: ProactiveWeakSignals.detect(recent_pool, portrait, now),
           briefing: briefing(workspace, owner, conversation),
           portrait: portrait,
           open_threads: if(profile, do: Comma.OpenThreads.list(profile.id), else: [])
@@ -189,13 +193,21 @@ defmodule CommaWeb.ProactiveNotebook do
   def pool_lists(workspace, owner) do
     # Like the notebook, private source titles only while the owner is the
     # Workspace's only member.
-    {judged, threads} =
+    {judged, threads, emerging_patterns} =
       case private?(workspace, owner) && profile(workspace, owner) do
         %{id: id} ->
-          {Comma.MemberSourceItems.judged(id, @judged_limit), Comma.OpenThreads.list(id)}
+          recent = Comma.MemberSourceItems.current_recent(id, 120)
+          portrait = CommaWeb.MemberPortrait.statements(workspace)
+          now = SystemsClock.system_time(:millisecond)
+
+          {
+            Comma.MemberSourceItems.judged(id, @judged_limit),
+            Comma.OpenThreads.list(id),
+            ProactiveWeakSignals.detect(recent, portrait, now)
+          }
 
         _ ->
-          {[], []}
+          {[], [], []}
       end
 
     row = fn item ->
@@ -216,7 +228,8 @@ defmodule CommaWeb.ProactiveNotebook do
         |> Enum.filter(&(&1.attention["outcome"] == "waiting"))
         |> Enum.take(@section_limit)
         |> Enum.map(row),
-      "open_threads" => open_thread_rows(threads)
+      "open_threads" => open_thread_rows(threads),
+      "emerging_patterns" => emerging_patterns
     }
   end
 
@@ -305,6 +318,7 @@ defmodule CommaWeb.ProactiveNotebook do
       status_line(facts, t),
       section(t.today, rows(matters, "today", facts, t), t.empty_today),
       section(briefing_heading(facts, t), briefing_rows(facts, t), nil),
+      section(t.emerging_patterns, emerging_pattern_rows(facts, t), nil),
       section(t.later, rows(matters, "later", facts, t) ++ next_actions(facts, t), nil),
       section(t.waiting, rows(matters, "waiting", facts, t) ++ others_move(facts, t), nil),
       section(t.open_threads, open_threads(facts, t), nil),
@@ -317,6 +331,39 @@ defmodule CommaWeb.ProactiveNotebook do
     |> Enum.join("\n")
     |> Kernel.<>("\n")
   end
+
+  defp emerging_pattern_rows(facts, t) do
+    for pattern <- Map.get(facts, :weak_signals) || [],
+        is_binary(pattern["anchor"]) and pattern["anchor"] != "" do
+      sources =
+        (pattern["sources"] || [])
+        |> Enum.map(&source_label/1)
+        |> Enum.join(" + ")
+
+      links =
+        (pattern["items"] || [])
+        |> Enum.map(&link(&1["title"], &1["url"]))
+        |> Enum.join(t.separator)
+
+      "- " <>
+        clean(pattern["anchor"]) <>
+        " (" <>
+        sources <>
+        ")" <>
+        if(links == "", do: "", else: t.colon <> links)
+    end
+  end
+
+  defp source_label("gmail"), do: "Gmail"
+  defp source_label("outlook"), do: "Outlook"
+  defp source_label("slack"), do: "Slack"
+  defp source_label("github"), do: "GitHub"
+  defp source_label("googlecalendar"), do: "Calendar"
+  defp source_label("linear"), do: "Linear"
+  defp source_label("notion"), do: "Notion"
+  defp source_label("feishu"), do: "Feishu"
+  defp source_label("lark"), do: "Lark"
+  defp source_label(other), do: String.capitalize(to_string(other))
 
   # What Comma knows about the owner: the portrait statements of the
   # Condensed Workspace, where the owner edits them.
@@ -470,7 +517,19 @@ defmodule CommaWeb.ProactiveNotebook do
             _ -> t.watch_stopped
           end
 
-        "- " <> t.watch <> t.colon <> (clean(row["name"]) || t.untitled) <> " — " <> state
+        implicit? = get_in(row, ["config", "comma_proactive", "implicit"]) == true
+        label = if implicit?, do: t.watch_implicit, else: t.watch
+
+        expiry =
+          case row["ends_at"] do
+            ms when is_integer(ms) ->
+              t.separator <> t.watch_until.(date(DateTime.from_unix!(ms, :millisecond), facts))
+
+            _ ->
+              ""
+          end
+
+        "- " <> label <> t.colon <> (clean(row["name"]) || t.untitled) <> " — " <> state <> expiry
       end)
 
     sources =
@@ -674,6 +733,8 @@ defmodule CommaWeb.ProactiveNotebook do
       continues: &"接续：#{&1}",
       stayed_quiet: &if(&1, do: "#{&1} 决定不打扰", else: "决定不打扰"),
       watch: "盯着",
+      watch_implicit: "自动留意",
+      watch_until: &"至 #{&1}",
       watch_active: "进行中",
       watch_paused: "已暂停",
       watch_stopped: "已停止",
@@ -689,6 +750,7 @@ defmodule CommaWeb.ProactiveNotebook do
       judged_resolved: "来源显示已经解决或你已回复",
       judged_in_briefing: "在最新简报里",
       briefing: "最新简报",
+      emerging_patterns: "值得留意的跨源苗头（仅汇总不打扰）",
       briefing_handled: "已处理",
       briefing_notified: "已提醒你",
       judged_invalid: "这次没能判断，留给每日简报",
@@ -751,6 +813,8 @@ defmodule CommaWeb.ProactiveNotebook do
       continues: &"continues: #{&1}",
       stayed_quiet: &if(&1, do: "stayed quiet at #{&1}", else: "stayed quiet"),
       watch: "Watch",
+      watch_implicit: "Auto-watch",
+      watch_until: &"until #{&1}",
       watch_active: "active",
       watch_paused: "paused",
       watch_stopped: "stopped",
@@ -765,6 +829,7 @@ defmodule CommaWeb.ProactiveNotebook do
       judged_resolved: "the source shows it resolved or answered",
       judged_in_briefing: "in the latest briefing",
       briefing: "Latest briefing",
+      emerging_patterns: "Emerging cross-source patterns (for review, non-interrupting)",
       briefing_handled: "handled",
       briefing_notified: "told you",
       judged_invalid: "could not be judged this time, left for the daily briefing",

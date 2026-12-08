@@ -1,0 +1,70 @@
+// The New task window's places over the demo core, as the desktop draws it (NewStationTaskDialog.tsx #6674, #6696):
+// the account's machines read once per opening (`GET /stations`, `GET /devices`), no station chosen by default (none is
+// reached without the device mesh), one chosen holding Create back; Code's repositories read as it is chosen, the chosen repository's
+// branches, and `coding.start` carrying what runs the sandbox and the default branch (`chosenBase`). Made-up data.
+
+import "comma_app"
+import "comma_app_state"
+import "view"
+
+let ws_demo_path : String = "/v1/comma/workspaces/ws_demo"
+
+fn np_count(r : Run, method : String, prefix : String) -> Int {
+  nt_bodies(r, method, prefix).length()
+}
+
+test "New task places: the machines are read once per opening; no station is chosen by default; one chosen holds Create back" {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [])
+  let m = r.b.model
+  let (t, _) = nt_window(r)
+  hold.on = true
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_shown(300.0)
+  debug_assert(np_count(r, "GET", ws_demo_path + "/stations") == 1 && np_count(r, "GET", ws_demo_path + "/devices?limit=50") == 1, "the roster and the Devices list asked as it opens")
+  debug_assert(nt_target(m) == Some(comma_app_state::NewTaskTarget::TargetCloud), "nothing chosen before they are known")
+  debug_assert(r.app.host.respond("GET", ws_demo_path + "/stations", 200, "{\"stations\":[{\"id\":\"st_off\",\"name\":\"Old Mac\",\"version\":null,\"online\":false,\"enrolled_at\":1720000000,\"enrolled_by\":\"u_1\"},{\"id\":\"st_lab\",\"name\":\"Lab Mac\",\"version\":\"1.2.0\",\"online\":true,\"enrolled_at\":1720000000,\"enrolled_by\":\"u_1\"}]}"), "roster")
+  debug_assert(r.app.host.respond("GET", ws_demo_path + "/devices?limit=50", 200, "{\"devices\":[{\"device_id\":\"dev_air\",\"name\":\"Air\",\"status\":\"connected\",\"station_id\":null,\"tasks_readiness\":\"device_needs_station\"}],\"next_cursor\":null}"), "devices")
+  r.b.sync()
+  t.run_shown(400.0)
+  debug_assert(nt_target(m) == Some(comma_app_state::NewTaskTarget::TargetCloud), "the cloud stays chosen: no station is reached without the device mesh")
+  r.b.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetComputer("st_lab")))
+  t.run_shown(300.0)
+  debug_assert(nt_drawn(t, "Lab Mac") && nt_drawn(t, comma_app::msg("compute_workload_problem_host_unreachable")), "it says it cannot be reached from here: \{nt_drawn_list(t)}")
+  nt_type(t, "Run the tests")
+  t.click(view::Role::Button, label=comma_app::msg("station_task_create"))
+  t.run_shown(300.0)
+  debug_assert(np_count(r, "POST", ws_demo_path + "/tasks") == 0 && m.new_task.get() is Some(_), "Create held back")
+  // (opened again: read again, once)
+  r.b.act(comma_app_state::AppAction::CloseNewTask)
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  r.b.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetCloud))
+  t.run_shown(300.0)
+  debug_assert(np_count(r, "GET", ws_demo_path + "/stations") == 2 && np_count(r, "GET", ws_demo_path + "/devices?limit=50") == 2, "once more for the second opening")
+  t.dispose()
+}
+
+test "New task places: Code reads the repositories, the chosen one's branches; coding.start carries the runtime and its default branch" {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [])
+  let m = r.b.model
+  let (t, _) = nt_window(r)
+  hold.on = true
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  r.b.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetRepo("", "", "")))
+  t.run_shown(300.0)
+  debug_assert(r.app.host.respond("GET", ws_demo_path + "/coding/repos?page=1", 200, "{\"repos\":[{\"owner\":\"example\",\"name\":\"repo\",\"default_branch\":\"main\",\"private\":true},{\"owner\":\"example\",\"name\":\"site\",\"default_branch\":\"trunk\"}]}"), "the repositories asked as Code is chosen")
+  r.b.sync()
+  t.run_shown(400.0)
+  debug_assert(nt_target(m) == Some(comma_app_state::NewTaskTarget::TargetRepo("example", "repo", "")), "the most recently pushed taken")
+  debug_assert(r.app.host.respond("GET", ws_demo_path + "/coding/repos/example/repo/branches?page=1", 200, "{\"branches\":[\"main\",\"dev\"]}"), "its branches asked")
+  r.b.sync()
+  t.run_shown(300.0)
+  debug_assert(nt_drawn(t, "example/repo") && nt_drawn(t, comma_app::msg("coding_from_branch", args=[("branch", "main")])), "the chips: \{nt_drawn_list(t)}")
+  nt_type(t, "Fix the footer")
+  t.click(view::Role::Button, label=comma_app::msg("station_task_create"))
+  t.run_shown(300.0)
+  let bodies = nt_bodies(r, "POST", ws_demo_path + "/coding/sessions")
+  debug_assert(bodies.length() == 1 && bodies[0].contains("\"text\":\"Fix the footer\",\"repo\":{\"owner\":\"example\",\"name\":\"repo\",\"base_ref\":\"main\"},\"model\":{\"provider\":\"codex\"}}"), "coding.start: \{bodies.length()} \{if bodies.length() > 0 { bodies[0] } else { "" }}")
+  t.dispose()
+}

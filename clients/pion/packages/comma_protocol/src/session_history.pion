@@ -1,0 +1,1030 @@
+// Worker Session History wire protocol (`clients/packages/core/src/history.ts`,
+// `clients/packages/core/src/comma/schemas.ts:2295-2369`, and presentation projection
+// `clients/packages/app/src/components/chat/session-history/model/sessionHistoryPresentation.ts` +
+// `sessionHistoryModelMetrics.ts`).
+
+pub fn session_history_path(
+  group : String,
+  conversation : String,
+  participant : String,
+  before : Option[String],
+  limit : Int,
+) -> String {
+  let lim = if limit <= 0 { 50 } else if limit > 50 { 50 } else { limit }
+  let base = conversation_path(group, conversation) + "/participants/" + enc(participant) + "/history?limit=" + lim.to_string()
+  match before {
+    Some(b) if b != "" => base + "&before=" + enc(b)
+    _ => base
+  }
+}
+
+pub fn session_history_events_path(
+  group : String,
+  conversation : String,
+  participant : String,
+  after : Option[String],
+) -> String {
+  let base = conversation_path(group, conversation) + "/participants/" + enc(participant) + "/history/events"
+  match after {
+    Some(a) if a != "" => base + "?after=" + enc(a)
+    _ => base
+  }
+}
+
+#derive(Eq, Debug)
+pub struct HistoryExecution {
+  pub id : String
+  pub lane : String
+  pub started_at_ms : Int64
+  pub first_token_at_ms : Option[Int64]
+  pub observed_at_ms : Int64
+  pub completed_at_ms : Option[Int64]
+  pub duration_ms : Int64
+  pub live : Bool
+}
+
+#derive(Eq, Debug)
+pub struct HistoryInputSource {
+  pub provider : String
+  pub actor_type : String
+  pub conversation_kind : String
+  pub chat_type : String
+}
+
+#derive(Eq, Debug)
+pub struct HistoryToolCall {
+  pub id : String
+  pub name : String
+  pub summary : String
+  pub operation : String
+  pub dest_id : String
+  pub dest_name : String
+  pub action : String
+}
+
+#derive(Eq, Debug)
+pub struct HistoryModelMetrics {
+  pub model : String
+  pub input_tokens : Option[Int64]
+  pub output_tokens : Option[Int64]
+  pub cache_read_tokens : Option[Int64]
+  pub cache_write_tokens : Option[Int64]
+  pub ttft_ms : Option[Int64]
+}
+
+#derive(Eq, Debug)
+pub struct HistoryRecord {
+  pub id : String
+  pub kind : String
+  pub event_kind : String
+  pub summary : String
+  // Special i18n summary token: "" | "source" | "sent" | "location_requested" | "empty" | "structured"
+  // or "count:<name>:<n>" (may be joined with " · " for multiple counts).
+  pub summary_code : String
+  pub input_text : Option[String]
+  pub input_source : Option[HistoryInputSource]
+  pub timestamp_ms : Int64
+  pub lane : Option[String]
+  pub duration_ms : Option[Int64]
+  pub live : Bool
+  pub execution : Option[HistoryExecution]
+  pub tool_calls : Array[HistoryToolCall]
+  pub call_id : String
+  pub is_tool_event : Bool
+  pub tool_name : String
+  pub operation : String
+  pub action : String
+  pub dest_id : String
+  pub dest_name : String
+  pub metrics : Option[HistoryModelMetrics]
+  pub raw_json : String
+}
+
+#derive(Eq, Debug)
+pub struct HistoryPage {
+  pub conversation_id : String
+  pub participant_id : String
+  pub records : Array[HistoryRecord]
+  pub has_more : Bool
+  pub next_before : Option[String]
+}
+
+#derive(Eq, Debug)
+pub struct HistoryFrame {
+  pub conversation_id : String
+  pub participant_id : String
+  pub records : Array[HistoryRecord]
+  pub live_records : Array[HistoryRecord]
+  pub server_time_ms : Int64
+  pub phase : String
+  pub checkpoint : Option[String]
+}
+
+fn sh_clip(s : String) -> String {
+  if s.length() > 320 { s.slice(0, 320) + "…" } else { s }
+}
+
+fn sh_decode_json_str(v : json::Json) -> json::Json {
+  match v {
+    json::Json::Str(s) if s.length() <= 128000 =>
+      match json::parse(s) {
+        Ok(parsed) => parsed
+        Err(_) => v
+      }
+    _ => v
+  }
+}
+
+fn sh_is_obj(v : json::Json) -> Bool {
+  match v {
+    json::Json::Object(_) => true
+    _ => false
+  }
+}
+
+fn sh_text(v : json::Json) -> String {
+  match v {
+    json::Json::Str(s) => sh_clip(s.trim(" \t\r\n").to_string())
+    json::Json::Array(arr) => {
+      let parts : Array[String] = []
+      let n = if arr.length() < 8 { arr.length() } else { 8 }
+      for i in 0..<n {
+        match arr[i] {
+          json::Json::Object(_) =>
+            match arr[i].get("text") {
+              Some(tv) => {
+                let t = sh_text(tv)
+                if t != "" {
+                  parts.push(t)
+                }
+              }
+              None => ()
+            }
+          _ => ()
+        }
+      }
+      sh_clip(parts.join("\n"))
+    }
+    _ => ""
+  }
+}
+
+fn sh_field_text(obj : json::Json, keys : Array[String]) -> String {
+  if !sh_is_obj(obj) {
+    return ""
+  }
+  for k in keys {
+    match obj.get(k) {
+      Some(v) => {
+        let t = sh_text(v)
+        if t != "" {
+          return t
+        }
+      }
+      None => ()
+    }
+  }
+  ""
+}
+
+fn sh_field_any(obj : json::Json, keys : Array[String]) -> Option[json::Json] {
+  if !sh_is_obj(obj) {
+    return None
+  }
+  for k in keys {
+    match obj.get(k) {
+      Some(json::Json::Null) => ()
+      Some(v) => return Some(v)
+      None => ()
+    }
+  }
+  None
+}
+
+fn sh_nonneg_int(obj : json::Json, key : String) -> Option[Int64] {
+  if !sh_is_obj(obj) {
+    return None
+  }
+  match obj.get(key) {
+    Some(json::Json::Int(n)) if n >= 0L => Some(n)
+    Some(json::Json::Float(n)) if n >= 0.0 => Some(n.to_int64())
+    _ => None
+  }
+}
+
+fn sh_arg_summary(args : json::Json) -> String {
+  sh_field_text(args, ["content", "query", "command", "path", "url", "title"])
+}
+
+fn sh_op_summary(input : json::Json) -> String {
+  let args = match sh_field_any(input, ["tool"]) {
+    Some(json::Json::Str(_)) =>
+      match input.get("params") {
+        Some(p) if sh_is_obj(p) => p
+        _ => json::Json::obj([])
+      }
+    _ => input
+  }
+  let file = match args.get("file_ref") {
+    Some(f) if sh_is_obj(f) => f
+    _ => json::Json::obj([])
+  }
+  let p1 = {
+    let a = sh_field_text(args, ["environment", "environment_id"])
+    if a != "" { a } else { sh_field_text(file, ["environment_id"]) }
+  }
+  let p2 = {
+    let a = sh_field_text(args, ["path"])
+    if a != "" {
+      a
+    } else {
+      let b = sh_field_text(file, ["path"])
+      if b != "" { b } else { sh_field_text(args, ["working_dir"]) }
+    }
+  }
+  let p3 = sh_field_text(args, ["command", "query", "pattern", "url", "process_name"])
+  let p4 = sh_field_text(args, ["content", "text", "title"])
+  let parts : Array[String] = []
+  if p1 != "" { parts.push(p1) }
+  if p2 != "" { parts.push(p2) }
+  if p3 != "" { parts.push(p3) }
+  if p4 != "" { parts.push(p4) }
+  sh_clip(parts.join(" · "))
+}
+
+fn sh_op_dest(input : json::Json) -> (String, String) {
+  let args = match sh_field_any(input, ["tool"]) {
+    Some(json::Json::Str(_)) =>
+      match input.get("params") {
+        Some(p) if sh_is_obj(p) => p
+        _ => json::Json::obj([])
+      }
+    _ => input
+  }
+  let id = sh_field_text(args, ["conversation_id", "chat_id"])
+  let name = sh_field_text(args, ["conversation_name"])
+  (id, name)
+}
+
+fn sh_merge_obj(a : json::Json, b : json::Json) -> json::Json {
+  let pairs : Array[(String, json::Json)] = []
+  let idx : Map[String, Int] = Map::new()
+  match a {
+    json::Json::Object(entries) => {
+      for k in entries.keys() {
+        match entries.get(k) {
+          Some(v) => {
+            idx.set(k, pairs.length())
+            pairs.push((k, v))
+          }
+          None => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  match b {
+    json::Json::Object(entries) => {
+      for k in entries.keys() {
+        match entries.get(k) {
+          Some(v) =>
+            match idx.get(k) {
+              Some(i) => pairs[i] = (k, v)
+              None => {
+                idx.set(k, pairs.length())
+                pairs.push((k, v))
+              }
+            }
+          None => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  json::Json::obj(pairs)
+}
+
+fn sh_record_data(content_raw : json::Json) -> json::Json {
+  let content = if sh_is_obj(content_raw) { content_raw } else { json::Json::obj([]) }
+  let inner_src = match content.get("content") {
+    Some(c) => c
+    None => content_raw
+  }
+  let inner = sh_decode_json_str(inner_src)
+  let merged1 = if sh_is_obj(inner) { sh_merge_obj(content, inner) } else { content }
+  match content.get("event") {
+    Some(ev) if sh_is_obj(ev) => sh_merge_obj(merged1, ev)
+    _ => merged1
+  }
+}
+
+fn sh_raw_field_str(o : json::Json, keys : Array[String]) -> String {
+  if !sh_is_obj(o) {
+    return ""
+  }
+  for k in keys {
+    match o.get(k) {
+      Some(json::Json::Str(s)) => {
+        let t = s.trim(" ").to_string()
+        if t != "" {
+          return t
+        }
+      }
+      _ => ()
+    }
+  }
+  ""
+}
+
+fn sh_iso_digit(s : String, i : Int) -> Int {
+  if i < 0 || i >= s.length() {
+    return -1
+  }
+  let c = s[i]
+  if c >= 48 && c <= 57 { c - 48 } else { -1 }
+}
+
+fn sh_iso_num(s : String, start : Int, len : Int) -> Int {
+  let mut acc = 0
+  for i in start..<(start + len) {
+    let d = sh_iso_digit(s, i)
+    if d < 0 {
+      return -1
+    }
+    acc = acc * 10 + d
+  }
+  acc
+}
+
+fn sh_iso_days_from_civil(y0 : Int, m : Int, d : Int) -> Int64 {
+  let y = if m <= 2 { y0 - 1 } else { y0 }
+  let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+  let yoe = y - era * 400
+  let mp = if m > 2 { m - 3 } else { m + 9 }
+  let doy = (153 * mp + 2) / 5 + d - 1
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  era.to_int64() * 146097L + doe.to_int64() - 719468L
+}
+
+// Parses ISO-8601 UTC/offset timestamps (`YYYY-MM-DDTHH:MM:SS[.fff][Z|±HH:MM]`) into epoch ms.
+fn sh_iso_to_ms(raw : String) -> Int64 {
+  let s = raw.trim(" ").to_string()
+  if s.length() < 19 {
+    return 0L
+  }
+  let yr = sh_iso_num(s, 0, 4)
+  let mo = sh_iso_num(s, 5, 2)
+  let dy = sh_iso_num(s, 8, 2)
+  let hr = sh_iso_num(s, 11, 2)
+  let mn = sh_iso_num(s, 14, 2)
+  let sc = sh_iso_num(s, 17, 2)
+  if yr < 1970 || mo < 1 || mo > 12 || dy < 1 || dy > 31 || hr < 0 || hr > 23 || mn < 0 || mn > 59 || sc < 0 || sc > 60 {
+    return 0L
+  }
+  let mut idx = 19
+  let mut ms = 0
+  if idx < s.length() && s[idx] == 46 {
+    idx = idx + 1
+    let mut scale = 100
+    while idx < s.length() {
+      let d = sh_iso_digit(s, idx)
+      if d < 0 {
+        break
+      }
+      if scale > 0 {
+        ms = ms + d * scale
+        scale = scale / 10
+      }
+      idx = idx + 1
+    }
+  }
+  let mut tz_off_min = 0
+  if idx < s.length() && (s[idx] == 43 || s[idx] == 45) {
+    let sign = if s[idx] == 43 { 1 } else { -1 }
+    let tzh = sh_iso_num(s, idx + 1, 2)
+    let tzm = if idx + 5 < s.length() && s[idx + 3] == 58 { sh_iso_num(s, idx + 4, 2) } else if idx + 4 < s.length() { sh_iso_num(s, idx + 3, 2) } else { 0 }
+    if tzh >= 0 && tzm >= 0 {
+      tz_off_min = sign * (tzh * 60 + tzm)
+    }
+  }
+  let days = sh_iso_days_from_civil(yr, mo, dy)
+  let secs = days * 86400L + hr.to_int64() * 3600L + mn.to_int64() * 60L + sc.to_int64() - tz_off_min.to_int64() * 60L
+  secs * 1000L + ms.to_int64()
+}
+
+fn sh_extract_tool_calls(v : Option[json::Json]) -> Array[HistoryToolCall] {
+  let out : Array[HistoryToolCall] = []
+  let arr = match v {
+    Some(json::Json::Array(a)) => a
+    _ => return out
+  }
+  for entry in arr {
+    if !sh_is_obj(entry) {
+      continue
+    }
+    let fn_obj = match entry.get("function") {
+      Some(f) if sh_is_obj(f) => f
+      _ => json::Json::obj([])
+    }
+    let raw_args = match sh_field_any(entry, ["args", "arguments"]) {
+      Some(a) => a
+      None => fn_obj.get("arguments").unwrap_or(json::Json::Null)
+    }
+    let decoded_args = sh_decode_json_str(raw_args)
+    let args0 = if sh_is_obj(decoded_args) { decoded_args } else { json::Json::obj([]) }
+    let raw_name = {
+      let n = sh_field_text(entry, ["name"])
+      if n != "" { n } else { sh_field_text(fn_obj, ["name"]) }
+    }
+    let (name, args) = if raw_name == "call" {
+      let inner_name = sh_field_text(args0, ["tool"])
+      let inner_args = match args0.get("params") {
+        Some(p) if sh_is_obj(p) => p
+        _ => json::Json::obj([])
+      }
+      (if inner_name != "" { inner_name } else { raw_name }, inner_args)
+    } else {
+      (raw_name, args0)
+    }
+    let id = sh_raw_field_str(entry, ["id"])
+    let summary = if name == "im_api.internal.send_message" { "" } else { sh_arg_summary(args) }
+    let operation = sh_op_summary(args)
+    let (dest_id, dest_name) = sh_op_dest(args)
+    let action = if name == "env.exec" { sh_field_text(args, ["description"]) } else { "" }
+    out.push(HistoryToolCall::{ id, name, summary, operation, dest_id, dest_name, action })
+  }
+  out
+}
+
+fn sh_is_error_obj(o : json::Json) -> Bool {
+  if !sh_is_obj(o) {
+    return false
+  }
+  match o.get("is_error") {
+    Some(json::Json::Bool(true)) => return true
+    _ => ()
+  }
+  match o.get("error") {
+    Some(json::Json::Bool(true)) => return true
+    Some(json::Json::Str(s)) if s != "" => return true
+    _ => ()
+  }
+  sh_field_text(o, ["error_message"]) != ""
+}
+
+fn sh_ends_with(s : String, suf : String) -> Bool {
+  s.length() >= suf.length() && s.slice(s.length() - suf.length(), s.length()) == suf
+}
+
+fn sh_starts_with(s : String, pre : String) -> Bool {
+  s.length() >= pre.length() && s.slice(0, pre.length()) == pre
+}
+
+fn sh_contains(s : String, sub : String) -> Bool {
+  if sub.length() == 0 {
+    return true
+  }
+  if sub.length() > s.length() {
+    return false
+  }
+  for i in 0..=(s.length() - sub.length()) {
+    if s.slice(i, i + sub.length()) == sub {
+      return true
+    }
+  }
+  false
+}
+
+fn sh_is_error_event_type(et : String) -> Bool {
+  et == "error" || et == "failed" ||
+  sh_ends_with(et, ".error") || sh_ends_with(et, "_error") ||
+  sh_ends_with(et, ".failed") || sh_ends_with(et, "_failed")
+}
+
+fn sh_result_summary(v : json::Json) -> (String, String) {
+  let decoded = sh_decode_json_str(v)
+  if sh_is_obj(decoded) {
+    match decoded.get("sent") {
+      Some(json::Json::Bool(true)) => return ("", "sent")
+      _ => ()
+    }
+    let count_parts : Array[String] = []
+    for name in ["messages", "tasks", "matches", "files"] {
+      match decoded.get(name) {
+        Some(json::Json::Array(arr)) => count_parts.push("count:" + name + ":" + arr.length().to_string())
+        _ => ()
+      }
+    }
+    if count_parts.length() > 0 {
+      return ("", count_parts.join(" · "))
+    }
+    match sh_nonneg_int(decoded, "count") {
+      Some(n) => return ("", "count:items:" + n.to_string())
+      None => ()
+    }
+    let t = sh_field_text(decoded, ["text", "message", "summary"])
+    if t != "" {
+      return (t, "")
+    }
+    return ("", "")
+  }
+  match decoded {
+    json::Json::Str(s) => {
+      let trimmed = s.trim(" \t\r\n").to_string()
+      if trimmed != "" && !sh_starts_with(trimmed, "{") && !sh_starts_with(trimmed, "[") {
+        (sh_clip(trimmed), "")
+      } else {
+        ("", "")
+      }
+    }
+    _ => ("", "")
+  }
+}
+
+fn sh_pretty_indent(sb : StringBuilder, depth : Int) -> Unit {
+  for _ in 0..<depth {
+    sb.write_string("  ")
+  }
+}
+
+fn sh_pretty_walk(sb : StringBuilder, node : json::Json, depth : Int, max_chars : Int) -> Bool {
+  if sb.to_string().length() >= max_chars {
+    return true
+  }
+  match node {
+    json::Json::Object(entries) => {
+      let keys = entries.keys()
+      if keys.length() == 0 {
+        sb.write_string("{}")
+        return false
+      }
+      sb.write_string("{\n")
+      for i, k in keys {
+        sh_pretty_indent(sb, depth + 1)
+        sb.write_string(encode(json::Json::Str(k)))
+        sb.write_string(": ")
+        let v = entries.get(k).unwrap_or(json::Json::Null)
+        if sh_pretty_walk(sb, v, depth + 1, max_chars) {
+          return true
+        }
+        if i + 1 < keys.length() {
+          sb.write_string(",")
+        }
+        sb.write_string("\n")
+        if sb.to_string().length() >= max_chars {
+          return true
+        }
+      }
+      sh_pretty_indent(sb, depth)
+      sb.write_string("}")
+      false
+    }
+    json::Json::Array(items) => {
+      if items.length() == 0 {
+        sb.write_string("[]")
+        return false
+      }
+      sb.write_string("[\n")
+      for i, item in items {
+        sh_pretty_indent(sb, depth + 1)
+        if sh_pretty_walk(sb, item, depth + 1, max_chars) {
+          return true
+        }
+        if i + 1 < items.length() {
+          sb.write_string(",")
+        }
+        sb.write_string("\n")
+        if sb.to_string().length() >= max_chars {
+          return true
+        }
+      }
+      sh_pretty_indent(sb, depth)
+      sb.write_string("]")
+      false
+    }
+    _ => {
+      sb.write_string(encode(node))
+      false
+    }
+  }
+}
+
+// Bounded pretty-printer for the collapsible debug JSON view (P2-221).
+fn sh_pretty_json(v : json::Json, max_chars : Int) -> String {
+  let sb = StringBuilder::new()
+  let truncated = sh_pretty_walk(sb, v, 0, max_chars)
+  let s = sb.to_string()
+  if truncated || s.length() > max_chars {
+    s.slice(0, if s.length() < max_chars { s.length() } else { max_chars }) + "\n…"
+  } else {
+    s
+  }
+}
+
+fn decode_history_execution(ex : json::Json, ep : String) -> Result[Option[HistoryExecution], DecodeError] {
+  match ex {
+    json::Json::Object(_) => {
+      let id = opt_str(ex, "id", ep)?.unwrap_or("")
+      let lane = opt_enum(ex, "lane", ep, ["model", "tool"])?.unwrap_or("")
+      let started_at_ms = match nullish_num(ex, "started_at_ms", ep)? {
+        Some(n) => epoch_ms(Some(n))
+        None => 0L
+      }
+      let first_token_at_ms = match nullish_num(ex, "first_token_at_ms", ep)? {
+        Some(n) => Some(epoch_ms(Some(n)))
+        None => None
+      }
+      let observed_at_ms = match nullish_num(ex, "observed_at_ms", ep)? {
+        Some(n) => epoch_ms(Some(n))
+        None => started_at_ms
+      }
+      let completed_at_ms = match nullish_num(ex, "completed_at_ms", ep)? {
+        Some(n) => Some(epoch_ms(Some(n)))
+        None => None
+      }
+      let duration_ms = opt_int(ex, "duration_ms", ep)?.unwrap_or(0L)
+      let live = opt_bool(ex, "live", ep)?.unwrap_or(false)
+      Ok(Some(HistoryExecution::{
+        id,
+        lane,
+        started_at_ms,
+        first_token_at_ms,
+        observed_at_ms,
+        completed_at_ms,
+        duration_ms,
+        live,
+      }))
+    }
+    _ => Ok(None)
+  }
+}
+
+fn decode_history_input_source(v : json::Json) -> Option[HistoryInputSource] {
+  match v.get("input_source") {
+    Some(src) if sh_is_obj(src) => {
+      let provider = sh_field_text(src, ["provider"])
+      let actor_type = sh_field_text(src, ["actor_type"])
+      let conversation_kind = sh_field_text(src, ["conversation_kind"])
+      let chat_type = sh_field_text(src, ["chat_type"])
+      Some(HistoryInputSource::{ provider, actor_type, conversation_kind, chat_type })
+    }
+    _ => None
+  }
+}
+
+pub fn decode_history_record(v : json::Json, path : String) -> Result[HistoryRecord, DecodeError] {
+  let _ = obj_of(v, path)?
+  let id = req_str_bounded(v, "id", path, 1, 256)?
+  let kind = req_str(v, "kind", path)?
+  let input_text = opt_str(v, "input_text", path)?
+  let input_source = decode_history_input_source(v)
+  let ts_ms = match nullish_num(v, "timestamp_ms", path)? {
+    Some(ms) => epoch_ms(Some(ms))
+    None =>
+      match v.get("created_at") {
+        Some(json::Json::Int(n)) => epoch_ms(Some(n.to_double()))
+        Some(json::Json::Float(n)) => epoch_ms(Some(n))
+        Some(json::Json::Str(s)) => sh_iso_to_ms(s)
+        _ => 0L
+      }
+  }
+  let execution = match v.get("execution") {
+    Some(ex) => decode_history_execution(ex, path + ".execution")?
+    None => None
+  }
+  let lane = match execution {
+    Some(ex) if ex.lane != "" => Some(ex.lane)
+    _ => None
+  }
+  let live = match execution {
+    Some(ex) => ex.live
+    None => false
+  }
+  let content_raw = v.get("content").unwrap_or(json::Json::Null)
+  let content_obj = if sh_is_obj(content_raw) { content_raw } else { json::Json::obj([]) }
+  let prose = {
+    let inner = match content_obj.get("content") {
+      Some(c) => c
+      None => content_raw
+    }
+    sh_text(inner)
+  }
+  let tool_calls = if kind == "assistant" { sh_extract_tool_calls(content_obj.get("tool_calls")) } else { [] }
+  let mut event_kind = "unknown"
+  let mut summary = ""
+  let mut summary_code = ""
+  let mut call_id = ""
+  let mut is_tool_event = false
+  let mut tool_name = ""
+  let mut operation = ""
+  let mut action = ""
+  let mut dest_id = ""
+  let mut dest_name = ""
+  let mut duration_ms : Option[Int64] = None
+  if kind == "user" {
+    event_kind = "input"
+    summary = match input_text {
+      Some(t) if t.trim(" \t\r\n").to_string() != "" => sh_clip(t.trim(" \t\r\n").to_string())
+      _ => prose
+    }
+  } else if kind == "assistant" {
+    event_kind = "model"
+    summary = prose
+    if summary == "" {
+      summary = sh_field_text(content_obj, ["reasoning", "reasoning_content"])
+      if summary != "" && tool_calls.length() == 0 {
+        event_kind = "thinking"
+      }
+    }
+  } else if kind == "summary" || kind == "system" || kind == "developer" {
+    event_kind = "context"
+    if sh_starts_with(prose, "Inbound message source:") {
+      summary_code = "source"
+    } else {
+      summary = prose
+    }
+  } else {
+    let data = sh_record_data(content_raw)
+    let result_raw = data.get("result").unwrap_or(json::Json::Null)
+    let result_dec = sh_decode_json_str(result_raw)
+    let result = if sh_is_obj(result_dec) { result_dec } else { json::Json::obj([]) }
+    let payload_src = match result.get("content") {
+      Some(c) => c
+      None => data.get("content").unwrap_or(json::Json::Null)
+    }
+    let payload_dec = sh_decode_json_str(payload_src)
+    let payload = if sh_is_obj(payload_dec) { payload_dec } else { json::Json::obj([]) }
+    let event_type = {
+      let et = sh_field_text(data, ["type"])
+      if et != "" { et } else { kind }
+    }
+    let status = {
+      let s1 = sh_field_text(data, ["status", "state"])
+      if s1 != "" {
+        s1
+      } else {
+        let s2 = sh_field_text(result, ["status"])
+        if s2 != "" { s2 } else { sh_field_text(payload, ["status"]) }
+      }
+    }
+    let failed = sh_is_error_obj(data) || sh_is_error_obj(result) || sh_is_error_obj(payload)
+    is_tool_event = kind == "tool" ||
+      sh_starts_with(kind, "session.async_tool_call_") ||
+      lane == Some("tool") ||
+      sh_starts_with(sh_field_text(data, ["type"]), "tool_call_")
+    call_id = if is_tool_event {
+      let c1 = sh_raw_field_str(data, ["tool_call_id"])
+      if c1 != "" {
+        c1
+      } else {
+        let c2 = sh_raw_field_str(result, ["id"])
+        if c2 != "" {
+          c2
+        } else {
+          match execution {
+            Some(ex) => ex.id
+            None => ""
+          }
+        }
+      }
+    } else {
+      sh_raw_field_str(data, ["tool_call_id"])
+    }
+    tool_name = {
+      let t1 = sh_field_text(data, ["tool_name"])
+      if t1 != "" {
+        t1
+      } else {
+        let t2 = sh_field_text(result, ["name"])
+        if t2 != "" { t2 } else { sh_field_text(data, ["name"]) }
+      }
+    }
+    let args_src = match sh_field_any(data, ["input", "arguments"]) {
+      Some(a) => a
+      None => result.get("input").unwrap_or(json::Json::Null)
+    }
+    let args_dec = sh_decode_json_str(args_src)
+    let args = if sh_is_obj(args_dec) { args_dec } else { json::Json::obj([]) }
+    operation = sh_op_summary(args)
+    let (did, dname) = sh_op_dest(args)
+    dest_id = did
+    dest_name = dname
+    if tool_name == "env.exec" {
+      action = sh_field_text(args, ["description"])
+    }
+    if failed || sh_is_error_event_type(event_type) || status == "failed" || status == "error" {
+      event_kind = "error"
+    } else if sh_ends_with(event_type, "cancelled") || status == "cancelled" || status == "canceled" {
+      event_kind = "cancelled"
+    } else if (sh_contains(event_type, "tool") && (sh_ends_with(event_type, "started") || sh_ends_with(event_type, "progress"))) ||
+      event_type == "session.wait_set" ||
+      status == "running" || status == "pending" || status == "in_progress" || status == "waiting" {
+      event_kind = "running"
+    } else if (sh_contains(event_type, "tool") && sh_ends_with(event_type, "completed")) ||
+      status == "completed" || status == "success" || status == "succeeded" {
+      event_kind = "success"
+    } else if event_type == "thinking" {
+      event_kind = "thinking"
+    } else if event_type == "migration_notice_delta" || event_type == "migration_notice" {
+      event_kind = "migration"
+    } else if event_type == "message" && sh_field_text(data, ["role"]) == "assistant" {
+      event_kind = "model"
+    } else if event_type == "operation" {
+      event_kind = "call"
+    } else if kind == "tool" {
+      event_kind = "result"
+    } else if kind == "runtime" || kind == "runtime.event" || sh_starts_with(kind, "session.") {
+      event_kind = "runtime"
+    }
+    if event_kind == "error" {
+      summary = {
+        let e1 = sh_field_text(data, ["error_message", "error"])
+        if e1 != "" {
+          e1
+        } else {
+          let e2 = sh_field_text(result, ["error_message", "error"])
+          if e2 != "" {
+            e2
+          } else {
+            let e3 = sh_field_text(payload, ["error_message", "error"])
+            if e3 != "" { e3 } else { sh_field_text(data, ["message"]) }
+          }
+        }
+      }
+      if summary == "" {
+        let (rs, rc) = sh_result_summary(payload_src)
+        summary = rs
+        summary_code = rc
+      }
+    } else if event_kind == "migration" {
+      summary = sh_field_text(data, ["summary", "content"])
+    } else if event_kind == "cancelled" {
+      summary = sh_field_text(data, ["cancel_reason", "message"])
+    } else if event_kind == "running" || event_kind == "call" {
+      summary = {
+        let p = sh_field_text(data, ["progress"])
+        if p != "" { p } else { sh_arg_summary(args) }
+      }
+    } else if event_kind == "model" || event_kind == "thinking" {
+      summary = sh_field_text(data, ["content"])
+    } else {
+      let res_val = match data.get("output") {
+        Some(o) => o
+        None =>
+          match result.get("content") {
+            Some(c) => c
+            None =>
+              match data.get("result") {
+                Some(r) => r
+                None =>
+                  match content_obj.get("content") {
+                    Some(c) => c
+                    None => content_raw
+                  }
+              }
+          }
+      }
+      let (rs, rc) = sh_result_summary(res_val)
+      summary = rs
+      summary_code = rc
+    }
+    if summary == "" && summary_code == "" {
+      summary = {
+        let s = sh_field_text(data, ["text", "message", "summary"])
+        if s != "" { s } else { status }
+      }
+    }
+    if tool_name == "location.request" && event_kind != "error" && event_kind != "cancelled" && event_kind != "running" {
+      let out_dec = sh_decode_json_str(data.get("output").unwrap_or(json::Json::Null))
+      let out_obj = if sh_is_obj(out_dec) { out_dec } else { json::Json::obj([]) }
+      if sh_field_text(data, ["status"]) == "question_delivered" ||
+        sh_field_text(result, ["status"]) == "question_delivered" ||
+        sh_field_text(payload, ["status"]) == "question_delivered" ||
+        sh_field_text(out_obj, ["status"]) == "question_delivered" {
+        summary = ""
+        summary_code = "location_requested"
+      }
+    }
+    if tool_name == "im_api.internal.send_message" && event_kind != "error" && event_kind != "cancelled" {
+      summary = ""
+      summary_code = ""
+    }
+    let timing_ms = match data.get("execution_timing") {
+      Some(et) if sh_is_obj(et) => sh_nonneg_int(et, "duration_ms")
+      _ => None
+    }
+    duration_ms = match timing_ms {
+      Some(d) => Some(d)
+      None =>
+        match sh_nonneg_int(data, "duration_ms") {
+          Some(d) => Some(d)
+          None => sh_nonneg_int(result, "duration_ms")
+        }
+    }
+  }
+  match execution {
+    Some(ex) if ex.duration_ms >= 0L => duration_ms = Some(ex.duration_ms)
+    _ => ()
+  }
+  // Model metrics (SessionModelMetrics / sessionModelMetrics.ts).
+  let metrics = {
+    let model = sh_field_text(content_obj, ["model"])
+    let input_tokens = sh_nonneg_int(content_obj, "input_tokens")
+    let output_tokens = sh_nonneg_int(content_obj, "output_tokens")
+    let cache_read_tokens = sh_nonneg_int(content_obj, "cache_read_input_tokens")
+    let cache_write_tokens = sh_nonneg_int(content_obj, "cache_write_input_tokens")
+    let ttft_ms = match execution {
+      Some(ex) =>
+        match ex.first_token_at_ms {
+          Some(ft) => Some(ft - ex.started_at_ms)
+          None => None
+        }
+      None => None
+    }
+    if model != "" || input_tokens.is_some() || output_tokens.is_some() || cache_read_tokens.is_some() || cache_write_tokens.is_some() || ttft_ms.is_some() {
+      Some(HistoryModelMetrics::{
+        model,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        ttft_ms,
+      })
+    } else {
+      None
+    }
+  }
+  let raw_json = encode(v)
+  Ok(HistoryRecord::{
+    id,
+    kind,
+    event_kind,
+    summary: sh_clip(summary),
+    summary_code,
+    input_text,
+    input_source,
+    timestamp_ms: ts_ms,
+    lane,
+    duration_ms,
+    live,
+    execution,
+    tool_calls,
+    call_id,
+    is_tool_event,
+    tool_name,
+    operation,
+    action,
+    dest_id,
+    dest_name,
+    metrics,
+    raw_json,
+  })
+}
+
+pub fn decode_history_page(v : json::Json, path : String) -> Result[HistoryPage, DecodeError] {
+  let _ = obj_of(v, path)?
+  let conversation_id = req_str(v, "conversation_id", path)?
+  let participant_id = req_str(v, "participant_id", path)?
+  let raw_rows = req_array(v, "records", path)?
+  if raw_rows.length() > 50 {
+    return Err(DecodeError::new(path + ".records", "at most 50 records"))
+  }
+  let records : Array[HistoryRecord] = []
+  for i, r in raw_rows {
+    records.push(decode_history_record(r, path + ".records[" + i.to_string() + "]")?)
+  }
+  let has_more = req_bool(v, "has_more", path)?
+  let next_before = nullish_str(v, "next_before", path)?
+  Ok(HistoryPage::{ conversation_id, participant_id, records, has_more, next_before })
+}
+
+pub fn decode_history_frame(v : json::Json, path : String) -> Result[HistoryFrame, DecodeError] {
+  let _ = obj_of(v, path)?
+  let conversation_id = req_str(v, "conversation_id", path)?
+  let participant_id = req_str(v, "participant_id", path)?
+  let raw_rows = req_array(v, "records", path)?
+  if raw_rows.length() > 50 {
+    return Err(DecodeError::new(path + ".records", "at most 50 records"))
+  }
+  let records : Array[HistoryRecord] = []
+  for i, r in raw_rows {
+    records.push(decode_history_record(r, path + ".records[" + i.to_string() + "]")?)
+  }
+  let raw_live = req_array(v, "live_records", path)?
+  let live_records : Array[HistoryRecord] = []
+  for i, r in raw_live {
+    live_records.push(decode_history_record(r, path + ".live_records[" + i.to_string() + "]")?)
+  }
+  let server_time_ms = epoch_ms(Some(req_num(v, "server_time_ms", path)?))
+  let phase = req_enum(v, "phase", path, ["recent", "update", "checkpoint"])?
+  let checkpoint = nullish_str(v, "checkpoint", path)?
+  Ok(HistoryFrame::{
+    conversation_id,
+    participant_id,
+    records,
+    live_records,
+    server_time_ms,
+    phase,
+    checkpoint,
+  })
+}

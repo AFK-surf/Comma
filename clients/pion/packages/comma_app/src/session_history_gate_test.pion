@@ -1,0 +1,290 @@
+// Gate tests for Session History full parity (P2-051, P2-052, P2-122, P2-220, P2-221, P2-346).
+
+fn sample_rich_history_feed(conv : String, part : String, has_more~ : Bool = false, next_before~ : String = "") -> comma_app_state::SessionHistoryRichFeed {
+  let tc1 = comma_app_state::SessionHistoryToolCall::{
+    id: "call_read_1",
+    name: "fs.read_file",
+    summary: "src/app.pion",
+    operation: "workspace · src/app.pion",
+    dest_id: "",
+    dest_name: "",
+    action: "",
+  }
+  let tc2 = comma_app_state::SessionHistoryToolCall::{
+    id: "call_msg_2",
+    name: "im_api.internal.send_message",
+    summary: "",
+    operation: "",
+    dest_id: conv,
+    dest_name: "Release Review",
+    action: "",
+  }
+  let r_user = comma_app_state::SessionHistoryRichRecord::{
+    id: "1",
+    kind: "user",
+    event_kind: "input",
+    summary: "Check the Q4 launch checklist",
+    summary_code: "",
+    input_text: "Check the Q4 launch checklist",
+    input_source: Some(comma_app_state::SessionHistoryInputSource::{
+      provider: "slack",
+      actor_type: "user",
+      conversation_kind: "agent_task",
+      chat_type: "channel",
+    }),
+    timestamp_ms: 1720000000000L,
+    lane: "",
+    duration_ms: 0L,
+    live: false,
+    execution: None,
+    tool_calls: [],
+    call_id: "",
+    is_tool_event: false,
+    tool_name: "",
+    operation: "",
+    action: "",
+    dest_id: "",
+    dest_name: "",
+    metrics: None,
+    raw_json: "{\n  \"id\": \"1\",\n  \"kind\": \"user\",\n  \"input_text\": \"Check the Q4 launch checklist\"\n}",
+  }
+  let r_asst = comma_app_state::SessionHistoryRichRecord::{
+    id: "2",
+    kind: "assistant",
+    event_kind: "model",
+    summary: "",
+    summary_code: "",
+    input_text: "",
+    input_source: None,
+    timestamp_ms: 1720000000200L,
+    lane: "model",
+    duration_ms: 1250L,
+    live: false,
+    execution: Some(comma_app_state::SessionHistoryExecution::{
+      id: "m_1",
+      lane: "model",
+      started_at_ms: 1720000000200L,
+      first_token_at_ms: Some(1720000000520L),
+      observed_at_ms: 1720000001450L,
+      completed_at_ms: Some(1720000001450L),
+      duration_ms: 1250L,
+      live: false,
+    }),
+    tool_calls: [tc1, tc2],
+    call_id: "",
+    is_tool_event: false,
+    tool_name: "",
+    operation: "",
+    action: "",
+    dest_id: "",
+    dest_name: "",
+    metrics: Some(comma_app_state::SessionHistoryModelMetrics::{
+      model: "claude-sonnet-4",
+      input_tokens: Some(12400L),
+      output_tokens: Some(480L),
+      cache_read_tokens: Some(9300L),
+      cache_write_tokens: Some(1200L),
+      ttft_ms: Some(320L),
+    }),
+    raw_json: "{\n  \"id\": \"2\",\n  \"kind\": \"assistant\",\n  \"model\": \"claude-sonnet-4\"\n}",
+  }
+  let r_tool1 = comma_app_state::SessionHistoryRichRecord::{
+    id: "3",
+    kind: "tool",
+    event_kind: "success",
+    summary: "Loaded 42 lines",
+    summary_code: "",
+    input_text: "",
+    input_source: None,
+    timestamp_ms: 1720000001500L,
+    lane: "tool",
+    duration_ms: 340L,
+    live: false,
+    execution: Some(comma_app_state::SessionHistoryExecution::{
+      id: "call_read_1",
+      lane: "tool",
+      started_at_ms: 1720000001500L,
+      first_token_at_ms: None,
+      observed_at_ms: 1720000001840L,
+      completed_at_ms: Some(1720000001840L),
+      duration_ms: 340L,
+      live: false,
+    }),
+    tool_calls: [],
+    call_id: "call_read_1",
+    is_tool_event: true,
+    tool_name: "fs.read_file",
+    operation: "workspace · src/app.pion",
+    action: "",
+    dest_id: "",
+    dest_name: "",
+    metrics: None,
+    raw_json: "{\n  \"id\": \"3\",\n  \"kind\": \"tool\",\n  \"tool_call_id\": \"call_read_1\",\n  \"note\": \"a\\\"b\\nc\"\n}",
+  }
+  let r_tool2 = comma_app_state::SessionHistoryRichRecord::{
+    id: "4",
+    kind: "tool",
+    event_kind: "success",
+    summary: "",
+    summary_code: "sent",
+    input_text: "",
+    input_source: None,
+    timestamp_ms: 1720000001900L,
+    lane: "tool",
+    duration_ms: 110L,
+    live: false,
+    execution: Some(comma_app_state::SessionHistoryExecution::{
+      id: "call_msg_2",
+      lane: "tool",
+      started_at_ms: 1720000001900L,
+      first_token_at_ms: None,
+      observed_at_ms: 1720000002010L,
+      completed_at_ms: Some(1720000002010L),
+      duration_ms: 110L,
+      live: false,
+    }),
+    tool_calls: [],
+    call_id: "call_msg_2",
+    is_tool_event: true,
+    tool_name: "im_api.internal.send_message",
+    operation: "",
+    action: "",
+    dest_id: conv,
+    dest_name: "Release Review",
+    metrics: None,
+    raw_json: "{\n  \"id\": \"4\",\n  \"kind\": \"tool\",\n  \"tool_call_id\": \"call_msg_2\"\n}",
+  }
+  let r_asst2 = comma_app_state::SessionHistoryRichRecord::{
+    id: "5",
+    kind: "assistant",
+    event_kind: "model",
+    summary: "All checks green",
+    summary_code: "",
+    input_text: "",
+    input_source: None,
+    timestamp_ms: 1720000002050L,
+    lane: "model",
+    duration_ms: 500L,
+    live: false,
+    execution: Some(comma_app_state::SessionHistoryExecution::{
+      id: "m_2",
+      lane: "model",
+      started_at_ms: 1720000002050L,
+      first_token_at_ms: Some(1720000002150L),
+      observed_at_ms: 1720000002550L,
+      completed_at_ms: Some(1720000002550L),
+      duration_ms: 500L,
+      live: false,
+    }),
+    tool_calls: [],
+    call_id: "",
+    is_tool_event: false,
+    tool_name: "",
+    operation: "",
+    action: "",
+    dest_id: "",
+    dest_name: "",
+    metrics: None,
+    raw_json: "{\n  \"id\": \"5\",\n  \"kind\": \"assistant\"\n}",
+  }
+  let r_user2 = comma_app_state::SessionHistoryRichRecord::{
+    id: "6",
+    kind: "user",
+    event_kind: "input",
+    summary: "Follow-up after idle gap",
+    summary_code: "",
+    input_text: "Follow-up after idle gap",
+    input_source: None,
+    timestamp_ms: 1720000014550L,
+    lane: "",
+    duration_ms: 0L,
+    live: false,
+    execution: None,
+    tool_calls: [],
+    call_id: "",
+    is_tool_event: false,
+    tool_name: "",
+    operation: "",
+    action: "",
+    dest_id: "",
+    dest_name: "",
+    metrics: None,
+    raw_json: "{\n  \"id\": \"6\",\n  \"kind\": \"user\"\n}",
+  }
+  comma_app_state::SessionHistoryRichFeed::{
+    conversation: conv,
+    participant: part,
+    records: [r_user, r_asst, r_tool1, r_tool2, r_asst2, r_user2],
+    live_records: [],
+    clock_offset_ms: 0L,
+    stream_status: "live",
+    loading: false,
+    has_more,
+    next_before,
+    error: "",
+  }
+}
+
+test "session_history gate: renders timeline, merged tool rows, model metrics, destination and collapsible JSON (P2-051/052/220/221)" {
+  let m = comma_app_state::AppModel::new()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryRich(Some(sample_rich_history_feed("t-q4", "worker-q4-real"))))))
+  let tab = comma_app_state::HistoryTab::{ conversation: "t-q4", participant: "worker-q4-real", name: "Kai" }
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    session_history_view(root, m, tab)
+  }, w=520.0, h=680.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(120.0)
+  // P2-220: timeline overview with 3 swim lanes + zoom buttons
+  debug_assert(shows(t, msg("session_timeline_title")), "timeline title rendered")
+  debug_assert(shows(t, msg("session_timeline_input")) && shows(t, msg("session_timeline_model")) && shows(t, msg("session_timeline_tools")), "3 swim lane labels rendered")
+  debug_assert(shows(t, msg("session_timeline_zoom_in")), "zoom in button rendered")
+  // P2-051: model metrics + formatted duration + tool action label + destination
+  debug_assert(shows(t, "claude-sonnet-4"), "model name rendered")
+  debug_assert(shows(t, "TTFT 320ms"), "TTFT rendered")
+  debug_assert(shows(t, "1.25s"), "formatted duration rendered")
+  debug_assert(shows(t, msg("session_action_read")), "tool action read label rendered")
+  debug_assert(shows(t, "workspace · src/app.pion"), "operation summary rendered")
+  debug_assert(shows(t, msg("session_action_message")), "tool action message label rendered")
+  // P2-221: clicking a row expands collapsible debug JSON tree
+  debug_assert(!shows(t, "\"tool_call_id\": \"call_read_1\""), "debug JSON collapsed initially")
+  t.click(view::Role::Button, label=msg("session_action_read") + " · " + msg("session_item_debug"))
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("session_item_debug")), "debug heading shown after toggle")
+  let stage_lbl = "#3 · " + msg("session_item_success")
+  debug_assert(shows(t, "▸ " + stage_lbl), "merged tool stages shown")
+  t.click(view::Role::Button, label=stage_lbl)
+  t.run_shown(150.0)
+  let mut saw_json = false
+  let mut saw_escaped = false
+  for w in drawn_words(t) {
+    if w.contains("call_read_1") {
+      saw_json = true
+    }
+    if w.contains("\"a\\\"b\\nc\"") {
+      saw_escaped = true
+    }
+  }
+  debug_assert(saw_json, "raw JSON revealed when stage expanded: " + drawn_words(t).join(" | "))
+  debug_assert(saw_escaped, "JSON string with quotes/newlines is properly escaped: " + drawn_words(t).join(" | "))
+  // P2-220: clicking interactive idle-gap marker reveals duration readout pill (12s gap between 2550ms and 14550ms)
+  t.click(view::Role::Button, label="idle 12s")
+  t.run_shown(80.0)
+  debug_assert(shows(t, "12s"), "clicking idle-gap marker reveals its duration readout")
+  t.dispose()
+}
+
+test "session_history gate: near_top auto-loads older page without manual Load more button (P2-122)" {
+  let m = comma_app_state::AppModel::new()
+  let fx = effects_of(m)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryRich(Some(sample_rich_history_feed("t-q4", "worker-q4-real", has_more=true, next_before="cursor-0"))))))
+  let tab = comma_app_state::HistoryTab::{ conversation: "t-q4", participant: "worker-q4-real", name: "Kai" }
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    session_history_view(root, m, tab)
+  }, w=520.0, h=680.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(120.0)
+  // No manual "Load more" button exists; near_top automatically dispatches LoadSessionHistory with next_before.
+  debug_assert(!shows(t, msg("common_load_more")), "no manual Load more button")
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::LoadSessionHistory("t-q4", "worker-q4-real", Some("cursor-0"))), "near_top auto-dispatched older page load")
+  t.dispose()
+}

@@ -1,0 +1,214 @@
+// End-to-end Bridge + Core + FakeHost round-trip tests for Wave E-22A:
+// - Real wire decoding of `mini_app` ({version:1, app_version:3, sourceAgentId}) + `mac_app_item` (#RRGGBB)
+// - Pinned version launch, pinned cleanup on mini_close / Apps list open, viewport probe (disabled/404 vs 403)
+// - Publish version round-trip with real review_version & non-hanging invalid-request guard
+// - Native macOS openItem URL dispatch via BridgePorts::open_url
+// - Real FakeHost billing summary + plans auto-load via WatchCreditWarning -> credit_warning + persisted dismissal
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "json"
+
+fn sample_salix_msg(id : String, content_json : String, agent_id~ : Option[String] = Some("ag-1")) -> comma_protocol::SalixMessage {
+  let parts : Array[comma_protocol::ContentPart] = match json::parse(content_json) {
+    Ok(json::Json::Array(xs)) => {
+      let out : Array[comma_protocol::ContentPart] = []
+      for x in xs {
+        let kind = x.get_str("type").unwrap_or("unknown")
+        out.push(comma_protocol::ContentPart::Other(kind, x))
+      }
+      out
+    }
+    _ => []
+  }
+  comma_protocol::SalixMessage::{
+    message_id: id,
+    reply_to_message_id: None,
+    thread_root_message_id: None,
+    kind: "message",
+    actor_type: "agent",
+    agent_id,
+    user_id: None,
+    role_label: Some("Worker"),
+    content: parts,
+    client_request_id: None,
+    created_at: Some(1796740000.0),
+    seq: Some(1L),
+    raw: json::Json::Null,
+  }
+}
+
+fn sample_chat_view(conv : String, group : String, title : String, msg : comma_protocol::SalixMessage) -> comma_core::ChatView {
+  comma_core::ChatView::{
+    conversation_id: conv,
+    group_id: group,
+    title,
+    rows: [comma_core::ChatRow::Message(msg)],
+    composer: "",
+    has_older: false,
+    loading: false,
+    loading_older: false,
+    live: true,
+    error: None,
+    history_known: true,
+    reply_to: None,
+    participant_status: None,
+    activity: None,
+  }
+}
+
+test "E-22A bridge: real mini_app wire {version:1, app_version:3}, agent check, pinned open/clear, and probe semantics" {
+  // Real wire payload from conversationChannel.ts: version=1 (schema), app_version=3 (app version), agent_id present.
+  let msg = sample_salix_msg(
+    "m-mini-1",
+    "[{\"type\":\"mini_app\",\"version\":1,\"app_id\":\"a1\",\"app_version\":3,\"name\":\"Standup Board\",\"summary\":\"Daily standup tracker\"},{\"type\":\"mini_app\",\"version\":2,\"app_id\":\"bad-schema\",\"app_version\":1,\"summary\":\"Fallback schema v2\"}]",
+  )
+  let view = sample_chat_view("t-1", "g-1", "Standup", msg)
+  let msgs = thread_of(Some(view), review_version=7L)
+  debug_assert(msgs.length() == 1 && msgs[0].parts.length() == 2, "valid mini_app card + invalid schema fallback markdown")
+  let mut decoded_ok = false
+  let mut fallback_ok = false
+  for p in msgs[0].parts {
+    match p {
+      comma_app_state::Part::Card(comma_app_state::Card::MiniApp(mc)) =>
+        if mc.app_id == "a1" && mc.version == 3L && mc.name == "Standup Board" && mc.review_version == 7L {
+          decoded_ok = true
+        }
+      comma_app_state::Part::Markdown(md) =>
+        if md == "Fallback schema v2" {
+          fallback_ok = true
+        }
+      _ => ()
+    }
+  }
+  debug_assert(decoded_ok, "decoded real {version:1, app_version:3} with review_version=7")
+  debug_assert(fallback_ok, "schema version != 1 fell back to summary markdown")
+
+  // Non-agent message with mini_app block is rejected and falls back to summary (P0-1).
+  let non_agent = sample_salix_msg(
+    "m-non-agent",
+    "[{\"type\":\"mini_app\",\"version\":1,\"app_id\":\"a1\",\"app_version\":3,\"name\":\"Spoof\",\"summary\":\"Plain text fallback\"}]",
+    agent_id=None,
+  )
+  let non_agent_view = comma_core::ChatView::{ ..view, rows: [comma_core::ChatRow::Message(non_agent)] }
+  let non_agent_msgs = thread_of(Some(non_agent_view))
+  debug_assert(non_agent_msgs.length() == 1 && non_agent_msgs[0].parts == [comma_app_state::Part::Markdown("Plain text fallback")], "non-agent mini_app falls back to summary")
+
+  // Pinned open sends x-comma-app-version: 3; closing clears pinned version (P1-7).
+  let r = signed_in()
+  r.b.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenMiniAppCard("a1", 3L, "t-1", "", "")))
+  r.b.sync()
+  let mut pinned_header_sent = false
+  for req in r.app.host.sent {
+    if req.req.method == "POST" && req.req.path == "/v1/comma/apps/a1/open" {
+      for h in req.req.headers {
+        if h.0 == "x-comma-app-version" && h.1 == "3" {
+          pinned_header_sent = true
+        }
+      }
+    }
+  }
+  debug_assert(pinned_header_sent, "pinned open sent x-comma-app-version: 3")
+  r.b.mini_close("a1")
+  debug_assert(r.b.mini.pinned.get("a1").is_none(), "mini_close cleared pinned version")
+}
+
+test "E-22A bridge: publish app version round-trip and non-hanging invalid guard" {
+  let r = signed_in()
+  r.b.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenPublishDialog("a1", "Standup", 3L, "g-1", "t-1", 7L)))
+  r.b.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::ConfirmPublish))
+  r.b.sync()
+  let mut publish_req_ok = false
+  for req in r.app.host.sent {
+    if req.req.method == "POST" && req.req.path.ends_with("/apps/a1/publish") {
+      let body = req.req.body.unwrap_or("")
+      if body.contains("\"review_version\":7") && body.contains("\"version\":3") && body.contains("\"visibility\":\"workspace\"") {
+        publish_req_ok = true
+      }
+    }
+  }
+  debug_assert(publish_req_ok, "Publish sent real review_version=7, version=3, visibility=workspace")
+
+  // Invalid publish (empty group_id) settles immediately instead of hanging (P1-6).
+  r.b.mini_publish_version("a-bad", "", "t-missing", 7L, 3L, "workspace")
+  debug_assert(!r.b.mini.publishing.contains("a-bad"), "invalid publish settled immediately without hanging")
+}
+
+test "E-22A bridge: mac_app_item wire decoding (#RRGGBB) and native macOS openItem URL dispatch" {
+  let msg = sample_salix_msg(
+    "m-mac-1",
+    "[{\"type\":\"mac_app_item\",\"app\":\"calendar\",\"item_id\":\"ev-1\",\"title\":\"Design Review\",\"start\":\"2026-12-10T10:00:00Z\",\"end\":\"2026-12-10T11:00:00Z\",\"color\":\"#3b82f6\"},{\"type\":\"mac_app_item\",\"app\":\"reminders\",\"item_id\":\"550e8400-e29b-41d4-a716-446655440000\",\"title\":\"Ship\",\"color\":\"not-a-color\"},{\"type\":\"mac_app_item\",\"app\":\"maps\",\"title\":\"Blue Bottle\",\"latitude\":37.78,\"longitude\":-122.41}]",
+  )
+  let view = sample_chat_view("t-2", "g-1", "Mac", msg)
+  let msgs = thread_of(Some(view))
+  debug_assert(msgs.length() == 1 && msgs[0].parts.length() == 3, "decoded 3 Mac app item cards")
+
+  let opened_urls : Array[String] = []
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let b = Bridge::new(BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) { host.cmd(c); let _ = sig.apply(host.core) },
+    open_url: fn(u : String) { opened_urls.push(u) },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: false,
+  })
+  b.sync()
+  for p in msgs[0].parts {
+    match p {
+      comma_app_state::Part::Card(comma_app_state::Card::MacAppItem(it)) => {
+        if it.app == "calendar" {
+          debug_assert(it.color == "#3b82f6", "valid #RRGGBB color preserved")
+        } else if it.app == "reminders" {
+          debug_assert(it.color == "", "invalid color rejected")
+        }
+        b.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenMacAppItem(it)))
+      }
+      _ => ()
+    }
+  }
+  debug_assert(opened_urls.length() == 3, "macOS openItem dispatched 3 native URLs")
+  debug_assert(opened_urls[0] == "file:///System/Applications/Calendar.app", "Calendar opens Calendar.app")
+  debug_assert(opened_urls[1] == "x-apple-reminderkit://REMCDReminder/550e8400-e29b-41d4-a716-446655440000", "Reminders opens reminderkit URL")
+  debug_assert(opened_urls[2].starts_with("maps://?q=Blue%20Bottle&ll="), "Maps opens maps:// URL with coords")
+}
+
+test "E-22A bridge: WatchCreditWarning auto-fetches billing summary/plans via FakeHost and surfaces warning + persisted dismissal" {
+  // Verify 5 / 10 / 50 thresholds only (no 20% bucket, P1-11).
+  let plans_json = "{\"data\":[{\"plan_key\":\"plus\",\"package_code\":\"plus\",\"package_version\":\"v1\",\"name\":\"Plus\",\"mode\":\"subscription\",\"currency\":\"usd\",\"amount_minor\":2000,\"grant_credits\":1000,\"billing_period\":\"month\"}]}"
+  let plans = match json::parse(plans_json) {
+    Ok(v) => match comma_protocol::decode_billing_plans(v, "plans") { Ok(p) => p; Err(_) => [] }
+    Err(_) => []
+  }
+  let sum_18_json = "{\"billing_account_id\":\"ba-1\",\"current_credits\":180,\"plan\":\"plus\",\"managed_by_org\":false,\"active_grants\":[{\"id\":\"g1\",\"package_code\":\"plus\",\"package_version\":\"v1\",\"remaining_credits\":180,\"expires_at\":null}]}"
+  match json::parse(sum_18_json) {
+    Ok(v) => match comma_protocol::decode_billing_summary(v, "sum") {
+      Ok(sum_18) => match comma_protocol::credit_warning_of(sum_18, plans) {
+        Some(w18) => debug_assert(w18.threshold == 50 && w18.percent == 18, "18% falls in 50% threshold (no 20% tier)")
+        None => debug_assert(false, "expected 50% threshold warning at 18%")
+      }
+      Err(_) => debug_assert(false, "decode_billing_summary failed")
+    }
+    Err(_) => debug_assert(false, "parse sum_18_json failed")
+  }
+
+  // Real FakeHost round-trip: WatchCreditWarning(true) fetches summary + plans and populates model credit_warning automatically (P0-4).
+  let (host, b, settle) = signed_in_fake()
+  let sum_8_json = "{\"billing_account_id\":\"ba-live\",\"current_credits\":80,\"plan\":\"plus\",\"managed_by_org\":false,\"active_grants\":[{\"id\":\"g1\",\"package_code\":\"plus\",\"package_version\":\"v1\",\"remaining_credits\":80,\"expires_at\":null}]}"
+  b.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::WatchCreditWarning(true)))
+  let answered_sum = host.respond("GET", "/v1/comma/workspaces/ws_personal/billing/summary", 200, sum_8_json)
+  let answered_plans = host.respond("GET", "/v1/comma/billing/plans", 200, plans_json)
+  debug_assert(answered_sum && answered_plans, "WatchCreditWarning(true) automatically requested billing summary and plans")
+  settle()
+  match b.model.credit_warning() {
+    Some(w) => debug_assert(w.threshold == 10 && w.percent == 8 && w.exhaustion_scope == "", "model credit_warning auto-populated from FakeHost billing summary")
+    None => debug_assert(false, "expected credit_warning from FakeHost billing summary")
+  }
+  // Dismiss clears warning and persists to store (P2-16).
+  b.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::DismissCreditWarning))
+  settle()
+  debug_assert(b.model.credit_warning().is_none(), "DismissCreditWarning cleared active warning")
+  debug_assert(host.store.get(comma_core::CREDIT_DISMISSED_KEY).is_some(), "dismissal persisted to account store")
+}

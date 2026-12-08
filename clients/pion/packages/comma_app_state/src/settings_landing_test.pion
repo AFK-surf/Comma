@@ -1,0 +1,40 @@
+// Where signing in lands by this device's default Home view where People is it (Wave E-10z, P2-228: index.tsx,
+// activeWorkspace.ts `usePeopleEnabledState`): People only where it is offered (a Team Workspace, or Debug's choice), else
+// Home; once the workspace's kind is known, there.
+
+fn landed(prefs : Array[(String, String)], prefs_first : Bool) -> AppModel {
+  let m = AppModel::new(route=Route::Login)
+  if prefs_first {
+    let _ = m.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded(prefs)))
+  }
+  let _ = m.dispatch(AppAction::SignedIn)
+  if !prefs_first {
+    let _ = m.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded(prefs)))
+  }
+  m
+}
+
+test "P2-228: People as the default Home view lands on Home in a personal workspace, whichever of the preferences and the sign-in came first" {
+  for first in [true, false] {
+    let m = landed([("defaultHomeView", "people")], first)
+    debug_assert(m.route.get() == Route::Home && m.home_view() == "home", "Home (preferences first: \{first})")
+    let on = landed([("defaultHomeView", "people"), ("peopleEnabled", "true")], first)
+    debug_assert(on.route.get() == Route::Place(Nav::People) && on.home_view() == "people", "People where Debug turned it on")
+    let drive = landed([("defaultHomeView", "drive")], first)
+    debug_assert(drive.route.get() == Route::Place(Nav::Drive), "another as it is")
+  }
+}
+
+test "P2-228: a Team Workspace known after the sign-in lands on People; a person who moved stays where they are" {
+  let team = AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, team: true }))
+  let m = landed([("defaultHomeView", "people")], true)
+  let _ = m.dispatch(team)
+  debug_assert(m.route.get() == Route::Place(Nav::People), "there once it is offered")
+  let moved = landed([("defaultHomeView", "people")], true)
+  let _ = moved.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
+  let _ = moved.dispatch(team)
+  debug_assert(moved.route.get() == Route::Place(Nav::Drive), "left where they went")
+  let home = landed([], true)
+  let _ = home.dispatch(team)
+  debug_assert(home.route.get() == Route::Home, "another default is not moved")
+}

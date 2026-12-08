@@ -1,0 +1,393 @@
+// Settings › Team Workspace between comma_app's model and the core:
+// - core → model: the organization's overview (`TeamAdminView`: profile, icon bytes via `FileSource::TeamIcon`, role,
+//   server capabilities, model policy, usage period/exhaustion, console URL, Team › MCP and Team › Plugins read states,
+//   and the status of Settings' writes) into `settings_net.team_admin`;
+// - model → core: Team › MCP opens → `TeamCmd::ReadTeamMcp`, Team › Plugins opens → `CoreCmd::OpenPlugins`, Team ›
+//   Permissions opens (for editors) → `ExtraCmd::Open("models")`; Settings' team writes (`SaveTeamName/Slug/Locale/Icon/
+//   Models`, `InviteTeamMember`, `ReadTeamMcp`, `RefreshTeam`, `RefreshTeamPlugins`) → `TeamCmd` / `CoreCmd`.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "json"
+
+///|
+/// What the bridge last saw of Settings › Team Workspace.
+pub struct TeamSettingsBridge {
+  mut seen : (Int, Int, Int, String)
+  mut mcp_open : Bool
+  mut plugins_open : Bool
+  mut perms_open : Bool
+  mut icon_asked : String
+  writes : Array[String]
+}
+
+pub fn TeamSettingsBridge::new() -> TeamSettingsBridge {
+  TeamSettingsBridge::{
+    seen: (-1, -1, -1, ""),
+    mcp_open: false,
+    plugins_open: false,
+    perms_open: false,
+    icon_asked: "",
+    writes: [],
+  }
+}
+
+fn TeamSettingsBridge::forget(self : TeamSettingsBridge) -> Unit {
+  self.seen = (-1, -1, -1, "")
+  self.mcp_open = false
+  self.plugins_open = false
+  self.perms_open = false
+  self.icon_asked = ""
+  self.writes.clear()
+}
+
+fn TeamSettingsBridge::track_write(self : TeamSettingsBridge, what : String) -> Unit {
+  let kept : Array[String] = []
+  for w in self.writes {
+    if w != what {
+      kept.push(w)
+    }
+  }
+  kept.push(what)
+  self.writes.clear()
+  let from = if kept.length() > 24 { kept.length() - 24 } else { 0 }
+  for i, w in kept {
+    if i >= from {
+      self.writes.push(w)
+    }
+  }
+}
+
+// --- Base64 for team icon data URL (`PATCH …/team-admin/general` `icon`) ---------------------------------------------
+
+let B64_TABLE : String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+fn b64_char(n : Int) -> String {
+  B64_TABLE.slice(n, n + 1).to_string()
+}
+
+///|
+/// Standard Base64 encoding of `data` (used for `data:<mime>;base64,…` team icon uploads).
+pub fn team_icon_base64(data : Bytes) -> String {
+  let len = data.length()
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < len {
+    let b0 = data[i].to_int() & 0xFF
+    let b1 = if i + 1 < len { data[i + 1].to_int() & 0xFF } else { 0 }
+    let b2 = if i + 2 < len { data[i + 2].to_int() & 0xFF } else { 0 }
+    let triple = (b0 << 16) | (b1 << 8) | b2
+    sb.write_string(b64_char((triple >> 18) & 0x3F))
+    sb.write_string(b64_char((triple >> 12) & 0x3F))
+    if i + 1 < len {
+      sb.write_string(b64_char((triple >> 6) & 0x3F))
+    } else {
+      sb.write_string("=")
+    }
+    if i + 2 < len {
+      sb.write_string(b64_char(triple & 0x3F))
+    } else {
+      sb.write_string("=")
+    }
+    i = i + 3
+  }
+  sb.to_string()
+}
+
+// --- Model policy choice conversion (`TeamAdminModelOption` ↔ `TeamModelOption`) -------------------------------------
+
+fn team_model_option_of(v : json::Json) -> comma_app_state::TeamModelOption {
+  let key = v.get_str("key").unwrap_or("")
+  let label = v.get_str("label").unwrap_or("")
+  let choice = v.get("choice")
+  let (model, paid, raw) = match choice {
+    Some(c) => {
+      let m = if c.get_str("kind") == Some("catalog") { c.get_str("model").unwrap_or("") } else { "" }
+      let p = c.get_bool("allow_paid").unwrap_or(false)
+      (m, p, comma_protocol::encode(c))
+    }
+    None => ("", false, "")
+  }
+  comma_app_state::TeamModelOption::{ key, label, model, paid, raw }
+}
+
+fn team_model_option_choice_json(o : comma_app_state::TeamModelOption) -> json::Json {
+  if o.raw != "" {
+    match json::parse(o.raw) {
+      Ok(v) => {
+        if v.get_bool("allow_paid").unwrap_or(false) == o.paid {
+          return v
+        }
+        if v.get_str("kind") == Some("catalog") {
+          let pairs : Array[(String, json::Json)] = [
+            ("kind", comma_protocol::jstr("catalog")),
+            ("model", comma_protocol::jstr(v.get_str("model").unwrap_or(o.model))),
+            ("allow_paid", json::Json::Bool(o.paid)),
+          ]
+          match v.get("effort") {
+            Some(e) => pairs.push(("effort", e))
+            None => ()
+          }
+          match v.get("profile_id") {
+            Some(p) => pairs.push(("profile_id", p))
+            None => ()
+          }
+          return comma_protocol::jobj(pairs)
+        }
+        return v
+      }
+      Err(_) => ()
+    }
+  }
+  comma_protocol::jobj([
+    ("kind", comma_protocol::jstr("catalog")),
+    ("model", comma_protocol::jstr(o.model)),
+    ("allow_paid", json::Json::Bool(o.paid)),
+  ])
+}
+
+fn team_models_json_arg(allowed : Option[Array[comma_app_state::TeamModelOption]]) -> String {
+  match allowed {
+    None => ""
+    Some(xs) => {
+      let arr : Array[json::Json] = []
+      for o in xs {
+        arr.push(team_model_option_choice_json(o))
+      }
+      comma_protocol::encode(json::Json::Array(arr))
+    }
+  }
+}
+
+fn team_default_json_arg(d : Option[Option[comma_app_state::TeamModelOption]]) -> String {
+  match d {
+    None => ""
+    Some(None) => "null"
+    Some(Some(o)) => comma_protocol::encode(team_model_option_choice_json(o))
+  }
+}
+
+// --- Core → Model ----------------------------------------------------------------------------------------------------
+
+fn Bridge::team_admin_from_core(self : Bridge) -> Unit {
+  let core = self.ports.core
+  let x = self.extra.team_admin
+  let ws = self.ws_group().0
+  let now = (core.version_team(), core.version_plugins(), core.version_chat_more(), ws)
+  if now == x.seen {
+    return
+  }
+  x.seen = now
+  if ws == "" {
+    if self.model.settings_net.untracked().team_admin != comma_app_state::team_admin_none {
+      self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::TeamAdminLoaded(comma_app_state::team_admin_none)))
+    }
+    return
+  }
+  let ov = core.team_overview(ws)
+  let ov_state = core.team_change("overview:" + ws)
+  let reading = match ov_state { Some(comma_core::SendState::Sending) => true; _ => false }
+  let read_failed = match ov_state { Some(comma_core::SendState::SendFailed(c)) => c; _ => "" }
+
+  // Team icon fetch via FileSource::TeamIcon(ws, icon_hash).
+  let mut icon_bytes : Option[Bytes] = None
+  match ov {
+    Some(o) if o.has_icon =>
+      match o.icon_hash {
+        Some(h) if h != "" => {
+          let src = comma_protocol::FileSource::TeamIcon(ws, h)
+          match core.media(src) {
+            comma_core::MediaRead::MediaReady(span) => icon_bytes = Some(span.bytes)
+            _ => {
+              let k = ws + ":" + h
+              if x.icon_asked != k {
+                x.icon_asked = k
+                (self.ports.dispatch)(comma_core::CoreCmd::ChatMore(comma_core::ChatMoreCmd::LoadMedia(src)))
+              }
+            }
+          }
+        }
+        _ => ()
+      }
+    _ => ()
+  }
+
+  // Plugins read state for the active workspace (P1-283).
+  let pv = core.plugins()
+  let plugins_read = if pv.workspace_id == Some(ws) {
+    if pv.loaded {
+      "ready"
+    } else if pv.loading {
+      "loading"
+    } else {
+      match pv.error {
+        Some(e) => if e == "" { "failed" } else { e }
+        None => ""
+      }
+    }
+  } else if pv.loading {
+    "loading"
+  } else {
+    ""
+  }
+
+  let writes : Array[(String, String)] = []
+  for w in x.writes {
+    let key = "admin:" + ws + ":" + w
+    let st = match core.team_change(key) {
+      Some(comma_core::SendState::Sending) => "busy"
+      Some(comma_core::SendState::Sent) =>
+        match core.team_change_note(key) {
+          Some(n) if n != "" => "ok:" + n
+          _ => "ok"
+        }
+      Some(comma_core::SendState::SendFailed(c)) => if c == "" { "failed" } else { c }
+      None => ""
+    }
+    if st != "" {
+      writes.push((w, st))
+    }
+  }
+
+  let view = match ov {
+    Some(o) => {
+      let policy = match o.allowed_models {
+        None => None
+        Some(xs) => {
+          let allowed : Array[comma_app_state::TeamModelOption] = []
+          for a in xs {
+            allowed.push(team_model_option_of(a))
+          }
+          let router = match o.default_router_model { Some(r) => Some(team_model_option_of(r)); None => None }
+          let task = match o.default_task_model { Some(t) => Some(team_model_option_of(t)); None => None }
+          Some((allowed, router, task))
+        }
+      }
+      let (p_start, p_end) = match o.usage_pool {
+        Some(p) => (p.period_start.unwrap_or(""), p.period_end.unwrap_or(""))
+        None => ("", "")
+      }
+      comma_app_state::TeamAdminView::{
+        workspace: ws,
+        loaded: true,
+        reading,
+        read_failed,
+        name: o.name,
+        slug: o.slug,
+        locale: o.default_locale.unwrap_or(""),
+        has_icon: o.has_icon,
+        icon: icon_bytes,
+        role: o.my_role,
+        can_update_org: o.capabilities.can_update_org,
+        can_manage_members: o.capabilities.can_manage_members,
+        can_manage_models: o.capabilities.can_manage_models,
+        can_leave_org: o.capabilities.can_leave_org,
+        is_sole_owner: o.capabilities.is_sole_owner,
+        policy,
+        period_start: p_start,
+        period_end: p_end,
+        exhaustion: o.exhaustion_state.unwrap_or(""),
+        console_url: o.cft_dashboard_url.unwrap_or(""),
+        mcp_read: core.team_mcp_read(ws),
+        plugins_read,
+        writes,
+      }
+    }
+    None =>
+      comma_app_state::TeamAdminView::{
+        ..comma_app_state::team_admin_none,
+        workspace: ws,
+        loaded: false,
+        reading,
+        read_failed,
+        mcp_read: core.team_mcp_read(ws),
+        plugins_read,
+        writes,
+      }
+  }
+  if view != self.model.settings_net.untracked().team_admin {
+    self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::TeamAdminLoaded(view)))
+  }
+}
+
+// --- Model → Core ----------------------------------------------------------------------------------------------------
+
+fn Bridge::team_admin_from_model(self : Bridge, tab : Option[comma_app_state::SettingsTab]) -> Unit {
+  let x = self.extra.team_admin
+  let ws = self.ws_group().0
+  let mcp_open = tab == Some(comma_app_state::SettingsTab::TeamMcp)
+  if mcp_open != x.mcp_open {
+    x.mcp_open = mcp_open
+    if mcp_open && ws != "" {
+      // Ensure `plugins_from_core` publishes `m.mcp_servers` even on cold start from Home (P1-271).
+      self.plugins_opened = true
+      (self.ports.dispatch)(comma_core::CoreCmd::Team(comma_core::TeamCmd::ReadTeamMcp(ws)))
+    }
+  }
+  let plugins_open = tab == Some(comma_app_state::SettingsTab::TeamPlugins)
+  if plugins_open != x.plugins_open {
+    x.plugins_open = plugins_open
+    if plugins_open && ws != "" {
+      // Ensure `plugins_from_core` publishes `m.plugins` even on cold start from Home (P1-283).
+      self.plugins_opened = true
+      (self.ports.dispatch)(comma_core::CoreCmd::OpenPlugins)
+    }
+  }
+  let perms_open = tab == Some(comma_app_state::SettingsTab::TeamPermissions)
+  let can_edit_models = self.model.settings_net.untracked().team_admin.can_manage_models
+  let want_models = perms_open && can_edit_models
+  if want_models != x.perms_open {
+    x.perms_open = want_models
+    if want_models && ws != "" {
+      (self.ports.dispatch)(extra(comma_core::ExtraCmd::Open("models")))
+    }
+  }
+}
+
+fn Bridge::team_admin_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> Unit {
+  let ws = self.ws_group().0
+  if ws == "" {
+    return
+  }
+  let send = fn(cmd : comma_core::TeamCmd) { (self.ports.dispatch)(comma_core::CoreCmd::Team(cmd)) }
+  match c {
+    comma_app_state::SettingsCmd::SaveTeamName(name) => {
+      self.extra.team_admin.track_write("general:name")
+      send(comma_core::TeamCmd::SaveTeamName(ws, name))
+    }
+    comma_app_state::SettingsCmd::SaveTeamSlug(slug) => {
+      self.extra.team_admin.track_write("general:slug")
+      send(comma_core::TeamCmd::SaveTeamSlug(ws, slug))
+    }
+    comma_app_state::SettingsCmd::SaveTeamLocale(loc) => {
+      self.extra.team_admin.track_write("general:locale")
+      send(comma_core::TeamCmd::SaveTeamLocale(ws, if loc == "" { None } else { Some(loc) }))
+    }
+    comma_app_state::SettingsCmd::SaveTeamIcon(icon) => {
+      self.extra.team_admin.track_write("icon")
+      match icon {
+        None => send(comma_core::TeamCmd::SaveTeamIcon(ws, None))
+        Some((bytes, mime)) => {
+          let url = "data:" + mime + ";base64," + team_icon_base64(bytes)
+          send(comma_core::TeamCmd::SaveTeamIcon(ws, Some(url)))
+        }
+      }
+    }
+    comma_app_state::SettingsCmd::SaveTeamModels(allowed, router, task) => {
+      self.extra.team_admin.track_write("models")
+      send(comma_core::TeamCmd::SaveTeamModels(ws, team_models_json_arg(allowed), team_default_json_arg(router), team_default_json_arg(task)))
+    }
+    comma_app_state::SettingsCmd::InviteTeamMember(email, role, comma_email, cap) => {
+      self.extra.team_admin.track_write("invite:" + email.trim().to_string())
+      send(comma_core::TeamCmd::InviteMember(ws, email, role, comma_email, cap))
+    }
+    comma_app_state::SettingsCmd::ReadTeamMcp =>
+      send(comma_core::TeamCmd::ReadTeamMcp(ws))
+    comma_app_state::SettingsCmd::RefreshTeam =>
+      send(comma_core::TeamCmd::OpenTeamAdmin(ws, 50, 0, ""))
+    comma_app_state::SettingsCmd::RefreshTeamPlugins =>
+      (self.ports.dispatch)(comma_core::CoreCmd::OpenPlugins)
+    _ => ()
+  }
+}

@@ -1,0 +1,275 @@
+// Settings › Inbound API, Tailscale and Apps as the React pages write them (RouterApiKeysSettings.tsx,
+// useRouterApiKeysCategory.tsx, useTailscaleCategory.tsx, useMiniAppsSettingsCategory.tsx): what each shows from the
+// core's values and what each act asks of it.
+
+fn sn_key(id : String, name : String, prefix : String, active~ : Bool = true, created~ : Int64 = 0L, used~ : Int64 = 0L, expires~ : Int64 = 0L) -> comma_app_state::InboundKey {
+  comma_app_state::InboundKey::{ id, name, prefix, active, url: "", created_ms: created, last_used_ms: used, expires_ms: expires }
+}
+
+fn sn_keys(m : comma_app_state::AppModel, keys : Option[Array[comma_app_state::InboundKey]], failed~ : Option[(String, String)] = None, keys_failed~ : Bool = false, created~ : Option[comma_app_state::CreatedKey] = None) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Channels(comma_app_state::ChannelsFeed::{ ..comma_app_state::channels_none, workspace: "ws-1", keys, keys_failed, failed, created }))))
+}
+
+// (as the bridge gives the core's values: the model's own dispatch, no person's act)
+fn sn_net(m : comma_app_state::AppModel, n : comma_app_state::SettingsNet) -> Unit {
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::NetLoaded(n)))
+}
+
+fn sn_node(state : String, enabled~ : Bool = true, login_url~ : String = "", tailnet~ : String = "", node_name~ : String = "", addresses~ : Array[String] = [], key_expiry~ : String = "", error_code~ : String = "", expected~ : String = "") -> comma_app_state::TailnetNode {
+  comma_app_state::TailnetNode::{ enabled, state, login_url, tailnet, node_name, addresses, key_expiry, error_code, tags: ["tag:comma-agent"], accept_routes: false, expected }
+}
+
+fn sn_x(t : ui::Tester, label : String) -> Double {
+  for d in t.drawn() {
+    if d.words == label && d.alpha > 0.5 {
+      return d.x
+    }
+  }
+  debug_assert(false, "no words \{label}: \{joined(drawn_words(t))}")
+  0.0
+}
+
+fn sn_count(fx : Array[comma_app_state::Effect], c : comma_app_state::MoreCmd) -> Int {
+  let mut n = 0
+  for e in fx {
+    if e == comma_app_state::Effect::More(c) {
+      n += 1
+    }
+  }
+  n
+}
+
+test "Inbound API: at 1440 each head stands over its cell within a pixel, the name column at least 120 (P1-016)" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::InboundApi)
+  let (c, u, e) = (1719900000000L, 1720000000000L, 1730000000000L)
+  sn_keys(m, Some([sn_key("k1", "Production webhook", "crk_live_abcd", created=c, used=u, expires=e)]))
+  t.run_shown(300.0)
+  let day = fn(ms : Int64) { comma_app_state::task_short_date(ms, false) }
+  let pairs = [
+    ("settings_inbound_api_column_name", "Production webhook", 0.0),
+    ("settings_inbound_api_column_prefix", "crk_live_abcd…", 0.0),
+    // (the pill's words sit its padding in from the cell's edge)
+    ("settings_inbound_api_column_status", msg("settings_inbound_api_status_active"), comma_ui::tw(2.0)),
+    ("settings_inbound_api_column_created", day(c), 0.0),
+    ("settings_inbound_api_column_last_used", day(u), 0.0),
+    ("settings_inbound_api_column_expires", day(e), 0.0),
+  ]
+  for p in pairs {
+    let head = sn_x(t, msg(p.0))
+    let cell = sn_x(t, p.1) - p.2
+    debug_assert((head - cell).abs() <= 1.0, "\{p.0}: head at \{head}, cell at \{cell}")
+  }
+  // (the name's column: from its cell's edge (`pl-xs`) to the next one's (`pl-md`))
+  let name_w = sn_x(t, msg("settings_inbound_api_column_prefix")) - comma_tokens::space_md - (sn_x(t, msg("settings_inbound_api_column_name")) - comma_tokens::space_xs)
+  debug_assert(name_w >= 120.0, "the name column \{name_w} wide")
+  t.dispose()
+}
+
+test "Inbound API: Delete asks first, naming the key; Cancel sends nothing, Delete one DELETE (P1-052)" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::InboundApi)
+  sn_keys(m, Some([sn_key("k1", "Production webhook", "crk_live_abcd")]))
+  t.run_shown(300.0)
+  let ask = fn() {
+    t.act(view::Role::Button, view::Action::Activate, label=msg("settings_inbound_api_actions"))
+    t.run_shown(300.0)
+    t.act(view::Role::MenuItem, view::Action::Activate, label=msg("settings_inbound_api_delete"))
+    t.run_shown(400.0)
+  }
+  ask()
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_inbound_api_delete_title")) is Some(_), "asked: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, msg("settings_inbound_api_delete_description", args=[("name", "Production webhook")])), "the key named")
+  debug_assert(sn_count(fx, comma_app_state::MoreCmd::DeleteKey("k1")) == 0, "nothing deleted yet")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_profile_cancel"))
+  t.run_shown(400.0)
+  debug_assert(sn_count(fx, comma_app_state::MoreCmd::DeleteKey("k1")) == 0 && t.query(view::Role::Dialog, label=msg("settings_inbound_api_delete_title")) is None, "Cancel: closed, nothing sent")
+  ask()
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_inbound_api_delete"))
+  t.run_shown(400.0)
+  debug_assert(sn_count(fx, comma_app_state::MoreCmd::DeleteKey("k1")) == 1, "one DELETE")
+  t.dispose()
+}
+
+test "Inbound API: a key made shows its whole secret once, the curl to its URL, and Copy turns Copied (P1-105)" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::InboundApi)
+  let url = "https://salix.example.com/v1/groups/g-1/router/messages"
+  sn_keys(m, Some([sn_key("k2", "CI bot", "crk_live_wxyz")]), created=Some(comma_app_state::CreatedKey::{ id: "k2", name: "CI bot", secret: "crk_live_wxyz0123456789", url }))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "crk_live_wxyz0123456789") && shows(t, msg("settings_inbound_api_shown_once")), "the secret, shown once: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, "curl -X POST " + url + " \\") && shows(t, "  -H 'Authorization: Bearer crk_live_wxyz0123456789' \\"), "its curl")
+  debug_assert(router_key_example("s", url).contains("\"source_message_id\": \"example-1\""), "the body React gives")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("common_copy"))
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::Button, label=msg("common_copied")) is Some(_), "Copied")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_inbound_api_done"))
+  t.run_shown(200.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::ForgetCreatedKey), "Done forgets it")
+  t.dispose()
+}
+
+test "Inbound API: a name pressed or Rename opens its editor; Enter renames, Escape keeps it (P2-201)" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::InboundApi)
+  sn_keys(m, Some([sn_key("k1", "Production webhook", "crk_live_abcd")]))
+  t.run_shown(300.0)
+  t.act(view::Role::Button, view::Action::Activate, label="Production webhook")
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::TextField, label=msg("settings_inbound_api_rename")) is Some(_), "its editor")
+  t.key(ui::key_escape)
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::TextField, label=msg("settings_inbound_api_rename")) is None, "Escape: closed")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_inbound_api_actions"))
+  t.run_shown(300.0)
+  t.act(view::Role::MenuItem, view::Action::Activate, label=msg("settings_inbound_api_rename"))
+  t.run_shown(300.0)
+  t.type_text(" v2")
+  t.key(ui::key_enter)
+  t.run_shown(200.0)
+  let mut renamed = ""
+  let mut n = 0
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::RenameKey("k1", name)) => {
+        renamed = name
+        n += 1
+      }
+      _ => ()
+    }
+  }
+  debug_assert(n == 1 && renamed.contains("v2") && renamed.contains("Production webhook"), "one rename: \{renamed} (\{n})")
+  t.dispose()
+}
+
+test "Inbound API: reading says Loading, a failed read its error and Retry; a refused change keeps the keys (P2-320, P2-321)" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::InboundApi)
+  debug_assert(t.query(view::Role::Status, label=msg("settings_inbound_api_loading")) is Some(_) && !shows(t, msg("settings_inbound_api_error")), "loading, no error")
+  sn_keys(m, None, keys_failed=true)
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("settings_inbound_api_error")) && t.query(view::Role::Status, label=msg("settings_inbound_api_loading")) is None, "the read failed")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("common_retry"))
+  t.run_shown(100.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::OpenChannel("inbound")), "Retry reads again")
+  sn_keys(m, Some([sn_key("k1", "Production webhook", "crk_live_abcd")]), failed=Some(("inbound", "http_500")))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("settings_inbound_api_save_failed")) && shows(t, "Production webhook") && shows(t, msg("settings_inbound_api_status_active")), "refused: said, the key as it was")
+  t.dispose()
+}
+
+test "Tailscale: a node waiting for a login shows its link, opened and copied as the server gave it (P1-159)" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Tailscale)
+  let url = "https://login.tailscale.com/a/1a2b3c4d5e"
+  sn_net(m, comma_app_state::SettingsNet::{ ..comma_app_state::settings_net_empty, tailnet: Some(sn_node("needs_login", login_url=url)) })
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("settings_tailscale_login_title")) && shows(t, url) && shows(t, msg("settings_tailscale_state_needs_login")), "the link: \{joined(drawn_words(t))}")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_tailscale_login_open"))
+  t.run_shown(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl(url))), "opened, the server's own")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_tailscale_login_copy"))
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Button, label=msg("settings_tailscale_refresh")) is Some(_), "waiting: Check again")
+  t.dispose()
+}
+
+test "Tailscale: an error says the tailnet found and the one expected, never Disabled (P1-272)" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::Tailscale)
+  sn_net(m, comma_app_state::SettingsNet::{ ..comma_app_state::settings_net_empty, tailnet: Some(sn_node("error", tailnet="other.ts.net", expected="example.com", error_code="tailnet_mismatch")) })
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("settings_tailscale_state_error")) && !shows(t, msg("settings_tailscale_state_disabled")), "the error's badge: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, msg("settings_tailscale_mismatch", args=[("tailnet", "other.ts.net"), ("expected", "example.com")])), "both tailnets")
+  debug_assert(tailnet_badge(comma_app_state::SettingsNet::{ ..comma_app_state::settings_net_empty, tailnet: Some(sn_node("error")) }).1 == comma_ui::Tone::Warning, "warning tone")
+  sn_net(m, comma_app_state::SettingsNet::{ ..comma_app_state::settings_net_empty, tailnet: Some(sn_node("error", error_code="tailnet_unavailable")) })
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("settings_tailscale_node_error", args=[("code", "tailnet_unavailable")])), "its code")
+  t.dispose()
+}
+
+test "Tailscale: Disconnect asks first; confirmed, it is busy and sends one DELETE (P2-130)" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Tailscale)
+  let on = comma_app_state::SettingsNet::{ ..comma_app_state::settings_net_empty, tailnet: Some(sn_node("running", tailnet="example.ts.net", node_name="comma-ws")) }
+  sn_net(m, on)
+  t.run_shown(300.0)
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_tailscale_disconnect"))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_tailscale_disconnect_title")) is Some(_) && sn_count(fx, comma_app_state::MoreCmd::DisconnectTailnet) == 0, "asked first")
+  let dialog = t.get(view::Role::Dialog, label=msg("settings_tailscale_disconnect_title"))
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_tailscale_disconnect"), within=dialog)
+  t.run_shown(100.0)
+  debug_assert(sn_count(fx, comma_app_state::MoreCmd::DisconnectTailnet) == 1, "one DELETE")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_tailscale_disconnect"), disabled=true, within=dialog) is Some(_), "busy: disabled")
+  sn_net(m, comma_app_state::SettingsNet::{ ..on, tailnet_busy: true })
+  sn_net(m, comma_app_state::SettingsNet::{ ..on, tailnet: Some(sn_node("disabled", enabled=false)) })
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_tailscale_disconnect_title")) is None, "done: closed")
+  t.dispose()
+}
+
+test "Tailscale: Connect opens its settings (tag:comma-agent, the tailnet expected, routes) and sends what they say (P2-245)" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Tailscale)
+  sn_net(m, comma_app_state::SettingsNet::{ ..comma_app_state::settings_net_empty, tailnet: Some(sn_node("disabled", enabled=false)) })
+  t.run_shown(300.0)
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_tailscale_connect"))
+  t.run_shown(400.0)
+  debug_assert(t.find("tag:comma-agent") is Some(_) && shows(t, msg("settings_tailscale_tags")) && shows(t, msg("settings_tailscale_accept_routes")), "the form: \{joined(drawn_words(t))}")
+  t.click(view::Role::TextField, label=msg("settings_tailscale_expected"))
+  t.type_text("example.com")
+  t.act(view::Role::Checkbox, view::Action::Activate, label=msg("settings_tailscale_accept_routes"))
+  t.run_shown(100.0)
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_tailscale_connect"))
+  t.run_shown(200.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::ConnectTailnet(["tag:comma-agent"], true, "example.com")), "the three as typed")
+  debug_assert(tailnet_tags("tag:a, tag:b  tag:c,") == ["tag:a", "tag:b", "tag:c"], "tags split as React splits them")
+  t.dispose()
+}
+
+test "Tailscale: a running node shows its name, every address, its key's end and each device's DNS, IPs, system and state (P2-246)" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::Tailscale)
+  let node = sn_node("running", tailnet="example.ts.net", node_name="comma-ws", addresses=["100.64.0.7", "fd7a:115c:a1e0::7"], key_expiry="2027-03-01T00:00:00Z")
+  let peers = [
+    comma_app_state::TailnetPeerRow::{ name: "build-box", dns_name: "build-box.example.ts.net", ips: ["100.64.0.9"], os: "linux", online: true, routes: [] },
+    comma_app_state::TailnetPeerRow::{ name: "nas", dns_name: "", ips: ["100.64.0.10"], os: "", online: false, routes: ["10.0.0.0/24"] },
+  ]
+  sn_net(m, comma_app_state::SettingsNet::{ ..comma_app_state::settings_net_empty, tailnet: Some(node), peers })
+  t.run_shown(300.0)
+  debug_assert(shows(t, "comma-ws") && shows(t, "100.64.0.7, fd7a:115c:a1e0::7"), "its name, all its addresses: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, msg("settings_tailscale_key_expiry", args=[("date", "Mar 1, 2027")])), "its key's end")
+  debug_assert(shows(t, "build-box.example.ts.net") && shows(t, "100.64.0.9 · linux") && shows(t, msg("settings_tailscale_device_online")), "a device online")
+  debug_assert(shows(t, "nas") && shows(t, "100.64.0.10 · 10.0.0.0/24") && shows(t, msg("settings_tailscale_device_offline")), "a device offline")
+  t.dispose()
+}
+
+test "Apps: the access granted is read, named and revoked; only apps added from elsewhere are listed, by their author (P1-253, P1-254)" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::MiniApps)
+  debug_assert(t.query(view::Role::Status, label=msg("mini_apps_loading")) is Some(_), "loading")
+  let apps = [
+    comma_app_state::AppAccessRow::{ id: "a-chat", name: "Chat Helper", grants: ["ai.chat", "identity.basic"], installed: true, author: "Mia" },
+    comma_app_state::AppAccessRow::{ id: "a-own", name: "Own Board", grants: [], installed: false, author: "Lin" },
+  ]
+  sn_net(m, comma_app_state::SettingsNet::{ ..comma_app_state::settings_net_empty, apps: Some(apps) })
+  t.run_shown(300.0)
+  let allowed = msg("settings_apps_allowed", args=[("capabilities", msg("mini_app_capability_ai_chat") + ", " + msg("mini_app_capability_identity_basic"))])
+  debug_assert(shows(t, allowed), "the grants named: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, msg("mini_app_by_author", args=[("author", "Mia")])) && !shows(t, "Own Board"), "the added app by its author, not the own one")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_apps_revoke"))
+  t.run_shown(100.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::RevokeAppGrants("a-chat")), "revoked")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("mini_app_remove"))
+  t.run_shown(100.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::RemoveApp("a-chat")), "removed")
+  sn_net(m, comma_app_state::SettingsNet::{ ..comma_app_state::settings_net_empty, apps: Some([comma_app_state::AppAccessRow::{ ..apps[0], grants: [] }]), apps_refusals: 1 })
+  t.run_shown(300.0)
+  debug_assert(!shows(t, allowed) && shows(t, msg("settings_apps_access_empty")), "the row gone")
+  match m.ui.notice.get() {
+    Some(n) => debug_assert(n.said == "settings_apps_failed", "a refusal said: \{n.said}")
+    None => debug_assert(false, "a refusal said")
+  }
+  t.dispose()
+}

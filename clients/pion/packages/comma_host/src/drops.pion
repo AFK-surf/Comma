@@ -2,7 +2,10 @@
 // only (`ui::files_onto`: the host's `mbui.drop` message names the pick their reading is; `hostapi::dropped_pick`
 // reads them whole, a folder by its way down). What is let go goes onto the open composer's message as attachments,
 // within the core's bounds (attachments.pion: 10 MB a file, 8 files a message), the rest said in a notice; a folder's
-// own entries carry no bytes and are left out. Let go where nothing composes (signed out), it is let go unread.
+// own entries carry no bytes and are left out. Let go where nothing composes (signed out), it is let go unread. On
+// Drive (DriveRoute.tsx `useDriveDropZone`) the files go into the folder the list shows, uploaded as files picked for
+// it are (`comma_app::drive_takes_drops`), never onto a message: over a space that takes no file (read-only, System
+// Files) they are let go unread and nothing lights for them.
 
 import "comma_app"
 import "comma_app_state"
@@ -13,12 +16,14 @@ import "ui"
 import "view"
 
 ///|
-/// The window's drops for `bridge`: whether files are held over it now (the composer may show it), and how many drops
-/// were taken or refused (what the tests and the smoke test read).
+/// The window's drops for `bridge`: whether files are held over it now (the model told where: Home's composer lights
+/// for them), and how many drops were taken or refused (what the tests and the smoke test read).
 pub struct DropHost {
   bridge : comma_bridge::Bridge
   pub held : signals::Signal[Bool]
   reading : Array[ui::Pick]
+  // (each reading's place: true where it goes into Drive)
+  into_drive : Array[Bool]
   pub mut attached : Int
   pub mut refused : Int
 }
@@ -26,14 +31,25 @@ pub struct DropHost {
 ///|
 /// The host of drops for `bridge`: `root` (the window's) takes files let go anywhere on it.
 pub fn install_drops(root : view::View, bridge : comma_bridge::Bridge) -> DropHost {
-  let h = DropHost::{ bridge, held: signals::signal(false), reading: [], attached: 0, refused: 0 }
-  let _ = ui::files_onto(root, held=fn(at : Option[(Double, Double)]) { h.held.set(at is Some(_)) }, take=fn(_x : Double, _y : Double) -> Option[(ui::Pick) -> Unit] {
+  let h = DropHost::{ bridge, held: signals::signal(false), reading: [], into_drive: [], attached: 0, refused: 0 }
+  let _ = ui::files_onto(root, held=fn(at : Option[(Double, Double)]) {
+    h.held.set(at is Some(_))
+    // (and where, for the page whose composer lights for them: Home's)
+    bridge.act(comma_app_state::AppAction::FilesHeld(at))
+  }, take=fn(_x : Double, _y : Double) -> Option[(ui::Pick) -> Unit] {
     // (signed out there is no message to put them on: left to the host, which lets them go unread)
     if !h.composing() {
       return None
     }
+    let on_drive = signals::untracked(fn() { bridge.model.route.get() }) == comma_app_state::Route::Place(comma_app_state::Nav::Drive)
+    let into_drive = comma_app::drive_takes_drops(bridge.model)
+    // (Drive over a space that takes no file: let go unread, no message's attachment)
+    if on_drive && !into_drive {
+      return None
+    }
     Some(fn(p : ui::Pick) {
       h.reading.push(p)
+      h.into_drive.push(into_drive)
       ui::wake_after(30.0)
     })
   })
@@ -53,21 +69,28 @@ fn DropHost::pump(self : DropHost) -> Unit {
     return
   }
   let keep : Array[ui::Pick] = []
-  for p in self.reading {
+  let keep_where : Array[Bool] = []
+  for i, p in self.reading {
+    let drive = i < self.into_drive.length() && self.into_drive[i]
     match signals::untracked(fn() { p.files() }) {
-      None => keep.push(p)
+      None => {
+        keep.push(p)
+        keep_where.push(drive)
+      }
       Some(files) => {
         let got : Array[(String, Bytes)] = []
         for f in files {
           got.push((f.name, f.bytes))
         }
-        self.take(got)
+        if drive { self.take_into_drive(got) } else { self.take(got) }
       }
     }
   }
   self.reading.clear()
-  for p in keep {
+  self.into_drive.clear()
+  for i, p in keep {
     self.reading.push(p)
+    self.into_drive.push(keep_where[i])
   }
   if keep.length() > 0 {
     ui::wake_after(30.0)
@@ -78,23 +101,39 @@ fn DropHost::pump(self : DropHost) -> Unit {
 /// Files let go (their names and bytes: a folder's own entry named with a "/" at its end and no bytes) put on the
 /// message within its bounds.
 pub fn DropHost::take(self : DropHost, files : Array[(String, Bytes)]) -> Unit {
-  let m = self.bridge.model
-  let a = admit_files(m.attachments_for(m.thread_now()).length(), files)
-  if a.taken.length() > 0 {
-    self.attached = self.attached + 1
-    self.bridge.picked(comma_app_state::PickFor::PickAttach, a.taken)
-  }
-  // (a folder's own entries are no refusal of a file: only what was a file is said)
-  let said : Array[Refusal] = []
-  for r in a.refused {
-    if !(r is Refusal::Folder(_)) {
-      said.push(r)
+  take_files(self.bridge, files, fn(any : Bool, refused : Array[Refusal]) {
+    if any {
+      self.attached = self.attached + 1
+    }
+    // (a folder's own entries are no refusal of a file: only what was a file is said)
+    let said : Array[Refusal] = []
+    for r in refused {
+      if !(r is Refusal::Folder(_)) {
+        said.push(r)
+      }
+    }
+    if said.length() > 0 {
+      self.refused = self.refused + 1
+      self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(refusal_words(said), "", comma_app_state::NoticeTone::NoticeFailed)))
+    }
+  })
+}
+
+///|
+/// Files let go on Drive put into the folder its list shows (DriveRoute.tsx `onDroppedFiles`): uploaded as files picked
+/// for it are, their rows in the Transfers panel; a folder's own entries carry no bytes and are left out.
+pub fn DropHost::take_into_drive(self : DropHost, files : Array[(String, Bytes)]) -> Unit {
+  let these : Array[(String, Bytes)] = []
+  for f in files {
+    if !f.0.ends_with("/") {
+      these.push(f)
     }
   }
-  if said.length() > 0 {
-    self.refused = self.refused + 1
-    self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(refusal_words(said), "", comma_app_state::NoticeTone::NoticeFailed)))
+  if these.length() == 0 {
+    return
   }
+  self.attached = self.attached + 1
+  self.bridge.picked(comma_app_state::PickFor::PickUpload, these)
 }
 
 ///|

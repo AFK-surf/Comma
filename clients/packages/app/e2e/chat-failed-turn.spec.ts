@@ -1,6 +1,7 @@
 import { expect, test, type Locator } from "@playwright/test";
 import type { SessionHistoryRecord } from "@comma/core-client";
 import { installBrowserTestSession } from "../../../e2e/helpers/browser-auth";
+import { openFloatingRouter } from "../../../e2e/helpers/floating-router";
 import {
   chatSmokeTaskConversation,
   chatSmokeWorkspace,
@@ -18,7 +19,7 @@ test("channel activity follows live participant updates, reconnects, and failure
       token: "comma_sess_channel_activity",
     });
     await page.goto("/");
-    const content = page.getByRole("region", { name: "Content" });
+    const content = await openFloatingRouter(page);
     const slot = content.getByTestId("participant-status-slot");
     await expectCurrentActivitySummary(slot, "Comma’s working on WeChat");
 
@@ -73,6 +74,7 @@ test("channel activity follows live participant updates, reconnects, and failure
     }
 
     await page.reload();
+    await openFloatingRouter(page);
     await expectCurrentActivitySummary(slot, "Comma’s working on Signal");
     await page.emulateMedia({ reducedMotion: "reduce" });
     const text = slot.locator(
@@ -217,7 +219,7 @@ test("Router Task work names the Task, shows its Worker's steps and opens the Ta
       token: "comma_sess_task_activity",
     });
     await page.goto("/");
-    const content = page.getByRole("region", { name: "Content" });
+    const content = await openFloatingRouter(page);
     const slot = content.getByTestId("participant-status-slot");
     await expectCurrentActivitySummary(slot, "Comma’s working on WeChat");
 
@@ -302,7 +304,7 @@ test("Router Task work names the Task, shows its Worker's steps and opens the Ta
     hold.resolve();
     historyHeld = undefined;
 
-    // Home follows the Task's feed while it is shown, and not once it is hidden.
+    // Router follows the Task's feed while it is shown, and releases it once closed.
     expect(stub.openTaskStatusStreamCount).toBe(1);
     const feedRequests = stub.taskStatusStreamRequestCount;
     await row.hover();
@@ -315,6 +317,11 @@ test("Router Task work names the Task, shows its Worker's steps and opens the Ta
     await expect
       .poll(() => stub.taskStatusStreamRequestCount)
       .toBeGreaterThan(feedRequests);
+    await page.getByTestId("floating-router-close").click();
+    await expect(page.getByTestId("floating-router-window")).toHaveAttribute(
+      "data-open",
+      "false"
+    );
     await expect.poll(() => stub.openTaskStatusStreamCount).toBe(1);
   } finally {
     await stub.close();
@@ -342,8 +349,8 @@ test("a failed turn reports the model connection error at the transcript tail", 
       token: "comma_sess_failed_turn",
     });
     await page.goto("/");
-
-    const content = page.getByRole("region", { name: "Content" });
+    // Ensure the floating Router window is open for this conversation test.
+    const content = await openFloatingRouter(page);
     const prompt = content.getByRole("textbox", { name: "AI prompt" });
     await prompt.fill("刚才3点的那个会议的会议记录发一下，我看看");
     await content.getByRole("button", { name: "Send" }).click();
@@ -377,8 +384,8 @@ test("a canonical non-model failure wins over a public tool failure frame", asyn
       token: "comma_sess_non_model_failed_turn",
     });
     await page.goto("/");
-
-    const content = page.getByRole("region", { name: "Content" });
+    // Ensure the floating Router window is open before sending the prompt.
+    const content = await openFloatingRouter(page);
     await content.getByRole("textbox", { name: "AI prompt" }).fill("运行一下命令");
     await content.getByRole("button", { name: "Send" }).click();
     await stub.waitForDraft();

@@ -1,3 +1,4 @@
+import CommaCore
 import Foundation
 
 /// One day of Inbox rows, newest first.
@@ -9,7 +10,7 @@ struct InboxDay: Equatable, Identifiable, Sendable {
 
 /// Why the Inbox shows no rows.
 enum InboxEmptyState: Equatable, Sendable {
-    /// Nothing has finished or needed review yet.
+    /// No non-archived tasks or notifications have arrived yet.
     case nothingYet
     /// Every notification was cleared, or read while showing unread only.
     case caughtUp
@@ -17,12 +18,12 @@ enum InboxEmptyState: Equatable, Sendable {
     case filtered(hidden: Int)
 }
 
-/// The Inbox as a projection of the loaded Task list, like the desktop's Inbox rail: the Tasks that finished
-/// or wait on the member, newest first, never archived Tasks or rows the member cleared.
+/// The Inbox as a projection of the loaded Task list, matching the Web/Desktop Inbox rail: every non-archived
+/// Task newest first, never archived Tasks or rows the member cleared.
 enum InboxProjection {
-    /// The Inbox until the member changes its filter: Needs review, Done, and Cancelled (which includes
-    /// Failed). In progress stays one filter away.
-    static let defaultFilter = TaskListFilter(statuses: [.needsReview, .done, .cancelled])
+    /// Unfiltered Inbox until the member changes its filter, matching Web/Desktop (`unfilteredInbox`):
+    /// In progress, Needs review, Done, Cancelled (including Failed), and Loops.
+    static let defaultFilter = TaskListFilter()
 
     /// Every row the Inbox can show before filtering: Tasks neither archived nor cleared. Filter counts and
     /// the bulk actions' scope start here.
@@ -112,6 +113,16 @@ struct InboxSentRequest: Equatable, Identifiable, Sendable {
     /// Revision in Unix milliseconds, matching the desktop's `inboxDeleted` mark key.
     var revision: Double { updatedAt.timeIntervalSince1970 * 1000 }
     var isPending: Bool { status == "pending" }
+
+    /// Status bucket for filtering, matching Web's `requestRowFacts` in `inboxFilters.ts`.
+    var statusBucket: TaskBucket {
+        if status == "accepted",
+           let trimmed = taskStatus?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmed.isEmpty {
+            return TaskBucket(status: trimmed)
+        }
+        return (status == "pending" || status == "accepted") ? .inProgress : .cancelled
+    }
 }
 
 /// Person-joined notification (`taskRequests.grants` with `status == "active"` and `from_invite == true`).
@@ -186,22 +197,34 @@ struct InboxSection: Equatable, Identifiable, Sendable {
 }
 
 extension InboxProjection {
-    /// Non-task entries that pass `filter`, `unreadOnly`, and `inboxDeleted` marks, matching the desktop's
+    /// Non-task entries that pass `filter`, `unreadOnly`, and `inboxDeleted` marks, matching Web's
     /// `applyInboxRequestFilters` and `TaskRequestInbox` rules:
-    /// - Any non-default status/schedule/platform filter hides request/invitation/joined rows.
+    /// - Platform, Loop, Label, and Client platform filters hide request/invitation/joined rows.
+    /// - Status filters match each entry's bucket (incoming/invitations: `needsReview`; joined: `done`;
+    ///   sent requests: `statusBucket`).
     /// - `unreadOnly` keeps pending incoming requests and collaboration invitations, hiding sent and joined rows.
     static func peopleEntries(_ people: InboxPeopleData, marks: InboxMarks, filter: TaskListFilter,
                               unreadOnly: Bool = false) -> [InboxEntry] {
-        guard filter == defaultFilter else { return [] }
+        guard filter.origins == nil, filter.schedules == nil,
+              filter.labels == nil, filter.clientPlatforms == nil else { return [] }
+        let allows: (TaskBucket) -> Bool = { bucket in
+            filter.statuses.map { $0.contains(bucket) } ?? true
+        }
         var out: [InboxEntry] = []
-        for req in people.incoming { out.append(.incomingRequest(req)) }
-        for invite in people.invitations { out.append(.collaborationInvite(invite)) }
+        if allows(.needsReview) {
+            for req in people.incoming { out.append(.incomingRequest(req)) }
+            for invite in people.invitations { out.append(.collaborationInvite(invite)) }
+        }
         if !unreadOnly {
-            for req in people.sent where req.status != "withdrawn" && !marks.isCleared(id: req.entryID, revision: req.revision) {
+            for req in people.sent where req.status != "withdrawn"
+                && allows(req.statusBucket)
+                && !marks.isCleared(id: req.entryID, revision: req.revision) {
                 out.append(.sentRequest(req))
             }
-            for item in people.joined where !marks.isCleared(id: item.entryID, revision: item.revision) {
-                out.append(.peopleJoined(item))
+            if allows(.done) {
+                for item in people.joined where !marks.isCleared(id: item.entryID, revision: item.revision) {
+                    out.append(.peopleJoined(item))
+                }
             }
         }
         return out

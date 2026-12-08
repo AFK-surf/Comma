@@ -394,6 +394,182 @@ defmodule SalixIM.TaskCardProjection do
     end
   end
 
+  @loop_fields ~w(trigger status paused_by ended_reason next_run_at last_run_at run_count updated_at)
+
+  @doc """
+  Puts the Task's Background Loop on the card payload: its trigger, status,
+  next and last run, run count and why it stopped, read once per card
+  delivery by Group and Task (`SalixStore.Loops.list_by_tasks/2`, indexed;
+  a Task has at most one Loop). A Task without one drops the field; a failed
+  read keeps what the card had. The Loop's own error text stays off the
+  card, which people outside the team read: only whether it failed.
+
+  The card shows the Loop as of the Task's latest delivery: a Loop that
+  stops without a Task message shows as stopped at the next one.
+
+  Its times are in the Loop's cron timezone, else in the requester's
+  timezone the Task keeps: their device timezone, else the one the Router
+  stated when it created the Task (`requester_timezone`), else UTC. An
+  `every_minutes` trigger has no timezone: it is not needed to compute it.
+  """
+  def put_loop(
+        payload,
+        %{"agent_group_id" => group_id, "conversation_id" => conversation_id} = rec
+      )
+      when is_binary(group_id) and is_binary(conversation_id) do
+    case SalixStore.Loops.list_by_tasks(group_id, [conversation_id]) do
+      {:ok, []} ->
+        Map.delete(payload, "loop")
+
+      {:ok, [loop | _]} ->
+        facts =
+          loop
+          |> Map.take(@loop_fields)
+          |> Map.put("failed", loop_failed?(loop))
+          |> Map.put("requester_timezone", requester_timezone(rec))
+          |> Map.reject(fn {_key, value} -> is_nil(value) end)
+
+        Map.put(payload, "loop", facts)
+
+      _unavailable ->
+        payload
+    end
+  end
+
+  def put_loop(payload, _rec), do: payload
+
+  defp requester_timezone(rec) do
+    Enum.find(
+      [rec["conversation_origin_timezone"], rec["conversation_stated_timezone"]],
+      &known_zone?/1
+    )
+  end
+
+  defp known_zone?(zone),
+    do: is_binary(zone) and zone != "" and match?({:ok, _}, DateTime.now(zone))
+
+  # A Loop keeps the diagnostic of a fault it restarted from, so its
+  # `failure` alone does not say how it stopped: a later clean exit keeps it.
+  # Only a failed Loop or a non-zero exit is an error.
+  defp loop_failed?(%{"status" => "failed"}), do: true
+
+  defp loop_failed?(%{"status" => "paused", "paused_by" => "exited", "exit_code" => code}),
+    do: is_integer(code) and code != 0
+
+  defp loop_failed?(_loop), do: false
+
+  @doc """
+  The card's status while its Task is open and its Loop does not run:
+  `{"error", "Loop stopped"}` for a Loop that stays stopped until someone
+  acts (an error, its run budget, the active Loop quota, an unreachable
+  Task), `{"pending", "Loop paused"}` for one paused on purpose, waiting for
+  its device, or whose program finished. Nil while the Loop runs or without
+  one.
+  """
+  def loop_status(%{"loop" => %{"status" => status} = loop})
+      when status in ["paused", "failed"] do
+    if loop_needs_attention?(loop),
+      do: {"error", "Loop stopped"},
+      else: {"pending", "Loop paused"}
+  end
+
+  def loop_status(_payload), do: nil
+
+  defp loop_needs_attention?(%{"status" => "failed"}), do: true
+  defp loop_needs_attention?(%{"failed" => true}), do: true
+
+  defp loop_needs_attention?(%{"paused_by" => paused_by}),
+    do: paused_by in ["budget", "quota", "undeliverable"]
+
+  defp loop_needs_attention?(_loop), do: false
+
+  @doc """
+  The card's Loop line: how often it runs, the next and last run in its
+  timezone, how many runs, or why it stopped or ended. Empty without a Loop.
+  """
+  def loop_line(%{"loop" => %{} = loop} = payload) do
+    tz = loop_timezone(loop)
+    runs = runs_text(loop["run_count"])
+
+    case loop["status"] do
+      "pending" ->
+        join_loop(["Loop starting", cadence(loop["trigger"])])
+
+      status when status in ["paused", "failed"] ->
+        {_status, label} = loop_status(payload)
+
+        join_loop([
+          "#{label} #{loop_time(loop["updated_at"], tz)} (#{tz}): #{stop_reason(loop)}",
+          runs
+        ])
+
+      "ended" ->
+        join_loop(["Loop ended: #{end_reason(loop["ended_reason"])}", runs])
+
+      _active ->
+        join_loop([
+          "Loop",
+          cadence(loop["trigger"]),
+          if(is_integer(loop["next_run_at"]),
+            do: "next run #{loop_time(loop["next_run_at"], tz)} (#{tz})"
+          ),
+          if(is_integer(loop["last_run_at"]),
+            do: "last run #{loop_time(loop["last_run_at"], tz)}"
+          ),
+          runs
+        ])
+    end
+  end
+
+  def loop_line(_payload), do: ""
+
+  defp join_loop(parts), do: parts |> Enum.reject(&(&1 in [nil, ""])) |> Enum.join(" · ")
+
+  defp cadence(%{"every_minutes" => minutes}) when is_integer(minutes), do: "every #{minutes} min"
+  defp cadence(%{"cron" => _cron}), do: "on a schedule"
+  defp cadence(_event_trigger), do: "runs on events"
+
+  defp loop_timezone(loop) do
+    Enum.find(
+      [get_in(loop, ["trigger", "timezone"]), loop["requester_timezone"]],
+      "UTC",
+      &known_zone?/1
+    )
+  end
+
+  defp runs_text(1), do: "1 run"
+  defp runs_text(count) when is_integer(count) and count > 1, do: "#{count} runs"
+  defp runs_text(_count), do: nil
+
+  defp stop_reason(%{"failed" => true}), do: "it stopped after an error"
+  defp stop_reason(%{"status" => "failed"}), do: "it stopped after an error"
+  defp stop_reason(%{"paused_by" => "exited"}), do: "its program finished"
+  defp stop_reason(%{"paused_by" => "user"}), do: "someone paused it"
+  defp stop_reason(%{"paused_by" => "device:" <> _}), do: "waiting for its device to connect"
+  defp stop_reason(%{"paused_by" => "archive"}), do: "the Task was archived"
+  defp stop_reason(%{"paused_by" => "budget"}), do: "its run budget ran out"
+  defp stop_reason(%{"paused_by" => "quota"}), do: "too many Loops are active"
+  defp stop_reason(%{"paused_by" => "undeliverable"}), do: "its Task could not be reached"
+  defp stop_reason(_loop), do: "paused"
+
+  defp end_reason("max_runs"), do: "it reached its run limit"
+  defp end_reason("ends_at"), do: "it reached its end time"
+  defp end_reason("cancelled"), do: "it was cancelled"
+  defp end_reason(_reason), do: "it finished"
+
+  @weekdays ~w(Mon Tue Wed Thu Fri Sat Sun)
+
+  defp loop_time(ms, tz) when is_integer(ms) do
+    with {:ok, utc} <- DateTime.from_unix(ms, :millisecond),
+         {:ok, local} <- DateTime.shift_zone(utc, tz) do
+      Enum.at(@weekdays, Date.day_of_week(local) - 1) <> Calendar.strftime(local, " %m-%d %H:%M")
+    else
+      _ -> "?"
+    end
+  end
+
+  defp loop_time(_ms, _tz), do: "?"
+
   @doc """
   The Task Session's own model choice (`SalixAgent.ModelChoice`), kept on the
   Worker participant, or nil when the Session follows its Agent.

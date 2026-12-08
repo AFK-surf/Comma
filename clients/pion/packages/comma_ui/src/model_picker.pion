@@ -395,7 +395,7 @@ pub fn model_picker_node(parent : view::View, layer : Layer, picker : ModelPicke
   })
   let h = layer.holder(trigger)
   escape_closes(h, fn() { picker.open.get() }, close)
-  h.show(fn() { picker.open.get() }, fn(c : view::View) { closes_outside(c, close, "Close " + label) })
+  h.show(fn() { picker.open.get() }, fn(c : view::View) { closes_outside(c, close, close_label(label)) })
   h.show(fn() { picker.open.get() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
     let e = opening(p, fn() { picker.open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
     let _ = p.beside(trigger.id(), side=view::Side::Bottom, along=view::Along::End, offset=comma_tokens::space_xs)
@@ -512,7 +512,7 @@ pub fn model_picker_node(parent : view::View, layer : Layer, picker : ModelPicke
         let ah = layer.holder(acct)
         let close_accounts = fn() { cause(fn() { accounts_open.set(false) }) }
         escape_closes(ah, fn() { accounts_open.get() }, close_accounts)
-        ah.show(fn() { accounts_open.get() }, fn(c : view::View) { closes_outside(c, close_accounts, "Close " + labels.account) })
+        ah.show(fn() { accounts_open.get() }, fn(c : view::View) { closes_outside(c, close_accounts, close_label(labels.account)) })
         ah.show(fn() { accounts_open.get() }, leave=comma_tokens::ms_menu_exit, fn(ap : view::View) -> Unit {
           let ae = opening(ap, fn() { accounts_open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
           // (MenuPopover `placement="right bottom"`, `offset spacing.md`)

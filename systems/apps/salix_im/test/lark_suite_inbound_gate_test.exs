@@ -913,5 +913,133 @@ defmodule SalixIM.LarkSuiteInboundGateTest do
       assert {:deny, :not_in_inbound_whitelist} =
                SalixIM.LarkSuiteInboundGate.admit(provider, connect, p2p("om_cxo_dept"))
     end
+
+    @tag provider: provider, kind: "standard"
+    test "#{provider}: backfill_policy and admit_history_item? filter external senders fail-closed when deny_external is true",
+         ctx do
+      %{connect: connect, group_id: group_id} = ctx
+      connect = Map.put(connect, "tenant_key", "tk_gate")
+
+      # With deny_external off, backfill admits all history items.
+      SalixAgent.TestSupport.create_control_group!(group_id, %{
+        "inbound_whitelist" => %{"restricted" => false, "members" => []}
+      })
+
+      assert {:ok, %{deny_external: false} = open_policy} =
+               SalixIM.LarkSuiteInboundGate.backfill_policy(connect)
+
+      external_item = %{
+        "message_id" => "om_hist_ext",
+        "sender" => %{"id" => "ou_ext", "sender_type" => "user", "tenant_key" => "tk_other"}
+      }
+
+      assert SalixIM.LarkSuiteInboundGate.admit_history_item?(connect, open_policy, external_item)
+
+      # With deny_external on, only same-tenant history items with known connect tenant_key pass.
+      SalixAgent.TestSupport.create_control_group!(group_id, %{
+        "inbound_whitelist" => %{
+          "restricted" => false,
+          "members" => [],
+          "deny_external" => true
+        }
+      })
+
+      assert {:ok, %{deny_external: true} = strict_policy} =
+               SalixIM.LarkSuiteInboundGate.backfill_policy(connect)
+
+      internal_item = %{
+        "message_id" => "om_hist_int",
+        "sender" => %{"id" => @human, "sender_type" => "user", "tenant_key" => "tk_gate"}
+      }
+
+      missing_sender_tenant = %{
+        "message_id" => "om_hist_missing",
+        "sender" => %{"id" => @human, "sender_type" => "user"}
+      }
+
+      assert SalixIM.LarkSuiteInboundGate.admit_history_item?(
+               connect,
+               strict_policy,
+               internal_item
+             )
+
+      refute SalixIM.LarkSuiteInboundGate.admit_history_item?(
+               connect,
+               strict_policy,
+               external_item
+             )
+
+      refute SalixIM.LarkSuiteInboundGate.admit_history_item?(
+               connect,
+               strict_policy,
+               missing_sender_tenant
+             )
+
+      refute SalixIM.LarkSuiteInboundGate.admit_history_item?(
+               Map.delete(connect, "tenant_key"),
+               strict_policy,
+               internal_item
+             )
+    end
+
+    @tag provider: provider, kind: "standard"
+    test "#{provider}: deny_external runs before strict_governance on external chat_join and silently blocks the chat; reactions are gated",
+         ctx do
+      %{connect: connect, group_id: group_id} = ctx
+      provider = connect["provider"]
+      connect = Map.put(connect, "tenant_key", "tk_gate")
+
+      SalixAgent.TestSupport.create_control_group!(group_id, %{
+        "strict_governance" => true,
+        "lead_principals" => ["provider_user|#{connect["connect_id"]}|ou_lead"],
+        "inbound_whitelist" => %{
+          "restricted" => true,
+          "members" => [],
+          "deny_external" => true
+        }
+      })
+
+      external_join =
+        put_in(chat_join("ev_ext_gov_join"), ["event", "operator_tenant_key"], "tk_other")
+
+      assert {:deny, :external_sender} =
+               SalixIM.LarkSuiteInboundGate.admit(provider, connect, external_join)
+
+      assert ignored_answer?(
+               provider,
+               socket(provider, connect, external_join),
+               :external_sender
+             )
+
+      # The unauthorized chat was still silently blocked under strict governance,
+      # without posting a welcome or sending lead notification DMs.
+      assert SalixIM.SwarmGovernance.blocked?(connect, @chat) == true
+      refute_received {:open_api, "POST", ["im", "v1", "messages"], _body}
+
+      # Reaction callbacks from unlisted or external users are denied.
+      unlisted_reaction = %{
+        "schema" => "2.0",
+        "header" => %{
+          "app_id" => connect["app_id"],
+          "event_type" => "im.message.reaction.created_v1",
+          "event_id" => "ev_react_1",
+          "tenant_key" => "tk_gate"
+        },
+        "event" => %{
+          "operator_type" => "user",
+          "user_id" => %{"open_id" => "ou_outsider"},
+          "reaction_type" => %{"emoji_type" => "THUMBSUP"}
+        }
+      }
+
+      external_reaction =
+        put_in(unlisted_reaction, ["event", "user_id", "tenant_key"], "tk_other")
+
+      assert {:deny, :external_sender} =
+               SalixIM.LarkSuiteInboundGate.admit(provider, connect, external_reaction)
+
+      assert {:deny, :not_in_inbound_whitelist} =
+               SalixIM.LarkSuiteInboundGate.admit(provider, connect, unlisted_reaction)
+    end
   end
 end

@@ -1,0 +1,110 @@
+// A message sent while its files are still on their way (conversationChannel.ts `enqueueSend` with `uploads`, then
+// `awaitUploads` and one `transmitReady`): it stands in the chat as sending at once, the words as typed, and goes as one
+// request once each of its files is in the workspace's files (drive_io.pion), its words then naming them
+// (`composeUploadedMessage`: `Attached files in your workspace:`). A file whose upload fails leaves the message failed
+// (`chat_upload_failed`), never sent without it. Where the chat is not open yet (Home's Router chat being resolved), the
+// words wait unseen and go through Home's own queue once ready.
+
+import "comma_protocol"
+
+///|
+/// A message held for its files: its chat ("" none open yet: `thread`), its request id, its words and its files (name,
+/// the upload's key).
+struct HeldSend {
+  thread : String
+  conv : String
+  crid : String
+  text : String
+  files : Array[(String, String)]
+}
+
+///|
+/// Words with their workspace files named (composeMessageWithAttachments): none, the words as they are.
+pub fn words_with_files(text : String, files : Array[(String, String)]) -> String {
+  if files.length() == 0 {
+    return text
+  }
+  let t = text.trim()
+  let b = StringBuilder::new()
+  b.write_string(if t == "" { "I've attached some files:" } else { t })
+  b.write_string("\n\n" + comma_protocol::ATTACHED_FILES_HEADER)
+  for f in files {
+    b.write_string("\n- " + f.0 + " (workspace file: " + f.1 + ")")
+  }
+  b.to_string()
+}
+
+fn Core::send_after_uploads(self : Core, thread : String, text : String, files : ImmArray[(String, String)]) -> Unit {
+  let words = text.trim()
+  if words == "" && files.length() == 0 {
+    return
+  }
+  let conv = if thread == "home" { self.home_conversation() } else { Some(thread) }
+  let held = match conv {
+    Some(cv) =>
+      match self.chats.get(cv) {
+        Some(c) => {
+          let crid = self.random_id("cr")
+          c.sends.push(PendingSend::{ client_request_id: crid, text: words, status: SendStatus::Sending, created_at: self.now })
+          self.ver_chats = self.ver_chats + 1
+          HeldSend::{ thread, conv: cv, crid, text: words, files: files.to_array() }
+        }
+        None => HeldSend::{ thread, conv: "", crid: "", text: words, files: files.to_array() }
+      }
+    None => HeldSend::{ thread, conv: "", crid: "", text: words, files: files.to_array() }
+  }
+  self.live.held.push(held)
+  // (files already there: it goes now)
+  self.release_held()
+}
+
+// The held messages whose files are all in: sent, once each; those with a file that failed: failed.
+fn Core::release_held(self : Core) -> Unit {
+  if self.live.held.length() == 0 {
+    return
+  }
+  let left : Array[HeldSend] = []
+  for h in self.live.held {
+    let named : Array[(String, String)] = []
+    let mut failed = false
+    let mut waiting = false
+    for f in h.files {
+      match self.live.drive.uploads.get(f.1) {
+        Some(GroupUpload::Uploaded(p)) => named.push((f.0, p))
+        Some(GroupUpload::UploadFailed(_)) => failed = true
+        _ => waiting = true
+      }
+    }
+    if waiting && !failed {
+      left.push(h)
+      continue
+    }
+    match (h.conv, self.chats.get(h.conv)) {
+      ("", _) =>
+        if !failed {
+          let all = words_with_files(h.text, named)
+          if h.thread == "home" {
+            self.send_home(all)
+          } else {
+            self.set_composer(h.thread, all)
+            self.send(h.thread)
+          }
+        }
+      (_, Some(c)) =>
+        if failed {
+          self.set_send_status(c, h.crid, SendStatus::Failed("chat_upload_failed"))
+        } else {
+          let all = words_with_files(h.text, named)
+          for i, s in c.sends {
+            if s.client_request_id == h.crid {
+              c.sends[i] = PendingSend::{ ..s, text: all }
+            }
+          }
+          self.post_send(c, h.crid, all)
+          self.keep_sends(c)
+        }
+      _ => ()
+    }
+  }
+  self.live.held = left
+}

@@ -1,5 +1,392 @@
-test "browser sidebar: address punctuation stays in the frame source" {
-  let page = framed_page("https://example.com/search?q=\"<sample>\"&lang=en")
-  debug_assert(page.contains("src=\"https://example.com/search?q=&quot;&lt;sample>&quot;&amp;lang=en\""), "the address stays in one attribute")
-  debug_assert(page.contains("referrerpolicy=\"no-referrer\""), "the embedded site gets no referrer")
+// The Chat Sidebar's browser on the desktop (browser_host.pion) over Invar's scripted host: each tab a web view of the
+// open web at the top level, driven and followed through comma_app's port; a tab's view kept while its tab is open and
+// closed with it; whose data a view keeps, and the data let go of at Settings' clear and with a Team workspace lost;
+// what a site may use kept by the desk.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_host"
+import "comma_protocol"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// A window showing the web view of the tab `shown` says (0: none), the desktop's browser installed for a signed-in
+// bridge.
+struct BrowserRig {
+  t : ui::Tester
+  b : comma_bridge::Bridge
+  port : comma_app::BrowserPort
+  shown : signals::Signal[Int]
+  sites : comma_host::SitePermissions
+}
+
+fn browser_rig(bridge? : comma_bridge::Bridge) -> BrowserRig {
+  let shown = signals::signal(0)
+  let b = match bridge { Some(b) => b; None => signed_in_bridge() }
+  let layer = comma_ui::Layer::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    comma_ui::layer_node(root, layer)
+    comma_app::set_chat_layer(layer)
+    root.switch_by(fn() { shown.get() }, fn(slot : view::View, tab : Int) -> Unit {
+      let _ = slot.fill()
+      if tab == 0 {
+        return
+      }
+      for p in signals::untracked(fn() { b.model.ui.browser_tabs.get() }) {
+        if p.id == tab {
+          match comma_app::browser_view() {
+            Some(port) => { let _ = (port.mount)(slot, tab, p.url) }
+            None => ()
+          }
+        }
+      }
+    })
+  }, w=900.0, h=700.0)
+  install_surfaces(b, [])
+  let sites = comma_host::SitePermissions::new()
+  follow_site_permissions(sites)
+  let port = match comma_app::browser_view() {
+    Some(p) => p
+    None => abort("the desktop gives the browser's port")
+  }
+  BrowserRig::{ t, b, port, shown, sites }
+}
+
+fn BrowserRig::open(self : BrowserRig, url : String) -> Int {
+  self.b.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Browser))
+  self.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab(url)))
+  let tab = self.b.model.ui.browser_at.get()
+  self.show(tab)
+  tab
+}
+
+fn BrowserRig::show(self : BrowserRig, tab : Int) -> Unit {
+  self.shown.set(tab)
+  self.t.frame(ms=16.0)
+  self.t.frame(ms=16.0)
+}
+
+// (the scripted host's id of tab `tab`'s web view; 0 none)
+fn BrowserRig::view(self : BrowserRig, tab : Int) -> Int {
+  match browser_view_of(tab) {
+    Some(v) => v.view.id()
+    None => 0
+  }
+}
+
+fn BrowserRig::now(self : BrowserRig, tab : Int) -> comma_app::BrowserNow {
+  match (self.port.now)(tab) {
+    Some(n) => n
+    None => comma_app::BrowserNow::{ url: "", title: "", icon: "", can_back: false, can_forward: false, loading: false, progress: 0.0, error: "no view" }
+  }
+}
+
+fn BrowserRig::done(self : BrowserRig) -> Unit {
+  comma_app::set_browser_view(None)
+  for v in browser_views {
+    browser_close(v)
+  }
+  browser_views.clear()
+  self.t.dispose()
+}
+
+test "browser P1-292, P1-177: a tab is a web view of the open web itself, never a frame; back, forward, reload and stop drive it and it says where it is" {
+  let rig = browser_rig()
+  let tab = rig.open("https://github.com/login")
+  let id = rig.view(tab)
+  debug_assert(id != 0 && browser_views.length() == 1, "one web view for the tab")
+  // (a browser of Invar's, kind 5: the site's own top-level page, so `X-Frame-Options: DENY` and `frame-ancestors` do
+  // not apply to it; the old page with the site in a sandboxed frame is no more)
+  debug_assert(rig.t.browser_partition(id) == Some("comma-browser") && rig.t.browser_persistent(id), "a browser view, its data kept on the device: \{rig.t.browser_partition(id).unwrap_or("none")}")
+  debug_assert(rig.now(tab).url == "https://github.com/login" && !rig.now(tab).can_back && !rig.now(tab).can_forward, "at its address, a first page")
+  rig.t.browser_follows(id, "https://github.com/session", user_gesture=true)
+  rig.t.browser_page(id, title="Sign in", loading=true)
+  rig.t.browser_progress(id, 0.4)
+  rig.t.frame(ms=16.0)
+  let on = rig.now(tab)
+  debug_assert(on.url == "https://github.com/session" && on.title == "Sign in" && on.can_back && !on.can_forward && on.loading && (on.progress - 0.4).abs() < 0.001, "a link followed: \{on.url} \{on.title} \{on.progress}")
+  (rig.port.go)(tab, comma_app::BrowserGo::GoStop)
+  debug_assert(rig.t.browser_stops(id) == 1, "its load stopped")
+  rig.t.browser_page(id, loading=false)
+  rig.t.frame(ms=16.0)
+  debug_assert(!rig.now(tab).loading && rig.now(tab).progress == 1.0, "at rest")
+  (rig.port.go)(tab, comma_app::BrowserGo::GoBack)
+  rig.t.frame(ms=16.0)
+  debug_assert(rig.now(tab).url == "https://github.com/login" && rig.now(tab).can_forward && !rig.now(tab).can_back, "back at the first: \{rig.now(tab).url}")
+  (rig.port.go)(tab, comma_app::BrowserGo::GoForward)
+  rig.t.frame(ms=16.0)
+  debug_assert(rig.now(tab).url == "https://github.com/session", "forward again")
+  (rig.port.go)(tab, comma_app::BrowserGo::GoReload)
+  debug_assert(rig.t.browser_reloads(id) == 1, "loaded again once")
+  // (an address typed: the same view taken there; the page's own word of where it is never sent back to it)
+  (rig.port.load)(tab, "https://github.com/session")
+  (rig.port.load)(tab, "https://www.feishu.cn/")
+  rig.t.frame(ms=16.0)
+  debug_assert(rig.now(tab).url == "https://www.feishu.cn/" && rig.now(tab).can_back && rig.view(tab) == id && browser_views.length() == 1, "taken there in the same view: \{rig.now(tab).url}")
+  debug_assert(rig.now(tab).title == "", "the page left's title is not said of the next")
+  // (never anything but the web)
+  (rig.port.load)(tab, "file:///etc/passwd")
+  (rig.port.load)(tab, "javascript:alert(1)")
+  rig.t.frame(ms=16.0)
+  debug_assert(rig.now(tab).url == "https://www.feishu.cn/" && rig.now(tab).error == "", "refused before the view is asked")
+  rig.t.browser_fails(id, "the server could not be found")
+  rig.t.frame(ms=16.0)
+  debug_assert(rig.now(tab).error == "the server could not be found" && !rig.now(tab).loading, "why a load failed, as the host says it")
+  debug_assert(grab_browser() is None, "its picture asked of the view shown")
+  rig.done()
+}
+
+test "browser P1-293: a tab left for another and shown again is the same web view where it was, never loaded again; closed with its tab" {
+  let rig = browser_rig()
+  rig.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-1"))))
+  let a = rig.open("https://example.com/form")
+  let id_a = rig.view(a)
+  rig.t.browser_follows(id_a, "https://example.com/form?step=2", user_gesture=true)
+  rig.t.frame(ms=16.0)
+  let b = rig.open("https://example.org/")
+  let id_b = rig.view(b)
+  // (A's page goes on of its own while B shows: a redirect landing late)
+  rig.t.browser_follows(id_a, "https://example.com/form?step=3")
+  rig.t.frame(ms=16.0)
+  debug_assert(id_b != 0 && id_b != id_a && browser_views.length() == 2, "each tab its own view")
+  debug_assert(rig.t.browser_partition(id_a) is Some(_), "A's view is still open while B shows")
+  rig.show(a)
+  debug_assert(rig.view(a) == id_a && rig.t.browser_reloads(id_a) == 0 && rig.now(a).url == "https://example.com/form?step=3" && rig.now(a).can_back, "the same view, where it went while hidden, never sent back to the address its tab knew")
+  // (another conversation shown: its sidebar's own; this one's pages are kept, their views with them)
+  rig.shown.set(0)
+  rig.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-2"))))
+  rig.t.frame(ms=16.0)
+  rig.t.frame(ms=16.0)
+  debug_assert(browser_views.length() == 2 && rig.t.browser_partition(id_a) is Some(_), "kept with its conversation's sidebar")
+  rig.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-1"))))
+  rig.show(a)
+  debug_assert(rig.view(a) == id_a && rig.t.browser_reloads(id_a) == 0 && rig.now(a).url == "https://example.com/form?step=3", "back beside its Task: still the same")
+  // (its tab closed: its view goes, the other's stays)
+  rig.shown.set(0)
+  rig.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab("page:\{b}")))
+  rig.t.frame(ms=16.0)
+  rig.t.frame(ms=16.0)
+  debug_assert(browser_views.length() == 1 && rig.view(b) == 0 && rig.t.browser_partition(id_b) is None && rig.t.browser_partition(id_a) is Some(_), "closed with its tab")
+  debug_assert((rig.port.now)(b) is None, "nothing said of a view that is gone")
+  rig.b.act(comma_app_state::AppAction::SignedOut)
+  rig.t.frame(ms=16.0)
+  debug_assert(browser_views.length() == 0 && rig.t.browser_partition(id_a) is None, "none kept past the account")
+  rig.done()
+}
+
+test "browser P1-195, P1-193: sign-ins shared until Settings separates them by Task; the clear lets go of every partition of the workspace" {
+  let rig = browser_rig()
+  rig.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-1"))))
+  let a = rig.open("https://example.com/")
+  rig.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-2"))))
+  let b = rig.open("https://example.com/")
+  debug_assert(rig.t.browser_partition(rig.view(a)) == Some("comma-browser") && rig.t.browser_partition(rig.view(b)) == Some("comma-browser"), "two Tasks share one sign-in")
+  rig.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("browserIsolated", "true"))))
+  let c = rig.open("https://example.com/")
+  rig.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-1"))))
+  let d = rig.open("https://example.com/")
+  debug_assert(rig.t.browser_partition(rig.view(c)) == Some("comma-browser.task-t-2") && rig.t.browser_partition(rig.view(d)) == Some("comma-browser.task-t-1"), "each Task its own: \{rig.t.browser_partition(rig.view(c)).unwrap_or("none")} \{rig.t.browser_partition(rig.view(d)).unwrap_or("none")}")
+  debug_assert(rig.t.browser_persistent(rig.view(c)), "kept on the device")
+  debug_assert(rig.t.browser_partition(rig.view(a)) == Some("comma-browser"), "a tab already open keeps the one it has")
+  debug_assert(comma_app_state::browser_partitions_read(rig.b.model.pref(browser_partitions_pref, "")) == ["comma-browser", "comma-browser.task-t-2", "comma-browser.task-t-1"], "each kept by name: \{rig.b.model.pref(browser_partitions_pref, "")}")
+  debug_assert(rig.t.browser_drops().length() == 0, "nothing let go of yet")
+  // (Settings › Browser's clear, confirmed)
+  debug_assert(comma_app::clear_browser_logins(), "cleared")
+  let drops = rig.t.browser_drops()
+  debug_assert(drops.length() == 3 && drops.contains("comma-browser") && drops.contains("comma-browser.task-t-1") && drops.contains("comma-browser.task-t-2"), "the workspace's own and each Task's: \{drops.length()}")
+  debug_assert(rig.t.browser_cleared(rig.view(a)) == 1 && rig.t.browser_cleared(rig.view(d)) == 1, "the pages open lose their cookies at once")
+  debug_assert(rig.t.browser_reloads(rig.view(a)) == 1 && rig.t.browser_reloads(rig.view(d)) == 1, "and load again signed out")
+  debug_assert(rig.b.model.pref(browser_partitions_pref, "") == "", "no name kept of data that is gone")
+  rig.done()
+}
+
+test "browser P2-278: a Team workspace the account no longer has loses its browser data; the shared one and the Teams it has keep theirs" {
+  let rig = browser_rig()
+  rig.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(browser_partitions_pref, "comma-browser\ncomma-browser-ws-w-gone\ncomma-browser-ws-w-gone.task-t-7\ncomma-browser-ws-w-here"))))
+  // (signed out, or the list not read yet: nothing is judged lost)
+  rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([], "")))
+  rig.t.frame(ms=16.0)
+  debug_assert(rig.t.browser_drops().length() == 0, "no list, no loss")
+  rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "w-here", name: "Here", kind: "standard", org_name: "", icon_hash: "" }, comma_app_state::WorkspaceRef::{ id: "personal", name: "Lin", kind: "standard", org_name: "", icon_hash: "" }], "w-here")))
+  rig.t.frame(ms=16.0)
+  debug_assert(rig.t.browser_drops() == ["comma-browser-ws-w-gone", "comma-browser-ws-w-gone.task-t-7"], "the lost Team's and its Task's: \{rig.t.browser_drops().length()}")
+  debug_assert(rig.b.model.pref(browser_partitions_pref, "") == "comma-browser\ncomma-browser-ws-w-here", "the rest kept: \{rig.b.model.pref(browser_partitions_pref, "")}")
+  rig.t.frame(ms=16.0)
+  debug_assert(rig.t.browser_drops().length() == 2, "let go of once")
+  rig.done()
+}
+
+test "browser: installed again for another bridge, the one before is looked at no more" {
+  let rig = browser_rig()
+  let lost = "comma-browser\ncomma-browser-ws-w-gone"
+  let here = [comma_app_state::WorkspaceRef::{ id: "w-here", name: "Here", kind: "standard", org_name: "", icon_hash: "" }]
+  // (another bridge takes the browser: the first one's model is no longer tidied before a frame)
+  let next = signed_in_bridge()
+  install_surfaces(next, [])
+  rig.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(browser_partitions_pref, lost))))
+  rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(here, "w-here")))
+  rig.t.frame(ms=16.0)
+  rig.t.frame(ms=16.0)
+  debug_assert(rig.t.browser_drops().length() == 0 && rig.b.model.pref(browser_partitions_pref, "") == lost, "the bridge before is let go of: \{rig.t.browser_drops().length()}")
+  next.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(browser_partitions_pref, lost))))
+  next.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(here, "w-here")))
+  rig.t.frame(ms=16.0)
+  debug_assert(rig.t.browser_drops() == ["comma-browser-ws-w-gone"] && browser_tidy_hook.length() == 1, "the one installed now is, once")
+  rig.done()
+}
+
+test "browser P1-294, P1-298: what a site may use is the desk's book: read by origin, changed with no ask waiting, reset" {
+  let rig = browser_rig()
+  let saved : Array[String] = []
+  rig.sites.on_change(fn() { saved.push(rig.sites.to_json()) })
+  rig.sites.change("https://meet.google.com", "microphone", comma_host::SiteChoice::Allow)
+  debug_assert((rig.port.site)("https://meet.google.com/abc") == Some(comma_app::SiteNow::{ origin: "https://meet.google.com", microphone: "allow", camera: "ask" }), "as kept, by the page's origin")
+  debug_assert((rig.port.site)("http://example.com/") is None, "a page not over HTTPS may use neither")
+  (rig.port.set_site)("https://meet.google.com/abc", "microphone", "block")
+  (rig.port.set_site)("https://meet.google.com/abc", "camera", "allow")
+  debug_assert(rig.sites.waiting() == 0 && rig.sites.choices_for("https://meet.google.com") == comma_host::SiteChoices::{ microphone: comma_host::SiteChoice::Block, camera: comma_host::SiteChoice::Allow }, "kept with no ask waiting")
+  debug_assert(saved[saved.length() - 1] == "{\"https://meet.google.com\":{\"microphone\":\"block\",\"camera\":\"allow\"}}", "written as site-permissions.json holds it: \{saved[saved.length() - 1]}")
+  (rig.port.set_site)("https://meet.google.com/abc", "camera", "sometimes")
+  debug_assert(rig.sites.choices_for("https://meet.google.com").camera == comma_host::SiteChoice::Allow, "a choice that is none changes nothing")
+  (rig.port.reset_site)("https://meet.google.com/abc")
+  debug_assert((rig.port.site)("https://meet.google.com/") == Some(comma_app::SiteNow::{ origin: "https://meet.google.com", microphone: "ask", camera: "ask" }) && saved[saved.length() - 1] == "{}", "both asked again")
+  debug_assert(rig.port.site_enforced && !rig.port.imports, "the web view follows what is kept, and imports no other browser's sign-ins")
+  rig.done()
+}
+
+// (the page of tab `tab` asks for `kinds`, as its host tells it: the host's name for the ask)
+fn BrowserRig::asks(self : BrowserRig, tab : Int, kinds : Array[String], from~ : String = "https://meet.google.com", main_frame~ : Bool = true) -> Int {
+  let ask = self.t.browser_asks_media(self.view(tab), from, kinds, main_frame=main_frame)
+  self.t.run_shown(400.0)
+  ask
+}
+
+fn BrowserRig::answers(self : BrowserRig, tab : Int) -> Array[(Int, Bool)] {
+  self.t.browser_media_answers(self.view(tab))
+}
+
+fn BrowserRig::asked(self : BrowserRig, kinds : String) -> Bool {
+  self.t.find("https://meet.google.com wants to use your " + kinds) is Some(_)
+}
+
+fn BrowserRig::press(self : BrowserRig, label : String) -> Unit {
+  self.t.click(view::Role::Button, label~)
+  self.t.run_shown(800.0)
+}
+
+test "browser P1-294, P1-298: a page's ask is answered at once by what is kept, else by the person, whose Allow or Block is kept" {
+  let rig = browser_rig()
+  let saved : Array[String] = []
+  rig.sites.on_change(fn() { saved.push(rig.sites.to_json()) })
+  let tab = rig.open("https://meet.google.com/abc")
+  let first = rig.asks(tab, ["audio"])
+  debug_assert(first > 0 && rig.asked("microphone") && rig.answers(tab) == [], "nothing kept: asked of the person, the page waits")
+  rig.press("Allow")
+  debug_assert(rig.answers(tab) == [(first, true)] && !rig.asked("microphone"), "allowed, the dialog gone")
+  debug_assert(saved == ["{\"https://meet.google.com\":{\"microphone\":\"allow\",\"camera\":\"ask\"}}"], "kept for the site")
+  let second = rig.asks(tab, ["audio"])
+  debug_assert(rig.answers(tab) == [(first, true), (second, true)] && !rig.asked("microphone"), "allowed before: at once, not asked")
+  // (the microphone allowed before: the camera alone is asked for)
+  let third = rig.asks(tab, ["audio", "video"])
+  debug_assert(rig.asked("camera"), "asked for the camera")
+  rig.press("Block")
+  let fourth = rig.asks(tab, ["video"])
+  debug_assert(rig.answers(tab) == [(first, true), (second, true), (third, false), (fourth, false)] && !rig.asked("camera"), "blocked, then refused without an ask")
+  debug_assert(rig.sites.choices_for("https://meet.google.com") == comma_host::SiteChoices::{ microphone: comma_host::SiteChoice::Allow, camera: comma_host::SiteChoice::Block }, "each its own")
+  rig.done()
+}
+
+test "browser P1-298: Not now, Escape and Enter allow nothing and keep nothing" {
+  let rig = browser_rig()
+  let tab = rig.open("https://meet.google.com/abc")
+  let first = rig.asks(tab, ["audio", "video"])
+  debug_assert(rig.asked("microphone and camera"), "both named")
+  rig.t.key(ui::key_enter)
+  rig.t.run_shown(400.0)
+  debug_assert(rig.answers(tab) == [], "Enter answers nothing")
+  rig.press("Not now")
+  let second = rig.asks(tab, ["audio"])
+  debug_assert(rig.asked("microphone"), "asked again the next time")
+  rig.t.key(ui::key_escape)
+  rig.t.run_shown(800.0)
+  debug_assert(rig.answers(tab) == [(first, false), (second, false)] && !rig.asked("microphone"), "refused both")
+  debug_assert(rig.sites.to_json() == "{}" && rig.sites.waiting() == 0, "nothing kept")
+  rig.done()
+}
+
+test "browser P1-298: the microphone and the camera asked apart with no frame named (WebView2) are each asked and answered, one press never both" {
+  let rig = browser_rig()
+  let tab = rig.open("https://meet.google.com/abc")
+  let id = rig.view(tab)
+  let mic = rig.t.browser_asks_media(id, "https://meet.google.com", ["audio"], main_frame=false)
+  let cam = rig.t.browser_asks_media(id, "https://meet.google.com", ["video"], main_frame=false)
+  rig.t.run_shown(400.0)
+  debug_assert(rig.t.browser_media_pending(id) == [mic, cam] && rig.asked("microphone") && !rig.asked("camera"), "both wait, the first asked")
+  rig.t.click(view::Role::Button, label="Allow")
+  rig.t.frame(ms=16.0)
+  debug_assert(rig.answers(tab) == [(mic, true)] && !rig.asked("camera"), "the camera's dialog comes once the microphone's has gone")
+  rig.t.run_shown(800.0)
+  debug_assert(rig.asked("camera") && rig.t.browser_media_pending(id) == [cam], "then the camera")
+  rig.press("Block")
+  debug_assert(rig.answers(tab) == [(mic, true), (cam, false)] && rig.t.browser_media_pending(id) == [], "each its own answer")
+  rig.done()
+}
+
+test "browser P1-298: a frame of another origin is refused, whatever the page or its own site is allowed, and never asked" {
+  let rig = browser_rig()
+  let tab = rig.open("https://meet.google.com/abc")
+  rig.sites.change("https://meet.google.com", "microphone", comma_host::SiteChoice::Allow)
+  let frame = rig.asks(tab, ["audio"], from="https://ads.example", main_frame=false)
+  rig.sites.change("https://ads.example", "microphone", comma_host::SiteChoice::Allow)
+  let allowed_frame = rig.asks(tab, ["audio"], from="https://ads.example", main_frame=false)
+  debug_assert(rig.answers(tab) == [(frame, false), (allowed_frame, false)] && rig.sites.waiting() == 0, "refused at once")
+  let page = rig.asks(tab, ["audio"], main_frame=false)
+  debug_assert(rig.answers(tab) == [(frame, false), (allowed_frame, false), (page, true)], "the page's own origin has what it is allowed")
+  rig.done()
+}
+
+test "browser P1-298: an ask withdrawn by its page, or whose tab closes, takes its dialog with it and keeps nothing; the next is shown" {
+  let rig = browser_rig()
+  rig.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-1"))))
+  let tab = rig.open("https://meet.google.com/abc")
+  let id = rig.view(tab)
+  let mic = rig.asks(tab, ["audio"])
+  let cam = rig.asks(tab, ["video"])
+  rig.t.browser_cancels_media(id, ask=mic)
+  rig.t.run_shown(800.0)
+  debug_assert(!rig.asked("microphone") && rig.asked("camera") && rig.t.browser_media_pending(id) == [cam], "one withdrawn: the other is asked")
+  rig.t.browser_cancels_media(id)
+  rig.t.run_shown(800.0)
+  debug_assert(!rig.asked("camera") && rig.sites.waiting() == 0 && media_asks.length() == 0, "the page left: none asked")
+  let _ = rig.asks(tab, ["audio"])
+  debug_assert(rig.asked("microphone"), "the next page's is")
+  rig.shown.set(0)
+  rig.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab("page:\{tab}")))
+  rig.t.run_shown(800.0)
+  debug_assert(!rig.asked("microphone") && rig.sites.waiting() == 0 && media_asks.length() == 0 && rig.sites.to_json() == "{}", "gone with its tab")
+  // (the dialog outlives the tab it was first made for)
+  let again = rig.open("https://meet.google.com/abc")
+  let ask = rig.asks(again, ["audio"])
+  rig.press("Allow")
+  debug_assert(rig.answers(again) == [(ask, true)], "another tab's is asked and answered")
+  rig.done()
+}
+
+test "browser: a download is handed to the system's browser, never anything but a web address" {
+  let opened : Array[String] = []
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_s) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(u : String) { opened.push(u) }, platform_now(), false))
+  let rig = browser_rig(bridge=b)
+  let tab = rig.open("https://example.com/")
+  rig.t.browser_downloads(rig.view(tab), "https://example.com/report.zip", name="report.zip")
+  rig.t.frame(ms=16.0)
+  debug_assert(opened == ["https://example.com/report.zip"], "the system's browser has it")
+  browser_downloads(b, "blob:https://example.com/1")
+  browser_downloads(b, "data:text/plain,hi")
+  debug_assert(opened.length() == 1 && (match b.model.ui.notice.get() { Some(n) => n.title == "This file can't be downloaded here"; None => false }), "said, never opened")
+  rig.done()
 }

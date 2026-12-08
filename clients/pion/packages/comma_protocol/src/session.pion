@@ -581,6 +581,12 @@ pub fn google_complete_body(attempt : GoogleAttempt, grant : GoogleGrant, kind :
 pub let AUTH_PATH_PREFIX : String = "/v1/comma/auth/"
 pub let SESSION_TRANSPORT_HEADER : String = "x-comma-session-transport"
 pub let SESSION_TRANSPORT_BEARER : String = "bearer"
+pub let SESSION_TRANSPORT_COOKIE : String = "cookie"
+pub let SESSION_LIFECYCLE_VERSION_HEADER : String = "x-comma-session-lifecycle-version"
+pub let SESSION_LIFECYCLE_VERSION_VALUE : String = "1"
+pub let EXPECTED_AUTH_SESSION_HEADER : String = "x-comma-expected-auth-session-id"
+pub let EXPECTED_SESSION_UNKNOWN : String = "unknown"
+pub let EXPECTED_SESSION_NONE : String = "none"
 
 pub let AUTH_SESSION_PATH : String = "/v1/comma/auth/session"
 pub let AUTH_EMAIL_LOGIN_PATH : String = "/v1/comma/auth/email/login"
@@ -589,3 +595,11 @@ pub let AUTH_GOOGLE_ATTEMPT_PATH : String = "/v1/comma/auth/google/attempt"
 pub let AUTH_GOOGLE_PATH : String = "/v1/comma/auth/google"
 pub let AUTH_GOOGLE_LINK_VERIFY_PATH : String = "/v1/comma/auth/google/link/verify"
 pub let AUTH_LOGOUT_PATH : String = "/v1/comma/auth/logout"
+
+pub fn agent_rename_path(workspace_id : String, agent_id : String) -> String {
+  "/v1/comma/workspaces/" + workspace_id + "/agents/" + agent_id
+}
+
+pub fn agent_rename_body(name : String) -> json::Json {
+  jobj([("name", jstr(name))])
+}

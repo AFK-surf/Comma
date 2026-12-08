@@ -84,12 +84,12 @@ struct ChatTranscriptView: View {
         .sheet(item: $dynamicUI) { ui in
             NavigationStack { PhoneDynamicUIView(model: PhoneDynamicUIModel(store: store, workspace: pane.workspace, ui: ui), pane: pane) }.commaSheet([.large])
         }
-        .sheet(item: $sharingImage) { ShareImageSheet(request: $0).presentationDetents([.medium, .large]).ignoresSafeArea() }
         // A device's screen takes the whole display, as from the Simulators list.
         .fullScreenCover(item: $screenLink) { link in
             NavigationStack { ScreenLinkPage(scope: WorkspaceSettingsScope(store: store, workspace: pane.workspace), link: link) }
         }
         .background { ChatMediaPresentation(gallery: images, store: store) }
+        .background { ShareImagePresentation(request: $sharingImage, store: store) }
         .task(id: Self.taskSummaryRequests(for: rows, defaultGroupID: pane.workspace.groupID)) {
             let requests = Self.taskSummaryRequests(for: rows, defaultGroupID: pane.workspace.groupID)
             let wantedIDs = Set(requests.flatMap(\.ids))

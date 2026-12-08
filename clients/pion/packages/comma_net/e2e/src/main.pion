@@ -2,7 +2,8 @@
 // native driver (its threads, Main's vault and gate, HTTP/1.1 framing, chunked SSE). The script signs in by email
 // code, waits for the workspace and Home, opens a chat, sends, watches the reply stream in, and signs out (the
 // credential revoked at the server), after saving a 25 MB chat attachment to a downloads folder as it streams in (no
-// 10 MB bound; its SHA-256 the served body's). Prints each step and exits 0 only if every check held.
+// 10 MB bound; its SHA-256 the served body's); then the transport through a scripted HTTP proxy (proxy.pion). Prints
+// each step and exits 0 only if every check held.
 
 import "comma_core"
 import "comma_net"
@@ -536,6 +537,7 @@ pub fn main(world : World) -> Int {
   let leftover = fs_list_dir(world, downloads)
   check(world, leftover.length() == 0, "no part file left behind", failures)
   let _ = fs_remove(world, downloads)
+  proxy_checks(world, failures)
   io_println("tls backend: " + comma_net::tls_backend())
   if failures.length() == 0 {
     io_println("E2E PASS")

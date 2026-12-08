@@ -99,6 +99,19 @@ defmodule SalixWeb.StillfailWorkspaceConnectTest do
              Enum.find(paged, &(&1["id"] == second_device))
   end
 
+  test "a CFT Swarm's Group takes one Monoid line until its station is removed",
+       %{tenant_id: tenant, group_id: group} do
+    assert {:ok, "comma " <> _line} = StillfailDevices.connect_swarm_line(group, tenant, %{})
+
+    # The first line is refused another even before its station ever connects.
+    assert {:error, :too_many_stillfail_stations} =
+             StillfailDevices.connect_swarm_line(group, tenant, %{})
+
+    assert {:ok, [%{"id" => device, "connected" => false}]} = StillfailDevices.list(group)
+    assert :ok = StillfailDevices.remove(group, device)
+    assert {:ok, "comma " <> _line} = StillfailDevices.connect_swarm_line(group, tenant, %{})
+  end
+
   test "stillfail_owner_email metadata is exposed on StillfailDevices and wakes station_task_index_observer",
        %{tenant_id: tenant, group_id: group} do
     test_pid = SystemsRuntime.Proc.self()

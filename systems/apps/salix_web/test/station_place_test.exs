@@ -136,6 +136,24 @@ defmodule SalixWeb.StationPlaceTest do
     refute_received {:placed, _}
   end
 
+  test "retiring a Group workload removes its cloud_vm station and broadcasts removal", f do
+    vm_station = key(f, "retired-vm")
+    device_station = key(f, "user-device")
+    {:ok, _device, nil} = Stations.admit(f.tenant, f.group, device_station, %{enrolled_by: "u1"})
+    {context, _peer} = connect(f, vm_station)
+    assert :ok = SalixWeb.StationPlace.push(context)
+    assert {:ok, _} = Stations.active_station(vm_station)
+
+    :ok = Events.subscribe(Events.station_topic(vm_station))
+    :ok = Events.subscribe(Events.group_topic(f.group))
+
+    assert :ok = Compute.retire_group_workload(f.group)
+    assert {:error, :station_removed} = Stations.active_station(vm_station)
+    assert {:ok, _} = Stations.active_station(device_station)
+    assert_received {:comma_station, :removed}
+    assert_received {:comma_station_ws, :roster}
+  end
+
   defp connect(f, station, opts \\ []) do
     {:ok, record} = Compute.group_workload(f.group)
     transport = "place-" <> SystemsRuntime.Proc.uuid()

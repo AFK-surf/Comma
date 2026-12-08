@@ -142,7 +142,8 @@ defmodule CommaWeb.ProactiveExecutionTest do
         item = %{
           "decision" => "signal",
           "role" => "reference",
-          "relationship" => "web_mention_of_your_work",
+          "relationship" => "mentions_your_work",
+          "toolkit" => "gmail",
           "title" => "DEX #373 features Medalsmith",
           "url" => "https://dexweekly.example/issues/373",
           "assessment" => %{

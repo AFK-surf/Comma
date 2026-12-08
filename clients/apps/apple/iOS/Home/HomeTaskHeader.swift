@@ -33,6 +33,9 @@ struct HomeTaskHeader: View {
             }
         }
         .padding(.leading, 20).padding(.trailing, 16).padding(.top, 12).padding(.bottom, 4)
+        // Match the List's 44pt minimum row height so the header fills its cell even when actions move to the
+        // toolbar; otherwise `List` centres the shorter title inside 44pt and `maxY` sits above the first Task row.
+        .frame(minHeight: 44)
     }
 }
 

@@ -1,0 +1,217 @@
+// The intro card held to WebIntroCard.tsx and WebIntroMotion.tsx through what a person sees and presses: the card
+// and Next stay where they are from tip to tip in both languages, the record is the account's, the desktop app does
+// not offer itself, a replay starts from the first tip, and each scene plays once in order, rests, and slides with
+// the step's direction (at once with motion reduced), its clocks all ended once it rests.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn ob_page(m : comma_app_state::AppModel, zh~ : Bool = false, reduced~ : Bool = false) -> ui::Tester {
+  set_locale(if zh { comma_i18n::Locale::ZhCn } else { comma_i18n::Locale::En })
+  comma_ui::set_dark(Some(false))
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  if reduced {
+    t.set_reduce_motion(true)
+    t.run_shown(100.0)
+  } else {
+    t.run_shown(250.0)
+  }
+  t
+}
+
+fn ob_open(m : comma_app_state::AppModel, t : ui::Tester, reduced~ : Bool = false) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBegin(false, false)))
+  t.run_shown(if reduced { 100.0 } else { 300.0 })
+}
+
+fn ob_rect(t : ui::Tester, role : view::Role, label : String) -> (Double, Double, Double, Double) {
+  match t.query(role, label=label) {
+    Some(n) => n.rect
+    None => {
+      debug_assert(false, "\{label} read out")
+      (0.0, 0.0, 0.0, 0.0)
+    }
+  }
+}
+
+// (the primary: Next, Got it on the last tip)
+fn ob_primary(t : ui::Tester) -> (Double, Double, Double, Double) {
+  match t.query(view::Role::Button, label=msg("web_intro_next")) {
+    Some(n) => n.rect
+    None => ob_rect(t, view::Role::Button, msg("web_intro_done"))
+  }
+}
+
+fn ob_alpha(t : ui::Tester, w : String) -> Double {
+  for d in t.drawn() {
+    if d.words == w {
+      return d.alpha
+    }
+  }
+  -1.0
+}
+
+fn ob_x(t : ui::Tester, w : String) -> Double {
+  for d in t.drawn() {
+    if d.words == w {
+      return d.x
+    }
+  }
+  -1.0
+}
+
+fn ob_same(a : Double, b : Double) -> Bool {
+  (a - b).abs() < 1.0e-9
+}
+
+test "Onboarding: the card's place and height and Next's middle hold from tip to tip, in English and in Chinese (P2-046)" {
+  for zh in [false, true] {
+    let m = comma_app_state::AppModel::new()
+    let t = ob_page(m, zh~, reduced=true)
+    ob_open(m, t, reduced=true)
+    let card0 = ob_rect(t, view::Role::Group, msg("web_intro_label"))
+    let next0 = ob_primary(t)
+    for step in 1..<3 {
+      t.click(view::Role::Button, label=msg("web_intro_next"))
+      t.run_shown(100.0)
+      let card = ob_rect(t, view::Role::Group, msg("web_intro_label"))
+      let next = ob_primary(t)
+      debug_assert(ob_same(card.1, card0.1) && ob_same(card.3, card0.3), "zh=\{zh} tip \{step}: the card's y \{card.1} and height \{card.3}, as on the first (\{card0.1}, \{card0.3})")
+      debug_assert(ob_same(next.0 + next.2 / 2.0, next0.0 + next0.2 / 2.0), "zh=\{zh} tip \{step}: Next's middle \{next.0 + next.2 / 2.0}, as on the first \{next0.0 + next0.2 / 2.0}")
+    }
+    debug_assert(t.query(view::Role::Button, label=msg("web_intro_done")) is Some(_), "the last tip says Got it")
+    t.set_reduce_motion(false)
+    t.dispose()
+  }
+  set_locale(comma_i18n::Locale::En)
+}
+
+test "Onboarding: finishing is recorded for the account signed in, not for this device (P2-331)" {
+  let m = comma_app_state::AppModel::new()
+  let t = ob_page(m, reduced=true)
+  let a = signals::untracked(fn() { m.account.get() })
+  debug_assert(!onboarding_completed(m), "not done before it runs")
+  ob_open(m, t, reduced=true)
+  t.click(view::Role::Button, label=msg("web_intro_close"))
+  t.run_shown(100.0)
+  debug_assert(onboarding_completed(m), "A closed it: done for A")
+  m.act(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ ..a, email: "kai@example.com" }))
+  debug_assert(!onboarding_completed(m), "B signed in on the same device: not done for B")
+  ob_open(m, t, reduced=true)
+  debug_assert(t.query(view::Role::Group, label=msg("web_intro_label")) is Some(_), "B sees the card")
+  m.act(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ ..a, email: " LIN@Example.com " }))
+  debug_assert(onboarding_completed(m), "back to A (its email in another case, spaced): done for A")
+  t.set_reduce_motion(false)
+  t.dispose()
+}
+
+test "Onboarding: the desktop app never offers to download itself; the web does on its last tip (P2-332)" {
+  let m = comma_app_state::AppModel::new()
+  let t = ob_page(m, reduced=true)
+  ob_open(m, t, reduced=true)
+  for step in 0..<3 {
+    debug_assert(t.query(view::Role::Button, label=msg("desktop_app_get")) is None, "desktop, tip \{step}: no Download the desktop app")
+    if step < 2 {
+      t.click(view::Role::Button, label=msg("web_intro_next"))
+      t.run_shown(100.0)
+    }
+  }
+  t.set_reduce_motion(false)
+  t.dispose()
+  let w = comma_app_state::AppModel::new()
+  w.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::web_sign_in]))))
+  let tw = ob_page(w)
+  ob_open(w, tw)
+  debug_assert(tw.query(view::Role::Button, label=msg("desktop_app_get")) is None, "web, first tip: not yet")
+  tw.click(view::Role::Button, label=msg("web_intro_desktop_title"))
+  tw.run_shown(350.0)
+  debug_assert(tw.query(view::Role::Button, label=msg("desktop_app_get")) is Some(_), "web, last tip: Download the desktop app")
+  tw.dispose()
+}
+
+test "Onboarding: a replay after finishing starts again from the first tip (P2-333)" {
+  let m = comma_app_state::AppModel::new()
+  let t = ob_page(m)
+  ob_open(m, t)
+  t.click(view::Role::Button, label=msg("web_intro_next"))
+  t.run_shown(400.0)
+  t.click(view::Role::Button, label=msg("web_intro_next"))
+  t.run_shown(400.0)
+  t.click(view::Role::Button, label=msg("web_intro_done"))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Group, label=msg("web_intro_label")) is None, "Got it closes it")
+  ob_open(m, t)
+  debug_assert(t.query(view::Role::Status, label=msg("web_intro_step", args=[("current", "1"), ("total", "3")])) is Some(_), "the replay is on the first tip")
+  debug_assert(t.query(view::Role::Button, label=msg("web_intro_next")) is Some(_) && t.query(view::Role::Button, label=msg("web_intro_done")) is None, "its primary says Next")
+  debug_assert(ob_alpha(t, msg("web_intro_router_title")) > 0.99, "the first tip's title shows")
+  t.dispose()
+}
+
+test "Onboarding: each scene's pieces come in order and rest; a step forward slides left, back slides right; all of it ends (P2-409)" {
+  let m = comma_app_state::AppModel::new()
+  let t = ob_page(m)
+  ob_open(m, t)
+  let rest_x = ob_x(t, msg("web_intro_router_title"))
+  t.click(view::Role::Button, label=msg("web_intro_next"))
+  t.run_for(50.0)
+  debug_assert(ob_x(t, msg("web_intro_router_title")) < rest_x, "Next: the tip passed leaves towards the start")
+  debug_assert(ob_x(t, msg("web_intro_apps_title")) > rest_x && ob_alpha(t, msg("web_intro_apps_title")) < 0.12, "the next waits at the end edge, unseen, as the passed one goes")
+  // (the scene's steps start once the scene leaving is gone (state-swap-enter); the rows 0.06s apart)
+  t.run_for(comma_tokens::ms_state_swap_enter - 50.0 + 100.0)
+  let google = ob_alpha(t, "Google")
+  let github = ob_alpha(t, "GitHub")
+  let notion = ob_alpha(t, "Notion")
+  debug_assert(google > github && github > notion, "the rows come in order: \{google} > \{github} > \{notion}")
+  t.run_for(3600.0)
+  debug_assert(ob_same(ob_x(t, msg("web_intro_apps_title")), rest_x) && ob_alpha(t, msg("web_intro_apps_title")) > 0.99, "the new tip rests where the first did")
+  for name in ["Google", "GitHub", "Notion"] {
+    debug_assert(ob_alpha(t, name) > 0.99, "\{name} at rest")
+  }
+  let mut connected = 0
+  for d in t.drawn() {
+    if d.words == msg("onboarding_apps_connected") && d.alpha > 0.99 {
+      connected = connected + 1
+    }
+    if d.words == msg("onboarding_apps_connect") {
+      debug_assert(d.alpha < 0.01, "Connect gone once each app is connected")
+    }
+  }
+  debug_assert(connected == 3, "every app rests Connected: \{connected}")
+  let why = t.idle_said().unwrap_or("")
+  debug_assert(why == "", "nothing still asks for frames once the scene rests: \{why}")
+  // (a step back: the tip on show leaves towards the end, the one before arrives from the start)
+  t.click(view::Role::Button, label=msg("web_intro_router_title"))
+  t.run_for(50.0)
+  debug_assert(ob_x(t, msg("web_intro_apps_title")) > rest_x, "back: the tip leaves towards the end")
+  debug_assert(ob_x(t, msg("web_intro_router_title")) < rest_x, "the one before waits at the start edge")
+  t.run_for(3600.0)
+  debug_assert(ob_same(ob_x(t, msg("web_intro_router_title")), rest_x), "and rests in place")
+  let why_end = t.idle_said().unwrap_or("")
+  debug_assert(why_end == "", "all of it ends: \{why_end}")
+  t.dispose()
+}
+
+test "Onboarding: with motion reduced, each scene shows its end at once (P2-409)" {
+  let m = comma_app_state::AppModel::new()
+  let t = ob_page(m)
+  // (the app's own Reduce motion, as Settings sets it)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("reducedMotion", "true"))))
+  t.run_shown(100.0)
+  ob_open(m, t)
+  t.click(view::Role::Button, label=msg("web_intro_next"))
+  t.run_for(50.0)
+  let mut connected = 0
+  for d in t.drawn() {
+    if d.words == msg("onboarding_apps_connected") && d.alpha > 0.99 {
+      connected = connected + 1
+    }
+  }
+  debug_assert(connected == 3 && ob_alpha(t, "Notion") > 0.99, "the apps scene at its end at once: \{connected}")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("reducedMotion", "false"))))
+  t.run_shown(100.0)
+  t.dispose()
+}

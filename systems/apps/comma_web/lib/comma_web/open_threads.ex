@@ -50,12 +50,15 @@ defmodule CommaWeb.OpenThreads do
     ]
 
   require Logger
+  import Ecto.Query, only: [from: 2]
   alias Comma.Data.{OpenThread, RecommendationProfile}
   alias Comma.Repo
 
   alias CommaWeb.{
     Proactive,
+    ProactiveCheck,
     ProactivePeriodicRetry,
+    ProactiveSourceError,
     RecommendationOAuthSource,
     RecommendationRenderer
   }
@@ -70,11 +73,57 @@ defmodule CommaWeb.OpenThreads do
   @timeout_ms 60_000
   @discover_budget_ms 150_000
   @track_interval_s 12 * 3_600
+  @billing_cooldown_s 2 * 3_600
+  @cancel_cooldown_s 24 * 3_600
   @github_issue_url ~r<https://github\.com/[\w.-]+/[\w.-]+/(?:pull|issues)/\d+>
 
-  @doc "Queues the hour's open thread refresh; later calls the same hour join it."
-  def enqueue(%RecommendationProfile{} = profile),
-    do: %{"profile_id" => profile.id} |> new() |> then(&Oban.insert(Comma.Oban, &1))
+  @doc """
+  Queues the hour's open thread refresh; later calls the same hour join it.
+  Profiles that recently cancelled for billing denials cool down for 2 hours,
+  and those that cancelled for permanent provider or Slack source errors cool
+  down for 24 hours.
+  """
+  def enqueue(%RecommendationProfile{id: profile_id}) when is_binary(profile_id) do
+    cond do
+      ProactiveCheck.billing_cooldown_active?(profile_id) or
+          cancel_cooldown_active?(profile_id) ->
+        {:ok, :cooldown}
+
+      true ->
+        %{"profile_id" => profile_id} |> new() |> then(&Oban.insert(Comma.Oban, &1))
+    end
+  end
+
+  @doc false
+  def cancel_cooldown_active?(profile_id, now \\ SystemsClock.utc_now())
+      when is_binary(profile_id) do
+    permanent_cutoff = DateTime.add(now, -@cancel_cooldown_s, :second)
+    billing_cutoff = DateTime.add(now, -@billing_cooldown_s, :second)
+
+    from(j in Oban.Job,
+      where:
+        j.state == "cancelled" and
+          j.cancelled_at >= ^permanent_cutoff and
+          j.worker == "CommaWeb.OpenThreads" and
+          fragment("? @> ?", j.args, ^%{"profile_id" => profile_id}),
+      select: {j.cancelled_at, j.errors}
+    )
+    |> Repo.all()
+    |> Enum.any?(fn {cancelled_at, errors} ->
+      cond do
+        ProactiveSourceError.billing_cancel_errors?(errors) ->
+          is_struct(cancelled_at, DateTime) and
+            DateTime.compare(cancelled_at, billing_cutoff) != :lt
+
+        ProactiveSourceError.provider_cancel_errors?(errors) or
+            ProactiveSourceError.source_cancel_errors?(errors) ->
+          true
+
+        true ->
+          false
+      end
+    end)
+  end
 
   @impl Oban.Worker
   def timeout(_job), do: 300_000

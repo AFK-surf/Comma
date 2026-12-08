@@ -403,6 +403,68 @@ defmodule Comma.Release do
   defp sql_query!(repo, sql, params),
     do: apply(Module.concat([Ecto, Adapters, SQL]), :query!, [repo, sql, params])
 
+  @doc """
+  Explicit ops task (run via `bin/comma rpc` on a serving node after all pods
+  include PR #6764) to isolate historical cross-tenant shared `blobs/{uuid}`
+  entries before personal tenant erasure runs.
+
+  Defaults to `dry_run: true`. Pass `dry_run: false` to copy shared Team blobs
+  into fresh Team-owned UUIDs and record the `forwarded_blob_isolation_v1`
+  cutover marker (which requires `failed == 0` to unblock `SalixTenantErasure`).
+  """
+  def backfill_forwarded_blobs(opts \\ []) when is_list(opts) do
+    comma_repo = Module.concat([Comma, Repo])
+    backfill = Module.concat([SalixWeb, Migrations, ForwardedBlobBackfill])
+
+    %{rows: team_ws_rows} =
+      sql_query!(
+        comma_repo,
+        "SELECT DISTINCT salix_group_id FROM comma_workspaces WHERE kind = 'team' AND salix_group_id IS NOT NULL",
+        []
+      )
+
+    %{rows: team_collab_rows} =
+      sql_query!(
+        comma_repo,
+        """
+        SELECT DISTINCT c.group_id
+        FROM comma_task_collaborators c
+        JOIN comma_workspaces w ON w.id = c.workspace_id
+        WHERE w.kind = 'team' AND c.group_id IS NOT NULL
+        """,
+        []
+      )
+
+    %{rows: personal_ws_rows} =
+      sql_query!(
+        comma_repo,
+        "SELECT DISTINCT salix_group_id FROM comma_workspaces WHERE kind <> 'team' AND salix_group_id IS NOT NULL",
+        []
+      )
+
+    %{rows: personal_collab_rows} =
+      sql_query!(
+        comma_repo,
+        """
+        SELECT DISTINCT c.group_id
+        FROM comma_task_collaborators c
+        JOIN comma_workspaces w ON w.id = c.workspace_id
+        WHERE w.kind <> 'team' AND c.group_id IS NOT NULL
+        """,
+        []
+      )
+
+    team_group_ids = Enum.map(team_ws_rows ++ team_collab_rows, &hd/1)
+    personal_group_ids = Enum.map(personal_ws_rows ++ personal_collab_rows, &hd/1)
+
+    apply(backfill, :run, [
+      opts
+      |> Keyword.put_new(:dry_run, true)
+      |> Keyword.put(:team_group_ids, team_group_ids)
+      |> Keyword.put(:personal_group_ids, personal_group_ids)
+    ])
+  end
+
   # Queue recovery after core rollout. Billing and Salix are rechecked by the
   # worker; this page does not wait for any provider, including Synchronicity.
   defp retry_workspace_provisioning_page(cursor) do

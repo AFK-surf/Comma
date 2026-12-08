@@ -13,6 +13,10 @@ defmodule BridgeForTeams.OwnerNotifications do
 
     * `"model_failing"`: an agent stopped because its model calls kept failing.
     * `"reauthorization_required"`: an OAuth connection must be reconnected.
+    * `"inbound_access_widened"`: a change let more people reach the swarm
+      through Feishu or Lark (`BridgeForTeams.InboundAccessAudit`). It goes to
+      the Organization owners only, names no person, and points to the
+      audit list.
 
   A swarm gets at most one email a UTC day for each kind and subject
   (`dedupe_key`). Alerts for groups that are not a live swarm are ignored.
@@ -32,7 +36,7 @@ defmodule BridgeForTeams.OwnerNotifications do
   }
 
   @kinds ~w(model_failing reauthorization_required)
-  @fact_keys ~w(agent_id category status quota_exhausted provider alias)
+  @fact_keys ~w(agent_id category status quota_exhausted provider alias action)
   @max_text 120
 
   @doc "The `SalixAgent.Ports.OwnerAlerts` callback (set at application start)."
@@ -75,7 +79,18 @@ defmodule BridgeForTeams.OwnerNotifications do
   are the org owners' alone.
   """
   @spec owner_emails(Project.t()) :: [String.t()]
-  def owner_emails(%Project{} = project) do
+  def owner_emails(%Project{} = project), do: owner_emails(project, nil)
+
+  @doc """
+  The recipients of a notification of `kind`: `owner_emails/1`, except that a
+  widened inbound access goes to the Organization owners alone, so the admin
+  who made the change is not the only one told.
+  """
+  @spec owner_emails(Project.t(), String.t() | nil) :: [String.t()]
+  def owner_emails(%Project{} = project, "inbound_access_widened"),
+    do: emails(Repo.all(org_emails(project, ["owner"])))
+
+  def owner_emails(%Project{} = project, _kind) do
     if Memberships.restricted_kind?(project.kind) do
       emails(Repo.all(org_emails(project, ["owner"])))
     else
@@ -168,6 +183,28 @@ defmodule BridgeForTeams.OwnerNotifications do
      """}
   end
 
+  defp template("inbound_access_widened", :en, _facts, project, org, url) do
+    {"[Security] #{project.name}: Feishu/Lark access was widened",
+     """
+     Today, a change in the Agent Swarm "#{project.name}" (#{org.name}) let more people reach it through Feishu or Lark: the inbound whitelist was turned off, a person or department was added, external tenants were allowed, or a whitelist request was approved.
+
+     If you did not expect this, check the audit list (filter: Inbound access)#{link_line(url, :en)}
+
+     You get at most one such email a day for this swarm. Later changes of the same day are in the audit list only.
+     """}
+  end
+
+  defp template("inbound_access_widened", :zh, _facts, project, org, url) do
+    {"【安全提醒】#{project.name}：飞书/Lark 入站访问被放宽",
+     """
+     今天 Agent Swarm「#{project.name}」（#{org.name}）的飞书/Lark 入站访问被放宽：白名单被关闭、加了人或部门、允许了外部租户，或批准了白名单申请。
+
+     如果这不是你们预期的操作，请查看审计日志（筛选：入站访问）#{link_line(url, :zh)}
+
+     同一个 Swarm 每天最多收到一封这类邮件，当天之后的改动只记在审计日志里。
+     """}
+  end
+
   defp model_reason(%{"quota_exhausted" => true}, :en),
     do: "the model provider account has run out of balance or quota."
 
@@ -230,10 +267,14 @@ defmodule BridgeForTeams.OwnerNotifications do
 
   defp link(kind, _facts, project, %Organization{slug: slug}, base_url)
        when is_binary(base_url) and base_url != "" and is_binary(slug) do
-    page = if kind == "reauthorization_required", do: "connections", else: "agents"
+    base =
+      String.trim_trailing(base_url, "/") <> "/orgs/#{URI.encode(slug, &URI.char_unreserved?/1)}"
 
-    String.trim_trailing(base_url, "/") <>
-      "/orgs/#{URI.encode(slug, &URI.char_unreserved?/1)}/projects/#{project.id}/#{page}"
+    case kind do
+      "inbound_access_widened" -> base <> "/operations"
+      "reauthorization_required" -> base <> "/projects/#{project.id}/connections"
+      _other -> base <> "/projects/#{project.id}/agents"
+    end
   end
 
   defp link(_kind, _facts, _project, _org, _base_url), do: nil

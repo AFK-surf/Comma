@@ -1,6 +1,9 @@
 import { getWorkspaceCapabilities } from "@comma/core/contract";
 import { useBrowserSettingsCategory } from "./chat/useBrowserSettingsCategory";
-import { setHomeDeskEnabled, useHomeDeskEnabled } from "./home/homeDeskPreference";
+import {
+  setFloatingLayoutEnabled,
+  useFloatingLayoutEnabled,
+} from "./home/floatingLayoutPreference";
 import { useAirDropNameSetting } from "./useAirDropNameSetting";
 import { useProactiveSetting } from "./recommendations/useProactiveSetting";
 import {
@@ -195,6 +198,7 @@ const guestHiddenShortcutIds = new Set<AppShortcutId>([
   "go-plugins",
   "new-task",
   "toggle-right-sidebar",
+  "toggle-comma-chat",
 ]);
 
 function guestSettingsGroups(
@@ -436,7 +440,7 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
   const proactive = useProactiveSetting(
     activeCategoryId === "recommendations" && personalRecommendations
   );
-  const homeDeskEnabled = useHomeDeskEnabled();
+  const floatingLayoutEnabled = useFloatingLayoutEnabled();
   const locationSharing = useLocationSharing(activeCategoryId === "privacy" && !guest);
   // The account's profile as the core keeps it, read while Profile shows.
   const { value: profileShown } = useTopic(
@@ -1326,15 +1330,24 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                     description: m.settings_default_home_view_description(),
                     control: {
                       type: "dropdown",
+                      // When the floating layout flag is on, Notifications is a
+                      // popover beside the rail, not a page to start on: a saved
+                      // "inbox" shows as Home.
                       value:
-                        !effectivePeopleEnabled &&
-                        clientSettings.settings.defaultHomeView === "people"
+                        (!effectivePeopleEnabled &&
+                          clientSettings.settings.defaultHomeView === "people") ||
+                        (floatingLayoutEnabled &&
+                          clientSettings.settings.defaultHomeView === "inbox")
                           ? "home"
                           : clientSettings.settings.defaultHomeView,
                       placeholder: m.settings_default_home_view(),
                       disabled: clientSettingsPending,
                       items: commaDefaultHomeViewSchema.options
-                        .filter((id) => effectivePeopleEnabled || id !== "people")
+                        .filter(
+                          (id) =>
+                            (!floatingLayoutEnabled || id !== "inbox") &&
+                            (effectivePeopleEnabled || id !== "people")
+                        )
                         .map((id) => ({
                           id,
                           label: defaultHomeViewLabels[id],
@@ -2785,17 +2798,18 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                 ],
               },
               {
-                id: "debug.home-desk",
-                title: m.settings_debug_home_desk_title(),
+                id: "debug.floating-layout",
+                title: m.settings_debug_floating_layout_title(),
                 items: [
                   {
-                    id: "debug.home-desk.enabled",
-                    title: m.settings_debug_home_desk(),
-                    description: m.settings_debug_home_desk_description(),
+                    id: "debug.floating-layout.enabled",
+                    title: m.settings_debug_floating_layout(),
+                    description: m.settings_debug_floating_layout_description(),
                     control: {
                       type: "toggle",
-                      checked: homeDeskEnabled,
-                      onChange: (event) => setHomeDeskEnabled(event.target.checked),
+                      checked: floatingLayoutEnabled,
+                      onChange: (event) =>
+                        setFloatingLayoutEnabled(event.target.checked),
                     },
                   },
                 ],

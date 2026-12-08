@@ -29,13 +29,15 @@ pub enum InboxDay {
 
 ///|
 /// The host's live Inbox (comma_core's): its rows newest first, the ids of the unread ones, whether the server has
-/// more, and whether its next page is being read.
+/// more, whether its next page is being read, and why that page's last read failed ("" it did not), until it is asked
+/// again.
 #derive(Eq, Debug)
 pub struct InboxFeed {
   rows : Array[TaskItem]
   unread : Array[String]
   has_more : Bool
   loading_more : Bool
+  more_error : String
 }
 
 ///|
@@ -45,18 +47,190 @@ pub fn inbox_rows(tasks : Array[TaskItem], filter : Option[TaskState]) -> Array[
 }
 
 ///|
-/// `rows` grouped by the day of their last change against `now_ms` (UTC days), each group in the rows' order.
-pub fn inbox_groups(rows : Array[TaskItem], now_ms : Int64) -> Array[(InboxDay, Array[TaskItem])] {
-  let today = now_ms / day_ms * day_ms
-  let yesterday = today - day_ms
+/// The Inbox filter's sections (filters/InboxFilterMenu.tsx): the Task's status, who its request came from, the
+/// platform it was asked on, and its Loop's trigger type.
+pub let inbox_by_status : String = "status"
+
+///|
+pub let inbox_by_request : String = "request"
+
+///|
+pub let inbox_by_platform : String = "platform"
+
+///|
+pub let inbox_by_schedule : String = "schedule"
+
+///|
+/// The Platform filter's choice for a Task whose origin is not said or not known (inboxFilters.ts INBOX_NO_PLATFORM),
+/// and the Request filter's for one no request made (INBOX_NOT_REQUEST).
+pub let inbox_no_platform : String = "unspecified"
+
+///|
+pub let inbox_not_request : String = "none"
+
+///|
+/// Where a Task may be asked for or delegated to (taskOrigin.ts TASK_ORIGIN_KEYS, in its order).
+pub let task_origin_keys : Array[String] = ["slack", "telegram", "feishu", "lark", "wechat", "signal", "linear", "monoid", "comma", "task_request"]
+
+///|
+/// A Loop's filter choices (taskLoopLabels.ts TASK_LOOP_FILTER_KEYS, in its order).
+pub let task_loop_filter_keys : Array[String] = ["scheduled", "event_triggered", "unknown", "not_scheduled"]
+
+///|
+/// What the Inbox's filter lets through (inboxFilters.ts InboxFilters): for each section that narrows, the choices it
+/// lets through. A section not listed lets every row through (`undefined`; for the status, every bucket).
+#derive(Eq, Debug)
+pub struct InboxFilters {
+  narrowed : Array[(String, Array[String])]
+}
+
+///|
+/// No filter (unfilteredInbox).
+pub fn inbox_unfiltered() -> InboxFilters {
+  InboxFilters::{ narrowed: [] }
+}
+
+///|
+/// Whether any section narrows (isInboxFiltered).
+pub fn InboxFilters::filtered(self : InboxFilters) -> Bool {
+  self.narrowed.length() > 0
+}
+
+///|
+/// The choices `section` lets through (None: all of them).
+pub fn InboxFilters::chosen(self : InboxFilters, section : String) -> Option[Array[String]] {
+  for x in self.narrowed {
+    if x.0 == section {
+      return Some(x.1)
+    }
+  }
+  None
+}
+
+///|
+/// `self` with `section` letting `chosen` through (None: all of them).
+pub fn InboxFilters::put(self : InboxFilters, section : String, chosen : Option[Array[String]]) -> InboxFilters {
+  let narrowed : Array[(String, Array[String])] = []
+  for x in self.narrowed {
+    if x.0 != section {
+      narrowed.push(x)
+    }
+  }
+  match chosen {
+    Some(c) => narrowed.push((section, c))
+    None => ()
+  }
+  InboxFilters::{ narrowed }
+}
+
+///|
+/// The choices of `section` a row is under (inboxFilters.ts: its status bucket; `itemRequestKey`; `inboxPlatformKeys`
+/// over taskOrigin.ts `taskPlatformKeys`, a Task a Monoid station runs under Monoid too; `inboxScheduleKey`), `meta`
+/// what the list says of it beside its title.
+pub fn inbox_keys(section : String, t : TaskItem, meta : Option[TaskMeta]) -> Array[String] {
+  if section == inbox_by_status {
+    return [t.state.id()]
+  }
+  let (origin, on_station, sender, repeats) = match meta {
+    Some(x) => (if task_origin_keys.contains(x.origin) { x.origin } else { "" }, x.runs_on is Some(_), x.requested_by, x.repeats)
+    None => ("", false, "", None)
+  }
+  if section == inbox_by_request {
+    [if origin == "task_request" { "from:name:" + sender } else { inbox_not_request }]
+  } else if section == inbox_by_platform {
+    if on_station {
+      if origin != "" && origin != "comma" && origin != "monoid" && origin != "task_request" { [origin, "monoid"] } else { ["monoid"] }
+    } else if origin == "" {
+      [inbox_no_platform]
+    } else {
+      [origin]
+    }
+  } else if section == inbox_by_schedule {
+    [match repeats { Some(l) => loop_trigger(l.cadence); None => "not_scheduled" }]
+  } else {
+    []
+  }
+}
+
+fn metas_by_id(metas : Array[TaskMeta]) -> Map[String, TaskMeta] {
+  let out : Map[String, TaskMeta] = Map::new()
+  for x in metas {
+    out.set(x.id, x)
+  }
+  out
+}
+
+///|
+/// The rows `filters` lets through (applyInboxFilters), newest change first: a row passes a section that narrows when
+/// one of its choices there is let through.
+pub fn inbox_let_through(tasks : Array[TaskItem], metas : Array[TaskMeta], filters : InboxFilters) -> Array[TaskItem] {
+  if !filters.filtered() {
+    return filter_tasks(tasks, None)
+  }
+  let by_id = metas_by_id(metas)
+  let out : Array[TaskItem] = []
+  for t in tasks {
+    let meta = by_id.get(t.id)
+    let mut passes = true
+    for x in filters.narrowed {
+      let mut any = false
+      for k in inbox_keys(x.0, t, meta) {
+        if x.1.contains(k) {
+          any = true
+          break
+        }
+      }
+      if !any {
+        passes = false
+        break
+      }
+    }
+    if passes {
+      out.push(t)
+    }
+  }
+  filter_tasks(out, None)
+}
+
+///|
+/// How many of `tasks` are under each choice of `section` (countInboxTasksByStatus, countInboxItemsByPlatform, …), in
+/// the order the choices are first met.
+pub fn inbox_counts(tasks : Array[TaskItem], metas : Array[TaskMeta], section : String) -> Array[(String, Int)] {
+  let by_id = metas_by_id(metas)
+  let out : Array[(String, Int)] = []
+  for t in tasks {
+    for k in inbox_keys(section, t, by_id.get(t.id)) {
+      let mut at = -1
+      for i, x in out {
+        if x.0 == k {
+          at = i
+        }
+      }
+      if at < 0 {
+        out.push((k, 1))
+      } else {
+        out[at] = (k, out[at].1 + 1)
+      }
+    }
+  }
+  out
+}
+
+///|
+/// `rows` grouped by the day of their last change against `now_ms` on this machine's clock (groupInboxItems:
+/// `setHours(0, 0, 0, 0)`; `set_local_offset`), each group in the rows' order; an earlier day named by its short date
+/// in the language spoken (`formatDate(…, { day: "numeric", month: "short" })`: "Dec 1", `zh` "12月1日").
+pub fn inbox_groups(rows : Array[TaskItem], now_ms : Int64, zh~ : Bool = false) -> Array[(InboxDay, Array[TaskItem])] {
+  let today = day_of(local_ms(now_ms))
   let out : Array[(InboxDay, Array[TaskItem])] = []
   for t in rows {
-    let d = if t.updated_ms >= today {
+    let day = day_of(local_ms(t.updated_ms))
+    let d = if day >= today {
       InboxDay::Today
-    } else if t.updated_ms >= yesterday {
+    } else if day >= today - 1L {
       InboxDay::Yesterday
     } else {
-      InboxDay::On(short_date(t.updated_ms))
+      InboxDay::On(task_short_date(t.updated_ms, zh))
     }
     let mut placed = false
     for g in out {
@@ -95,7 +269,7 @@ pub fn compact_relative(at_ms : Int64, now_ms : Int64) -> (String, Int) {
 
 ///|
 /// The row `step` away from `current` in `rows` (TaskSequence: M next, K previous), held to the list's ends; the
-/// first row when nothing is open.
+/// first row when nothing is open; none from an open row the list does not show (TaskSequenceNavigator: `index >= 0`).
 pub fn inbox_step(rows : Array[TaskItem], current : Option[String], step : Int) -> Option[String] {
   if rows.length() == 0 {
     return None
@@ -110,6 +284,9 @@ pub fn inbox_step(rows : Array[TaskItem], current : Option[String], step : Int) 
           break
         }
         k += 1
+      }
+      if i < 0 {
+        return None
       }
       i
     }
@@ -322,6 +499,7 @@ pub fn palette_actions() -> Array[Shortcut] {
     Shortcut::GoDrive,
     Shortcut::GoPlugins,
     Shortcut::NewTask,
+    Shortcut::ToggleCommaChat,
     Shortcut::GoSettings,
     Shortcut::ToggleLeftSidebar,
     Shortcut::ToggleRightSidebar,
@@ -344,6 +522,7 @@ pub fn Shortcut::title_key(self : Shortcut) -> String {
     Shortcut::HistoryBack => "settings_history_back"
     Shortcut::HistoryForward => "settings_history_forward"
     Shortcut::ToggleRightSidebar => "settings_toggle_right_sidebar"
+    Shortcut::ToggleCommaChat => "settings_toggle_comma_chat"
     Shortcut::Escape => "common_close"
   }
 }
@@ -749,19 +928,17 @@ pub fn palette_move(active : Int, delta : Int, count : Int) -> Int {
 // ---- Chat Sidebar
 
 ///|
-/// A Chat Sidebar tab: the task's context, its files, the workers running it, a browser page.
+/// What the Chat Sidebar has chosen to show (sidebar.pion has its tabs): the Task's context, a file previewed (its files
+/// where none is), the workers running, a participant's session history, a browser page, or another of its tabs
+/// (`SideTab`: a Task, an app, a screen, a branch's changes, a link).
 #derive(Eq, Debug)
 pub enum SidebarTab {
   Context
   Files
   Workers
+  History
   Browser
-}
-
-///|
-/// The tabs in strip order.
-pub fn sidebar_tabs() -> Array[SidebarTab] {
-  [SidebarTab::Context, SidebarTab::Files, SidebarTab::Workers, SidebarTab::Browser]
+  Tabs
 }
 
 ///|
@@ -780,6 +957,19 @@ pub fn sidebar_width_for(want : Double, frame : Double, rail : Bool, content_min
   } else {
     want
   }
+}
+
+///|
+/// How wide the Chat Sidebar the person left `width` wide is drawn in a window `frame` wide: no wider than leaves the
+/// route its minimum in the content panel, which the rail's column and the window's inset are not of
+/// (shell-layout.css: `min(width, max(0px, 100cqw - route minimum))`). The width they chose stays theirs.
+pub fn sidebar_drawn_width(width : Double, frame : Double, rail : Bool, content_min_width : Double) -> Double {
+  let want = if width < chat_sidebar_min_width { chat_sidebar_min_width } else { width }
+  if frame <= 0.0 {
+    return want
+  }
+  let room = route_width_for(frame, rail, comma_tokens::space_xs) - content_min_width
+  if room < 0.0 { 0.0 } else if room < want { room } else { want }
 }
 
 // ---- Cards in a chat
@@ -861,6 +1051,12 @@ pub enum Card {
   Options(String, String, Array[CardOption])
   Stages(String, String, Array[Stage], String)
   Request(String, String, String, Array[RequestField])
+  // An Agent's request as the server last said it (AgentRequestCard.tsx): what it asks, or how it ended.
+  Agent(AgentAsk)
+  // A Mini App version preview card inside a Task or Router message (MiniAppMessageCard.tsx).
+  MiniApp(MiniAppCard)
+  // A Mac app item card (Calendar, Reminders, Contacts, Maps, Notes: MacAppItemCards.tsx).
+  MacAppItem(MacAppItemCard)
 }
 
 ///|
@@ -879,6 +1075,10 @@ pub enum CardAnswer {
   Picked(String)
   Sent
   Skipped
+  // A question never answered on its card: a newer question came after it, or the person wrote in the chat instead
+  // (questionStates.ts `replaced`, `replied`).
+  Replaced
+  Replied
 }
 
 ///|
@@ -1147,13 +1347,16 @@ pub enum FileKind {
 }
 
 ///|
-/// A Drive space (DriveSpaceRail): its id, name, whether Comma serves it (remote) and whether it syncs to this device.
+/// A Drive space (DriveSpaceRail): its id, name, whether Comma serves it (remote), whether it syncs to this device and
+/// whether a client may change what is in it (`writable`: Add files, a new folder, Delete; the hosted Drive and Task
+/// Files are read-only, drive/index.ts `writable: false`).
 #derive(Eq, Debug)
 pub struct DriveSpace {
   id : String
   name : String
   remote : Bool
   synced : Bool
+  writable : Bool
 }
 
 ///|
@@ -1195,8 +1398,8 @@ pub struct DriveAt {
 /// The fixture's spaces.
 pub fn fixture_spaces() -> Array[DriveSpace] {
   [
-    DriveSpace::{ id: "s-smoke", name: "Smoke Workspace", remote: true, synced: true },
-    DriveSpace::{ id: "s-docs", name: "Documents", remote: false, synced: false },
+    DriveSpace::{ id: "s-smoke", name: "Smoke Workspace", remote: true, synced: true, writable: true },
+    DriveSpace::{ id: "s-docs", name: "Documents", remote: false, synced: false, writable: false },
   ]
 }
 
@@ -1251,6 +1454,10 @@ pub enum PreviewAs {
   AsVideo
   AsPdf
   AsOffice
+  // A Jupyter notebook (`.ipynb`): its cells, Markdown drawn and code highlighted.
+  AsNotebook
+  // A ZIP archive: what it holds, listed.
+  AsArchive
   AsNone
 }
 
@@ -1291,6 +1498,10 @@ pub fn preview_as(name : String) -> PreviewAs {
     PreviewAs::AsAudio
   } else if ext == "mp4" || ext == "webm" || ext == "mov" || ext == "m4v" {
     PreviewAs::AsVideo
+  } else if ext == "ipynb" {
+    PreviewAs::AsNotebook
+  } else if ext == "zip" {
+    PreviewAs::AsArchive
   } else if ["yaml", "yml", "toml", "xml", "ini", "cfg", "conf", "env", "jsonl", "ndjson", "jsonc", "css", "scss", "mjs", "cjs", "jsx", "go", "java", "kt", "swift", "c", "h", "cc", "cpp", "hpp", "rb", "php", "lua", "sql", "graphql", "proto", "tf", "diff", "patch", "bash", "zsh"].contains(ext) {
     PreviewAs::AsCode
   } else {
@@ -1321,46 +1532,393 @@ fn same_path(a : Array[String], b : Array[String]) -> Bool {
 }
 
 ///|
-/// What a folder lists (DriveFileList): its folders first, then its files, each by name.
+/// What a folder lists (DriveFileList): its folders first, then its files, each by name (`drive_rows`' order).
 pub fn drive_listing(files : Array[DriveFile], space : String, path : Array[String]) -> Array[DriveFile] {
-  let folders : Array[DriveFile] = []
-  let rest : Array[DriveFile] = []
-  for f in files {
-    if f.space == space && same_path(f.path, path) {
-      if f.folder { folders.push(f) } else { rest.push(f) }
-    }
+  let rows = drive_rows(files, space, path, drive_sort_default)
+  let out : Array[DriveFile] = []
+  for f in rows.folders {
+    out.push(f.file)
   }
-  let by_name = fn(xs : Array[DriveFile]) {
-    let mut i = 1
-    while i < xs.length() {
-      let cur = xs[i]
-      let mut j = i - 1
-      while j >= 0 && lower(cur.name) < lower(xs[j].name) {
-        xs[j + 1] = xs[j]
-        j -= 1
-      }
-      xs[j + 1] = cur
-      i += 1
-    }
+  for f in rows.files {
+    out.push(f)
   }
-  by_name(folders)
-  by_name(rest)
-  for f in rest {
-    folders.push(f)
-  }
-  folders
+  out
 }
 
 ///|
-/// How many entries a folder holds (DriveFolderRow's "{count} items").
+/// A column Drive's list sorts by (driveStore.ts `DriveSortColumn`).
+#derive(Eq, Debug)
+pub enum DriveSortColumn {
+  SortName
+  SortVersions
+  SortSize
+  SortModified
+}
+
+///|
+/// How Drive's list is sorted (driveStore.ts `DriveSort`): a column, and whether from the largest down.
+#derive(Eq, Debug)
+pub struct DriveSort {
+  column : DriveSortColumn
+  desc : Bool
+}
+
+///|
+/// The sort the list opens with (driveStore.ts `defaultDriveSort`: by name, ascending).
+pub let drive_sort_default : DriveSort = DriveSort::{ column: DriveSortColumn::SortName, desc: false }
+
+///|
+/// The sort after the column `col`'s header is pressed (DriveFileList.tsx `onSort`): the same column turned the other
+/// way, another column ascending.
+pub fn DriveSort::pressed(self : DriveSort, col : DriveSortColumn) -> DriveSort {
+  if self.column == col {
+    DriveSort::{ column: col, desc: !self.desc }
+  } else {
+    DriveSort::{ column: col, desc: false }
+  }
+}
+
+///|
+/// A folder row of a listing: the folder's entry and the ids of every file under it (its subfolders' too), gathered in
+/// the one pass the listing makes (DriveFileList.tsx `subfoldersOf`'s descendants).
+#derive(Eq, Debug)
+pub struct DriveFolderRow {
+  file : DriveFile
+  under : Array[String]
+}
+
+///|
+/// What a folder of a space lists, made in one pass over the files (no folder's files counted by going over all of
+/// them again): its folders by name, its files in `sort`'s order, and every file the folder holds at any depth (what
+/// select all stands for, DriveFileList.tsx `visibleFiles`).
+#derive(Eq, Debug)
+pub struct DriveRows {
+  folders : Array[DriveFolderRow]
+  files : Array[DriveFile]
+  visible : Array[String]
+}
+
+///|
+/// The rows of folder `path` in `space` (DriveFileList.tsx `subfoldersOf` and `sortDriveFiles`): one pass over `files`
+/// gathers each subfolder's files under it, the files here and every file at or under `path`; each name lowered once
+/// for the sort (`n log n` comparisons of those keys), ties by name (Intl.Collator `numeric`, `sensitivity: base`).
+pub fn drive_rows(files : Array[DriveFile], space : String, path : Array[String], sort : DriveSort) -> DriveRows {
+  let depth = path.length()
+  let here : Array[DriveFile] = []
+  let folder_at : Map[String, Int] = Map::new()
+  let folders : Array[DriveFile] = []
+  let under : Array[Array[String]] = []
+  let visible : Array[String] = []
+  for f in files {
+    if f.space != space || !path_under(f.path, path) {
+      continue
+    }
+    if f.path.length() == depth {
+      if f.folder {
+        match folder_at.get(f.name) {
+          Some(_) => ()
+          None => {
+            folder_at.set(f.name, folders.length())
+            folders.push(f)
+            under.push([])
+          }
+        }
+      } else {
+        here.push(f)
+        visible.push(f.id)
+      }
+      continue
+    }
+    if f.folder {
+      continue
+    }
+    visible.push(f.id)
+    let head = f.path[depth]
+    match folder_at.get(head) {
+      Some(i) => under[i].push(f.id)
+      None => {
+        // (a file under a folder whose own entry comes later, or never: the folder made from its path)
+        folder_at.set(head, folders.length())
+        let p : Array[String] = []
+        for x in path {
+          p.push(x)
+        }
+        folders.push(DriveFile::{ id: "dir:" + space + ":" + (p.join("/") + (if depth > 0 { "/" } else { "" }) + head), space, path: p, name: head, folder: true, size: 0L, modified_ms: f.modified_ms, versions: 1, kind: FileKind::KindOther, body: "" })
+        under.push([f.id])
+      }
+    }
+  }
+  // (a folder entry listed after a file under it takes the place made for it)
+  for f in files {
+    if f.folder && f.space == space && f.path.length() == depth && same_path(f.path, path) {
+      match folder_at.get(f.name) {
+        Some(i) => if folders[i].id != f.id && folders[i].id.starts_with("dir:") { folders[i] = f }
+        None => ()
+      }
+    }
+  }
+  let folder_keys : Array[String] = []
+  for f in folders {
+    folder_keys.push(lower(f.name))
+  }
+  let folder_order = sorted_order(folders.length(), fn(a : Int, b : Int) { natural_cmp(folder_keys[a], folder_keys[b]) })
+  let file_keys : Array[String] = []
+  for f in here {
+    file_keys.push(lower(f.name))
+  }
+  let sign = if sort.desc { -1 } else { 1 }
+  let file_order = sorted_order(here.length(), fn(a : Int, b : Int) {
+    let x = here[a]
+    let y = here[b]
+    let primary = match sort.column {
+      DriveSortColumn::SortName => natural_cmp(file_keys[a], file_keys[b])
+      DriveSortColumn::SortVersions => cmp_int(x.versions, y.versions)
+      DriveSortColumn::SortSize => cmp_int64(x.size, y.size)
+      DriveSortColumn::SortModified => cmp_int64(x.modified_ms, y.modified_ms)
+    } * sign
+    if primary != 0 { primary } else { natural_cmp(file_keys[a], file_keys[b]) }
+  })
+  let out_folders : Array[DriveFolderRow] = []
+  for i in folder_order {
+    out_folders.push(DriveFolderRow::{ file: folders[i], under: under[i] })
+  }
+  let out_files : Array[DriveFile] = []
+  for i in file_order {
+    out_files.push(here[i])
+  }
+  DriveRows::{ folders: out_folders, files: out_files, visible }
+}
+
+fn cmp_int(a : Int, b : Int) -> Int {
+  if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+fn cmp_int64(a : Int64, b : Int64) -> Int {
+  if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+// (0..<n ordered by `cmp`, stable: a merge sort, n log n comparisons)
+fn sorted_order(n : Int, cmp : (Int, Int) -> Int) -> Array[Int] {
+  let a : Array[Int] = []
+  for i in 0..<n {
+    a.push(i)
+  }
+  if n < 2 {
+    return a
+  }
+  let b : Array[Int] = a.copy()
+  let mut width = 1
+  let mut src = a
+  let mut dst = b
+  while width < n {
+    let mut lo = 0
+    while lo < n {
+      let mid = if lo + width < n { lo + width } else { n }
+      let hi = if lo + 2 * width < n { lo + 2 * width } else { n }
+      let mut i = lo
+      let mut j = mid
+      let mut k = lo
+      while k < hi {
+        if i < mid && (j >= hi || cmp(src[i], src[j]) <= 0) {
+          dst[k] = src[i]
+          i += 1
+        } else {
+          dst[k] = src[j]
+          j += 1
+        }
+        k += 1
+      }
+      lo = hi
+    }
+    let t = src
+    src = dst
+    dst = t
+    width = width * 2
+  }
+  src
+}
+
+fn is_digit_unit(c : Int) -> Bool {
+  c >= 0x30 && c <= 0x39
+}
+
+///|
+/// Two lowered names compared as Intl.Collator's `numeric` compares them: a run of digits by its number ("file2"
+/// before "file10"), the rest by code unit.
+pub fn natural_cmp(a : String, b : String) -> Int {
+  let mut i = 0
+  let mut j = 0
+  while i < a.length() && j < b.length() {
+    let x = a.code_unit_at(i)
+    let y = b.code_unit_at(j)
+    if is_digit_unit(x) && is_digit_unit(y) {
+      // (leading zeros skipped, then the longer run is the larger number, else the first unit that differs)
+      let mut i0 = i
+      while i0 < a.length() && a.code_unit_at(i0) == 0x30 {
+        i0 += 1
+      }
+      let mut j0 = j
+      while j0 < b.length() && b.code_unit_at(j0) == 0x30 {
+        j0 += 1
+      }
+      let mut i1 = i0
+      while i1 < a.length() && is_digit_unit(a.code_unit_at(i1)) {
+        i1 += 1
+      }
+      let mut j1 = j0
+      while j1 < b.length() && is_digit_unit(b.code_unit_at(j1)) {
+        j1 += 1
+      }
+      if i1 - i0 != j1 - j0 {
+        return if i1 - i0 < j1 - j0 { -1 } else { 1 }
+      }
+      let mut k = 0
+      while k < i1 - i0 {
+        let p = a.code_unit_at(i0 + k)
+        let q = b.code_unit_at(j0 + k)
+        if p != q {
+          return if p < q { -1 } else { 1 }
+        }
+        k += 1
+      }
+      i = i1
+      j = j1
+      continue
+    }
+    if x != y {
+      return if x < y { -1 } else { 1 }
+    }
+    i += 1
+    j += 1
+  }
+  let ra = a.length() - i
+  let rb = b.length() - j
+  if ra < rb { -1 } else if ra > rb { 1 } else { 0 }
+}
+
+///|
+/// Whether `path` is `folder` or lies under it.
+pub fn path_under(path : Array[String], folder : Array[String]) -> Bool {
+  if path.length() < folder.length() {
+    return false
+  }
+  let mut i = 0
+  while i < folder.length() {
+    if path[i] != folder[i] {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+///|
+/// The files (never a folder's own entry) in `space` at `path` or under it, as the listing has them: what a folder's
+/// checkbox and select all stand for (DriveFileList.tsx `subfoldersOf`'s descendants, `visibleFiles`).
+pub fn drive_descendants(files : Array[DriveFile], space : String, path : Array[String]) -> Array[DriveFile] {
+  let out : Array[DriveFile] = []
+  for f in files {
+    if !f.folder && f.space == space && path_under(f.path, path) {
+      out.push(f)
+    }
+  }
+  out
+}
+
+///|
+/// How many files a folder holds, its subfolders' too (DriveFolderRow's "{count} items": `folder.descendants.length`).
 pub fn drive_folder_count(files : Array[DriveFile], space : String, path : Array[String]) -> Int {
   let mut n = 0
   for f in files {
-    if f.space == space && same_path(f.path, path) {
+    if !f.folder && f.space == space && path_under(f.path, path) {
       n += 1
     }
   }
   n
+}
+
+///|
+/// The files of the selection in `space` (DriveRoute.tsx `selectedFiles`: the space's files whose ids are checked):
+/// another space's checks wait for it, and a file the listing no longer has is no longer selected.
+pub fn drive_selection(files : Array[DriveFile], space : String, checked : Array[String]) -> Array[DriveFile] {
+  let out : Array[DriveFile] = []
+  if checked.length() == 0 {
+    return out
+  }
+  for f in files {
+    if !f.folder && f.space == space && checked.contains(f.id) {
+      out.push(f)
+    }
+  }
+  out
+}
+
+///|
+/// Whether a client may change what is in space `id` (DriveRoute.tsx `selectedSpaceWritable`); a space not listed is
+/// not.
+pub fn drive_space_writable(spaces : Array[DriveSpace], id : String) -> Bool {
+  for sp in spaces {
+    if sp.id == id {
+      return sp.writable
+    }
+  }
+  false
+}
+
+///|
+/// The most a chat attachment holds (core chat/model/protocol.ts `MAX_ATTACHMENT_BYTES`).
+pub let attachment_max_bytes : Int64 = 10000000L
+
+///|
+/// The most attachments a message takes (`MAX_ATTACHMENTS_PER_MESSAGE`).
+pub let attachments_max : Int = 8
+
+///|
+/// What Ask Comma Agent hands Home's composer of `files` (DriveRoute.tsx `askCommaAgent`): the files within the
+/// attachment limits (each at most `attachment_max_bytes`, `attachments_max` of them), and how many were left out.
+pub fn drive_ask_admit(files : Array[DriveFile]) -> (Array[DriveFile], Int) {
+  let admitted : Array[DriveFile] = []
+  let mut skipped = 0
+  for f in files {
+    if f.folder {
+      continue
+    }
+    if f.size > attachment_max_bytes || admitted.length() >= attachments_max {
+      skipped += 1
+    } else {
+      admitted.push(f)
+    }
+  }
+  (admitted, skipped)
+}
+
+///|
+/// A file name split where it may lose its middle (DriveFileName.tsx `splitDriveFileName`): the head that ellipsizes
+/// and the tail that never does, the last 12 characters but never more than half the name and never less than its
+/// extension.
+pub fn split_drive_file_name(name : String) -> (String, String) {
+  // (counted in characters, never cutting one: where each starts in the name's bytes)
+  let starts : Array[Int] = []
+  let mut dot = -1
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    if c < 0x80 || c >= 0xC0 {
+      if c == 0x2E {
+        dot = starts.length()
+      }
+      starts.push(i)
+    }
+  }
+  let n = starts.length()
+  let ext = if dot <= 0 || dot == n - 1 { 0 } else { n - dot }
+  let half = n / 2
+  let least = if half < 12 { half } else { 12 }
+  let tail = if ext > least { ext } else { least }
+  if tail <= 0 {
+    return (name, "")
+  }
+  let at = starts[n - tail]
+  (name.slice(0, at), name.slice(at, name.length()))
 }
 
 ///|
@@ -1383,6 +1941,35 @@ pub fn size_label(bytes : Int64) -> String {
   let tenths = if bytes < 1048576L { bytes * 10L / 1024L } else { bytes * 10L / 1048576L }
   let unit = if bytes < 1048576L { "KB" } else { "MB" }
   "\{tenths / 10L}.\{tenths % 10L} \{unit}"
+}
+
+///|
+/// A size as Drive shows it (driveStore.ts `formatDriveFileSize`): B, KB, MB, GB or TB by 1024, whole from 10 up or
+/// where it is whole, else one decimal ("2.1 KB", "1 MB", "12 MB", "2 GB").
+pub fn drive_size_label(bytes : Int64) -> String {
+  if bytes < 0L {
+    return "0 B"
+  }
+  let units = ["B", "KB", "MB", "GB", "TB"]
+  let mut unit = 0
+  let mut div = 1L
+  while bytes / div >= 1024L && unit < units.length() - 1 {
+    div = div * 1024L
+    unit += 1
+  }
+  let whole = bytes / div
+  let rest = bytes % div
+  if whole >= 10L || rest == 0L {
+    // (`toFixed(0)`: the nearest, half up)
+    let r = (bytes * 2L + div) / (div * 2L)
+    return "\{r} \{units[unit]}"
+  }
+  let tenths = (bytes * 20L + div) / (div * 2L)
+  if tenths % 10L == 0L {
+    "\{tenths / 10L}.0 \{units[unit]}"
+  } else {
+    "\{tenths / 10L}.\{tenths % 10L} \{units[unit]}"
+  }
 }
 
 // ---- Plugins
@@ -1420,22 +2007,26 @@ pub struct Plugin {
   category : String
   status : PluginStatus
   tools : Array[String]
+  // Its MCPs' ids, as `tools` names them.
+  mcp_ids : Array[String]
   skills : Array[String]
   stations : Bool
   tool_groups : Bool
   locked : Bool
+  // The credential it is installed with, typed by the person (its label: "Bearer Token"; "" none, or a line shown).
+  credential : String
 }
 
 ///|
 /// The fixture's plugins.
 pub fn fixture_plugins() -> Array[Plugin] {
   [
-    Plugin::{ id: "slack", name: "Slack", summary: "Talk to Comma in Slack channels and DMs", description: "Add the Comma bot to your Slack workspace. Mention it in a channel or send it a direct message to start a task.", icon: "SlackBrandIcon", kind: PluginKind::Channel, category: "Channels", status: PluginStatus::Connected, tools: ["Send message", "Read channel"], skills: [], stations: false, tool_groups: false, locked: false },
-    Plugin::{ id: "feishu", name: "Feishu / Lark", summary: "Hand tasks to Comma from Feishu chats", description: "Create a Comma bot in your Feishu or Lark tenant and chat with it in groups and DMs.", icon: "ChatBubbleIcon", kind: PluginKind::Channel, category: "Channels", status: PluginStatus::Connected, tools: ["Send message", "Read chat"], skills: [], stations: false, tool_groups: false, locked: false },
-    Plugin::{ id: "telegram", name: "Telegram", summary: "Message Comma from Telegram", description: "Connect a Telegram bot so you can send Comma tasks from your phone.", icon: "TelegramBrandIcon", kind: PluginKind::Channel, category: "Channels", status: PluginStatus::NeedsSetup, tools: ["Send message"], skills: [], stations: false, tool_groups: false, locked: false },
-    Plugin::{ id: "linear", name: "Linear", summary: "Issues, projects and cycles", description: "Let Comma read and update Linear issues, projects and cycles through Linear's MCP server.", icon: "LinearBrandIcon", kind: PluginKind::Mcp, category: "plugins_category_integrations", status: PluginStatus::Connected, tools: ["Search issues", "Create issue", "Update issue"], skills: [], stations: false, tool_groups: false, locked: false },
-    Plugin::{ id: "github", name: "GitHub", summary: "Repositories, pull requests and issues", description: "Connect GitHub so Comma can open pull requests, review code and triage issues.", icon: "GithubBrandIcon", kind: PluginKind::Account, category: "plugins_category_integrations", status: PluginStatus::Available, tools: ["Open pull request", "Comment"], skills: [], stations: false, tool_groups: false, locked: false },
-    Plugin::{ id: "notion", name: "Notion", summary: "Pages and databases", description: "Let Comma search and write Notion pages and databases.", icon: "NotionBrandIcon", kind: PluginKind::Mcp, category: "plugins_category_integrations", status: PluginStatus::Available, tools: ["Search pages", "Create page"], skills: [], stations: false, tool_groups: false, locked: false },
+    Plugin::{ id: "slack", name: "Slack", summary: "Talk to Comma in Slack channels and DMs", description: "Add the Comma bot to your Slack workspace. Mention it in a channel or send it a direct message to start a task.", icon: "SlackBrandIcon", kind: PluginKind::Channel, category: "Channels", status: PluginStatus::Connected, tools: ["Send message", "Read channel"], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" },
+    Plugin::{ id: "feishu", name: "Feishu / Lark", summary: "Hand tasks to Comma from Feishu chats", description: "Create a Comma bot in your Feishu or Lark tenant and chat with it in groups and DMs.", icon: "ChatBubbleIcon", kind: PluginKind::Channel, category: "Channels", status: PluginStatus::Connected, tools: ["Send message", "Read chat"], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" },
+    Plugin::{ id: "telegram", name: "Telegram", summary: "Message Comma from Telegram", description: "Connect a Telegram bot so you can send Comma tasks from your phone.", icon: "TelegramBrandIcon", kind: PluginKind::Channel, category: "Channels", status: PluginStatus::NeedsSetup, tools: ["Send message"], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" },
+    Plugin::{ id: "linear", name: "Linear", summary: "Issues, projects and cycles", description: "Let Comma read and update Linear issues, projects and cycles through Linear's MCP server.", icon: "LinearBrandIcon", kind: PluginKind::Mcp, category: "plugins_category_integrations", status: PluginStatus::Connected, tools: ["Search issues", "Create issue", "Update issue"], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" },
+    Plugin::{ id: "github", name: "GitHub", summary: "Repositories, pull requests and issues", description: "Connect GitHub so Comma can open pull requests, review code and triage issues.", icon: "GithubBrandIcon", kind: PluginKind::Account, category: "plugins_category_integrations", status: PluginStatus::Available, tools: ["Open pull request", "Comment"], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" },
+    Plugin::{ id: "notion", name: "Notion", summary: "Pages and databases", description: "Let Comma search and write Notion pages and databases.", icon: "NotionBrandIcon", kind: PluginKind::Mcp, category: "plugins_category_integrations", status: PluginStatus::Available, tools: ["Search pages", "Create page"], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" },
   ]
 }
 
@@ -1639,12 +2230,154 @@ pub fn role_of_person(id : String) -> Role {
 }
 
 ///|
-/// The tasks a person is on (assigned to them).
-pub fn tasks_of_person(tasks : Array[TaskItem], id : String) -> Array[TaskItem] {
-  let out : Array[TaskItem] = []
-  for t in filter_tasks(tasks, None) {
-    if t.assignee == id {
-      out.push(t)
+/// Where a row of a person's Tasks goes when pressed: its Task, the Inbox (an invite to a Task together), or a
+/// request's own page in the Inbox (its Inbox row id).
+#derive(Eq, Debug)
+pub enum PersonOpen {
+  PersonTask(String)
+  PersonInbox
+  PersonRequest(String)
+}
+
+///|
+/// One row of a person's Tasks (PersonTasks.tsx `Row`): its key, whether it is a Task together (else a request), its
+/// title, where it stands (None: not known, a Task together another person hosts or a request not answered yet), it
+/// waits for the account, it waits for the other person, when it last moved (ms), the word said instead of the time
+/// (`declined` | `expired` | `withdrawn` | `pending`, "" none), the action its menu offers (`decline` | `withdraw` |
+/// `delete`, "" none) and the request it acts on, and where it goes.
+#derive(Eq, Debug)
+pub struct PersonTaskRow {
+  pub key : String
+  pub together : Bool
+  pub title : String
+  pub bucket : Option[TaskState]
+  pub waiting : Bool
+  pub asked : Bool
+  pub at_ms : Int64
+  pub word : String
+  pub action : String
+  pub request : String
+  pub open : PersonOpen
+}
+
+///|
+/// A Task's status as the server says it as a bucket (`task_status_bucket_id`; archived counts as done in a person's
+/// Tasks).
+pub fn status_bucket(status : String) -> TaskState {
+  if task_status_bucket_id(status) == "archived" {
+    TaskState::Done
+  } else {
+    task_status_bucket_state(status)
+  }
+}
+
+///|
+/// Everything the account has to do with person `id` (PersonTasks.tsx:161): the Tasks together it hosts with them
+/// (`metas`' together), those they or a third person host with both of them (`collabs`), what they asked of the
+/// account's Comma (`incoming`, by its sender) and what the account asked of theirs (`sent`, to their workspace; a
+/// withdrawn one left out).
+pub fn person_task_rows(id : String, tasks : Array[TaskItem], metas : Array[TaskMeta], collabs : Array[CollabRow], incoming : Array[IncomingRequestRow], sent : Array[SentRequestRow]) -> Array[PersonTaskRow] {
+  let out : Array[PersonTaskRow] = []
+  let task_of = fn(conv : String) -> Option[TaskItem] {
+    for t in tasks {
+      if t.id == conv {
+        return Some(t)
+      }
+    }
+    None
+  }
+  for t in tasks {
+    match task_meta(metas, t.id) {
+      Some(x) =>
+        if x.together.contains(id) {
+          out.push(PersonTaskRow::{ key: "host:" + t.id, together: true, title: t.title, bucket: Some(t.state), waiting: false, asked: false, at_ms: t.updated_ms, word: "", action: "", request: "", open: PersonOpen::PersonTask(t.id) })
+        }
+      None => ()
+    }
+  }
+  for c in collabs {
+    if c.host == id || c.members.contains(id) {
+      out.push(PersonTaskRow::{ key: "member:" + c.id, together: true, title: c.title, bucket: None, waiting: c.invited, asked: false, at_ms: c.at_ms, word: "", action: "", request: "", open: if c.invited { PersonOpen::PersonInbox } else { PersonOpen::PersonTask(c.task) } })
+    }
+  }
+  for r in incoming {
+    if r.sender_id != "" && r.sender_id == id {
+      let task = if r.task == "" { None } else { task_of(r.task) }
+      let ended = r.status == "declined" || r.status == "withdrawn" || r.status == "expired"
+      out.push(PersonTaskRow::{
+        key: "from:" + r.id,
+        together: false,
+        title: r.title,
+        bucket: match task { Some(t) => Some(t.state); None => if ended { Some(TaskState::Cancelled) } else { None } },
+        waiting: r.status == "pending",
+        asked: false,
+        at_ms: match task { Some(t) => t.updated_ms; None => r.created_ms },
+        word: if ended { r.status } else { "" },
+        action: if r.status == "pending" { "decline" } else { "" },
+        request: r.id,
+        open: if r.task != "" { PersonOpen::PersonTask(r.task) } else { PersonOpen::PersonRequest(inbox_request_id(r.id)) },
+      })
+    }
+  }
+  for r in sent {
+    if r.to_id != "" && r.to_id == id && r.status != "withdrawn" {
+      let ended = r.status == "declined" || r.status == "expired"
+      out.push(PersonTaskRow::{
+        key: "to:" + r.id,
+        together: false,
+        title: r.title,
+        bucket: if r.task_status != "" { Some(status_bucket(r.task_status)) } else if ended { Some(TaskState::Cancelled) } else { None },
+        waiting: false,
+        asked: r.status == "pending",
+        at_ms: r.updated_ms,
+        word: if ended || r.status == "pending" { r.status } else { "" },
+        action: if r.status == "pending" { "withdraw" } else { "delete" },
+        request: r.id,
+        open: PersonOpen::PersonRequest(inbox_sent_id(r.id)),
+      })
+    }
+  }
+  out
+}
+
+///|
+/// A person's Tasks as their page groups them (PersonTasks.tsx:362): what waits for the account first (`None`), then
+/// each status (a status not known, and a request not answered yet, counting as in progress), each group's rows the
+/// latest first; groups with none left out.
+pub fn person_task_groups(rows : Array[PersonTaskRow]) -> Array[(Option[TaskState], Array[PersonTaskRow])] {
+  let out : Array[(Option[TaskState], Array[PersonTaskRow])] = []
+  let latest = fn(xs : Array[PersonTaskRow]) -> Array[PersonTaskRow] {
+    // (a stable insertion: rows of one time keep their order)
+    let ys : Array[PersonTaskRow] = []
+    for x in xs {
+      ys.push(x)
+      let mut at = ys.length() - 1
+      while at > 0 && ys[at - 1].at_ms < x.at_ms {
+        ys[at] = ys[at - 1]
+        at = at - 1
+      }
+      ys[at] = x
+    }
+    ys
+  }
+  let waiting : Array[PersonTaskRow] = []
+  for r in rows {
+    if r.waiting {
+      waiting.push(r)
+    }
+  }
+  if waiting.length() > 0 {
+    out.push((None, latest(waiting)))
+  }
+  for st in [TaskState::InProgress, TaskState::Loops, TaskState::NeedsReview, TaskState::Done, TaskState::Cancelled] {
+    let xs : Array[PersonTaskRow] = []
+    for r in rows {
+      if !r.waiting && r.bucket.unwrap_or(TaskState::InProgress) == st {
+        xs.push(r)
+      }
+    }
+    if xs.length() > 0 {
+      out.push((Some(st), latest(xs)))
     }
   }
   out
@@ -1710,6 +2443,9 @@ pub fn fixture_card_chat() -> Array[Message] {
 pub fn Card::id(self : Card) -> String {
   match self {
     Card::Question(id, _, _, _) | Card::Options(id, _, _) | Card::Stages(id, _, _, _) | Card::Request(id, _, _, _) => id
+    Card::Agent(a) => a.id
+    Card::MiniApp(m) => m.id
+    Card::MacAppItem(i) => i.id
   }
 }
 
@@ -1742,3 +2478,371 @@ pub fn card_image_files(s : CardState, images : Attachments) -> Array[(String, S
   }
   out
 }
+
+// --- An Agent's request (requests/AgentRequestCard.tsx) --------------------------------------------------------------
+// The server decides how a request ends; its card shows what the server last said, so every device shows the same
+// ending. What the card keeps of its own is only what the person did here since (`AskLocal`).
+
+///|
+/// What an Agent's request asks of the person: values filled in on the card (a secret or its named fields; `FillPaste`
+/// a code pasted back from the page; `FillApp` an app's id and secret), an account connected on the provider's page
+/// (`form`: a secret filled in on Comma's own form; `code`: the device code entered there, "" none), this device's
+/// position, a phone (`simulator`: a computer's iOS Simulator), or a plugin (its id and workspace).
+#derive(Eq, Debug)
+pub enum AskKind {
+  AskFill(Array[RequestField], AskFill)
+  AskPage(Bool, String)
+  AskLocation
+  AskPhone(Bool)
+  AskPlugin(String, String)
+}
+
+///|
+#derive(Eq, Debug)
+pub enum AskFill {
+  FillSecret
+  FillPaste
+  FillApp
+}
+
+///|
+/// Whose account a request is for, which words its title and receipt take (`requestTitle`, AgentRequestCard.tsx:87):
+/// a secret Comma keeps, a command-line tool's login, or a provider's account.
+#derive(Eq, Debug)
+pub enum AskAccount {
+  AccountSecret
+  AccountCli
+  AccountProvider
+}
+
+///|
+/// An Agent's request as its card draws it. `id` is the card's (`rq:<request>`); `brand` the logo its mark is drawn
+/// with ("" none: `icon` then); `name` the provider's, the plugin's or the phone's; `page` the page it opens ("" none),
+/// `help` where its value is found, `redirect` an app's redirect URL; `alias` and `scopes` the account and access a
+/// sign-in names; `connected` the account it ended with. `status` is the server's (pending | completed | expired |
+/// cancelled | failed) with its `outcome` ("" none); `expires_at` Unix ms. `busy` an answer of the person's is on its
+/// way; `failure` why the last one was refused ("" none, `forbidden`, else another code). A plugin's `activity` is the
+/// Plugins page's (idle | installing | authorizing) and `scan` the code a scan shows (step, link).
+#derive(Eq, Debug)
+pub struct AgentAsk {
+  id : String
+  kind : AskKind
+  account : AskAccount
+  title : String
+  reason : String
+  brand : String
+  icon : String
+  name : String
+  page : String
+  help : String
+  redirect : String
+  alias : String
+  scopes : Array[String]
+  connected : String
+  status : String
+  outcome : String
+  expires_at : Option[Int64]
+  busy : Bool
+  failure : String
+  activity : String
+  scan : Option[(String, String)]
+}
+
+///|
+/// A request with nothing but its card's id, kind and title: the rest as a request just made has it.
+pub fn agent_ask(id : String, kind : AskKind, title : String, reason~ : String = "") -> AgentAsk {
+  AgentAsk::{
+    id,
+    kind,
+    account: AskAccount::AccountProvider,
+    title,
+    reason,
+    brand: "",
+    icon: "",
+    name: "",
+    page: "",
+    help: "",
+    redirect: "",
+    alias: "",
+    scopes: [],
+    connected: "",
+    status: "pending",
+    outcome: "",
+    expires_at: None,
+    busy: false,
+    failure: "",
+    activity: "idle",
+    scan: None,
+  }
+}
+
+///|
+/// `AgentRequestCard.tsx:616`: a request with this many seconds left or fewer says it expires soon.
+pub let ask_soon_seconds : Int = 30
+
+///|
+/// The whole seconds a request has left at `now_ms` (`useSecondsLeft`, AgentRequestCard.tsx:62:
+/// `max(0, ceil((expiresAt - now) / 1000))`); None without a deadline.
+pub fn AgentAsk::seconds_left(self : AgentAsk, now_ms : Int64) -> Option[Int] {
+  match self.expires_at {
+    None => None
+    Some(at) => {
+      let left = at - now_ms
+      Some(if left <= 0L { 0 } else { ((left + 999L) / 1000L).to_int() })
+    }
+  }
+}
+
+///|
+/// `clock` (AgentRequestCard.tsx:83): `m:ss`.
+pub fn ask_clock(seconds : Int) -> String {
+  let s = seconds % 60
+  (seconds / 60).to_string() + ":" + (if s < 10 { "0" } else { "" }) + s.to_string()
+}
+
+///|
+/// How a request stands at `now_ms`: still asked, or ended. A deadline that passed ends it, though the server settles
+/// it only when it is next read (AgentRequestCard.tsx:714 `expired`).
+#derive(Eq, Debug)
+pub enum AskEnd {
+  // (still asked)
+  AskOpen
+  // completed with the outcome that grants it: connected | shared | allowed | installed
+  AskDone
+  // completed and declined (or a phone denied)
+  AskDeclined
+  AskExpired
+  AskCancelled
+  AskFailed
+}
+
+///|
+pub fn AgentAsk::end(self : AgentAsk, now_ms : Int64) -> AskEnd {
+  let pending = self.status == "pending"
+  if self.status == "expired" || (pending && self.seconds_left(now_ms) == Some(0)) {
+    return AskEnd::AskExpired
+  }
+  if pending {
+    return AskEnd::AskOpen
+  }
+  if self.status == "completed" {
+    let granted = match self.kind {
+      AskKind::AskLocation => "shared"
+      AskKind::AskPhone(_) => "allowed"
+      AskKind::AskPlugin(_, _) => "installed"
+      _ => "connected"
+    }
+    if self.outcome == granted {
+      return AskEnd::AskDone
+    }
+    if self.outcome == "declined" || self.outcome == "denied" {
+      return AskEnd::AskDeclined
+    }
+    return AskEnd::AskFailed
+  }
+  if self.status == "cancelled" {
+    // (a phone's card says only that it failed: PhoneRequestCard has no cancelled words)
+    match self.kind {
+      AskKind::AskPhone(_) => AskEnd::AskFailed
+      _ => AskEnd::AskCancelled
+    }
+  } else {
+    AskEnd::AskFailed
+  }
+}
+
+///|
+/// What a card keeps of what the person did on it here: the provider's page opened (it waits for the browser), a
+/// pasted code sent (it is being checked), the position being read, why sharing did not happen ("" | denied |
+/// unavailable), the answer last given (decline | share | fill | decide), which a refusal's words are chosen by, and
+/// the values last sent while their answer is awaited or was refused (`kept`: given back to the fields; let go once the
+/// server took them).
+#derive(Eq, Debug)
+pub struct AskLocal {
+  opened : Bool
+  sent : Bool
+  locating : Bool
+  note : String
+  last : String
+  kept : Array[(String, String)]
+}
+
+///|
+pub fn ask_local_blank() -> AskLocal {
+  AskLocal::{ opened: false, sent: false, locating: false, note: "", last: "", kept: [] }
+}
+
+///|
+/// Where this device is, as its host answers a location request (`authorizeSystemLocation`, `devicePosition`): refused
+/// by the person or the system, not to be had, or the position (latitude, longitude, the accuracy in metres if known).
+#derive(Eq, Debug)
+pub enum AskPosition {
+  PositionDenied
+  PositionUnavailable
+  PositionAt(Double, Double, Option[Double])
+}
+
+///|
+/// What a person does on a request's card. `AskSend` carries the fields' values as typed (name, value).
+#derive(Eq, Debug)
+pub enum AskAct {
+  AskDecline(AgentAsk)
+  AskDecide(AgentAsk, Bool)
+  AskSend(AgentAsk, Array[(String, String)])
+  // The page opened (a device code copied first).
+  AskOpenPage(AgentAsk)
+  // The position shared once, or always (Settings' Share location turned on with it).
+  AskShare(AgentAsk, Bool)
+  // The host's answer to `AskFx::Locate` for the card `id` (and whether always was chosen).
+  AskLocated(String, Bool, AskPosition)
+  // A plugin added, as the Plugins page adds it; its scan given up.
+  AskInstall(AgentAsk)
+  AskCancelScan(AgentAsk)
+  // The host's clock now (Unix ms), told while a request with a deadline waits: what its countdown starts from.
+  AskClock(Int64)
+}
+
+///|
+/// What the host carries out for a request's card (`Effect::Ask`), each by the card's id.
+#derive(Eq, Debug)
+pub enum AskFx {
+  Decline(String)
+  Decide(String, Bool)
+  Fill(String, Array[(String, String)])
+  // A page opened in the system's browser; `copy` put on the clipboard first ("" nothing).
+  OpenPage(String, String)
+  // This device's position asked for (the card, whether always).
+  Locate(String, Bool)
+  // The position sent (the card, latitude, longitude, accuracy, whether location sharing is turned on with it).
+  ShareLocation(String, Double, Double, Option[Double], Bool)
+  // A plugin added in its workspace, or its scan given up (plugin, workspace).
+  Install(String, String)
+  CancelInstall(String, String)
+}
+
+///|
+/// Whether a card's fields hold enough to send (RequestInputCard `ready`, AgentRequestCard.tsx:225): with named fields,
+/// every one that is not optional and at least one of them; else the one value, and for an app its id too.
+pub fn ask_ready(a : AgentAsk, values : Array[(String, String)]) -> Bool {
+  let fields = match a.kind {
+    AskKind::AskFill(fs, _) => fs
+    _ => return false
+  }
+  let mut any = false
+  for f in fields {
+    let mut v = ""
+    for x in values {
+      if x.0 == f.name {
+        v = x.1
+      }
+    }
+    if v.trim(" \t\r\n").to_string() != "" {
+      any = true
+    } else if !f.optional {
+      return false
+    }
+  }
+  any
+}
+
+// --- Requests in the Inbox (inbox/TaskRequestInbox.tsx) ---------------------------------------------------------------
+
+///|
+/// The Inbox row ids of a request waiting for the workspace's owner and of one the person sent
+/// (`task-request:<id>`, `task-request-sent:<id>`, TaskRequestInbox.tsx:561, :760): what `Route::InboxOpen` holds while
+/// one is open in the detail pane.
+pub fn inbox_request_id(request : String) -> String {
+  "task-request:" + request
+}
+
+///|
+pub fn inbox_sent_id(request : String) -> String {
+  "task-request-sent:" + request
+}
+
+///|
+/// The request an Inbox row id stands for: (whether the person sent it, its id); None for a Task's row.
+pub fn inbox_request_of(id : String) -> Option[(Bool, String)] {
+  let got = "task-request:"
+  let sent = "task-request-sent:"
+  if id.starts_with(sent) {
+    Some((true, id.slice(sent.length(), id.length()).to_string()))
+  } else if id.starts_with(got) {
+    Some((false, id.slice(got.length(), id.length()).to_string()))
+  } else {
+    None
+  }
+}
+
+///|
+/// Whether a held reply still asks something of the owner, so its request stays in the Inbox after it was answered
+/// (`useInboxRequestRows`, TaskRequestInbox.tsx:551).
+pub fn cft_reply_waits(status : String) -> Bool {
+  status == "pending_review" || status == "publishing" || status == "publish_uncertain"
+}
+
+///|
+/// The workspace's requests as Inbox rows (`useInboxRequestRows`): those that wait, then those answered whose held reply
+/// still asks something.
+pub fn inbox_request_rows(all : Array[IncomingRequestRow]) -> Array[IncomingRequestRow] {
+  let out : Array[IncomingRequestRow] = []
+  for r in all {
+    if r.status == "pending" {
+      out.push(r)
+    }
+  }
+  for r in all {
+    if r.status != "pending" {
+      match r.cft {
+        Some(c) =>
+          match c.reply {
+            Some(p) => if cft_reply_waits(p.status) { out.push(r) }
+            None => ()
+          }
+        None => ()
+      }
+    }
+  }
+  out
+}
+
+///|
+/// Whether a request's row carries the attention dot (InboxRequestRowView `dot`): it waits, or its held reply does.
+pub fn inbox_request_dot(r : IncomingRequestRow) -> Bool {
+  if r.status == "pending" {
+    return true
+  }
+  match r.cft {
+    Some(c) =>
+      match c.reply {
+        Some(p) => p.status == "pending_review" || p.status == "publish_uncertain"
+        None => false
+      }
+    None => false
+  }
+}
+
+///|
+/// A request's row title: a Comma for Teams request names its organization after it (InboxRequestRowView `title`).
+pub fn inbox_request_title(r : IncomingRequestRow) -> String {
+  match r.cft {
+    Some(c) => if c.org != "" { r.title + " — " + c.org } else { r.title }
+    None => r.title
+  }
+}
+
+///|
+/// The requests the person sent as Inbox rows, but those they withdrew (`useInboxSentRows`).
+pub fn inbox_sent_rows(all : Array[SentRequestRow]) -> Array[SentRequestRow] {
+  let out : Array[SentRequestRow] = []
+  for r in all {
+    if r.status != "withdrawn" {
+      out.push(r)
+    }
+  }
+  out
+}
+
+///|
+/// `CftReplyReview.tsx:70`: a reply published from here holds at most 4,000 characters.
+pub let cft_reply_limit : Int = 4000

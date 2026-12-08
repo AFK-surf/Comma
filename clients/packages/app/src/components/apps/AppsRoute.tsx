@@ -40,6 +40,7 @@ import {
 } from "../chat-sidebar/ChatSidebarContext";
 import { animateSuggestionAcceptance } from "../chat/suggestions/suggestionAcceptanceMotion";
 import { useMiniAppHomeDraft } from "./miniAppHomeDraft";
+import { useOptionalRouterChatFloatingActions } from "../router-floating/RouterChatFloatingContext";
 import { useMiniAppIcon, useMiniAppImage } from "./miniAppIcon";
 import { useMiniAppOpenActions, type MiniAppOpenTarget } from "./miniAppOpen";
 import {
@@ -289,11 +290,18 @@ function useNewApp() {
   const messages = useCommaMessages();
   const navigate = useNavigate();
   const draft = useMiniAppHomeDraft();
+  const routerFloating = useOptionalRouterChatFloatingActions();
   return () => {
     const prompt = messages.mini_apps_new_prompt();
     void (draft?.(prompt) ?? Promise.resolve())
       .catch(() => undefined)
-      .then(() => navigate({ to: "/" }))
+      .then(() => {
+        if (routerFloating?.enabled) {
+          routerFloating.open({ focus: true });
+          return undefined;
+        }
+        return navigate({ to: "/" });
+      })
       .then(() =>
         uiClock.frame(() => {
           const editor = document.querySelector<HTMLElement>(

@@ -51,6 +51,10 @@ export const sessionSchema = z.object({
 export const orgContextSchema = z.object({
   user: userSchema,
   orgs: z.array(orgSummarySchema),
+  /** What's new in the dashboard, newest first. */
+  whats_new: z
+    .array(z.object({ id: z.string(), title: z.string(), items: z.array(z.string()) }))
+    .default([]),
   org: z.object({
     slug: z.string(),
     name: z.string(),
@@ -504,6 +508,12 @@ export const settingsModelsSchema = z.object({
   servable_status: z.enum(["ok", "unavailable"]).catch("unavailable"),
   catalog: z.array(modelOptionSchema),
   allowed_models: z.array(modelOptionSchema).catch([]),
+  /**
+   * Whether a used-up subscription hands over to pay-per-use keys for a model
+   * both serve: the org's pay-per-use choice of such a model runs on the
+   * subscription first.
+   */
+  pay_per_use_fallback: z.boolean().catch(false),
   default_router_model: modelOptionSchema.nullable().catch(null),
   /** The model Tasks run in a swarm without its own default Task model. */
   default_task_model: modelOptionSchema.nullable().catch(null),
@@ -2244,6 +2254,23 @@ const swarmStillfailTaskSchema = z.object({
   last_activity_at: z.number().nullable().catch(null),
 });
 
+/**
+ * The Monoid takeover: on when the swarm's Monoid workspace (`device_id`) runs
+ * the swarm as its Router; `ready` when that workspace can answer now.
+ */
+const stillfailTakeoverSchema = z.object({
+  enabled: z.boolean(),
+  device_id: z.string().nullable(),
+  ready: z.boolean(),
+  /** Whether the swarm's one station could take over now (connected, current Monoid). */
+  station_ready: z.boolean().optional(),
+});
+
+export const stillfailTakeoverWriteSchema = z.object({
+  notice: z.string(),
+  takeover: stillfailTakeoverSchema,
+});
+
 export const swarmStillfailSchema = z.object({
   project: z.object({ id: z.string(), name: z.string(), role: z.string() }),
   days: z.number(),
@@ -2257,6 +2284,7 @@ export const swarmStillfailSchema = z.object({
     })
   ),
   tasks: z.array(swarmStillfailTaskSchema).default([]),
+  takeover: stillfailTakeoverSchema.nullable().catch(null),
   usage: z.array(
     z.object({
       key: z.string().nullable(),
@@ -2622,6 +2650,27 @@ export const dataPolicySchema = z.object({
     .array(z.object({ connect_id: z.string(), id: z.string() }))
     .catch([]),
   department_principals_count: z.number().int().nonnegative().catch(0),
+  // The last inbound principal sync's outcome: per department rule, and the
+  // leads or owners no directory named. `null` before the first sync.
+  inbound_sync: z
+    .object({
+      synced_at: z.number().int().catch(0),
+      unresolved: z.number().int().nonnegative().catch(0),
+      truncated: z.boolean().catch(false),
+      departments: z
+        .array(
+          z.object({
+            connect_id: z.string(),
+            department_id: z.string(),
+            count: z.number().int().nonnegative().catch(0),
+            status: z.enum(["ok", "failed", "truncated"]).catch("ok"),
+            reason: z.string().catch(""),
+          })
+        )
+        .catch([]),
+    })
+    .nullable()
+    .catch(null),
   connects: z.array(
     z.object({
       connect_id: z.string(),
@@ -2629,6 +2678,46 @@ export const dataPolicySchema = z.object({
       name: nullableText,
     })
   ),
+});
+
+/**
+ * One refused or only observed Feishu/Lark event of the inbound gate:
+ * metadata only, newest first.
+ */
+export const dataPolicyBlockSchema = z.object({
+  at: z.number().int(),
+  first_at: z.number().int().catch(0),
+  count: z.number().int().nonnegative().catch(1),
+  provider: z.string().catch(""),
+  connect_id: z.string().catch(""),
+  // The person's id on the connect, as the page's people lists name them.
+  id: z.string().catch(""),
+  external: z.boolean().catch(false),
+  chat_type: z.string().catch(""),
+  reason: z.string().catch(""),
+  decision: z.string().catch("deny"),
+});
+
+/**
+ * A whitelist request waiting for a lead on the Feishu/Lark card, with the
+ * grade the server gave it when the card went out.
+ */
+export const dataPolicyPendingRequestSchema = z.object({
+  connect_id: z.string().catch(""),
+  id: z.string().catch(""),
+  via: z.string().catch(""),
+  level: z.enum(["high", "attention", "normal"]).catch("high"),
+  reason: z.string().catch(""),
+  department: nullableText,
+  created_at: z.number().int().catch(0),
+});
+
+export const dataPolicyPendingRequestsSchema = z.object({
+  requests: z.array(dataPolicyPendingRequestSchema).catch([]),
+});
+
+export const dataPolicyBlocksSchema = z.object({
+  blocks: z.array(dataPolicyBlockSchema).catch([]),
 });
 
 /** A Slack source (connect) of a router Agent, as Slack triage shows it. */
@@ -3357,6 +3446,10 @@ export type BftDataPolicyConnect = BftDataPolicy["connects"][number];
 export type BftDataPolicyPerson = z.infer<typeof dataPolicyPersonSchema>;
 export type BftDataPolicyDepartment = z.infer<typeof dataPolicyDepartmentSchema>;
 export type BftDataPolicyDepartments = z.infer<typeof dataPolicyDepartmentsSchema>;
+export type BftDataPolicyBlock = z.infer<typeof dataPolicyBlockSchema>;
+export type BftDataPolicyPendingRequest = z.infer<
+  typeof dataPolicyPendingRequestSchema
+>;
 export type BftDataPolicyDepartmentRule = z.infer<
   typeof dataPolicyDepartmentRuleSchema
 >;
@@ -4208,6 +4301,15 @@ export interface BftApi {
   ): Promise<BftSwarmStillfail>;
   /** A new still.fail station's line, `comma <server> <token>`, pasted into the station's Comma connect. */
   stillfailLine(org: string, project: string): Promise<{ line: string }>;
+  /**
+   * Turns the Monoid takeover on (with the connected station `device_id` that
+   * becomes the swarm's Router) or off (the Router runs in the cloud again).
+   */
+  setStillfailTakeover(
+    org: string,
+    project: string,
+    takeover: { enabled: true; device_id: string } | { enabled: false }
+  ): Promise<z.infer<typeof stillfailTakeoverWriteSchema>>;
   /** Removes the swarm's still.fail stations and what they sent. */
   removeStillfail(org: string, project: string): Promise<{ notice: string }>;
   /** Removes one still.fail station of the swarm and what it sent. */
@@ -4495,12 +4597,31 @@ export interface BftApi {
     project: string,
     connect: string
   ): Promise<BftDataPolicyDepartments>;
+  /**
+   * The Swarm's recent refused Feishu/Lark events (metadata only), for an org
+   * owner or admin in the browser; anyone else gets 404.
+   */
+  dataPolicyRecentBlocks(
+    org: string,
+    project: string,
+    signal?: AbortSignal
+  ): Promise<BftDataPolicyBlock[]>;
+  /** The Swarm's whitelist requests still waiting for a lead, for org owners and admins. */
+  dataPolicyPendingRequests(
+    org: string,
+    project: string,
+    signal?: AbortSignal
+  ): Promise<BftDataPolicyPendingRequest[]>;
   health(org: string, signal?: AbortSignal): Promise<BftHealth>;
-  /** One page of the audit log, newest first; `cursor` continues a page. */
+  /**
+   * One page of the audit log, newest first; `cursor` continues a page and
+   * `action` (`"inbound_whitelist"`) keeps the actions under that prefix.
+   */
   audit(
     org: string,
     cursor?: string | null,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    action?: string | null
   ): Promise<BftAuditPage>;
   members(org: string, signal?: AbortSignal): Promise<BftMembers>;
   inviteMember(
@@ -4572,6 +4693,7 @@ export interface BftApi {
       allowed_models?: BftModelChoice[];
       default_router_model?: BftModelChoice | null;
       default_task_model?: BftModelChoice | null;
+      pay_per_use_fallback?: boolean;
     }
   ): Promise<BftSettingsModels>;
   /** One page of 25 accounts; `cursor` continues a page. */
@@ -4724,7 +4846,9 @@ const withSearch = (path: string, search: string) =>
   search ? `${path}?${search}` : path;
 
 const withCursor = (path: string, cursor: string | null | undefined) =>
-  cursor ? `${path}?cursor=${encodeURIComponent(cursor)}` : path;
+  cursor
+    ? `${path}${path.includes("?") ? "&" : "?"}cursor=${encodeURIComponent(cursor)}`
+    : path;
 
 type WriteMethod = "POST" | "PUT" | "PATCH" | "DELETE";
 
@@ -5587,6 +5711,13 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
       ),
     stillfailLine: (org, project) =>
       send("POST", swarmPath(org, project, "/stillfail/line"), stillfailLineSchema),
+    setStillfailTakeover: (org, project, takeover) =>
+      send(
+        "PUT",
+        swarmPath(org, project, "/stillfail/takeover"),
+        stillfailTakeoverWriteSchema,
+        takeover
+      ),
     removeStillfail: (org, project) =>
       send("DELETE", swarmPath(org, project, "/stillfail/stations"), noticeSchema),
     removeStillfailStation: (org, project, station) =>
@@ -5936,8 +6067,26 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
               }
       ),
     health: (org, signal) => getJson(`${orgPath(org)}/health`, healthSchema, signal),
-    audit: (org, cursor, signal) =>
-      getJson(withCursor(`${orgPath(org)}/audit`, cursor), auditPageSchema, signal),
+    dataPolicyPendingRequests: (org, project, signal) =>
+      getJson(
+        dataPolicyPath(org, project, "/pending-requests"),
+        dataPolicyPendingRequestsSchema,
+        signal
+      ).then((result) => result.requests),
+    dataPolicyRecentBlocks: (org, project, signal) =>
+      getJson(
+        dataPolicyPath(org, project, "/recent-blocks"),
+        dataPolicyBlocksSchema,
+        signal
+      ).then((result) => result.blocks),
+    audit: (org, cursor, signal, action) => {
+      const search = searchOf({ action: action ?? null });
+      return getJson(
+        withCursor(`${orgPath(org)}/audit${search ? `?${search}` : ""}`, cursor),
+        auditPageSchema,
+        signal
+      );
+    },
     members: (org, signal) => getJson(membersPath(org), membersSchema, signal),
     inviteMember: (org, invite) =>
       send("POST", membersPath(org), membersSchema, invite),

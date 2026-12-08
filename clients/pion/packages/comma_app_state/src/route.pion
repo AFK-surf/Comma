@@ -44,9 +44,10 @@ pub fn Nav::message_key(self : Nav) -> String {
 }
 
 ///|
-/// How Tasks shows its tasks (task-board TaskView): the feed, a list, or a board of status columns.
+/// How Tasks shows its tasks (task-board TaskView): split inbox, feed, list, or a board of status columns.
 #derive(Eq, Debug)
 pub enum TasksView {
+  Inbox
   Feed
   List
   Board
@@ -90,6 +91,36 @@ pub fn task_state_of(id : String) -> Option[TaskState] {
     }
   }
   None
+}
+
+///|
+/// Canonical backend task status -> bucket ID mapping, word-for-word aligned with
+/// `comma_protocol/src/tasks.pion:53` `task_status_bucket` and React `taskStatusBucket` (`inboxFilters.ts:158`):
+/// - `"archived"` -> `"archived"`
+/// - `"cancelled" | "canceled" | "failed" | "error"` -> `"cancelled"`
+/// - `"closed" | "completed" | "done" | "success" | "succeeded" | "terminal"` -> `"done"`
+/// - `"escalated" | "needs_review" | "ready_for_review" | "review" | "waiting_for_review"` -> `"needs_review"`
+/// - anything else -> `"in_progress"`
+pub fn task_status_bucket_id(status : String) -> String {
+  let n = lower(status.trim(" \t\r\n").to_string())
+  match n {
+    "archived" => "archived"
+    "cancelled" | "canceled" | "failed" | "error" => "cancelled"
+    "closed" | "completed" | "done" | "success" | "succeeded" | "terminal" => "done"
+    "escalated" | "needs_review" | "ready_for_review" | "review" | "waiting_for_review" => "needs_review"
+    _ => "in_progress"
+  }
+}
+
+///|
+/// Maps non-archived canonical status buckets from `task_status_bucket_id` to `TaskState`.
+pub fn task_status_bucket_state(status : String) -> TaskState {
+  match task_status_bucket_id(status) {
+    "cancelled" => TaskState::Cancelled
+    "done" => TaskState::Done
+    "needs_review" => TaskState::NeedsReview
+    _ => TaskState::InProgress
+  }
 }
 
 ///|
@@ -319,12 +350,14 @@ pub fn route_of_nav(n : Nav, view~ : TasksView = TasksView::Board) -> Route {
 }
 
 ///|
-/// The narrowest a route's content may get beside the rail (shellGeometry.ts: Home 393 + 2 × 16, Inbox and Drive
-/// their 320 rail plus the default 240, else the default 240).
+/// The narrowest a route's content may get beside the rail (index.tsx `commaPrimaryContentMinWidth`: Home 393 + 2 ×
+/// 16; the Inbox's list alone its 320 rail, an open conversation, request or invitation and Drive their 320 rail plus
+/// the default 240; else the default 240).
 pub fn Route::content_min_width(self : Route) -> Double {
   match self {
     Route::Home | Route::Chat(_) => home_content_min_width
-    Route::Place(Nav::Inbox) | Route::InboxOpen(_) => inbox_conversation_rail_width + default_primary_content_min_width
+    Route::Place(Nav::Inbox) => inbox_conversation_rail_width
+    Route::InboxOpen(_) => inbox_conversation_rail_width + default_primary_content_min_width
     Route::Place(Nav::Drive) => drive_space_rail_width + default_primary_content_min_width
     _ => default_primary_content_min_width
   }

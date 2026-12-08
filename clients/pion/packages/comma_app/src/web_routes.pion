@@ -187,8 +187,9 @@ fn claim_provider(p : String) -> String {
 }
 
 ///|
-/// A document in a window of its own (`/documents/window?w=&g=&c=&n=`): the Drive file of that name in that workspace's
-/// space (`w`, `g` or `c`) under its preview, or said not found, never a wait with no end; Close in its header.
+/// A document in a window of its own (`/documents/window?w=&g=&c=&n=`): the conversation's document of that name
+/// (DocumentWindowRoute.tsx: a document is its conversation and its file name, whichever version shows) under its
+/// preview, or said not found, never a wait with no end; Close in its header.
 pub fn document_window_page(parent : view::View, m : comma_app_state::AppModel, route : comma_app_state::WebRoute) -> Unit {
   let (w, g, c, name) = match route {
     comma_app_state::WebRoute::DocumentWindow(w, g, c, n) => (w, g, c, n)
@@ -204,16 +205,7 @@ pub fn document_window_page(parent : view::View, m : comma_app_state::AppModel, 
     })
     let _ = pg.box(fn(body : view::View) -> Unit {
       let _ = body.fill()
-      body.switch_by(fn() {
-        let mut found : Option[comma_app_state::DriveFile] = None
-        for fl in m.files.get() {
-          // (the file of that name in the conversation's space: its group's, its workspace's, or the conversation's own)
-          if found is None && !fl.folder && fl.name == name && (fl.space == g || fl.space == w || fl.space == c) {
-            found = Some(fl)
-          }
-        }
-        found
-      }, fn(v : view::View, fl : Option[comma_app_state::DriveFile]) -> Unit {
+      body.switch_by(fn() { document_window_file(m.files.get(), w, g, c, name) }, fn(v : view::View, fl : Option[comma_app_state::DriveFile]) -> Unit {
         let _ = v.fill()
         match fl {
           Some(x) => file_preview_body(v, x, model=m)
@@ -228,6 +220,100 @@ pub fn document_window_page(parent : view::View, m : comma_app_state::AppModel, 
       })
     })
   })
+}
+
+// (a shared PDF read as its pages: the host's reader, page by page; while the browser opens it, loading; one this host
+// cannot draw or read, said)
+fn public_share_pdf(v : view::View, bytes : Bytes, file_name : String) -> Unit {
+  let pdf = ui::Pdf::open(bytes)
+  let _ = v.owns(fn() { pdf.close() })
+  let _ = v.box(fn(slot : view::View) -> Unit {
+    let _ = slot.fill()
+    slot.switch_by(fn() { pdf.state() }, fn(b : view::View, st : ui::PdfState) -> Unit {
+      let _ = b.fill()
+      match st {
+        ui::PdfState::Ready if pdf.pages > 0 => { let _ = pdf_reader_node(b, PdfDoc::of_pdf(pdf), label=file_name) }
+        ui::PdfState::Loading => {
+          let _ = b.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          let _ = b.says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("share_view_loading")))))
+          let _ = words_node(b, fn() { msg("share_view_loading") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+        }
+        _ => {
+          let _ = b.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          let _ = b.says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("file_preview_failed")))))
+          let _ = words_node(b, fn() { msg("file_preview_failed") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+        }
+      }
+    })
+  })
+}
+
+///|
+/// The file a document window shows (`documentWindowVersion`: the newest): of the Drive's Task Files (the core's
+/// `task:<conversation>:<message>:<index>` ids, the space `comma-task-files`, never a workspace's or a Group's id), the
+/// newest of conversation `c`'s files named `name`; a Drive file of that name in a space named by the workspace, the
+/// Group or the conversation where the Drive lists one so; None where none is listed.
+pub fn document_window_file(files : Array[comma_app_state::DriveFile], w : String, g : String, c : String, name : String) -> Option[comma_app_state::DriveFile] {
+  let of_task = "task:" + c + ":"
+  let mut found : Option[comma_app_state::DriveFile] = None
+  for fl in files {
+    if fl.folder || fl.name != name {
+      continue
+    }
+    let here = (c != "" && fl.id.starts_with(of_task)) || fl.space == g || fl.space == w || fl.space == c
+    if !here {
+      continue
+    }
+    found = match found {
+      Some(f) if f.modified_ms >= fl.modified_ms => Some(f)
+      _ => Some(fl)
+    }
+  }
+  found
+}
+
+///|
+/// A Public Task Share's attachment as a media key (`MoreCmd::LoadMedia`; the bridge reads it without credentials).
+pub fn public_share_media_key(token : String, seq : Int64, index : Int) -> String {
+  "pub:" + token + ":" + seq.to_string() + ":" + index.to_string()
+}
+
+///|
+/// The share, message and index a media key of `public_share_media_key` names; None for any other key.
+pub fn public_share_media_address(key : String) -> Option[(String, Int64, Int)] {
+  if !key.starts_with("pub:") {
+    return None
+  }
+  let parts : Array[String] = []
+  for x in key.slice(4, key.length()).split(":") {
+    parts.push(x.to_string())
+  }
+  if parts.length() != 3 || parts[0] == "" || parts[0].length() > 256 {
+    return None
+  }
+  let num = fn(s : String) -> Option[Int64] {
+    if s == "" || s.length() > 15 {
+      return None
+    }
+    let mut n = 0L
+    for i in 0..<s.length() {
+      let d = s.code_unit_at(i)
+      if d < 0x30 || d > 0x39 {
+        return None
+      }
+      n = n * 10L + (d - 0x30).to_int64()
+    }
+    Some(n)
+  }
+  match (num(parts[1]), num(parts[2])) {
+    (Some(seq), Some(i)) if i < 1000000L => Some((parts[0], seq, i.to_int()))
+    _ => None
+  }
+}
+
+// (the picture types a share shows in its thread: INLINE_IMAGE_TYPES)
+fn share_inline_image(mime : String) -> Bool {
+  mime == "image/png" || mime == "image/jpeg" || mime == "image/gif" || mime == "image/webp"
 }
 
 ///|
@@ -299,6 +385,22 @@ pub fn public_share_page(parent : view::View, m : comma_app_state::AppModel, tok
             }
           })
           let kind = comma_app_state::kind_of_name(file_name)
+          // (DocumentFilePreview: a PDF read as its pages, a picture shown whole, in the page under the header)
+          if bytes.length() > 0 && (kind == comma_app_state::FileKind::KindPdf || mime == "application/pdf") {
+            public_share_pdf(v, bytes, file_name)
+            return
+          }
+          if bytes.length() > 0 && (kind == comma_app_state::FileKind::KindImage || share_inline_image(mime)) {
+            let key = "mem:comma-share/" + token
+            ui::add_image(key, bytes)
+            let _ = v.box(fn(pic : view::View) -> Unit {
+              let _ = pic.fill().padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_3xl, comma_tokens::space_3xl, comma_tokens::space_3xl))).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+              let _ = pic.box(fn(img : view::View) -> Unit {
+                let _ = img.fill().image(view::Live::Is(Some((key, "", 0)))).image_contains(view::Live::Is(true)).image_fades(view::Live::Is(false)).says(view::Live::Is(Some(view::said(view::Role::Image, label=file_name))))
+              })
+            })
+            return
+          }
           let _ = comma_ui::scroll_area_node(v, fn(sc : view::View) {
             let _ = sc.padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_2xl, comma_tokens::space_3xl, comma_tokens::space_3xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl))
             let _ = sc.box(fn(col : view::View) -> Unit {
@@ -308,7 +410,7 @@ pub fn public_share_page(parent : view::View, m : comma_app_state::AppModel, tok
               } else if bytes.length() > 0 && (kind == comma_app_state::FileKind::KindCode || mime.starts_with("text/") || mime.contains("json")) {
                 let _ = code_block_node(col, extension(file_name), bytes.to_string(), corner=comma_tokens::radius_xl, collapsible=false)
               } else if bytes.length() > 0 && kind == comma_app_state::FileKind::KindOffice {
-                let _ = office_node(col, read_office(file_name, bytes))
+                office_file_node(col, file_name, bytes)
               } else {
                 let _ = col.box(fn(card : view::View) -> Unit {
                   let _ = card.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_3xl, comma_tokens::space_3xl, comma_tokens::space_3xl)))
@@ -331,86 +433,185 @@ pub fn public_share_page(parent : view::View, m : comma_app_state::AppModel, tok
             centered_card("", msg("share_view_loading"), false)
             return
           }
-          let _ = content_header(v, fn(h : view::View) {
-            let _ = comma_mark_node(h, comma_tokens::space_2xl, fn() { comma_ui::colors().text_primary })
-            let _ = header_title(h, fn() { if title != "" { title } else { msg("share_view_linked_task") } })
-            let _ = spring_node(h)
-            if shared_ms > 0L {
-              let _ = words_node(h, fn() { msg("share_view_shared_on", args=[("date", comma_app_state::short_date(shared_ms))]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
-            }
-            if signed_in {
-              let _ = comma_ui::icon_button_node(h, ic("XIcon"), fn() { msg("common_close") }, close, size=comma_ui::Size::Xs)
-            }
-          })
-          let _ = comma_ui::scroll_area_node(v, fn(sc : view::View) {
-            let _ = sc.padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_2xl, comma_tokens::space_3xl, comma_tokens::space_3xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl))
-            let _ = sc.box(fn(col : view::View) -> Unit {
-              let _ = col.width(view::Live::Is(Some(chat_column_max_width))).max_width(view::Live::Is(Some(chat_column_max_width)), within=true).gap(view::Live::Is(comma_tokens::space_lg))
-              if msgs.length() == 0 {
-                let _ = words_node(col, fn() { msg("share_view_empty") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
-              }
-              for mrow in msgs {
-                let is_user = mrow.role == "user"
-                let mseq = mrow.seq
-                let _ = col.box(fn(card : view::View) -> Unit {
-                  let _ = card.gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
-                  comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { let c = comma_ui::colors(); if is_user { c.bg_tertiary } else { c.bg_secondary } }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
-                  if mrow.text != "" {
-                    let _ = comma_ui::markdown_block_node(card, mrow.text, loc=locale())
-                  }
-                  if mrow.has_task_ref {
-                    let _ = comma_ui::badge_node(card, fn() { msg("share_view_linked_task") }, tone=comma_ui::Tone::Gray, size=comma_ui::BadgeSize::BadgeSm)
-                  }
-                  for att in mrow.attachments {
-                    let (aidx, aname, _amime, asize) = att
-                    let _ = card.box(fn(arow : view::View) -> Unit {
-                      let _ = arow.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
-                      let _ = comma_ui::icon_node(arow, ic("FileTextIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_quaternary })
-                      let _ = words_node(arow, fn() { aname + (if asize > 0L { " · " + comma_app_state::size_label(asize) } else { "" }) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, max_lines=1)
-                      let _ = spring_node(arow)
-                      let _ = comma_ui::button_node(arow, fn() { msg("share_view_download") }, fn() {
-                        more(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadPublicAttachment(token, mseq, aidx)))
-                      }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs)
-                    })
-                  }
-                })
-              }
-              match next_seq {
-                Some(seq) => {
-                  let _ = comma_ui::button_node(col, fn() { if loading_more { msg("common_loading") } else { msg("share_view_load_more") } }, fn() {
-                    more(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadPublicShareMore(token, seq)))
-                  }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { loading_more })
-                }
-                None => ()
-              }
-              if artifacts.length() > 0 {
-                let _ = col.box(fn(af : view::View) -> Unit {
-                  let _ = af.gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
-                  comma_ui::face(af, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
-                  let _ = words_node(af, fn() { msg("share_view_files") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-                  for a in artifacts {
-                    let aseq = a.seq
-                    let aidx = a.index
-                    let aname = a.file_name
-                    let asize = a.size
-                    let _ = af.box(fn(arow : view::View) -> Unit {
-                      let _ = arow.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
-                      let _ = words_node(arow, fn() { aname + " · " + comma_app_state::size_label(asize) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, max_lines=1)
-                      let _ = spring_node(arow)
-                      let _ = comma_ui::button_node(arow, fn() { msg("share_view_download") }, fn() {
-                        more(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadPublicAttachment(token, aseq, aidx)))
-                      }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs)
-                    })
-                  }
-                  if trunc {
-                    let _ = words_node(af, fn() { msg("share_view_files_truncated") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
-                  }
-                })
-              }
-            })
-          }, label=msg("share_view_linked_task"))
+          public_share_task(v, m, token, title, shared_ms, msgs, next_seq, loading_more, artifacts, trunc, if signed_in { Some(close) } else { None })
         }
       }
     })
+  })
+}
+
+///|
+/// The route width from which a shared Task's files stand in a column beside its thread (`useTaskPanelFold`:
+/// `--container-2xl`); narrower, they follow the thread.
+pub let share_panel_fold_width : Double = comma_tokens::width_2xl
+
+// (a shared Task (SharedTask): the title and when it was shared over the thread, the app's own thread (the person's
+// words a bubble at the end, an Agent's reply at the start), each message's pictures shown in it (read without
+// credentials) and its other files as cards; Load more; the Task's files in the details column beside it
+// (`.comma-chat-body`: the thread at most 744 + 2 × 3xl, the column `container-xxs + lg`, `4xl - lg` between, the
+// two centred) where the route is wide enough, else after the thread)
+fn public_share_task(v : view::View, m : comma_app_state::AppModel, token : String, title : String, shared_ms : Int64, msgs : Array[comma_app_state::PublicShareMessageRow], next_seq : Option[Int64], loading_more : Bool, artifacts : Array[comma_app_state::PublicShareArtifactRow], trunc : Bool, close : Option[() -> Unit]) -> Unit {
+  let more = fn(a : comma_app_state::MoreAct) { m.act(comma_app_state::AppAction::More(a)) }
+  let download = fn(seq : Int64, index : Int) { more(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadPublicAttachment(token, seq, index))) }
+  let shown_title = if title != "" { title } else { msg("share_view_linked_task") }
+  let _ = content_header(v, fn(h : view::View) {
+    let _ = h.says(view::Live::Is(Some(view::said(view::Role::Group, label="share-view-header"))))
+    let _ = header_title(h, fn() { shown_title })
+    if shared_ms > 0L {
+      let _ = words_node(h, fn() { "· " + msg("share_view_shared_on", args=[("date", comma_app_state::short_date(shared_ms))]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+    }
+    let _ = spring_node(h)
+    match close {
+      Some(c) => { let _ = comma_ui::icon_button_node(h, ic("XIcon"), fn() { msg("common_close") }, c, size=comma_ui::Size::Xs) }
+      None => ()
+    }
+  })
+  // (each picture asked once, as the thread shows it)
+  let keys : Array[String] = []
+  for row in msgs {
+    for att in row.attachments {
+      if share_inline_image(att.2) {
+        keys.push(public_share_media_key(token, row.seq, att.0))
+      }
+    }
+  }
+  if keys.length() > 0 {
+    // (one frame hook, let go as it has run or as the page goes, whichever is first)
+    let hook : signals::Ref[Int] = signals::ref_new(0)
+    let drop = fn() {
+      if hook.v != 0 {
+        ui::remove_before_frame(hook.v)
+        hook.v = 0
+      }
+    }
+    hook.v = ui::on_before_frame(fn() {
+      drop()
+      for k in keys {
+        if signals::untracked(fn() { m.media_of(k) }) is None {
+          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(k))))
+        }
+      }
+    })
+    let _ = v.owns(drop)
+  }
+  let _ = v.box(fn(body : view::View) -> Unit {
+    let _ = body.fill()
+    let wide = fn() { match body.laid_size_told() { Some((w, _)) => w >= share_panel_fold_width; None => true } }
+    body.switch_by(fn() { artifacts.length() > 0 && wide() }, fn(row : view::View, panel_open : Bool) -> Unit {
+      let _ = row.fill().row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(if panel_open { comma_tokens::space_4xl - comma_tokens::space_lg } else { 0.0 }))
+      .says(view::Live::Is(Some(view::said(view::Role::Group, label=if panel_open { "share-view-body:panel" } else { "share-view-body" }))))
+      let _ = row.box(fn(main : view::View) -> Unit {
+        let _ = main.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).max_width(view::Live::Is(Some(chat_column_max_width + 2.0 * comma_tokens::space_3xl)))
+        let _ = comma_ui::scroll_area_node(main, fn(sc : view::View) {
+          let _ = sc.padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_3xl, comma_tokens::space_3xl, comma_tokens::space_3xl))).gap(view::Live::Is(comma_tokens::space_3xl)).says(view::Live::Is(Some(view::said(view::Role::Group, label="share-view-thread"))))
+          for r in msgs {
+            share_message(sc, m, token, r, download)
+          }
+          if msgs.length() == 0 && next_seq == None {
+            let _ = words_node(sc, fn() { msg("share_view_empty") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+          }
+          match next_seq {
+            Some(seq) => {
+              let _ = sc.box(fn(lb : view::View) -> Unit {
+                let _ = lb.lines_up(view::Live::Is(Some(view::Along::Start)))
+                let _ = comma_ui::button_node(lb, fn() { msg("share_view_load_more") }, fn() {
+                  more(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadPublicShareMore(token, seq)))
+                }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { loading_more })
+              })
+            }
+            None => ()
+          }
+          // (a folded details column moves the files below the thread)
+          if !panel_open && artifacts.length() > 0 {
+            share_files(sc, artifacts, trunc, download)
+          }
+        }, label=msg("share_view_linked_task"))
+      })
+      if panel_open {
+        // (`.comma-task-panel-inner`: `container-xxs` wide, `pt-3xl pr-lg pb-xl`, sections `gap-4xl`)
+        let _ = row.box(fn(aside : view::View) -> Unit {
+          let _ = aside.width(view::Live::Is(Some(comma_tokens::width_xxs + comma_tokens::space_lg))).shrink(view::Live::Is(0.0)).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("share_view_files")))))
+          let _ = comma_ui::scroll_area_node(aside, fn(sc : view::View) {
+            let _ = sc.padding(view::Live::Is((0.0, comma_tokens::space_3xl, comma_tokens::space_lg, comma_tokens::space_xl))).gap(view::Live::Is(comma_tokens::space_4xl))
+            share_files(sc, artifacts, trunc, download)
+          }, label="share-view-files-panel")
+        })
+      }
+    })
+  })
+}
+
+// (one message of a shared Task as the app's thread draws it: the person's words their bubble at the end, an Agent's
+// Markdown at the start (a linked Task said as `_Linked task_`), then its pictures as the thread's image group and its
+// other files as cards, on the same side)
+fn share_message(parent : view::View, m : comma_app_state::AppModel, token : String, r : comma_app_state::PublicShareMessageRow, download : (Int64, Int) -> Unit) -> Unit {
+  let agent = r.role == "assistant"
+  let parts : Array[comma_app_state::Part] = []
+  if r.text != "" {
+    parts.push(if agent { comma_app_state::Part::Markdown(r.text) } else { comma_app_state::Part::Said(r.text) })
+  }
+  if r.has_task_ref {
+    parts.push(comma_app_state::Part::Markdown("_" + msg("share_view_linked_task") + "_"))
+  }
+  let pics : Array[(Option[String], String)] = []
+  let files : Array[(Int, String, String, Int64)] = []
+  for att in r.attachments {
+    if share_inline_image(att.2) {
+      pics.push((Some(public_share_media_key(token, r.seq, att.0)), att.1))
+    } else {
+      files.push(att)
+    }
+  }
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b.gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(if agent { view::Along::Start } else { view::Along::End })))
+    .says(view::Live::Is(Some(view::said(view::Role::Group, label=(if agent { "share-message:agent:" } else { "share-message:user:" }) + r.seq.to_string()))))
+    if parts.length() > 0 {
+      let message = comma_app_state::Message::{ id: "share-" + r.seq.to_string(), from: if agent { "agent" } else { "" }, at_ms: r.created_ms, parts }
+      let _ = b.box(fn(w : view::View) -> Unit {
+        let _ = w.fills_across(view::Live::Is(true))
+        let _ = message_node(w, message, [], tail=!agent, model=m)
+      })
+    }
+    if pics.length() > 0 {
+      let _ = chat_pictures_node(b, pics, model=m, start=agent)
+    }
+    for f in files {
+      let (index, name, mime, size) = f
+      let seq = r.seq
+      chat_file_card(b, name, mime, size~, download=fn() { download(seq, index) })
+    }
+  })
+}
+
+// (the Task's files (SharedFiles): the section's heading `text-xs font-medium text-quaternary`, each file's row
+// (ChatPanelFile: its type's artwork, its name over its type and size, Download), what was left out said)
+fn share_files(parent : view::View, artifacts : Array[comma_app_state::PublicShareArtifactRow], trunc : Bool, download : (Int64, Int) -> Unit) -> Unit {
+  let _ = parent.box(fn(sec : view::View) -> Unit {
+    let _ = sec.gap(view::Live::Is(comma_tokens::space_md)).says(view::Live::Is(Some(view::said(view::Role::Group, label="share-view-files"))))
+    let _ = words_node(sec, fn() { msg("share_view_files") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+    let _ = sec.box(fn(list : view::View) -> Unit {
+      let _ = list.gap(view::Live::Is(comma_tokens::space_sm))
+      for a in artifacts {
+        let seq = a.seq
+        let index = a.index
+        let name = a.file_name
+        let mime = a.mime_type
+        let size = a.size
+        let _ = plain_button(list, fn() { msg("ui_file_preview", args=[("fileName", name)]) }, fn() { download(seq, index) }, fn(card : view::View) {
+          let hand = comma_ui::eased_by(card, fn() { comma_ui::lit(card, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+          let _ = card.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).min_height(view::Live::Is(Some(60.0))).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md + comma_tokens::space_xxs, comma_tokens::space_md, comma_tokens::space_md + comma_tokens::space_xxs)))
+          comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_secondary_hover, hand.shown(card), c.bg_popup_secondary) }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+          let _ = file_type_icon_node(card, name, mime~, size=comma_tokens::space_3xl)
+          let _ = card.box(fn(w : view::View) -> Unit {
+            let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+            let _ = words_node(w, fn() { name }, comma_tokens::type_small, fn() { comma_ui::colors().markdown_text_primary }, max_lines=1)
+            let _ = words_node(w, fn() { comma_app_state::size_label(size) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+          })
+        })
+      }
+    })
+    if trunc {
+      let _ = words_node(sec, fn() { msg("share_view_files_truncated") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+    }
   })
 }

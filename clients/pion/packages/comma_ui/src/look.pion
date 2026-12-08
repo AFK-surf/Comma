@@ -201,9 +201,15 @@ fn seed_of(grey500 : Int64, chroma~ : Bool) -> comma_tokens::Theme {
   comma_tokens::Theme::{ h: t.h, c: if chroma { t.c } else { 0.0 }, l: comma_tokens::theme_lightness_neutral }
 }
 
-let seeded_light : comma_tokens::Colors = comma_tokens::colors_for(false, seed_of(comma_tokens::palette_gray_light_mode_500, chroma=false))
+// (the raw Figma gray-500 seeds from grays.ts, matching commaAppearance.tsx `neutralLightRef` / `neutralDarkRef`:
+// light #7F8286, dark #7E8187 — before CSS relative-color retinting shifts the palette constant)
+let gray_light_500_raw : Int64 = 0x7F8286FFL
 
-let seeded_dark : comma_tokens::Colors = comma_tokens::colors_for(true, seed_of(comma_tokens::palette_gray_dark_mode_500, chroma=true))
+let gray_dark_500_raw : Int64 = 0x7E8187FFL
+
+let seeded_light : comma_tokens::Colors = comma_tokens::colors_for(false, seed_of(gray_light_500_raw, chroma=false))
+
+let seeded_dark : comma_tokens::Colors = comma_tokens::colors_for(true, seed_of(gray_dark_500_raw, chroma=true))
 
 ///|
 /// The theme sample drawn now (`set_theme`'s): None while Comma's default seeds draw it.
@@ -222,13 +228,13 @@ fn preset_seed(grey500 : Int64) -> comma_tokens::Theme {
   comma_tokens::Theme::{ h: if c < 0.0000001 { signal_hue } else { h }, c: t.c, l: comma_tokens::theme_lightness_neutral }
 }
 
-let light_seed : comma_tokens::Theme = preset_seed(comma_tokens::palette_gray_light_mode_500)
+let light_seed : comma_tokens::Theme = preset_seed(gray_light_500_raw)
 
 fn larger(a : Double, b : Double) -> Double {
   if a > b { a } else { b }
 }
 
-let grey_chroma_gain : Double = larger(light_seed.c, preset_seed(comma_tokens::palette_gray_dark_mode_500).c)
+let grey_chroma_gain : Double = larger(light_seed.c, preset_seed(gray_dark_500_raw).c)
 
 ///|
 /// Soft Light's sample (`lightSeed`: the light grey 500's own hue and chroma gain at the neutral lightness).
@@ -321,6 +327,9 @@ pub let shadow_slots : Int = 2
 /// offset, blur radius (σ = blur / 2) and spread, cast outside the face only), then the face (`ground`, `edge` inside
 /// its outline, `corner`), `gradient` laid over the ground (CSS's background-image) and `insets` cast inside the outline
 /// (CSS's `box-shadow: inset …`). The part's own layout (padding, row, gap) stays `v`'s.
+// (active plain_button_node host: when a caller draws `face(b, ...)` on that exact node, skip default plain hover ground)
+let plain_button_face_host : signals::Ref[Option[(view::View, signals::Ref[Bool])]] = signals::ref_new(None)
+
 pub fn face(
   v : view::View,
   corner : () -> Double,
@@ -330,6 +339,10 @@ pub fn face(
   gradient~ : () -> Option[paint::LinearGradient] = fn() { None },
   insets~ : () -> Array[paint::InsetShadow] = fn() { [] },
 ) -> Unit {
+  match plain_button_face_host.v {
+    Some((host, used)) if physical_equal(v, host) => used.v = true
+    _ => ()
+  }
   let mut i = shadow_slots - 1
   while i >= 0 {
     let at = i
@@ -609,5 +622,5 @@ pub fn font_family() -> String {
 /// Dark's sample (`darkSeed`: the dark grey 500's own hue and chroma gain at the neutral lightness), as its swatch
 /// shows it.
 pub fn dark_theme() -> comma_tokens::Theme {
-  preset_seed(comma_tokens::palette_gray_dark_mode_500)
+  preset_seed(gray_dark_500_raw)
 }

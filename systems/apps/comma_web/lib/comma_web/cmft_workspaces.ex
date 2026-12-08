@@ -35,13 +35,20 @@ defmodule CommaWeb.CmftWorkspaces do
     end
   end
 
-  @doc "A new connect line (`comma <server> <token>`) for a workspace of this Swarm."
+  @doc """
+  A new connect line (`comma <server> <token>`) for the Swarm's one Monoid
+  workspace; refused while the Swarm has one (`connect_swarm_line/3`).
+  """
   def connect_line(project_id) do
     with {:ok, status} <- CmftControl.get_project_status(project_id),
          {:ok, line} <-
-           StillfailDevices.connect_line(status["salix_group_id"], status["salix_tenant_id"], %{
-             "cmft_project_id" => status["project_id"]
-           }) do
+           StillfailDevices.connect_swarm_line(
+             status["salix_group_id"],
+             status["salix_tenant_id"],
+             %{
+               "cmft_project_id" => status["project_id"]
+             }
+           ) do
       {:ok, %{"command" => line}}
     end
   end

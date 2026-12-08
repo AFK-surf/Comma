@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { createBftApi, swarmStillfailSchema, type BftSwarmStillfail } from "../src/api";
@@ -95,18 +95,39 @@ const baseData: BftSwarmStillfail = swarmStillfailSchema.parse({
   ],
 });
 
+// A swarm connects one Monoid workspace; `baseData` keeps two from before.
+const oneStation: BftSwarmStillfail = {
+  ...baseData,
+  stations: [baseData.stations[0]!],
+};
+const takeoverOff = {
+  enabled: false,
+  device_id: null,
+  ready: false,
+  station_ready: true,
+};
+// A station whose line was made and that has not connected yet.
+const pending = {
+  id: "dev_new",
+  name: null,
+  workspace_id: null,
+  connected: false,
+  connected_at: null,
+};
+
 function renderPage(data: BftSwarmStillfail, api = createBftApi()) {
+  const onRetry = vi.fn();
   render(
     <ApiContext value={api}>
       <SwarmStillfailPage
         first={{ state: "ready", data }}
-        onRetry={vi.fn()}
+        onRetry={onRetry}
         org="acme"
         project="prj_1"
       />
     </ApiContext>
   );
-  return { api, user: userEvent.setup() };
+  return { api, onRetry, user: userEvent.setup() };
 }
 
 describe("SwarmStillfailPage", () => {
@@ -120,7 +141,7 @@ describe("SwarmStillfailPage", () => {
     expect(parsed.tasks).toEqual([]);
   });
 
-  it("shows offline notice, classifies legacy needs_review as waiting for reply, and queries backend by device_id", async () => {
+  it("classifies legacy needs_review as waiting for reply, and queries backend by device_id", async () => {
     const api = createBftApi();
     const dev2Task = {
       id: "st_2:c-dev2-extra",
@@ -142,13 +163,6 @@ describe("SwarmStillfailPage", () => {
     });
 
     const { user } = renderPage(baseData, api);
-
-    const stationsRegion = within(screen.getByRole("region", { name: "Stations" }));
-    expect(
-      stationsRegion.getByText(
-        "Task status sync and replies are paused for offline workspaces and resume automatically when the station reconnects."
-      )
-    ).toBeVisible();
 
     const tasksRegion = within(screen.getByRole("region", { name: "Tasks" }));
     const loginLink = tasksRegion.getByRole("link", { name: "Authorize GitHub CLI" });
@@ -180,17 +194,12 @@ describe("SwarmStillfailPage", () => {
     ).toBeNull();
   });
 
-  it("hides offline notice when all stations are connected and shows quiet empty state when there are no tasks", () => {
+  it("shows a quiet empty state when there are no tasks", () => {
     renderPage({
       ...baseData,
       stations: [baseData.stations[0]!],
       tasks: [],
     });
-
-    const stationsRegion = within(screen.getByRole("region", { name: "Stations" }));
-    expect(
-      stationsRegion.queryByText(/Task status sync and replies are paused/)
-    ).toBeNull();
 
     const tasksRegion = within(screen.getByRole("region", { name: "Tasks" }));
     expect(
@@ -226,5 +235,157 @@ describe("SwarmStillfailPage", () => {
     renderPage(baseData);
     const usage = within(screen.getByRole("region", { name: /Usage by person/ }));
     expect(usage.queryByText(/unpriced models/)).toBeNull();
+  });
+
+  it("connects Monoid from one card and shows the line to paste there", async () => {
+    const api = createBftApi();
+    const line = vi
+      .spyOn(api, "stillfailLine")
+      .mockResolvedValue({ line: "comma https://comma.example salix_conn_1" });
+    const { onRetry, user } = renderPage(
+      { ...baseData, stations: [], tasks: [], usage: [], takeover: takeoverOff },
+      api
+    );
+
+    const card = within(screen.getByRole("region", { name: "Monoid" }));
+    expect(
+      card.getByText(
+        "Connect a Monoid workspace to run this Agent Swarm on your own model subscriptions."
+      )
+    ).toBeVisible();
+    // Nothing to read before it connects: no table, no switch, no tasks or usage.
+    expect(screen.queryByRole("table")).toBeNull();
+    expect(screen.queryByRole("switch")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Tasks" })).toBeNull();
+
+    await user.click(card.getByRole("button", { name: "Connect Monoid" }));
+    expect(line).toHaveBeenCalledWith("acme", "prj_1");
+    expect(
+      await card.findByText("comma https://comma.example salix_conn_1")
+    ).toBeVisible();
+    expect(onRetry).toHaveBeenCalled();
+  });
+
+  it("waits for the new station, and makes a new line or cancels it", async () => {
+    const api = createBftApi();
+    const remove = vi
+      .spyOn(api, "removeStillfailStation")
+      .mockResolvedValue({ notice: "Removed." });
+    const line = vi
+      .spyOn(api, "stillfailLine")
+      .mockResolvedValue({ line: "comma https://comma.example salix_conn_2" });
+    const { user } = renderPage(
+      { ...oneStation, stations: [pending], takeover: takeoverOff },
+      api
+    );
+
+    const card = within(screen.getByRole("region", { name: "Monoid" }));
+    expect(card.getByRole("status")).toHaveTextContent(
+      "Waiting for Monoid to connect…"
+    );
+    // The line was made before this page was opened: it is not shown again.
+    await user.click(card.getByRole("button", { name: "New line" }));
+    expect(remove).toHaveBeenCalledWith("acme", "prj_1", "dev_new");
+    expect(line).toHaveBeenCalled();
+    expect(
+      await card.findByText("comma https://comma.example salix_conn_2")
+    ).toBeVisible();
+
+    await user.click(card.getByRole("button", { name: "Cancel" }));
+    expect(remove).toHaveBeenCalledTimes(2);
+  });
+
+  it("hands the Router to the connected Monoid from the card", async () => {
+    const api = createBftApi();
+    const setTakeover = vi.spyOn(api, "setStillfailTakeover").mockResolvedValue({
+      notice: "Monoid now runs this Agent Swarm as its Router.",
+      takeover: { enabled: true, device_id: "dev_1", ready: true },
+    });
+    const { user } = renderPage({ ...oneStation, takeover: takeoverOff }, api);
+
+    // One Monoid: no station table and no second line to make.
+    expect(screen.queryByRole("region", { name: "Stations" })).toBeNull();
+    const card = within(screen.getByRole("region", { name: "Monoid" }));
+    expect(card.getByText("Hypershell · Tokyo")).toBeVisible();
+    expect(card.getByText("Online")).toBeVisible();
+    expect(card.queryByRole("button", { name: "Connect Monoid" })).toBeNull();
+
+    await user.click(card.getByRole("switch", { name: "Use Monoid as the Router" }));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByText(/New messages go to Hypershell · Tokyo/)).toBeVisible();
+    await user.click(dialog.getByRole("button", { name: "Turn on" }));
+    expect(setTakeover).toHaveBeenCalledWith("acme", "prj_1", {
+      enabled: true,
+      device_id: "dev_1",
+    });
+  });
+
+  it("shows the Router in the card's badge and switch, and turns it off", async () => {
+    const api = createBftApi();
+    const setTakeover = vi
+      .spyOn(api, "setStillfailTakeover")
+      .mockResolvedValue({ notice: "Off.", takeover: takeoverOff });
+    const { user } = renderPage(
+      {
+        ...oneStation,
+        takeover: { ...takeoverOff, enabled: true, device_id: "dev_1", ready: true },
+      },
+      api
+    );
+
+    const card = within(screen.getByRole("region", { name: "Monoid" }));
+    expect(card.getByText("Running as Router")).toBeVisible();
+    const toggle = card.getByRole("switch", { name: "Use Monoid as the Router" });
+    expect(toggle).toBeChecked();
+    await user.click(toggle);
+    await user.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: "Turn off" })
+    );
+    expect(setTakeover).toHaveBeenCalledWith("acme", "prj_1", { enabled: false });
+  });
+
+  it("says why the switch is off limits for an offline or outdated Monoid", () => {
+    const offline = { ...baseData.stations[0]!, connected: false };
+    renderPage({ ...oneStation, stations: [offline], takeover: takeoverOff });
+    let card = within(screen.getByRole("region", { name: "Monoid" }));
+    expect(card.getByText("Offline")).toBeVisible();
+    expect(
+      card.getByText("Monoid is offline. Reconnect it to turn this on.")
+    ).toBeVisible();
+    expect(
+      card.getByRole("switch", { name: "Use Monoid as the Router" })
+    ).toBeDisabled();
+    cleanup();
+
+    renderPage({ ...oneStation, takeover: { ...takeoverOff, station_ready: false } });
+    card = within(screen.getByRole("region", { name: "Monoid" }));
+    expect(card.getByText("Update needed")).toBeVisible();
+    expect(card.getByText("Update Monoid to use it as the Router.")).toBeVisible();
+    expect(
+      card.getByRole("switch", { name: "Use Monoid as the Router" })
+    ).toBeDisabled();
+  });
+
+  it("lists stations only for a swarm that connected several before", () => {
+    renderPage({ ...baseData, takeover: takeoverOff });
+
+    const stations = within(screen.getByRole("region", { name: "Stations" }));
+    expect(stations.getByText(/has 2 Monoid stations from before/)).toBeVisible();
+    expect(stations.getAllByRole("row")).toHaveLength(3);
+    expect(stations.getByRole("button", { name: "Remove all" })).toBeVisible();
+    expect(screen.queryByRole("switch")).toBeNull();
+  });
+
+  it("is read-only for members", () => {
+    renderPage({
+      ...oneStation,
+      project: { ...baseData.project, role: "member" },
+      takeover: { ...takeoverOff, enabled: true, device_id: "dev_1", ready: true },
+    });
+    const card = within(screen.getByRole("region", { name: "Monoid" }));
+    expect(
+      card.getByRole("switch", { name: "Use Monoid as the Router" })
+    ).toBeDisabled();
+    expect(card.queryByRole("button", { name: "Disconnect" })).toBeNull();
   });
 });

@@ -1,0 +1,39 @@
+// An Agent's Markdown picture named by its web address (`![alt](https://…)`): asked for by its web key as it is drawn,
+// shown once its bytes are here, its words standing in only while it is read or where it could not be.
+
+import "comma_app_state"
+
+fn wp_png() -> Bytes {
+  let b = Bytes::new(8)
+  for i, x in [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
+    b[i] = x.to_byte()
+  }
+  b
+}
+
+test "chat: a picture of the web is asked for by its address and shown once read" {
+  let url = "https://images.example.com/launch.png"
+  let key = web_picture_key(url)
+  debug_assert(md_picture_key(url) == Some(key) && web_picture_address(key) == Some(url), "its own key, its address back from it")
+  debug_assert(md_picture_key("data:image/png;base64,AA") == None && web_picture_address("file:/uploads/a.png") == None, "data and workspace keys are not the web's")
+  let msgs = [comma_app_state::Message::{ id: "m1", from: "Worker", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown("The launch:\n\n![launch chart](" + url + ")")] }]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", msgs)])
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_shown(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia(key))), "asked for as it is drawn")
+  debug_assert(m.media_of(key) == Some(comma_app_state::MediaState::MediaAsked), "being read")
+  debug_assert(shows(t, "launch chart") && !shows(t, "Image unavailable"), "its words stand in while it is read: \{joined(drawn_words(t))}")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(key, comma_app_state::MediaState::MediaHere(wp_png(), "image/png")))))
+  t.run_shown(300.0)
+  debug_assert(!shows(t, "Image unavailable") && !shows(t, "launch chart"), "the picture itself, nothing in its place: \{joined(drawn_words(t))}")
+  t.dispose()
+  // (one the core could not read: its words stand in for it)
+  let m2 = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", msgs)])
+  let t2 = page(m2)
+  t2.run_shown(300.0)
+  m2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(key, comma_app_state::MediaState::MediaRefused("not_image")))))
+  t2.run_shown(300.0)
+  debug_assert(shows(t2, "launch chart"), "a refusal falls back to its words: \{joined(drawn_words(t2))}")
+  t2.dispose()
+}

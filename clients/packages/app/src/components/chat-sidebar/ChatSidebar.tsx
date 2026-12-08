@@ -80,6 +80,7 @@ import {
   browserPageLabel,
   chatSidebarBrowserPageSessionId,
   chatSidebarHostKey,
+  isPageSidebarHost,
   type ChatSidebarBrowserPage,
   type ChatSidebarConversationTarget,
   type ChatSidebarHost,
@@ -306,6 +307,10 @@ export function ChatSidebarSurface({
   const displayedSession =
     activeHost && activeSession ? activeSession : renderedSidebar?.session;
   const activeChat = activeSidebarChat(displayedSession);
+  // What a preview attaches to and reads its links in: the host's conversation, or on a page's host (People) the
+  // Task open in the sidebar.
+  const conversationHost =
+    displayedHost && isPageSidebarHost(displayedHost) ? activeChat : displayedHost;
   const canSendBrowserInspection = Boolean(
     displayedHost &&
     displayedHost.workspaceId !== "__global__" &&
@@ -392,39 +397,39 @@ export function ChatSidebarSurface({
 
   const attachPreviewImage = useCallback(
     (files: AttachmentUploadInput[]) => {
-      if (!displayedHost) return;
+      if (!conversationHost) return;
       const attempt = registry.beginAttempt();
       return attempt
         .run(() => {
           const lease = attempt.retain(
-            displayedHost.workspaceId,
-            displayedHost.groupId,
-            displayedHost.conversationId
+            conversationHost.workspaceId,
+            conversationHost.groupId,
+            conversationHost.conversationId
           );
           lease.channel.attachFiles(files);
         })
         .finally(() => attempt.release());
     },
-    [displayedHost, registry]
+    [conversationHost, registry]
   );
 
   const attachPreviewConversationFiles = useCallback(
     (files: ChatConversationFile[]) => {
-      if (!displayedHost) return;
+      if (!conversationHost) return;
       const attempt = registry.beginAttempt();
       return attempt
         .run(() =>
           attempt
             .retain(
-              displayedHost.workspaceId,
-              displayedHost.groupId,
-              displayedHost.conversationId
+              conversationHost.workspaceId,
+              conversationHost.groupId,
+              conversationHost.conversationId
             )
             .channel.attachConversationFiles?.(files)
         )
         .finally(() => attempt.release());
     },
-    [displayedHost, registry]
+    [conversationHost, registry]
   );
 
   const chats = displayedSession?.chats ?? [];
@@ -1083,7 +1088,7 @@ export function ChatSidebarSurface({
                   openStillfailPreview(displayedHost, {
                     id: url.trim(),
                     href: url.trim(),
-                    workspaceId: displayedHost.workspaceId,
+                    workspaceId: (conversationHost ?? displayedHost).workspaceId,
                   });
                   return;
                 }
@@ -1091,7 +1096,7 @@ export function ChatSidebarSurface({
                   openMailPreview(displayedHost, {
                     id: url.trim(),
                     href: url.trim(),
-                    workspaceId: displayedHost.workspaceId,
+                    workspaceId: (conversationHost ?? displayedHost).workspaceId,
                   });
                   return;
                 }

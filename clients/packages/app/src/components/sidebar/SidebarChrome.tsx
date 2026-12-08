@@ -78,6 +78,11 @@ import { reconcileSidebarNavOrder, type SidebarNavItemId } from "./sidebarNavOrd
 import { useSidebarNavReorder } from "./useSidebarNavReorder";
 import { useHomeTabUnread } from "./CommaCenterStatusContext";
 import { useOnboardingAhead } from "../onboarding/useOnboardingAhead";
+import { useOptionalRouterChatFloatingActions } from "../router-floating/RouterChatFloatingContext";
+import {
+  useNotificationsPopoverMode,
+  useOptionalNotificationsPopoverActions,
+} from "../notifications/NotificationsPopoverContext";
 import { SidebarCallItem } from "../voice/DesktopCall";
 import { CreateTeamWorkspaceDialog } from "./CreateTeamWorkspaceDialog";
 
@@ -96,6 +101,9 @@ type SidebarItem = {
 
 const sidebarItems: Record<SidebarNavItemId, SidebarItem> = {
   home: { icon: "home", id: "home", shortcutId: "go-comma-assistant", to: "/" },
+  // Kept as `inbox` so a stored rail order still finds it: with the floating
+  // layout enabled it renders as the Notifications bell popover; otherwise as
+  // the classic Inbox route link.
   inbox: { icon: "inbox", id: "inbox", shortcutId: "go-inbox", to: "/inbox" },
   people: { icon: "people", id: "people", to: "/people" },
   drive: { icon: "drive", id: "drive", shortcutId: "go-drive", to: "/drive" },
@@ -115,6 +123,8 @@ export function SidebarChrome() {
   const { settings, update } = useCommaClientSettings();
   const inboxUnread = useInboxTabUnread();
   const { isGuest = false } = useCommaAuth();
+  const notificationsEnabled =
+    useOptionalNotificationsPopoverActions()?.enabled === true;
   const storedOrder = settings.sidebarNavOrder;
   const peopleEnabled = usePeopleEnabled(!isGuest);
   // A guest Session has only Home's Router chat; People stays hidden until enabled in Debug.
@@ -186,6 +196,12 @@ export function SidebarChrome() {
               >
                 {item.id === "home" ? (
                   <HomeSidebarNavLink item={item} tooltipDisabled={dragging} />
+                ) : item.id === "inbox" && notificationsEnabled ? (
+                  <NotificationsSidebarNavLink
+                    dragging={dragging}
+                    item={item}
+                    unread={inboxUnread}
+                  />
                 ) : (
                   <SidebarNavLink
                     badge={item.id === "inbox" && inboxUnread}
@@ -277,7 +293,9 @@ function SidebarAccountMenu({ onCreateTeam }: { onCreateTeam?: () => void }) {
   const personal = messages.workspace_personal_label();
   // A guest Session has only its Router chat: no workspace to switch to, create or be invited to.
   const teamCapable = onCreateTeam !== undefined;
-  const active = useActiveWorkspace(teamCapable)?.workspace ?? null;
+  const activeResolved = useActiveWorkspace(teamCapable);
+  const active = activeResolved?.workspace ?? null;
+  const isLost = Boolean(activeResolved?.lost);
   const workspacesValue = useWorkspaces(teamCapable);
   const invitationsValue = useTopic(
     teamCapable ? { topic: "teamWorkspaceInvitations" } : null
@@ -320,7 +338,7 @@ function SidebarAccountMenu({ onCreateTeam }: { onCreateTeam?: () => void }) {
 
   const handleSelectWorkspace = (target: WorkspaceSummary) => {
     setMenuOpen(false);
-    if (target.id === current?.id) return;
+    if (!isLost && target.id === active?.id) return;
     // Read when chosen, so a page switch does not render the menu again.
     dropWorkspaceSearch(router);
     selectWorkspace(target.id);
@@ -421,7 +439,7 @@ function SidebarAccountMenu({ onCreateTeam }: { onCreateTeam?: () => void }) {
                           <span data-testid="switch-workspace-invitations">
                             <span
                               aria-hidden="true"
-                              className="inline-block size-[7.2px] rounded-full bg-utility-brand-400"
+                              className="inline-block size-[7.2px] rounded-full bg-brand-solid"
                             />
                             <span className="sr-only">
                               {messages.workspace_invitation_section()}
@@ -460,7 +478,7 @@ function SidebarAccountMenu({ onCreateTeam }: { onCreateTeam?: () => void }) {
                               id={`ws-${ws.id}`}
                               key={ws.id}
                               onAction={() => handleSelectWorkspace(ws)}
-                              {...(ws.id === current?.id
+                              {...(!isLost && ws.id === active?.id
                                 ? { shortcut: <CheckIcon className="size-4" /> }
                                 : {})}
                               textValue={wsLabel}
@@ -630,9 +648,91 @@ function HomeSidebarNavLink({
   const active = useLocation({ select: (location) => location.pathname === "/" });
   const { open: settingsOpen } = useCommaSettingsOverlay();
   const onboardingAhead = useOnboardingAhead();
+  const routerFloating = useOptionalRouterChatFloatingActions();
   const unread = useHomeTabUnread(active && !settingsOpen && !onboardingAhead);
   return (
-    <SidebarNavLink badge={unread} item={item} tooltipDisabled={tooltipDisabled} />
+    <SidebarNavLink
+      badge={routerFloating?.enabled ? false : unread}
+      item={item}
+      tooltipDisabled={tooltipDisabled}
+    />
+  );
+}
+
+/**
+ * The Notifications bell: resting the pointer on it shows the Notifications
+ * popover beside the rail, and pressing it pins the popover open (pressing
+ * again closes it). It reads the popover's mode, which nothing else in the
+ * rail does, so opening it renders only this item.
+ */
+function NotificationsSidebarNavLink({
+  dragging,
+  item,
+  unread,
+}: {
+  /** A rail reorder is under way: passing over the bell does not open the popover. */
+  dragging: boolean;
+  item: SidebarItem;
+  unread: boolean;
+}) {
+  const messages = useCommaMessages();
+  const notifications = useOptionalNotificationsPopoverActions();
+  const mode = useNotificationsPopoverMode();
+  const onPage = useLocation({
+    select: (location) =>
+      location.pathname === "/inbox" || location.pathname.startsWith("/inbox/"),
+  });
+  const active = mode !== "closed" || onPage;
+  const label = messages.nav_notifications();
+  const warmTopic = useWarmTopic();
+  const activeWorkspaceId = useActiveWorkspaceId();
+  const workspacePreference = useWorkspacePreference();
+  const warm = useCallback(() => {
+    warmTopic({ topic: "tasks", workspace: activeWorkspaceId ?? "" });
+    warmTopic({ topic: "collaborations" });
+    if (workspacePreference !== undefined) {
+      warmTopic({ topic: "taskRequests", prefer: workspacePreference });
+    }
+  }, [activeWorkspaceId, warmTopic, workspacePreference]);
+  const register = notifications?.registerAnchor;
+  const anchorRef = useCallback(
+    (element: HTMLDivElement | null) => register?.(element),
+    [register]
+  );
+
+  return (
+    <div
+      className="w-full"
+      data-notifications-mode={mode}
+      data-testid="notifications-bell"
+      onPointerEnter={() => {
+        if (dragging) return;
+        warm();
+        notifications?.hoverStart();
+      }}
+      onPointerLeave={notifications?.hoverEnd}
+      ref={anchorRef}
+    >
+      <LeftRailItemControl
+        item={{
+          badge: unread,
+          className: cx(
+            "comma-sidebar-link",
+            active && "comma-sidebar-link-active",
+            // "Notifications" is longer than the rail's other labels: it takes a
+            // smaller size and the item's inner padding instead of truncating.
+            label.length > 8 && "comma-sidebar-link-long-label"
+          ),
+          href: `#${item.to}`,
+          icon: <AppIcon className="comma-sidebar-icon" filled={active} name="bell" />,
+          id: item.to,
+          label,
+          onPrepare: warm,
+          onPress: () => notifications?.togglePinned(),
+          selected: active,
+        }}
+      />
+    </div>
   );
 }
 
@@ -658,6 +758,7 @@ function SidebarNavLink({
   const router = useRouter();
   const messages = useCommaMessages();
   const navigate = useNavigate();
+  const notifications = useOptionalNotificationsPopoverActions();
   const warmTopic = useWarmTopic();
   const activeWorkspaceId = useActiveWorkspaceId();
   const workspacePreference = useWorkspacePreference();
@@ -737,6 +838,7 @@ function SidebarNavLink({
           label,
           onPrepare: prepareItem,
           onPress: () => {
+            notifications?.close();
             if (router.state.location.pathname === item.to) return;
             void navigate({ to: item.to });
           },

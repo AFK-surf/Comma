@@ -1,0 +1,182 @@
+// The web's routes (web_routes.pion) against the React pages: a shared Task (PublicTaskShareApp.tsx SharedTask) draws
+// the person's words as their bubble at the end and the Agent's reply at the start, each message's pictures in the
+// thread (read without credentials), and its files in the details column beside the thread on a wide page, after it
+// on a narrow one; a shared PDF or picture is shown in the page, not only offered as a download; a document window
+// finds the conversation's document by its Task Files id, never by a space named after the workspace.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+let wr_token : String = "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE"
+
+fn wr_share(w : Double, h : Double, fx : Array[comma_app_state::MoreCmd]) -> (comma_app_state::AppModel, ui::Tester) {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let m = comma_app_state::AppModel::new(w~, h~, tasks=[], threads=[])
+  m.on_effect(fn(e : comma_app_state::Effect) { match e { comma_app_state::Effect::More(c) => fx.push(c); _ => () } })
+  let t = ui::Tester::tree(fn(root : view::View) { login_page(root, m) }, w~, h~, theme=comma_ui::ui_theme, platform=0)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute("/s/" + wr_token)))
+  t.run_shown(250.0)
+  (m, t)
+}
+
+fn wr_feed(m : comma_app_state::AppModel, s : comma_app_state::PublicShareState) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PublicShare(s))))
+}
+
+fn wr_task() -> comma_app_state::PublicShareState {
+  comma_app_state::PublicShareState::PublicShareTask(
+    "Quarterly chart",
+    1720000000000L,
+    2,
+    [
+      comma_app_state::PublicShareMessageRow::{ seq: 1L, role: "user", created_ms: 1720000000000L, text: "Please draw the revenue chart", has_task_ref: false, attachments: [] },
+      comma_app_state::PublicShareMessageRow::{ seq: 2L, role: "assistant", created_ms: 1720000060000L, text: "Here is the chart you asked for.", has_task_ref: false, attachments: [(0, "chart.png", "image/png", 4096L)] },
+    ],
+    None,
+    false,
+    [
+      comma_app_state::PublicShareArtifactRow::{ seq: 2L, index: 0, file_name: "chart.png", mime_type: "image/png", size: 4096L },
+      comma_app_state::PublicShareArtifactRow::{ seq: 2L, index: 1, file_name: "revenue.csv", mime_type: "text/csv", size: 512L },
+    ],
+    false,
+  )
+}
+
+fn wr_r(r : (Double, Double, Double, Double)) -> String {
+  "(\{r.0}, \{r.1}, \{r.2}, \{r.3})"
+}
+
+fn wr_words(t : ui::Tester, needle : String) -> (Double, Double, Double, Double) {
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.words.contains(needle) {
+      return (d.x, d.y, d.w, d.h)
+    }
+  }
+  (-1.0, -1.0, 0.0, 0.0)
+}
+
+fn wr_image_drawn(t : ui::Tester, src : String) -> Option[(Double, Double, Double, Double)] {
+  for d in t.drawn() {
+    match d.image {
+      Some((s, _, _)) if s == src && d.w > 0.0 && d.h > 0.0 => return Some((d.x, d.y, d.w, d.h))
+      _ => ()
+    }
+  }
+  None
+}
+
+test "P2-077 share: at 1440 the person's words are a bubble at the end, the Agent's reply and its picture at the start, the files beside the thread" {
+  let fx : Array[comma_app_state::MoreCmd] = []
+  let (m, t) = wr_share(1440.0, 900.0, fx)
+  wr_feed(m, wr_task())
+  t.run_shown(400.0)
+  let thread = t.get(view::Role::Group, label="share-view-thread").rect
+  let user = wr_words(t, "Please draw the revenue chart")
+  let agent = wr_words(t, "Here is the chart you asked for.")
+  debug_assert(user.0 >= 0.0 && agent.0 >= 0.0, "both messages drawn")
+  // (old: each message the same outlined card, from the column's start)
+  let user_end = user.0 + user.2
+  debug_assert(thread.0 + thread.2 - user_end <= 64.0 && user.0 - thread.0 > thread.2 / 3.0, "the person's words at the end: \{wr_r(user)} in \{wr_r(thread)}")
+  debug_assert(agent.0 - thread.0 <= 64.0, "the Agent's at the start: \{wr_r(agent)} in \{wr_r(thread)}")
+  debug_assert(t.query(view::Role::Group, label="share-message:user:1") is Some(_) && t.query(view::Role::Group, label="share-message:agent:2") is Some(_), "both rows")
+  // (the bubble: the person's on brand ground, the Agent's words on none of it)
+  let mut bubble = false
+  for d in t.drawn() {
+    if d.ground == comma_ui::colors().bg_brand_solid && d.x <= user.0 && d.x + d.w >= user_end && d.y <= user.1 && d.y + d.h >= user.1 + user.3 {
+      bubble = true
+    }
+  }
+  debug_assert(bubble, "the person's words on their bubble")
+  // (the picture asked for without credentials, then drawn in the thread)
+  let key = public_share_media_key(wr_token, 2L, 0)
+  debug_assert(fx.contains(comma_app_state::MoreCmd::LoadMedia(key)), "the picture asked for: \{key}")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(key, comma_app_state::MediaState::MediaHere(png_of(160, 120, fn(_x : Int, _y : Int) { 0x3366CC }), "image/png")))))
+  t.run_shown(400.0)
+  match wr_image_drawn(t, "mem:comma-media/" + key) {
+    Some(r) => debug_assert(r.1 >= agent.1 && r.0 - thread.0 <= 64.0, "the picture under the Agent's words, at the start: \{wr_r(r)}")
+    None => debug_assert(false, "the picture is drawn in the thread")
+  }
+  // (the files in the details column, beside the thread, `container-xxs` wide)
+  debug_assert(t.query(view::Role::Group, label="share-view-body:panel") is Some(_), "the details column is open at 1440")
+  let files = t.get(view::Role::Group, label=msg("share_view_files")).rect
+  debug_assert(files.0 >= thread.0 + thread.2 - 1.0, "the files beside the thread: \{wr_r(files)} after \{wr_r(thread)}")
+  debug_assert((files.2 - (320.0 + 12.0)).abs() <= 1.0, "the column's width: \{files.2}")
+  let csv = t.get(view::Role::Button, label=msg("ui_file_preview", args=[("fileName", "revenue.csv")])).rect
+  debug_assert(csv.0 >= files.0 && csv.0 + csv.2 <= files.0 + files.2 + 1.0, "a file in the column")
+  t.click(view::Role::Button, label=msg("ui_file_preview", args=[("fileName", "revenue.csv")]))
+  t.run_shown(200.0)
+  debug_assert(fx.contains(comma_app_state::MoreCmd::DownloadPublicAttachment(wr_token, 2L, 1)), "the file pressed is downloaded")
+  t.dispose()
+}
+
+test "P2-077 share: on a narrow page the details column folds and the files follow the thread" {
+  let fx : Array[comma_app_state::MoreCmd] = []
+  let (m, t) = wr_share(900.0, 900.0, fx)
+  wr_feed(m, wr_task())
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Group, label="share-view-body:panel") is None && t.query(view::Role::Group, label="share-view-body") is Some(_), "folded at 900")
+  let agent = wr_words(t, "Here is the chart you asked for.")
+  let files = t.get(view::Role::Group, label="share-view-files").rect
+  debug_assert(files.1 > agent.1, "the files after the thread: \{files.1} under \{agent.1}")
+  t.dispose()
+}
+
+test "P2-077 share: a shared PDF is read as its pages, a shared picture shown whole, not only offered as a download" {
+  let fx : Array[comma_app_state::MoreCmd] = []
+  let (m, t) = wr_share(1440.0, 900.0, fx)
+  wr_feed(m, comma_app_state::PublicShareState::PublicShareDocument("plan.pdf", 2048L, 1720000000000L, "%PDF-1.4 plan".to_bytes(), "application/pdf", false))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Group, label="plan.pdf") is Some(_), "the reader")
+  debug_assert(t.query(view::Role::Image, label=msg("file_preview_pdf_page", args=[("page", "1")])) is Some(_), "page 1 drawn")
+  debug_assert(t.query(view::Role::Status, label="pdf-page-pill:1/3") is Some(_) || t.query(view::Role::Group, label=msg("file_preview_pdf_thumbnails")) is Some(_), "its pages counted")
+  debug_assert(t.query(view::Role::Button, label=msg("share_view_download")) is Some(_), "Download still in the header")
+  wr_feed(m, comma_app_state::PublicShareState::PublicShareDocument("chart.png", 4096L, 1720000000000L, png_of(160, 120, fn(_x : Int, _y : Int) { 0x3366CC }), "image/png", false))
+  t.run_shown(400.0)
+  let pic = t.get(view::Role::Image, label="chart.png").rect
+  debug_assert(pic.2 > 400.0 && pic.3 > 300.0, "the picture fills the page: \{wr_r(pic)}")
+  debug_assert(wr_image_drawn(t, "mem:comma-share/" + wr_token) is Some(_), "the picture's bytes drawn")
+  t.dispose()
+}
+
+test "P2-315 document window: the conversation's document by its Task Files id, the newest version; a workspace-named space finds none" {
+  let f = fn(id : String, space : String, name : String, at : Int64) {
+    comma_app_state::DriveFile::{ id, space, path: [], name, folder: false, size: 10L, modified_ms: at, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "# " + id }
+  }
+  let files = [
+    f("synch:comma-drive:b.md", "comma-drive", "b.md", 100L),
+    f("task:c_1:m_1:0", "comma-task-files", "b.md", 100L),
+    f("task:c_1:m_9:0", "comma-task-files", "b.md", 900L),
+    f("task:c_2:m_5:0", "comma-task-files", "b.md", 2000L),
+  ]
+  // (old: matched by `space` against the workspace, Group and conversation ids: never the core's `comma-task-files`)
+  match document_window_file(files, "w_1", "g_1", "c_1", "b.md") {
+    Some(x) => debug_assert(x.id == "task:c_1:m_9:0", "the conversation's newest: \{x.id}")
+    None => debug_assert(false, "found")
+  }
+  debug_assert(document_window_file(files, "w_1", "g_1", "c_3", "b.md") is None, "another conversation's: none")
+  debug_assert(document_window_file(files, "w_1", "g_1", "c_1", "a.md") is None, "another name: none")
+  // (the page: the document under its preview, not said missing)
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(w=900.0, h=700.0, tasks=[], threads=[], files~)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    document_window_page(root, m, comma_app_state::WebRoute::DocumentWindow("w_1", "g_1", "c_1", "b.md"))
+  }, w=900.0, h=700.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(400.0)
+  debug_assert(wr_words(t, "This document isn't available here.").0 < 0.0, "not said missing")
+  debug_assert(wr_words(t, "task:c_1:m_9:0").0 >= 0.0, "the newest version's text shown")
+  t.dispose()
+}
+
+test "P2-077 share: a picture's media key names its share, message and index; any other key none" {
+  let k = public_share_media_key(wr_token, 42L, 3)
+  debug_assert(public_share_media_address(k) == Some((wr_token, 42L, 3)), "round trip: \{k}")
+  debug_assert(public_share_media_address("att:m1:2") is None, "a thread's attachment")
+  debug_assert(public_share_media_address("pub:" + wr_token + ":x:1") is None, "a bad seq")
+  debug_assert(public_share_media_address("pub::1:1") is None, "no token")
+  debug_assert(public_share_media_address("pub:" + wr_token + ":1:2:3") is None, "too many parts")
+}

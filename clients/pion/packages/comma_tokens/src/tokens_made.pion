@@ -3861,6 +3861,66 @@ pub let motion_message_send_height_delay_ms : Double = 0.0
 pub let motion_message_send_height_max_overshoot_px : Double = 4.0
 
 ///|
+/// motionRoutineCleared `pieces`.
+pub let motion_routine_cleared_pieces : Double = 22.0
+
+///|
+/// motionRoutineCleared `fadeFrom`.
+pub let motion_routine_cleared_fade_from : Double = 0.62
+
+///|
+/// motionRoutineCleared `drag`.
+pub let motion_routine_cleared_drag : Double = 4.2
+
+///|
+/// motionRoutineCleared `reachLimit`.
+pub let motion_routine_cleared_reach_limit : Double = 400.0
+
+///|
+/// motionRoutineCleared `drop`.
+pub let motion_routine_cleared_drop : Double = 48.0
+
+///|
+/// motionRoutineCleared `samples`.
+pub let motion_routine_cleared_samples : Double = 24.0
+
+///|
+/// motionRoutineCleared `delay` (least, most).
+pub let motion_routine_cleared_delay : (Double, Double) = (0.0, 110.0)
+
+///|
+/// motionRoutineCleared `flight` (least, most).
+pub let motion_routine_cleared_flight : (Double, Double) = (1800.0, 2800.0)
+
+///|
+/// motionRoutineCleared `reach` (least, most).
+pub let motion_routine_cleared_reach : (Double, Double) = (0.5, 1.25)
+
+///|
+/// motionRoutineCleared `angle` (least, most).
+pub let motion_routine_cleared_angle : (Double, Double) = (50.0, 84.0)
+
+///|
+/// motionRoutineCleared `fall` (least, most).
+pub let motion_routine_cleared_fall : (Double, Double) = (70.0, 135.0)
+
+///|
+/// motionRoutineCleared `sway` (least, most).
+pub let motion_routine_cleared_sway : (Double, Double) = (3.0, 9.0)
+
+///|
+/// motionRoutineCleared `swayRate` (least, most).
+pub let motion_routine_cleared_sway_rate : (Double, Double) = (0.6, 1.1)
+
+///|
+/// motionRoutineCleared `spin` (least, most).
+pub let motion_routine_cleared_spin : (Double, Double) = (0.4, 1.4)
+
+///|
+/// motionRoutineCleared `flip` (least, most).
+pub let motion_routine_cleared_flip : (Double, Double) = (0.9, 1.7)
+
+///|
 /// styles.css --button-state-duration: 150ms.
 pub let css_button_state_duration : Double = 150.0
 

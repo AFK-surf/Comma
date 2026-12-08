@@ -7,7 +7,9 @@ import { fitImageAttachment } from "../chat/channel/fitImageAttachment";
 import { useOptionalChatRegistry } from "../chat/ChatProvider";
 import { useStageDraftSelection } from "../chat/composer/draftSelections";
 import { resolveWorkspaceChat } from "../chat/useWorkspaceChat";
+import { useOptionalRouterChatFloatingActions } from "../router-floating/RouterChatFloatingContext";
 import {
+  isPageSidebarHost,
   useOptionalChatSidebarActions,
   type ChatSidebarHost,
 } from "../chat-sidebar/ChatSidebarContext";
@@ -67,7 +69,7 @@ export class NoScreenFrame extends Error {
 
 /** A sidebar host that is a conversation, not one of the shared ones Drive, Apps and the browser hang off. */
 const isConversation = (host: ChatSidebarHost | undefined): host is ChatSidebarHost =>
-  host !== undefined && host.groupId !== "__global__";
+  host !== undefined && !isPageSidebarHost(host);
 
 /** The chat's composer holds as many selections as one message takes. */
 export class SelectionsFull extends Error {
@@ -94,6 +96,7 @@ export function useScreenToChat():
   const stage = useStageDraftSelection();
   const locale = useCommaLocale();
   const navigate = useNavigate();
+  const routerFloating = useOptionalRouterChatFloatingActions();
   const send = useCallback(
     async ({ workspace, picture, thumbnail, note, files, ...screen }: ScreenToChat) => {
       if (!registry || !stage) return;
@@ -101,7 +104,11 @@ export function useScreenToChat():
       // does not get it.
       const host = sidebar?.getActiveHost();
       const beside = isConversation(host);
-      const home = beside ? undefined : registry.getHomeConversationTarget();
+      const remembered = beside ? undefined : registry.getHomeConversationTarget();
+      const home =
+        remembered && (!workspace || remembered.workspaceId === workspace)
+          ? remembered
+          : undefined;
       const at = uiClock.now();
       // (a read of the logs that fails leaves none: taken up at once, while the picture is still being encoded)
       const logs = files?.catch((): AttachmentUploadInput[] => []);
@@ -155,13 +162,19 @@ export function useScreenToChat():
             },
           });
           if (!staged) throw new SelectionsFull();
-          if (!beside) await navigate({ to: "/" });
+          if (!beside) {
+            if (routerFloating?.enabled) {
+              routerFloating.open({ focus: true });
+            } else {
+              await navigate({ to: "/" });
+            }
+          }
         });
       } finally {
         attempt.release();
       }
     },
-    [locale, navigate, registry, sidebar, stage]
+    [locale, navigate, registry, routerFloating, sidebar, stage]
   );
   return registry && stage ? send : undefined;
 }

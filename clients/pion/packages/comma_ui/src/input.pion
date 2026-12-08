@@ -1,7 +1,8 @@
 // Comma's Input (components/input/InputBase.tsx) and a TextArea in the same field look: `rounded-md bg-primary
 // shadow-xs ring-1 ring-primary ring-inset`; focused `ring-2 ring-border-brand shadow-focus-brand-shadow-xs`; invalid
 // `ring-error`, focused `ring-2 ring-error-solid shadow-focus-error-shadow-xs`; disabled `bg-disabled opacity-60`. Its
-// words are the framework's field (typing, the input method, selection, undo, Enter).
+// words are the framework's field (typing, the input method, selection, undo, Enter), with its editing menu
+// (TextEditContextMenu.tsx) on a secondary press, Shift+F10 or the menu key (`field_edit_menu_on`).
 
 import "comma_icons"
 import "comma_tokens"
@@ -16,7 +17,12 @@ import "view"
 /// `left-3`, md 20 at `left-3.5`, the words moved to `pl-9` / `pl-10`); `lines` > 1 a text area of that many lines;
 /// Enter gives its words to `submitted` (single line); with none, in a `dialog_node`'s body, Enter runs the dialog's
 /// return-keycap action as it would outside the field. That tie is made as the input is made in the dialog's own build:
-/// an input made later in a `show` of the body's has none, and gives `submitted` itself. The field's node.
+/// an input made later in a `show` of the body's has none, and gives `submitted` itself. `secret`: its words shown as
+/// dots and kept off the clipboard (`type="password"`). `flat`: the filter field a searchable surface opens with
+/// (menu/styles.ts menuFilterFieldClasses: `rounded-none border-0 border-b-0-5 border-primary bg-transparent
+/// shadow-none ring-0`, no focus ring: a plain row flush with the surface, closed by a hairline). `quiet`: focused by a
+/// press it keeps its resting edge, its focused edge and ring shown only for focus by the keyboard (InputBase's
+/// `suppressFocusRing`, `data-[focus-visible]`). The field's node.
 pub fn input_node(
   parent : view::View,
   field : ui::Field,
@@ -30,6 +36,9 @@ pub fn input_node(
   disabled~ : () -> Bool = fn() { false },
   edited~ : (String) -> Unit = fn(_s : String) { () },
   submitted? : (String) -> Unit,
+  secret~ : Bool = false,
+  flat~ : Bool = false,
+  quiet~ : Bool = false,
 ) -> view::View {
   let in_dialog = dialog_body_making.v
   let sm = size == ControlSize::ControlSm
@@ -41,7 +50,7 @@ pub fn input_node(
   let _ = parent.box(fn(f : view::View) -> Unit {
     let writing = fn() {
       match typed.v {
-        Some(t) => t.focused() && !disabled()
+        Some(t) => (if quiet { t.focus_shown() } else { t.focused() }) && !disabled()
         None => false
       }
     }
@@ -55,10 +64,13 @@ pub fn input_node(
     .cursor(view::Live::By(fn() { Some(if disabled() { view::Cursor::NotAllowed } else { view::Cursor::IBeam }) }))
     face(
       f,
-      fn() { comma_tokens::radius_md },
-      fn() { let c = colors(); if disabled() { c.bg_disabled } else { c.bg_primary } },
+      fn() { if flat { 0.0 } else { comma_tokens::radius_md } },
+      fn() { let c = colors(); if flat { 0L } else if disabled() { c.bg_disabled } else { c.bg_primary } },
       edge=fn() {
         let c = colors()
+        if flat {
+          return (0.0, 0L)
+        }
         match (invalid(), writing()) {
           (true, true) => (2.0, c.border_error_solid)
           (true, false) => (comma_tokens::border_width_default, c.border_error)
@@ -66,12 +78,17 @@ pub fn input_node(
           (false, false) => (comma_tokens::border_width_default, c.border_primary)
         }
       },
-      shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
+      shadow=fn() { if flat { [] } else { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) } },
     )
     // (focused: the 4px focus ring round it, brand or error)
     let _ = f.ring(view::Live::By(fn() {
-      if writing() { (focus_ring_width(), 0.0, if invalid() { focus_ink_error() } else { focus_ink_brand() }) } else { (0.0, 0.0, 0L) }
+      if writing() && !flat { (focus_ring_width(), 0.0, if invalid() { focus_ink_error() } else { focus_ink_brand() }) } else { (0.0, 0.0, 0L) }
     }))
+    if flat {
+      let _ = f.box(fn(rule : view::View) -> Unit {
+        let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { colors().border_primary }))
+      })
+    }
     let side_icon = fn(i : comma_icons::Icon, at_start : Bool) -> Unit {
       let _ = f.box(fn(s : view::View) -> Unit {
         let edges = if at_start { (Some(px), Some(0.0), None, Some(0.0)) } else { (None, Some(0.0), Some(px), Some(0.0)) }
@@ -104,6 +121,7 @@ pub fn input_node(
         min_lines=lines,
         max_lines=if lines > 1 { lines * 4 } else { 1 },
         enter_sends=lines == 1,
+        secret=secret,
         edited=fn(s : String) { if !disabled() { edited(s) } },
         submitted=fn(s : String) {
           if disabled() {
@@ -136,6 +154,9 @@ pub fn input_node(
       .focusable(view::Live::By(fn() { !disabled() }), keys=0)
       .cursor(view::Live::By(fn() { Some(if disabled() { view::Cursor::NotAllowed } else { view::Cursor::IBeam }) }))
       typed.v = Some(t)
+      if !secret {
+        field_edit_menu_on(t, field, disabled~)
+      }
     })
   })
   match typed.v {
@@ -166,7 +187,11 @@ pub fn input_field_node(parent : view::View, field : ui::Field, label~ : String 
     made.v = Some(input_node(c, field, placeholder~, label~, disabled~, invalid~))
     if hint != "" {
       let _ = c.box(fn(h : view::View) -> Unit {
-        let _ = h.words(view::Live::Is(hint), look=words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { let k = colors(); if invalid() { k.text_error_primary } else { k.text_tertiary } }))
+        let _ = h
+        .shrink(view::Live::Is(1.0))
+        .min_width(view::Live::Is(Some(0.0)))
+        .words(view::Live::Is(hint), look=words_in(comma_tokens::type_small, wrap=true))
+        .ink(view::Live::By(fn() { let k = colors(); if invalid() { k.text_error_primary } else { k.text_tertiary } }))
       })
     }
   })
@@ -174,4 +199,98 @@ pub fn input_field_node(parent : view::View, field : ui::Field, label~ : String 
     Some(t) => t
     None => halt::saying("comma_ui.input_field_node: its input was not made")
   }
+}
+
+// --- The editing menu of a field (TextEditContextMenu.tsx; AiInputEditMenu.tsx in the composer) ---------------------------
+
+// (the layers the editing menus float in, each window's, and the menu's words as the app says them now: Copy, Paste,
+// Cut, Select All, and the menu's name)
+let edit_layers : Array[Layer] = []
+
+let edit_words : signals::Ref[() -> Array[String]] = signals::ref_new(fn() { ["Copy", "Paste", "Cut", "Select All", "Edit menu"] })
+
+///|
+/// The editing menus of the fields of `layer`'s window float in it, worded as `words` says (Copy, Paste, Cut, Select
+/// All, the menu's name).
+pub fn edit_menus_in(layer : Layer, words : () -> Array[String]) -> Unit {
+  let kept : Array[Layer] = []
+  for l in edit_layers {
+    match l.at.v {
+      Some(n) => if n.alive() && !physical_equal(l, layer) { kept.push(l) }
+      None => ()
+    }
+  }
+  kept.push(layer)
+  edit_layers.clear()
+  for l in kept {
+    edit_layers.push(l)
+  }
+  edit_words.v = words
+}
+
+// (the layer of `v`'s window an editing menu floats in, the last said)
+fn edit_layer_of(v : view::View) -> Option[Layer] {
+  let mut i = edit_layers.length() - 1
+  while i >= 0 {
+    match edit_layers[i].at.v {
+      Some(n) => if physical_equal(n.tree, v.tree) && n.alive() { return Some(edit_layers[i]) }
+      None => ()
+    }
+    i -= 1
+  }
+  None
+}
+
+///|
+/// The editing menu of `field` on its node `f` (TextEditContextMenu.tsx: Copy, Paste, Cut, then Select All; `right top`
+/// of the pointer): opened by a secondary press on it (the field focused first) or, while it has the focus, Shift+F10
+/// or the menu key at its foot; each row as the field's own keys do it (Copy and Cut write the clipboard, Paste reads
+/// it), those it cannot do now off (Copy and Cut with nothing picked). In `layer`, else its window's
+/// (`edit_menus_in`); none there, no menu. `disabled`: none while it holds.
+pub fn field_edit_menu_on(f : view::View, field : ui::Field, layer? : Layer, disabled~ : () -> Bool = fn() { false }) -> Unit {
+  let cm = ContextMenu::new()
+  let made = signals::ref_new(false)
+  let open_at = fn(x : Double, y : Double) {
+    if disabled() {
+      return
+    }
+    if !made.v {
+      let l = match layer {
+        Some(l) => Some(l)
+        None => edit_layer_of(f)
+      }
+      match l {
+        Some(l) => {
+          made.v = true
+          context_menu_node(l, f, cm, fn() {
+            let can = field.edit_menu_actions()
+            let words = (edit_words.v)()
+            let act = fn(id : String) {
+              let a = if id == "copy" { ui::EditAction::Copy } else if id == "cut" { ui::EditAction::Cut } else if id == "paste" { ui::EditAction::Paste } else { ui::EditAction::SelectAll }
+              cm.close()
+              field.focus()
+              field.perform_edit_action(a)
+            }
+            text_edit_menu_entries(act, copy=words[0], paste=words[1], cut=words[2], select_all=words[3], disabled=fn(id : String) {
+              let a = if id == "copy" { ui::EditAction::Copy } else if id == "cut" { ui::EditAction::Cut } else if id == "paste" { ui::EditAction::Paste } else { ui::EditAction::SelectAll }
+              !can.contains(a)
+            })
+          }, label=(edit_words.v)()[4])
+        }
+        None => return
+      }
+    }
+    field.focus()
+    cm.open_at(x, y)
+  }
+  let _ = f.on_menu(fn(m : view::Menu) { open_at(m.x, m.y) })
+  let _ = f.on_key(fn(k : view::Key) -> Bool {
+    if field.focused() && ((k.code == ui::key_code_f10 && k.mods == ui::mod_shift_key) || (k.code == ui::key_code_context_menu && k.mods == 0)) {
+      let (_, h) = f.laid_size()
+      open_at(0.0, h)
+      true
+    } else {
+      false
+    }
+  })
 }

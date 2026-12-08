@@ -6,6 +6,15 @@
 // Tasks page's New task button open it. A Task made leaves the page asked from where it is and a toast opens it; a
 // coding sandbox's closes the window at once (comma_app_state new_task.pion). A refusal shows under the field and the
 // panel stays, its words kept, so Create asks again under the same key (the same Task, never a second one).
+//
+// The Machine chip lists Comma's cloud, Code (a coding sandbox) and, under Your devices, the account's stations and
+// own computers (an online one chosen by default: the bridge), each computer whose Connector needs its station
+// installed or updated (choosing one closes the window and opens Settings › Devices), and its still.fail workspaces.
+// A Comma Station is reached over the device mesh, which this app has not: with one chosen the window says it cannot
+// be reached and Create waits. Code shows the repository picker (CodingRepoPicker.tsx: recently pushed first,
+// searched as typed, its next page read as its list is scrolled to its end), the chosen repository's base branch and
+// what runs the sandbox (Codex or Claude Code on a subscription, `coding.start`'s `model.provider`). What the window
+// reads of the core beyond the model comes through `set_new_task_source` (the bridge's).
 
 import "comma_app_state"
 import "comma_icons"
@@ -22,8 +31,8 @@ import "view"
 /// shadow-md` over the scrim): its breadcrumb row (`h-[3xl+xs] gap-xs`: the place chip (a request's recipient, a Task
 /// together's person), a 16 chevron `text-quaternary`, then the title, a chip while the account works with people;
 /// Close at its end), the first message (a borderless text-sm area three lines tall, "What should it do?"), its files,
-/// a refusal under it, then the footer (`gap-md`: the paperclip, the model chip and Create task, primary xs with its
-/// ⌘↵ keys, at its end). Files held over it show the drop's overlay (AiInputDropOverlay).
+/// a refusal (or what holds the place back) under it, then the footer (`gap-md`: the paperclip, a coding session's
+/// repository and base branch chips, the model chip and Create task, primary xs with its ⌘↵ keys, at its end). Files held over it show the drop's overlay (AiInputDropOverlay).
 pub fn new_task_dialog(f : Frame) -> Unit {
   let m = f.model
   // (made with the frame, before any page: the frame's layer is the one the chat's floating parts (the composer's
@@ -73,8 +82,8 @@ pub fn new_task_dialog(f : Frame) -> Unit {
   let asking = fn() { match m.new_task.get() { Some(d) => d.asking; None => false } }
   // (a Task's own window: its files and its model; a request and a Task together go with their words alone)
   let tasking = fn() { !together() && !asking() }
-  // (a repository chosen goes only once it is named)
-  let named = fn() { match target_now(m) { comma_app_state::NewTaskTarget::TargetRepo(o, n, _) => o != "" && n != ""; _ => true } }
+  // (a coding session goes once its repository is named and something can run it; a Comma Station not at all here)
+  let ready = fn() { place_ready(m) }
   // (its files: one still uploading or failed holds the Task back, NewStationTaskDialog `createDisabled`)
   let files_held = fn() { m.new_task_files().1 }
   let has_files = fn() { m.pasted_for(comma_app_state::new_task_thread).items.length() > 0 }
@@ -83,24 +92,41 @@ pub fn new_task_dialog(f : Frame) -> Unit {
     if starting() {
       true
     } else if asking() {
-      blank() || (match m.new_task.get() { Some(d) => d.recipient == ""; None => true })
+      blank() || (match m.new_task.get() { Some(d) => d.recipient == "" || m.target_full(d.recipient); None => true })
     } else if together() {
       blank()
     } else {
-      (blank() && !has_files()) || files_held() || !named()
+      (blank() && !has_files()) || files_held() || !ready()
     }
   }
   let create = fn() {
     if signals::untracked(disabled) {
       return
     }
-    match signals::untracked(fn() { target_now(m) }) {
-      comma_app_state::NewTaskTarget::TargetRepo(o, n, _) => if signals::untracked(tasking) { remember_repo(o, n) }
-      _ => ()
-    }
     m.act(comma_app_state::AppAction::NewTaskType(field.text()))
     m.act(comma_app_state::AppAction::NewTaskSubmit)
   }
+  // (a coding session with no repository named takes the first listed, the most recently pushed: `repos?.[0]`; it is
+  // not kept as the person's choice)
+  let _ = f.layer.node().reacts(fn() {
+    match m.new_task.get() {
+      Some(d) =>
+        match d.target {
+          comma_app_state::NewTaskTarget::TargetRepo(o, _, _) if o == "" && d.collaborator_id == "" && !d.asking =>
+            match nt_repos().list {
+              Some(xs) => if xs.length() > 0 { Some((xs[0].owner, xs[0].name, comma_app_state::new_task_model_code(d.model))) } else { None }
+              None => None
+            }
+          _ => None
+        }
+      None => None
+    }
+  }, fn(first : Option[(String, String, String)]) -> Unit {
+    match first {
+      Some((o, n, model)) => m.act(comma_app_state::AppAction::NewTaskRestore("sandbox:" + o + "/" + n, model))
+      None => ()
+    }
+  })
   let take_files = fn(files : Array[(String, Bytes)]) {
     if signals::untracked(tasking) && !signals::untracked(starting) {
       attach_files(m, files, true, thread=comma_app_state::new_task_thread)
@@ -187,8 +213,11 @@ pub fn new_task_dialog(f : Frame) -> Unit {
         })
         let _ = p.box(fn(slot : view::View) -> Unit {
           let _ = slot.alpha(view::Live::By(fn() { comma_ui::words_share(e.shown(p)) }))
-          slot.switch_by(refused, fn(er : view::View, why : String) -> Unit {
+          // (a refusal; else, for a Task, what holds its place back: nothing can run a sandbox, GitHub not connected or
+          // its repositories not read, a Comma Station this app cannot reach)
+          slot.switch_by(fn() { let why = refused(); if why != "" || !tasking() { why } else { place_problem(m) } }, fn(er : view::View, why : String) -> Unit {
             if why != "" {
+              let _ = er.says(view::Live::Is(Some(view::said(view::Role::Alert, label=why))))
               let _ = words_node(er, fn() { why }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
             }
           })
@@ -202,18 +231,19 @@ pub fn new_task_dialog(f : Frame) -> Unit {
             let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).grow(view::Live::Is(1.0))
             if kind == 0 {
               attach_button(row, m, starting)
+              // (a coding session picks its repository and its base branch)
+              row.switch_by(fn() { match target_now(m) { comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => true; _ => false } }, fn(code : view::View, on : Bool) -> Unit {
+                if on {
+                  let _ = code.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
+                  repo_chip(code, mf, starting)
+                  branch_chip(code, mf, starting)
+                }
+              })
               model_chip(row, mf)
             }
             let _ = spring_node(row)
             let words = if kind == 2 { "station_task_together_start" } else if kind == 1 { "task_requests_send" } else { "station_task_create" }
             let _ = comma_ui::button_node(row, fn() { msg(words) }, create, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, disabled~, adornment=fn(v : view::View) { mod_enter_keys(v, m.platform == comma_app_state::Platform::MacOS, disabled) })
-          })
-        })
-        // (a repository chosen: its picker, under the footer (nothing moves under it as it comes))
-        let _ = p.box(fn(slot : view::View) -> Unit {
-          let _ = slot.alpha(view::Live::By(fn() { comma_ui::words_share(e.shown(p)) }))
-          slot.show(fn() { tasking() && match target_now(m) { comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => true; _ => false } }, fn(r : view::View) -> Unit {
-            repo_row(r, f, starting)
           })
         })
         // (the drop's overlay over the whole window while files are held over it)
@@ -253,10 +283,10 @@ fn mod_enter_keys(parent : view::View, mac : Bool, disabled : () -> Bool) -> Uni
 
 // (the paperclip: the Inbox toolbar's icon button as tall as the chips (`size-[3xl+xs]`, its glyph `size-4`); its files
 // go with the Task's first message)
-fn attach_button(parent : view::View, m : comma_app_state::AppModel, starting : () -> Bool) -> Unit {
+fn attach_button(parent : view::View, m : comma_app_state::AppModel, starting : () -> Bool, pick_for~ : comma_app_state::PickFor = comma_app_state::PickFor::PickNewTask) -> Unit {
   let _ = plain_button(parent, fn() { msg("chat_add_attachment") }, fn() {
     if !starting() {
-      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPick(comma_app_state::PickFor::PickNewTask)))
+      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPick(pick_for)))
     }
   }, fn(b : view::View) {
     let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { !starting() }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
@@ -267,14 +297,20 @@ fn attach_button(parent : view::View, m : comma_app_state::AppModel, starting : 
   }, disabled=starting)
 }
 
-// (the Task model's name, as the model chip says it: the cloud model chosen (the Workspace's default first); else the
-// one Settings › Model & API chose, else Comma's built-in)
+// (the Task model's name, as the model chip says it: the cloud model chosen (the Workspace's default first); a coding
+// session's run chosen (its model's name, else its runtime's); else the one Settings › Model & API chose, else Comma's
+// built-in)
 fn task_model_words(m : comma_app_state::AppModel) -> String {
   match target_now(m) {
     comma_app_state::NewTaskTarget::TargetCloud =>
       match m.new_task_model_now() {
         Some(x) => return if x.id == "" { msg("station_task_builtin_model") } else { x.name }
         None => ()
+      }
+    comma_app_state::NewTaskTarget::TargetRepo(_, _, _) =>
+      return match run_now() {
+        Some(r) => run_words(r)
+        None => msg("station_task_model")
       }
     _ => ()
   }
@@ -284,16 +320,31 @@ fn task_model_words(m : comma_app_state::AppModel) -> String {
   }
 }
 
+// (a run's words: its model's name, else its id, else its runtime's name for its own default model)
+fn run_words(r : NewTaskRun) -> String {
+  if r.model_name != "" {
+    r.model_name
+  } else if r.model != "" {
+    r.model
+  } else if r.runtime == "codex" {
+    msg("coding_runtime_codex")
+  } else {
+    msg("coding_runtime_claude")
+  }
+}
+
 // (the model chip (raised), its leading mark: in the cloud its menu of `cloudTaskModels`, the Workspace's default
-// first, the one chosen ticked; elsewhere it opens Settings › Model & API)
+// first, the one chosen ticked; a coding session's menu of what can run it (each run's subscription named where the
+// workspace has more than one); elsewhere it opens Settings › Model & API)
 fn model_chip(parent : view::View, f : Frame) -> Unit {
   let m = f.model
   let open = signals::signal(false)
-  let menus = fn() { target_now(m) == comma_app_state::NewTaskTarget::TargetCloud && m.new_task_models.get().length() > 0 }
+  let sandbox = fn() { match target_now(m) { comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => true; _ => false } }
+  let menus = fn() { if sandbox() { nt_runs().0.length() > 0 } else { target_now(m) == comma_app_state::NewTaskTarget::TargetCloud && m.new_task_models.get().length() > 0 } }
   let chip = property_chip(parent, fn() { task_model_words(m) }, msg("station_task_model"), fn() {
     if signals::untracked(menus) {
       comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) })
-    } else {
+    } else if !signals::untracked(sandbox) {
       m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
     }
   }, raised=true, lead=fn(l : view::View) {
@@ -303,8 +354,24 @@ fn model_chip(parent : view::View, f : Frame) -> Unit {
     })
   })
   chip_menu(f.layer, chip, open, fn() {
-    let now = match m.new_task_model_now() { Some(x) => x.id; None => "-" }
     let rows : Array[comma_ui::MenuRow] = []
+    if sandbox() {
+      let (runs, _) = nt_runs()
+      let now = match run_now() { Some(r) => r.key; None => "" }
+      let accounts : Array[String] = []
+      for r in runs {
+        if r.account != "" && !accounts.contains(r.account) {
+          accounts.push(r.account)
+        }
+      }
+      for r in runs {
+        let key = r.key
+        let note = if accounts.length() > 1 { r.account_name } else { "" }
+        rows.push(comma_ui::menu_item(run_words(r), fn() { choose_run(key) }, checked=key == now, icon=ic(if r.runtime == "codex" { "OpenAiIcon" } else { "AnthropicBrandIcon" }), shortcut=note))
+      }
+      return rows
+    }
+    let now = match m.new_task_model_now() { Some(x) => x.id; None => "-" }
     for x in m.new_task_models.get() {
       let id = x.id
       rows.push(comma_ui::menu_item(if id == "" { msg("station_task_builtin_model") } else { x.name }, fn() { m.act(comma_app_state::AppAction::NewTaskModel(id)) }, checked=id == now))
@@ -331,7 +398,13 @@ fn kind_chip(parent : view::View, f : Frame, starting : () -> Bool) -> Unit {
       comma_ui::menu_item(msg("station_task_new"), fn() { m.act(comma_app_state::AppAction::NewTaskKind("task")) }, checked=!asking && !together),
       comma_ui::menu_item(msg("station_task_new_request"), fn() {
         m.act(comma_app_state::AppAction::NewTaskKind("request"))
-        // (the first who can take a request is chosen)
+        // (the first who can take a request is chosen, NewStationTaskDialog.tsx:1048)
+        for t in signals::untracked(fn() { m.settings_feed.get().targets }) {
+          if !t.full {
+            m.act(comma_app_state::AppAction::NewTaskRecipient(t.grant, t.owner))
+            return
+          }
+        }
         for p in people_of(m) {
           if p.receives != "" && !p.blocked {
             m.act(comma_app_state::AppAction::NewTaskRecipient(p.receives, person_words(p)))
@@ -372,7 +445,10 @@ fn person_words(p : comma_app_state::PersonRow) -> String {
   if p.name != "" { p.name } else if p.email != "" { p.email } else { msg("task_requests_unknown_person") }
 }
 
-// (a request's recipient: the people the person may ask (their grant), the one chosen ticked)
+// (a request's recipient (NewStationTaskDialog.tsx `targetItems`): the workspaces whose invite the person accepted, by
+// their owner (two of one name told apart by their workspace), each with what was sent through it today of its daily
+// limit (`task_requests_sent_today`), one that takes no request now not to be chosen; the one chosen ticked. Before
+// the targets are read: the people the person may ask (their grant).)
 fn recipient_chip(parent : view::View, f : Frame, starting : () -> Bool) -> Unit {
   let m = f.model
   let open = signals::signal(false)
@@ -381,15 +457,30 @@ fn recipient_chip(parent : view::View, f : Frame, starting : () -> Bool) -> Unit
   chip_menu(f.layer, chip, open, fn() {
     let now = match m.new_task.get() { Some(d) => d.recipient; None => "" }
     let rows : Array[comma_ui::MenuRow] = []
-    for p in people_of(m) {
-      if p.receives != "" {
-        let grant = p.receives
-        let name = person_words(p)
-        rows.push(comma_ui::menu_item(name, fn() { m.act(comma_app_state::AppAction::NewTaskRecipient(grant, name)) }, checked=grant == now, disabled=p.blocked))
+    let targets = m.settings_feed.get().targets
+    for t in targets {
+      let grant = t.grant
+      let name = t.owner
+      let mut twin = false
+      for o in targets {
+        if o.grant != t.grant && o.owner == t.owner { twin = true }
+      }
+      let sent = msg("task_requests_sent_today", args=[("count", "\{t.sent_today}"), ("limit", "\{t.daily_limit}")])
+      let note = if twin && t.workspace != "" { t.workspace + " · " + sent } else { sent }
+      rows.push(comma_ui::menu_item(name, fn() { m.act(comma_app_state::AppAction::NewTaskRecipient(grant, name)) }, checked=grant == now, disabled=t.full, shortcut=note))
+    }
+    if targets.length() == 0 {
+      for p in people_of(m) {
+        if p.receives != "" {
+          let grant = p.receives
+          let name = person_words(p)
+          rows.push(comma_ui::menu_item(name, fn() { m.act(comma_app_state::AppAction::NewTaskRecipient(grant, name)) }, checked=grant == now, disabled=p.blocked))
+        }
       }
     }
     rows
-  }, label=msg("task_requests_recipient"), width=comma_ui::tw(60.0), ground_first=true)
+  // (wide enough for a name beside what was sent through it today and its tick: the dropdown takes its items' width)
+  }, label=msg("task_requests_recipient"), width=comma_ui::tw(80.0), ground_first=true)
 }
 
 // (a Task together's person: the person's People, the one chosen ticked)
@@ -426,113 +517,173 @@ fn chip_menu(layer : comma_ui::Layer, chip : view::View, open : signals::Signal[
 
 // (PropertyChip's trigger: a secondary-gray xs Button `h-[3xl+xs] gap-xs rounded-full px-md py-0 text-xs`; raised
 // `border-primary bg-fg-button`, else a 0.5px border and no shadow; its leading glyph and words)
-fn property_chip(parent : view::View, words : () -> String, label : String, press : () -> Unit, raised~ : Bool = false, lead~ : (view::View) -> Unit = fn(_l : view::View) { () }) -> view::View {
+fn property_chip(parent : view::View, words : () -> String, label : String, press : () -> Unit, raised~ : Bool = false, disabled~ : () -> Bool = fn() { false }, lead~ : (view::View) -> Unit = fn(_l : view::View) { () }) -> view::View {
   let _ = label
   plain_button(parent, words, press, fn(b : view::View) {
-    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { !disabled() }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
     let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).height(view::Live::Is(Some(comma_tokens::space_3xl + comma_tokens::space_xs))).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0))).shrink(view::Live::Is(0.0))
     comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_secondary, hand.shown(b), if raised { c.fg_button } else { c.button_secondary_bg }) }, edge=fn() { (if raised { comma_tokens::border_width_default } else { comma_tokens::border_width_0_5 }, comma_ui::colors().border_primary) }, shadow=fn() { if raised { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) } else { [] } })
     lead(b)
-    let _ = words_node(b, words, comma_tokens::type_mini, fn() { comma_ui::colors().button_secondary_fg }, weight=comma_tokens::weight_medium, max_lines=1)
-  })
+    // (disabled: Button's `text-disabled`)
+    let _ = words_node(b, words, comma_tokens::type_mini, fn() { let c = comma_ui::colors(); if disabled() { c.text_disabled } else { c.button_secondary_fg } }, weight=comma_tokens::weight_medium, max_lines=1)
+  }, disabled=disabled)
 }
 
-// (the Machine chip: where the Task runs, its glyph and name; its menu in the frame's layer, under it and over the
-// window (`MenuPopover placement="bottom start"`, `rounded-xl border-0.5 border-primary bg-popup-secondary py-sm
-// shadow-lg`), the places there are as rows, the one chosen ticked; its ground shows before its words, Escape closes
-// the menu alone)
+// (the Machine chip: where the Task runs, its glyph and name; its menu in the window's layer, under it
+// (`MenuPopover placement="bottom start"`, `rounded-xl border-0.5 border-primary bg-popup-secondary py-sm shadow-lg`),
+// Comma's places first, then the person's own under Your devices (`menuSectionHeaderClasses`), the one chosen ticked;
+// a place that cannot be chosen now says why after its name (MenuItem's `note`)
 fn machine_chip(parent : view::View, f : Frame, starting : () -> Bool) -> Unit {
   let m = f.model
   let open = signals::signal(false)
   let now_words = fn() {
-    let devices = m.new_task_devices.get()
-    let choices = target_choices(m, devices)
-    choices[choice_of(choices, target_now(m), devices)].0
+    let rows = place_rows(m)
+    match chosen_place(rows, target_now(m), m.new_task_devices.get()) {
+      Some(r) => r.chip
+      None => match target_now(m) { comma_app_state::NewTaskTarget::TargetComputer(id) => id; _ => msg("station_task_machine") }
+    }
   }
-  let icon = fn() { match target_now(m) { comma_app_state::NewTaskTarget::TargetCloud => "CloudIcon"; comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => "CodeIcon"; _ => "MacbookIcon" } }
+  let icon = fn() { place_icon(target_now(m)) }
   let chip = property_chip(parent, now_words, msg("station_task_machine"), fn() { if !starting() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) } }, lead=fn(l : view::View) {
     l.switch_by(icon, fn(g : view::View, name : String) -> Unit { let _ = comma_ui::icon_node(g, ic(name), comma_tokens::space_xl, fn() { comma_ui::colors().button_secondary_fg }) })
   })
-  chip_menu(f.layer, chip, open, fn() {
-    let devices = m.new_task_devices.get()
-    let choices = target_choices(m, devices)
-    let at = choice_of(choices, target_now(m), devices)
-    let rows : Array[comma_ui::MenuRow] = []
-    for i, c in choices {
-      let target = c.2
-      let glyph = match target { comma_app_state::NewTaskTarget::TargetCloud => "CloudIcon"; comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => "CodeIcon"; _ => "MacbookIcon" }
-      rows.push(comma_ui::menu_item(c.0, fn() { m.act(comma_app_state::AppAction::NewTaskSetTarget(target)) }, checked=i == at, icon=ic(glyph)))
+  let made = signals::ref_new(false)
+  let _ = chip.reacts(fn() { open.get() }, fn(on : Bool) {
+    if on && !made.v {
+      made.v = true
+      place_menu(f.layer, chip, open, m, fn() {
+        let rows = place_rows(m)
+        let at = chosen_place(rows, target_now(m), m.new_task_devices.get())
+        let out : Array[PlaceItem] = []
+        for r in rows {
+          let row = r
+          let checked = match at { Some(c) => c.key == row.key; None => false }
+          out.push(PlaceItem::{ ..row, checked: checked })
+        }
+        out
+      }, label=msg("station_task_machine"), width=comma_ui::tw(60.0))
     }
-    rows
-  }, label=msg("station_task_machine"), width=comma_ui::tw(60.0), ground_first=true)
+  })
 }
 
-// (the draft's place now)
-fn target_now(m : comma_app_state::AppModel) -> comma_app_state::NewTaskTarget {
-  match m.new_task.get() {
-    Some(d) => d.target
-    None => comma_app_state::NewTaskTarget::TargetCloud
+// (a place's glyph: the cloud, Code, a computer)
+fn place_icon(t : comma_app_state::NewTaskTarget) -> String {
+  match t {
+    comma_app_state::NewTaskTarget::TargetCloud => "CloudIcon"
+    comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => "CodeIcon"
+    _ => "MacbookIcon"
   }
 }
 
-///|
-/// `owner/name[@ref]` as a repository target; None where it is not one.
-pub fn parse_repo(s : String) -> Option[comma_app_state::NewTaskTarget] {
-  let w = s.trim(" ").to_string()
-  let (path, base) = match index_of(w, 0x40) {
-    Some(i) => (w.slice(0, i), w.slice(i + 1, w.length()))
-    None => (w, "")
+// (a row of the Machine chip's menu: its key, its section ("" Comma's places), its words and the chip's once chosen,
+// its note, its glyph, whether it can be chosen, whether it is chosen, and what choosing it does: a place, or Settings
+// › Devices for a computer that needs its station)
+struct PlaceItem {
+  key : String
+  section : String
+  label : String
+  chip : String
+  note : String
+  icon : String
+  disabled : Bool
+  checked : Bool
+  target : Option[comma_app_state::NewTaskTarget]
+}
+
+// (the places a new Task can run (NewStationTaskDialog `machineItems`): Comma's cloud, Code; under Your devices the
+// account's stations (an offline one disabled; two of one name told apart by a short id), each computer that needs its
+// station installed or updated, and each still.fail workspace (each of its stations where it has more than one; one
+// alone goes to the station chosen for it before))
+fn place_rows(m : comma_app_state::AppModel) -> Array[PlaceItem] {
+  let mine = msg("devices_section")
+  let out : Array[PlaceItem] = [
+    PlaceItem::{ key: "salix", section: "", label: msg("station_task_cloud"), chip: msg("station_task_cloud"), note: "", icon: "CloudIcon", disabled: false, checked: false, target: Some(comma_app_state::NewTaskTarget::TargetCloud) },
+    PlaceItem::{ key: "sandbox", section: "", label: msg("coding_sandbox"), chip: msg("coding_sandbox"), note: "", icon: "CodeIcon", disabled: false, checked: false, target: Some(comma_app_state::NewTaskTarget::TargetRepo("", "", "")) },
+  ]
+  let (_, stations, installs) = nt_machines()
+  let names : Array[String] = []
+  for s in stations {
+    names.push(s.name)
   }
-  match index_of(path, 0x2F) {
-    Some(i) => {
-      let owner = path.slice(0, i)
-      let name = path.slice(i + 1, path.length())
-      if owner == "" || name == "" || index_of(name, 0x2F) != None || index_of(w, 0x20) != None || index_of(w, 0x09) != None || (index_of(w, 0x40) != None && base == "") {
-        None
-      } else {
-        Some(comma_app_state::NewTaskTarget::TargetRepo(owner, name, base))
+  let twins = fn(name : String) -> Int {
+    let mut n = 0
+    for x in names {
+      if x == name {
+        n += 1
       }
     }
-    None => None
+    n
   }
-}
-
-// (where `c` is first in `s`)
-fn index_of(s : String, c : Int) -> Option[Int] {
-  for i in 0..<s.length() {
-    if s.code_unit_at(i) == c {
-      return Some(i)
+  for s in stations {
+    let notes : Array[String] = []
+    if twins(s.name) > 1 {
+      notes.push(short_device_id(s.id))
     }
+    if !s.online {
+      notes.push(msg("station_task_offline"))
+    }
+    out.push(PlaceItem::{ key: "station:" + s.id, section: mine, label: s.name, chip: s.name, note: join_notes(notes), icon: "MacbookIcon", disabled: !s.online, checked: false, target: Some(comma_app_state::NewTaskTarget::TargetComputer(s.id)) })
   }
-  None
-}
-
-// (the places a new Task can run, each with its words, its hint and the target it is: the cloud computer, each Monoid
-// workspace (each of its stations where it has more than one; one alone goes to the station chosen for it before), a
-// repository)
-fn target_choices(m : comma_app_state::AppModel, devices : Array[comma_app_state::NewTaskDevice]) -> Array[(String, String, comma_app_state::NewTaskTarget)] {
-  let out : Array[(String, String, comma_app_state::NewTaskTarget)] = [(msg("station_task_cloud"), msg("station_task_cloud_hint"), comma_app_state::NewTaskTarget::TargetCloud)]
-  for dv in devices {
+  for d in installs {
+    let mut same = twins(d.name)
+    for o in installs {
+      if o.name == d.name && o.device_id != d.device_id {
+        same += 1
+      }
+    }
+    let notes : Array[String] = []
+    if same > 0 {
+      notes.push(short_device_id(d.device_id))
+    }
+    notes.push(if d.outdated { msg("station_task_device_outdated") } else { msg("station_task_device_needs_station") })
+    out.push(PlaceItem::{ key: "install-station:" + d.device_id, section: mine, label: d.name, chip: d.name, note: join_notes(notes), icon: "MacbookIcon", disabled: false, checked: false, target: None })
+  }
+  for dv in m.new_task_devices.get() {
     if dv.stations.length() > 1 {
       for st in dv.stations {
-        out.push((dv.name + " · " + st.1, "", comma_app_state::NewTaskTarget::TargetStation(dv.id, st.0)))
+        let words = dv.name + " · " + st.1
+        out.push(PlaceItem::{ key: "stillfail:" + dv.id + "\t" + st.0, section: mine, label: words, chip: words, note: "", icon: "MacbookIcon", disabled: false, checked: false, target: Some(comma_app_state::NewTaskTarget::TargetStation(dv.id, st.0)) })
       }
     } else {
-      out.push((dv.name, "", comma_app_state::NewTaskTarget::TargetStation(dv.id, signals::untracked(fn() { m.station_for(dv) }))))
+      let st = signals::untracked(fn() { m.station_for(dv) })
+      out.push(PlaceItem::{ key: "stillfail:" + dv.id, section: mine, label: dv.name, chip: dv.name, note: "", icon: "MacbookIcon", disabled: false, checked: false, target: Some(comma_app_state::NewTaskTarget::TargetStation(dv.id, st)) })
     }
   }
-  out.push((msg("coding_repo"), msg("station_task_code_hint"), comma_app_state::NewTaskTarget::TargetRepo("", "", "")))
   out
 }
 
-// (which of `choices` the draft's place is: a station by its device and station (the device's own for ""), any
-// repository the repository's)
-fn choice_of(choices : Array[(String, String, comma_app_state::NewTaskTarget)], now : comma_app_state::NewTaskTarget, devices : Array[comma_app_state::NewTaskDevice]) -> Int {
-  for i, c in choices {
-    let same = match (c.2, now) {
-      (comma_app_state::NewTaskTarget::TargetCloud, comma_app_state::NewTaskTarget::TargetCloud) => true
-      (comma_app_state::NewTaskTarget::TargetRepo(_, _, _), comma_app_state::NewTaskTarget::TargetRepo(_, _, _)) => true
-      (comma_app_state::NewTaskTarget::TargetStation(d1, s1), comma_app_state::NewTaskTarget::TargetStation(d2, s2)) => {
+// (notes after a row's name, ` · ` between them)
+fn join_notes(xs : Array[String]) -> String {
+  let mut s = ""
+  for i, x in xs {
+    s = if i == 0 { x } else { s + " · " + x }
+  }
+  s
+}
+
+// (`deviceShortId`: `ID ` and the last four of a device's id, a lowercase prefix and `_` left out)
+fn short_device_id(id : String) -> String {
+  let mut start = 0
+  let mut i = 0
+  while i < id.length() && id.code_unit_at(i) >= 0x61 && id.code_unit_at(i) <= 0x7A {
+    i += 1
+  }
+  if i > 0 && i < id.length() && id.code_unit_at(i) == 0x5F {
+    start = i + 1
+  }
+  let rest = id.slice(start, id.length())
+  "ID " + (if rest.length() > 4 { rest.slice(rest.length() - 4, rest.length()) } else { rest })
+}
+
+// (which row the draft's place is: a station of the account's by its id, a still.fail station by its device and
+// station (the device's own for ""), any repository Code's)
+fn chosen_place(rows : Array[PlaceItem], now : comma_app_state::NewTaskTarget, devices : Array[comma_app_state::NewTaskDevice]) -> Option[PlaceItem] {
+  for r in rows {
+    let same = match (r.target, now) {
+      (Some(comma_app_state::NewTaskTarget::TargetCloud), comma_app_state::NewTaskTarget::TargetCloud) => true
+      (Some(comma_app_state::NewTaskTarget::TargetRepo(_, _, _)), comma_app_state::NewTaskTarget::TargetRepo(_, _, _)) => true
+      (Some(comma_app_state::NewTaskTarget::TargetComputer(a)), comma_app_state::NewTaskTarget::TargetComputer(b)) => a == b
+      (Some(comma_app_state::NewTaskTarget::TargetStation(d1, s1)), comma_app_state::NewTaskTarget::TargetStation(d2, s2)) => {
         let mut own = ""
         let mut many = false
         for dv in devices {
@@ -546,117 +697,541 @@ fn choice_of(choices : Array[(String, String, comma_app_state::NewTaskTarget)], 
       _ => false
     }
     if same {
-      return i
+      return Some(r)
     }
   }
-  0
+  None
 }
 
-// (the Machine section (NewStationTaskDialog.tsx's machine choice): its name over a radio row per place, the draft's
-// one on; a repository's `owner/name@branch` field under them while a repository is chosen)
-// (a repository chosen: its `owner/name@branch`, taken as it is typed once it names one)
-fn repo_row(r : view::View, f : Frame, starting : () -> Bool) -> Unit {
-  let m = f.model
-  if true {
-    let typed = match signals::untracked(fn() { target_now(m) }) {
-      comma_app_state::NewTaskTarget::TargetRepo(o, n, b) => if o == "" { "" } else if b == "" { o + "/" + n } else { o + "/" + n + "@" + b }
-      _ => ""
-    }
-    let repo = ui::Field::new(text=typed)
-    let _ = r.gap(view::Live::Is(comma_tokens::space_sm))
-    // (what does not name one, emptied or malformed, leaves the repository unnamed: Create waits for it; the owner's
-    // face beside it once it names one (#6540))
-    let _ = r.box(fn(row : view::View) -> Unit {
-      let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
-      row.switch_by(fn() { match target_now(m) { comma_app_state::NewTaskTarget::TargetRepo(o, _, _) => o; _ => "" } }, fn(b : view::View, owner : String) -> Unit {
-        if owner != "" {
-          let _ = comma_ui::avatar_node(b, fn() { owner }, size=comma_ui::AvatarSize::AvatarXs, square=true)
+// (the Machine chip's menu: as `comma_ui::menu_node` (its ground before its words, gone at a press outside, Escape or
+// a row done), its rows under their section's heading (`mx-sm px-md pt-sm pb-xs text-xs font-medium text-quaternary`),
+// a row's note after its name (the label alone names it))
+fn place_menu(layer : comma_ui::Layer, anchor : view::View, open : signals::Signal[Bool], m : comma_app_state::AppModel, items : () -> Array[PlaceItem], label~ : String, width~ : Double) -> Unit {
+  let close = fn() { comma_ui::cause(fn() { open.set(false) }) }
+  let h = layer.holder(anchor)
+  comma_ui::escape_closes(h, fn() { open.get() }, close)
+  h.show(fn() { open.get() }, fn(c : view::View) { comma_ui::closes_outside(c, close, "Close " + label) })
+  h.show(fn() { open.get() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
+    let e = comma_ui::opening(p, fn() { open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
+    let _ = p.beside(anchor.id(), side=view::Side::Bottom, along=view::Along::Start, offset=comma_tokens::space_xs)
+    let _ = p.width(view::Live::Is(Some(width))).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
+    comma_ui::face(p, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
+    let from = comma_tokens::motion_scale_menu_enter
+    let _ = p.on_press(fn() { () }).scale(view::Live::By(fn() { from + (1.0 - from) * e.shown(p) })).offset(view::Live::By(fn() { (0.0, -comma_tokens::motion_distance_menu_enter * (1.0 - e.shown(p))) })).alpha(view::Live::By(fn() { comma_ui::ground_share(e.shown(p)) }))
+    let words = fn() { comma_ui::words_share(e.shown(p)) }
+    let all = signals::untracked(items)
+    let _ = headless::menu(p, in_node=true, label=fn() { label }, on_close=close, fn(_n : view::View, menu : headless::Menu) -> Unit {
+      let mut section = ""
+      for x in all {
+        let item = x
+        if item.section != section && item.section != "" {
+          let heading = item.section
+          let _ = p.box(fn(hd : view::View) -> Unit {
+            let _ = hd.padding(view::Live::Is((comma_tokens::space_sm + comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_sm + comma_tokens::space_md, comma_tokens::space_xs))).alpha(view::Live::By(words))
+            let _ = words_node(hd, fn() { heading }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium, max_lines=1)
+          })
         }
-      })
-      let repo_slot = row.box(fn(g : view::View) -> Unit { let _ = g.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))) })
-      let _ = comma_ui::input_node(repo_slot, repo, placeholder="owner/repo@branch", label=msg("coding_repo"), size=comma_ui::ControlSize::ControlSm, leading=ic("BranchIcon"), disabled=starting, edited=fn(s : String) {
-        let t = match parse_repo(s) { Some(t) => t; None => comma_app_state::NewTaskTarget::TargetRepo("", "", "") }
-        if signals::untracked(fn() { target_now(m) }) != t {
-          m.act(comma_app_state::AppAction::NewTaskSetTarget(t))
-        }
-      })
+        section = item.section
+        let _ = p.box(fn(g : view::View) -> Unit {
+          let _ = g.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0))).alpha(view::Live::By(words))
+          let act = fn(_v : view::View) {
+            if item.disabled {
+              return
+            }
+            close()
+            match item.target {
+              Some(t) => m.act(comma_app_state::AppAction::NewTaskSetTarget(t))
+              // (a computer whose Connector needs its station: the window closes and Settings › Devices opens, to
+              // install or update it (`INSTALL_STATION_PREFIX`))
+              None => {
+                m.act(comma_app_state::AppAction::CloseNewTask)
+                m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+              }
+            }
+          }
+          let row = comma_ui::menu_item(item.label, fn() { () }, checked=item.checked, disabled=item.disabled, icon=ic(item.icon), shortcut=item.note)
+          let look = fn(r : view::View, it : headless::MenuItem) -> Unit { comma_ui::menu_row_look(r, it, row) }
+          let _ = if item.checked {
+            menu.check_item(g, fn() { item.label }, fn() { true }, act, look, disabled=fn() { item.disabled })
+          } else {
+            menu.item(g, fn() { item.label }, act, look, disabled=fn() { item.disabled })
+          }
+        })
+      }
     })
-    repo_picker(r, f, repo)
+    let _ = p.focus_opens_first(takes=fn(_s : view::Said) -> Bool { false })
+  })
+}
+
+// (the draft's place now — falls back to Tasks Split inline composer target when dialog is closed)
+fn target_now(m : comma_app_state::AppModel) -> comma_app_state::NewTaskTarget {
+  match m.new_task.get() {
+    Some(d) => d.target
+    None => m.split.inline_target.get()
   }
 }
 
-// --- The repositories chosen before: searched, narrowed to an organization (#6354), each with its owner's face (#6540) ---
-
-let recent_repos : Array[(String, String)] = []
-
-///|
-/// A repository a Task was made in (the newest first, at most 20 kept).
-pub fn remember_repo(owner : String, name : String) -> Unit {
-  if owner == "" || name == "" {
-    return
+// (whether the draft's place can take a Task: a coding session once its repository is named and something can run it
+// (`ready`); a Comma Station never from this app; any other place)
+fn place_ready(m : comma_app_state::AppModel) -> Bool {
+  match target_now(m) {
+    comma_app_state::NewTaskTarget::TargetRepo(o, n, _) => o != "" && n != "" && run_now() is Some(_)
+    comma_app_state::NewTaskTarget::TargetComputer(_) => false
+    _ => true
   }
-  let kept : Array[(String, String)] = [(owner, name)]
-  for x in recent_repos {
-    if x != (owner, name) && kept.length() < 20 {
-      kept.push(x)
+}
+
+// (what holds the draft's place back, said under the field ("" nothing): nothing here can run a sandbox, GitHub not
+// connected or the repositories not read (their words), a Comma Station this app cannot reach)
+fn place_problem(m : comma_app_state::AppModel) -> String {
+  match target_now(m) {
+    comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => {
+      let (runs, known) = nt_runs()
+      if known && runs.length() == 0 {
+        return msg("coding_no_sandbox_runtime")
+      }
+      let r = nt_repos()
+      if r.refusal == "github_not_connected" {
+        msg("coding_github_not_connected")
+      } else if r.refusal != "" {
+        if r.refusal_words != "" { r.refusal_words } else { r.refusal }
+      } else {
+        ""
+      }
+    }
+    comma_app_state::NewTaskTarget::TargetComputer(_) => msg("compute_workload_problem_host_unreachable")
+    _ => ""
+  }
+}
+
+// --- A coding session's repository and base branch (CodingRepoPicker.tsx) ----------------------------------------
+
+// (the draft's repository: (owner, name, base); None while none is named)
+fn repo_named(m : comma_app_state::AppModel) -> Option[(String, String, String)] {
+  match target_now(m) {
+    comma_app_state::NewTaskTarget::TargetRepo(o, n, b) => if o != "" && n != "" { Some((o, n, b)) } else { None }
+    _ => None
+  }
+}
+
+// (the repository picker's trigger (raised as the window's chips, `xs` secondary-gray): its GitHub mark (turning while
+// the first page is read), `owner/name` once chosen, else Repository (No repositories when the account reaches none,
+// then disabled); it opens the picker under it (`placement="bottom start"`, never flipped))
+fn repo_chip(parent : view::View, f : Frame, starting : () -> Bool) -> Unit {
+  let m = f.model
+  let open = signals::signal(false)
+  let none = fn() { repo_named(m) is None && nt_repos().list == Some([]) }
+  let words = fn() {
+    match repo_named(m) {
+      Some((o, n, _)) => o + "/" + n
+      None => if none() { msg("coding_repo_none") } else { msg("coding_repo") }
     }
   }
-  recent_repos.clear()
-  for x in kept {
-    recent_repos.push(x)
+  let loading = fn() { repo_named(m) is None && nt_repos().list is None && nt_repos().refusal == "" }
+  let disabled = fn() { starting() || none() }
+  let chip = property_chip(parent, words, msg("coding_repo"), fn() { if !disabled() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) } }, raised=true, disabled~, lead=fn(l : view::View) {
+    l.switch_by(loading, fn(g : view::View, spin : Bool) -> Unit {
+      let glyph = comma_ui::icon_node(g, ic(if spin { "LoadingCircleIcon" } else { "GithubBrandIcon" }), comma_tokens::space_xl, fn() { comma_ui::colors().button_secondary_fg })
+      if spin {
+        spins(glyph)
+      }
+    })
+  })
+  let made = signals::ref_new(false)
+  let _ = chip.reacts(fn() { open.get() }, fn(on : Bool) {
+    if on && !made.v {
+      made.v = true
+      repo_picker(f.layer, chip, open, m)
+    }
+  })
+}
+
+// (a repository's key folded to compare (`toLocaleLowerCase`, ASCII))
+fn folded(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    sb.write_byte((if c >= 0x41 && c <= 0x5A { c + 32 } else { c }).to_byte())
   }
+  sb.to_string()
 }
 
 ///|
-/// The repositories `query` and the organization `org` ("" any) let through, from `repos`.
-pub fn repos_matching(repos : Array[(String, String)], query : String, org : String) -> Array[(String, String)] {
-  let q = query.trim(" ").to_string()
-  let out : Array[(String, String)] = []
-  for x in repos {
-    if (org == "" || x.0 == org) && (q == "" || comma_app_state::title_matches(q, [x.0 + "/" + x.1, x.1])) {
-      out.push(x)
+/// The repositories `query` lets through, in their order (CodingRepoPicker `visibleRepos` in All: `owner/name`
+/// containing the query, any case; all of them for none).
+pub fn repos_matching(repos : Array[NewTaskRepo], query : String) -> Array[NewTaskRepo] {
+  let q = folded(query.trim(" ").to_string())
+  if q == "" {
+    return repos
+  }
+  let out : Array[NewTaskRepo] = []
+  for r in repos {
+    if folded(r.owner + "/" + r.name).contains(q) {
+      out.push(r)
     }
   }
   out
 }
 
-// (the picker under the field: its search, its organization filter, and a row per repository (its owner's face and
-// `owner/name`), a row chosen naming it in the field)
-fn repo_picker(parent : view::View, f : Frame, repo : ui::Field) -> Unit {
-  let m = f.model
-  if recent_repos.length() == 0 {
-    return
-  }
-  let query = signals::signal("")
-  let orgs : Array[String] = [en_zh("All organizations", "全部组织")]
-  for x in recent_repos {
-    if !orgs.contains(x.0) {
-      orgs.push(x.0)
+// (the picker (`w-80 bg-popup-secondary` on the menu surface, `p-0`): its search (the menu's filter field, focused as
+// it opens; ↵ takes the one repository it leaves), then a row per repository (its GitHub mark and `owner/name`, the
+// chosen one ticked) in a list `max-h-44` whose end reads the next page as it comes into view (ScrollAreaLoadMore:
+// turning while read, Retry once it failed), or why there are none (No matching repositories, No repositories); a row
+// chosen names the repository, its base branch the default one again (`selectRepo`), and closes the picker)
+fn repo_picker(layer : comma_ui::Layer, anchor : view::View, open : signals::Signal[Bool], m : comma_app_state::AppModel) -> Unit {
+  let close = fn() { comma_ui::cause(fn() { open.set(false) }) }
+  let h = layer.holder(anchor)
+  comma_ui::escape_closes(h, fn() { open.get() }, close)
+  h.show(fn() { open.get() }, fn(c : view::View) { comma_ui::closes_outside(c, close, "Close " + msg("coding_repo")) })
+  h.show(fn() { open.get() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
+    let query = signals::signal("")
+    let search = ui::Field::new()
+    let e = comma_ui::opening(p, fn() { open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
+    let _ = p.beside(anchor.id(), side=view::Side::Bottom, along=view::Along::Start, offset=comma_tokens::space_xs)
+    let _ = p.width(view::Live::Is(Some(comma_ui::tw(80.0)))).clips(view::Live::Is(true))
+    .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=msg("coding_repo")))))
+    comma_ui::face(p, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_2xl, comma_tokens::shadow_dark_2xl) })
+    let from = comma_tokens::motion_scale_menu_enter
+    let _ = p.on_press(fn() { () }).scale(view::Live::By(fn() { from + (1.0 - from) * e.shown(p) })).alpha(view::Live::By(fn() { comma_ui::ground_share(e.shown(p)) }))
+    let words = fn() { comma_ui::words_share(e.shown(p)) }
+    let visible = fn() { match nt_repos().list { Some(xs) => repos_matching(xs, query.get()); None => [] } }
+    let pick = fn(r : NewTaskRepo) {
+      close()
+      m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetRepo(r.owner, r.name, "")))
     }
-  }
-  let org = signals::signal(0)
-  let search = ui::Field::new()
-  let _ = parent.box(fn(bar : view::View) -> Unit {
-    let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
-    // (the field takes what the row leaves: its own box grows and shrinks, the field fills it)
-    let _ = bar.box(fn(grow_slot : view::View) -> Unit {
-      let _ = grow_slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-      let _ = comma_ui::input_node(grow_slot, search, placeholder=en_zh("Search repositories", "搜索仓库"), label=en_zh("Search repositories", "搜索仓库"), size=comma_ui::ControlSize::ControlSm, leading=ic("SearchIcon"), edited=fn(s : String) { comma_ui::cause(fn() { query.set(s) }) })
-    })
-    let _ = comma_ui::dropdown_node(bar, f.layer, orgs, org, size=comma_ui::ControlSize::ControlSm)
-  })
-  parent.switch_by(fn() { repos_matching(recent_repos, query.get(), if org.get() == 0 { "" } else { orgs[org.get()] }) }, fn(l : view::View, rows : Array[(String, String)]) -> Unit {
-    let _ = l.gap(view::Live::Is(comma_tokens::space_xxs))
-    for x in rows {
-      let (owner, name) = x
-      let _ = plain_button(l, fn() { owner + "/" + name }, fn() {
-        repo.set(owner + "/" + name)
-        m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetRepo(owner, name, "")))
-      }, fn(r : view::View) {
-        let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_md))
-        let _ = comma_ui::avatar_node(r, fn() { owner }, size=comma_ui::AvatarSize::AvatarXs, square=true)
-        let _ = words_node(r, fn() { owner + "/" + name }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, max_lines=1)
+    let _ = p.box(fn(top : view::View) -> Unit {
+      let _ = top.alpha(view::Live::By(words))
+      let input = comma_ui::input_node(top, search, placeholder=msg("coding_repo_search_placeholder"), label=msg("coding_repo_search_placeholder"), size=comma_ui::ControlSize::ControlSm, leading=ic("SearchIcon"), flat=true, quiet=true, edited=fn(s : String) { comma_ui::cause(fn() { query.set(s) }) }, submitted=fn(_s : String) {
+        let left = visible()
+        if left.length() == 1 {
+          pick(left[0])
+        }
       })
+      let _ = input.ask_focus()
+    })
+    let _ = p.box(fn(body : view::View) -> Unit {
+      let _ = body.alpha(view::Live::By(words))
+      body.switch_by(fn() {
+        let r = nt_repos()
+        match r.list {
+          None => 0
+          Some(_) => if visible().length() == 0 { 1 } else { 2 }
+        }
+      }, fn(v : view::View, kind : Int) -> Unit {
+        if kind == 0 {
+          // (`output`: the loading mark and Loading…, `px-lg py-xl text-sm text-tertiary`)
+          let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl)))
+          .says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("common_loading")))))
+          spins(comma_ui::icon_node(v, ic("LoadingCircleIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().text_tertiary }))
+          let _ = words_node(v, fn() { msg("common_loading") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+        } else if kind == 1 {
+          // (none: `px-lg py-xl text-center text-sm text-disabled`)
+          let _ = v.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl)))
+          let _ = words_node(v, fn() { if query.get().trim(" ").to_string() != "" { msg("coding_repo_search_empty") } else { msg("coding_repo_none") } }, comma_tokens::type_small, fn() { comma_ui::colors().text_disabled })
+        } else {
+          repo_list(v, m, query, visible, pick)
+        }
+      })
+    })
+  })
+}
+
+// (the picker's rows in their scroll area (`max-h-44`, `px-sm py-xs`, rows `gap-xxs`, each `h-8`) and its end)
+fn repo_list(v : view::View, m : comma_app_state::AppModel, query : signals::Signal[String], visible : () -> Array[NewTaskRepo], pick : (NewTaskRepo) -> Unit) -> Unit {
+  let scroll = view::Scroll::new()
+  let content : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let _ = v.max_height(view::Live::Is(Some(comma_ui::tw(44.0))))
+  let port = comma_ui::scroll_area_node(v, fn(sv : view::View) {
+    content.v = Some(sv)
+    let _ = sv.padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_xs)))
+    sv.switch_by(fn() { (visible(), repo_named(m)) }, fn(lv : view::View, key : (Array[NewTaskRepo], Option[(String, String, String)])) -> Unit {
+      let (rows, chosen) = key
+      let _ = lv.gap(view::Live::Is(comma_tokens::space_xxs))
+      let _ = headless::menu(lv, in_node=true, label=fn() { msg("coding_repo") }, fn(_n : view::View, menu : headless::Menu) -> Unit {
+        for r0 in rows {
+          let r = r0
+          let words = r.owner + "/" + r.name
+          let on = match chosen { Some((o, n, _)) => o == r.owner && n == r.name; None => false }
+          let _ = lv.box(fn(g : view::View) -> Unit {
+            let row = comma_ui::menu_item(words, fn() { () }, checked=on, icon=ic("GithubBrandIcon"))
+            let look = fn(rv : view::View, it : headless::MenuItem) -> Unit { comma_ui::menu_row_look(rv, it, row) }
+            let act = fn(_x : view::View) { pick(r) }
+            let _ = if on { menu.check_item(g, fn() { words }, fn() { true }, act, look) } else { menu.item(g, fn() { words }, act, look) }
+          })
+        }
+      })
+    })
+    // (ScrollAreaLoadMore: nothing at rest while a next page is there; the loading mark while it is read; Retry once
+    // it failed; while searching, none: the search runs over what is loaded)
+    sv.show(fn() { query.get().trim(" ").to_string() == "" && nt_repos().more }, fn(end : view::View) -> Unit {
+      let _ = end.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, comma_tokens::space_md, 0.0, comma_tokens::space_md)))
+      end.switch_by(fn() { let r = nt_repos(); if r.loading_more { 1 } else if r.more_failed { 2 } else { 0 } }, fn(x : view::View, k : Int) -> Unit {
+        if k == 1 {
+          let _ = x.row(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("common_loading_more")))))
+          spins(comma_ui::icon_node(x, ic("LoadingCircleIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().text_primary }))
+        } else if k == 2 {
+          let _ = comma_ui::button_node(x, fn() { msg("common_retry") }, more_repos, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm)
+        }
+      })
+    })
+  }, label=msg("coding_repo"), scroll~)
+  // (the next page asked for as the list's end comes within one viewport of what shows, once per arrival: the end
+  // has to leave view, or a page has to settle, before it asks again; after a failure only by Retry or once it left)
+  let armed = signals::ref_new(true)
+  let was_loading = signals::ref_new(false)
+  v.reacts(fn() {
+    let r = nt_repos()
+    let near = match content.v {
+      Some(c) =>
+        match (port.laid_size_told(), c.laid_size_told()) {
+          (Some(a), Some(b)) => Some(b.1 - a.1 - scroll.drawn(c.tree) <= a.1)
+          _ => None
+        }
+      None => None
+    }
+    (r.more && query.get().trim(" ").to_string() == "", r.loading_more, r.more_failed, near)
+  }, fn(k : (Bool, Bool, Bool, Option[Bool])) -> Unit {
+    let (more, loading, failed, near) = k
+    if was_loading.v && !loading {
+      armed.v = !failed
+    }
+    was_loading.v = loading
+    if !more || loading {
+      return
+    }
+    match near {
+      Some(false) => armed.v = true
+      Some(true) =>
+        if armed.v {
+          armed.v = false
+          more_repos()
+        }
+      None => ()
     }
   })
+}
+
+// (the base branch: the one chosen while the repository's branches list it (or are not read yet), else its default
+// branch, else its first; "" none known)
+fn base_now(m : comma_app_state::AppModel) -> String {
+  match repo_named(m) {
+    Some((o, n, b)) => {
+      let names = branch_names(m)
+      let listed = nt_branches(o, n)
+      if b != "" && (listed is None || names.contains(b)) {
+        b
+      } else if names.length() > 0 {
+        names[0]
+      } else {
+        ""
+      }
+    }
+    None => ""
+  }
+}
+
+// (the repository's branches to choose from: its default one first, then those read, each once (`branchNames`))
+fn branch_names(m : comma_app_state::AppModel) -> Array[String] {
+  let out : Array[String] = []
+  match repo_named(m) {
+    Some((o, n, _)) => {
+      let first = repo_default(o, n)
+      if first != "" {
+        out.push(first)
+      }
+      match nt_branches(o, n) {
+        Some(bs) => { for b in bs { if b != "" && !out.contains(b) { out.push(b) } } }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+// (a repository's default branch as listed; "" not said or not listed)
+fn repo_default(owner : String, name : String) -> String {
+  match nt_repos().list {
+    Some(xs) => {
+      for r in xs {
+        if r.owner == owner && r.name == name {
+          return r.default_branch
+        }
+      }
+      ""
+    }
+    None => ""
+  }
+}
+
+// (the base branch chip (raised): `from <branch>` with the branch glyph, turning while the branches are read; its menu
+// of the repository's branches, the chosen one ticked; disabled with none to choose)
+fn branch_chip(parent : view::View, f : Frame, starting : () -> Bool) -> Unit {
+  let m = f.model
+  let open = signals::signal(false)
+  let words = fn() { let b = base_now(m); if b == "" { msg("coding_base_branch") } else { msg("coding_from_branch", args=[("branch", b)]) } }
+  let loading = fn() { match repo_named(m) { Some((o, n, _)) => nt_branches(o, n) is None && base_now(m) == ""; None => false } }
+  let disabled = fn() { starting() || branch_names(m).length() == 0 }
+  let chip = property_chip(parent, words, msg("coding_base_branch"), fn() { if !disabled() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) } }, raised=true, disabled~, lead=fn(l : view::View) {
+    l.switch_by(loading, fn(g : view::View, spin : Bool) -> Unit {
+      let glyph = comma_ui::icon_node(g, ic(if spin { "LoadingCircleIcon" } else { "BranchIcon" }), comma_tokens::space_xl, fn() { comma_ui::colors().button_secondary_fg })
+      if spin {
+        spins(glyph)
+      }
+    })
+  })
+  chip_menu(f.layer, chip, open, fn() {
+    let now = base_now(m)
+    let rows : Array[comma_ui::MenuRow] = []
+    match repo_named(m) {
+      Some((o, n, _)) => {
+        for b0 in branch_names(m) {
+          let b = b0
+          rows.push(comma_ui::menu_item(msg("coding_from_branch", args=[("branch", b)]), fn() { m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetRepo(o, n, b))) }, checked=b == now, icon=ic("BranchIcon")))
+        }
+      }
+      None => ()
+    }
+    rows
+  }, label=msg("coding_base_branch"), width=comma_ui::tw(60.0), ground_first=true)
+}
+
+// --- What the window reads of the core beyond the model (the host's, through `set_new_task_source`) -------------
+
+///|
+/// A repository the window offers (`CodingRepo`): its owner, name and default branch ("" not said).
+#derive(Eq, Debug)
+pub struct NewTaskRepo {
+  pub owner : String
+  pub name : String
+  pub default_branch : String
+}
+
+///|
+/// A coding session's repositories as read (`coding.repos`): the list (None while its first page is read), whether a
+/// next page is there, one on its way, one that failed, and the first page's refusal (its code, its words; "" none).
+#derive(Eq, Debug)
+pub struct NewTaskRepos {
+  pub list : Option[Array[NewTaskRepo]]
+  pub more : Bool
+  pub loading_more : Bool
+  pub more_failed : Bool
+  pub refusal : String
+  pub refusal_words : String
+}
+
+///|
+/// A station of the account's under Your devices: its id, its name, whether it is online.
+#derive(Eq, Debug)
+pub struct NewTaskMachine {
+  pub id : String
+  pub name : String
+  pub online : Bool
+}
+
+///|
+/// A computer whose Connector runs without a station ready for Tasks: its device id, its name, whether its station is
+/// outdated (else not installed).
+#derive(Eq, Debug)
+pub struct NewTaskInstall {
+  pub device_id : String
+  pub name : String
+  pub outdated : Bool
+}
+
+///|
+/// What can run a coding session (`SandboxTaskRun`): its key, runtime (`codex`, `claude`), model and its name ("" the
+/// runtime's default), and its subscription and that account's name ("" none).
+#derive(Eq, Debug)
+pub struct NewTaskRun {
+  pub key : String
+  pub runtime : String
+  pub model : String
+  pub model_name : String
+  pub account : String
+  pub account_name : String
+}
+
+///|
+/// What the host reads for the New task window beyond the model: the coding session's repositories and asking for
+/// their next page; a repository's branches (None while read); the account's machines (whether read, its stations,
+/// the computers that need their station); what can run a sandbox (and whether the catalog was read), the run chosen
+/// ("" none: the first) and choosing one.
+pub struct NewTaskSource {
+  pub repos : () -> NewTaskRepos
+  pub more_repos : () -> Unit
+  pub branches : (String, String) -> Option[Array[String]]
+  pub machines : () -> (Bool, Array[NewTaskMachine], Array[NewTaskInstall])
+  pub runs : () -> (Array[NewTaskRun], Bool)
+  pub run_chosen : () -> String
+  pub choose_run : (String) -> Unit
+}
+
+let new_task_source : signals::Ref[Option[NewTaskSource]] = signals::ref_new(None)
+
+///|
+/// The host's reads for the New task window (None: no repositories, no machines of the account's, each sandbox
+/// runtime alone).
+pub fn set_new_task_source(s : Option[NewTaskSource]) -> Unit {
+  new_task_source.v = s
+}
+
+fn nt_repos() -> NewTaskRepos {
+  match new_task_source.v {
+    Some(s) => (s.repos)()
+    None => NewTaskRepos::{ list: Some([]), more: false, loading_more: false, more_failed: false, refusal: "", refusal_words: "" }
+  }
+}
+
+fn more_repos() -> Unit {
+  match new_task_source.v {
+    Some(s) => (s.more_repos)()
+    None => ()
+  }
+}
+
+fn nt_branches(owner : String, name : String) -> Option[Array[String]] {
+  match new_task_source.v {
+    Some(s) => (s.branches)(owner, name)
+    None => Some([])
+  }
+}
+
+fn nt_machines() -> (Bool, Array[NewTaskMachine], Array[NewTaskInstall]) {
+  match new_task_source.v {
+    Some(s) => (s.machines)()
+    None => (true, [], [])
+  }
+}
+
+fn nt_runs() -> (Array[NewTaskRun], Bool) {
+  match new_task_source.v {
+    Some(s) => (s.runs)()
+    None => ([
+      NewTaskRun::{ key: "codex\t\t", runtime: "codex", model: "", model_name: "", account: "", account_name: "" },
+      NewTaskRun::{ key: "claude\t\t", runtime: "claude", model: "", model_name: "", account: "", account_name: "" },
+    ], false)
+  }
+}
+
+fn choose_run(key : String) -> Unit {
+  match new_task_source.v {
+    Some(s) => (s.choose_run)(key)
+    None => ()
+  }
+}
+
+// (the run a coding session goes with: the one chosen while offered, else the first (`chosenSandboxRun`))
+fn run_now() -> Option[NewTaskRun] {
+  let (runs, _) = nt_runs()
+  let chosen = match new_task_source.v {
+    Some(s) => (s.run_chosen)()
+    None => ""
+  }
+  for r in runs {
+    if r.key == chosen {
+      return Some(r)
+    }
+  }
+  if runs.length() > 0 { Some(runs[0]) } else { None }
 }

@@ -61,6 +61,11 @@ export interface TaskBadges {
     conversationId: string;
     origin?: string | undefined;
   }) => ReactNode;
+  /** Who else is on a Task, for the Tasks Inbox rail: nothing on a Task of one's own. */
+  renderTaskPeople: (task: {
+    conversationId: string;
+    origin?: string | undefined;
+  }) => ReactNode;
 }
 
 /**
@@ -243,7 +248,41 @@ export function useTaskBadges(
     ]
   );
 
-  return { catalog, catalogById, metaById, renderTaskBadges };
+  // The Tasks Inbox rail shows only who else is on a Task: the faces of a Task
+  // together, or who sent the request it came from. A Task of one's own shows
+  // nothing.
+  const renderTaskPeople = useCallback(
+    (task: { conversationId: string; origin?: string | undefined }): ReactNode => {
+      const together = togethers.get(task.conversationId);
+      if (together)
+        return (
+          <TaskTogetherChip
+            conversationId={task.conversationId}
+            people={together.people}
+            total={together.total}
+          />
+        );
+      const requestedBy = requesters.get(task.conversationId);
+      if (taskOriginKey(task.origin) !== "task_request" || !requestedBy) return null;
+      return (
+        <TaskRequestChip
+          avatar={
+            requestedBy.avatar
+              ? { source: "sender-avatar", ...requestedBy.avatar }
+              : undefined
+          }
+          direction="from"
+          iconOnly
+          name={requestedBy.name}
+          nested
+          testId="task-inbox-row-request"
+        />
+      );
+    },
+    [requesters, togethers]
+  );
+
+  return { catalog, catalogById, metaById, renderTaskBadges, renderTaskPeople };
 }
 
 /**

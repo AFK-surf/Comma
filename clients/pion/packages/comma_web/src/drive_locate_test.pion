@@ -1,0 +1,52 @@
+// A Drive locate request in the browser's address (`#/drive?space=comma-drive&path=a/b.md`, useDriveFileReveal):
+// Drive opens on that space, in the file's folder, the file's row chosen and previewed; a path no file is at is said
+// with a toast, and Drive stays as it was.
+
+import "comma_app_state"
+import "comma_bridge"
+
+fn dl_tick(r : WebRouter, b : comma_bridge::Bridge, hash : String) -> Unit {
+  for _i in 0..<8 {
+    b.sync()
+    r.tick(b, "/", hash, fn(_h : String, _replace : Bool) { () })
+  }
+}
+
+test "P2-315 web: #/drive?space=comma-drive&path=reports/revenue.xlsx opens the reports folder with the file chosen" {
+  let b = start_app("home", Some(false), false)
+  let r = WebRouter::new(b, "/", "#/")
+  dl_tick(r, b, "#/")
+  let hash = "#/drive?space=comma-drive&path=reports%2Frevenue.xlsx"
+  debug_assert(parse_shell_hash(hash) == Some(ShellHash::DriveLocate("comma-drive", "reports/revenue.xlsx")), "the request parsed")
+  dl_tick(r, b, hash)
+  debug_assert(b.model.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Drive), "Drive open")
+  let at = b.model.drive.get()
+  debug_assert(at.space == "comma-drive", "the space: " + at.space)
+  debug_assert(at.path == ["reports"], "the folder: " + at.path.length().to_string())
+  debug_assert(at.preview == Some("synch:comma-drive:reports/revenue.xlsx"), "the file chosen")
+  debug_assert(r.pending_locate is None, "answered once")
+  // (the model's Drive lists it under that id: the row the list draws chosen)
+  let mut listed = false
+  for f in b.model.files.get() {
+    if f.id == "synch:comma-drive:reports/revenue.xlsx" && f.path == ["reports"] && f.space == "comma-drive" {
+      listed = true
+    }
+  }
+  debug_assert(listed, "the row is in the folder listed")
+}
+
+test "P2-315 web: a locate request whose file is not there is said with a toast; Drive stays as it was" {
+  let b = start_app("home", Some(false), false)
+  let r = WebRouter::new(b, "/", "#/")
+  dl_tick(r, b, "#/")
+  dl_tick(r, b, "#/drive")
+  let before = b.model.drive.get()
+  let hash = "#/drive?space=comma-drive&path=reports/missing.md"
+  dl_tick(r, b, hash)
+  debug_assert(r.pending_locate is None, "answered")
+  match b.model.ui.notice.get() {
+    Some(n) => debug_assert(n.tone == comma_app_state::NoticeTone::NoticeFailed, "a failure said")
+    None => debug_assert(false, "a toast says it failed")
+  }
+  debug_assert(b.model.drive.get().preview == before.preview, "nothing chosen")
+}

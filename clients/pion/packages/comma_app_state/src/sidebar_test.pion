@@ -1,0 +1,74 @@
+// The Chat Sidebar's tabs (sidebar.pion), ported from ChatSidebarContext.test.tsx and RightSidebar.test.tsx: what closing
+// shows next, each conversation's own and how many are kept, its keys by platform, its widths.
+
+fn side_file(m : AppModel, key : String) -> Unit {
+  let _ = m.dispatch(AppAction::SetSidebarTab(SidebarTab::Files))
+  let _ = m.dispatch(AppAction::More(MoreAct::PreviewOpen(key)))
+}
+
+fn side_page(m : AppModel, url : String) -> Unit {
+  let _ = m.dispatch(AppAction::SetSidebarTab(SidebarTab::Browser))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::OpenBrowserTab(url)))
+}
+
+fn side_to(m : AppModel, id : String) -> Unit {
+  let _ = m.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, Some(id))))
+}
+
+test "sidebar tabs: closing the one shown shows the next of its kind, then another kind; the last closes the sidebar" {
+  let m = AppModel::new()
+  side_file(m, "a")
+  side_file(m, "b")
+  side_file(m, "c")
+  side_page(m, "example.com")
+  let page = m.sidebar_view().active()
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::SelectTab("file:b")))
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::CloseTab("file:b")))
+  debug_assert(m.sidebar_view().active() == "file:c", "the one after it")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::CloseTab("file:a")))
+  debug_assert(m.sidebar_view().active() == "file:c", "one not shown closed: the same shown")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::CloseTab("file:c")))
+  debug_assert(m.sidebar_view().active() == page && m.right_sidebar_open.get(), "no file left: the page")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::CloseTab(page)))
+  debug_assert(m.sidebar_view().panel == SidebarPanel::PanelEmpty && !m.right_sidebar_open.get(), "none left: closed")
+}
+
+test "sidebar tabs: at most 32 conversations keep theirs and 32 pages in all, the oldest going first; none after sign-out" {
+  let m = AppModel::new()
+  for i in 0..<40 {
+    side_to(m, "t-\{i}")
+    side_page(m, "example.com/\{i}")
+  }
+  side_to(m, "t-39")
+  debug_assert(m.ui.browser_tabs.get().length() == 1, "the latest kept")
+  side_to(m, "t-20")
+  debug_assert(m.ui.browser_tabs.get().length() == 1 && m.ui.browser_tabs.get()[0].url == "https://example.com/20" && m.right_sidebar_open.get(), "one of the latest 32 as it was left")
+  side_to(m, "t-2")
+  debug_assert(m.ui.browser_tabs.get().length() == 0 && !m.right_sidebar_open.get(), "the oldest gone")
+  for i in 0..<40 {
+    side_page(m, "example.org/\{i}")
+  }
+  debug_assert(m.ui.browser_tabs.get().length() == 32 && m.sidebar_view().active() == "page:\{m.ui.browser_tabs.get()[31].id}", "32 pages, the one opened last shown")
+  let _ = m.dispatch(AppAction::SignedOut)
+  let _ = m.dispatch(AppAction::SignedIn)
+  side_to(m, "t-2")
+  debug_assert(m.sidebar_view().items.length() == 0 && !m.right_sidebar_open.get(), "another account has none")
+}
+
+test "sidebar tabs: Ctrl+W closes off macOS and Cmd+W there, neither the other's; not under a dialog" {
+  debug_assert(sidebar_key(key("KeyW", mods="cmd"), Platform::MacOS) == Some(SidebarKey::KeyCloseTab) && sidebar_key(key("KeyW", mods="ctrl"), Platform::MacOS) == None, "macOS")
+  debug_assert(sidebar_key(key("KeyW", mods="ctrl"), Platform::Windows) == Some(SidebarKey::KeyCloseTab) && sidebar_key(key("KeyW", mods="cmd"), Platform::Linux) == None, "elsewhere")
+  debug_assert(sidebar_key(key("KeyW", mods="cmd+shift"), Platform::MacOS) == None && sidebar_key(key("Tab", mods="ctrl+alt"), Platform::MacOS) == None, "no other modifier")
+  let m = AppModel::new()
+  side_file(m, "a")
+  let _ = m.dispatch(AppAction::OpenSettings(SettingsTab::General))
+  let _ = m.dispatch(AppAction::Key(key("KeyW", mods="cmd"), 0.0, false))
+  debug_assert(m.more.preview_tabs.get().tabs == ["a"], "Settings over it: left")
+}
+
+test "sidebar width: what is drawn leaves the route its minimum and never changes the width chosen" {
+  // (960 wide, the Inbox: 960 - 68 - 4 - 560)
+  debug_assert(sidebar_drawn_width(440.0, 960.0, true, 560.0) == 328.0, "yields to the route")
+  debug_assert(sidebar_drawn_width(440.0, 1440.0, true, 560.0) == 440.0, "as chosen where it fits")
+  debug_assert(sidebar_drawn_width(440.0, 500.0, false, 560.0) == 0.0 && sidebar_drawn_width(440.0, 0.0, true, 560.0) == 440.0, "no room, and a window not measured")
+}

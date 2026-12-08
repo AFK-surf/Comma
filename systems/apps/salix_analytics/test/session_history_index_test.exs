@@ -17,6 +17,7 @@ defmodule SalixAnalytics.SessionHistoryIndexTest do
     cfg = SystemsRuntime.get_env(:salix_analytics, :clickhouse)
     SystemsRuntime.put_env(:salix_analytics, :clickhouse, base_url: @url, database: database)
     start_supervised!({Finch, name: SalixAgent.SessionHistory.HTTP})
+    start_supervised!({Finch, name: SalixAgent.SessionHistory.TransferHTTP})
     post!("CREATE DATABASE #{database}")
 
     migration =
@@ -146,6 +147,133 @@ defmodule SalixAnalytics.SessionHistoryIndexTest do
              ).rows
   end
 
+  test "multi-tenant overlapping parts stay under 256 MiB query memory limit on search, listing, and summaries",
+       %{database: database} do
+    table = "#{database}.agent_session_history"
+    target_hash = post_body!("SELECT cityHash64('agt2', 'ses2') % 16")
+
+    lo_agent =
+      Enum.find_value(0..200, fn i ->
+        candidate = "agt0_#{i}"
+
+        if post_body!("SELECT cityHash64('#{candidate}', 'ses') % 16") == target_hash,
+          do: candidate
+      end)
+
+    hi_agent =
+      Enum.find_value(0..200, fn i ->
+        candidate = "agt9_#{i}"
+
+        if post_body!("SELECT cityHash64('#{candidate}', 'ses') % 16") == target_hash,
+          do: candidate
+      end)
+
+    assert is_binary(lo_agent) and is_binary(hi_agent)
+
+    post!("SYSTEM STOP MERGES #{table}")
+
+    padding =
+      String.duplicate("alpha beta gamma delta epsilon zeta eta theta ", 180)
+      |> binary_part(0, 8150)
+
+    for p_idx <- 0..27 do
+      start_seq = p_idx * 1_000 + 1
+
+      post!("""
+      INSERT INTO #{table}
+      SELECT * FROM (
+        SELECT '#{lo_agent}', 'ses', toUInt64(#{p_idx + 1}), toUInt32(0), 'lo', 'message', '', '[]'
+        UNION ALL
+        SELECT
+          'agt2', 'ses2',
+          number + #{start_seq} AS seq,
+          toUInt32(0) AS part,
+          concat('#{padding}', toString(number + #{start_seq}), if(number = 500 AND #{p_idx} >= 20, ' targetneedle', '')) AS text,
+          if(number % 200 = 0, 'fact', 'tool_result') AS kind,
+          if(number % 200 = 0, 'compaction_summary', 'env.exec') AS tool_name,
+          '["agent_private"]' AS label
+        FROM numbers(1000)
+        UNION ALL
+        SELECT '#{hi_agent}', 'ses', toUInt64(#{p_idx + 1}), toUInt32(0), 'hi', 'message', '', '[]'
+      )
+      """)
+    end
+
+    # Overwrite seq 25501 so the stale version's `targetneedle` must be filtered out.
+    post!("""
+    INSERT INTO #{table}
+    VALUES ('agt2', 'ses2', 25501, 0, '#{padding}25501 replaced', 'tool_result', 'env.exec', '["agent_private"]')
+    """)
+
+    # Rare search spanning 8 parts with 1 overwritten stale match.
+    assert {:ok, rare_rows} =
+             Index.search("agt2", "ses2", ["targetneedle"], 28_000, 28_001, 0, 21)
+
+    assert Enum.map(rare_rows, & &1["seq"]) == [
+             27_501,
+             26_501,
+             24_501,
+             23_501,
+             22_501,
+             21_501,
+             20_501
+           ]
+
+    # Common search matching every row across all 28 parts.
+    assert {:ok, common_rows} = Index.search("agt2", "ses2", ["alpha"], 28_000, 28_001, 0, 21)
+    assert length(common_rows) == 21
+    assert hd(common_rows)["seq"] == 28_000
+
+    # Listing (`terms = nil`) across all 28 parts.
+    assert {:ok, listed_rows} = Index.search("agt2", "ses2", nil, 28_000, 28_001, 0, 21)
+    assert Enum.map(listed_rows, & &1["seq"]) == Enum.to_list(28_000..27_980//-1)
+
+    # Compaction summaries across all 28 parts.
+    assert {:ok, summary_rows} =
+             Index.summaries("agt2", "ses2", "compaction_summary", ["alpha"], 28_000, 32)
+
+    assert length(summary_rows) == 32
+    assert hd(summary_rows)["seq"] == 27_801
+  end
+
+  test "search backfills past stale overwritten candidates to fill limit", %{database: database} do
+    post!("SYSTEM STOP MERGES #{database}.agent_session_history")
+
+    assert :ok =
+             Index.transfer("agt-bf", "ses-bf", [
+               doc(1, "needle oldest"),
+               doc(2, "needle middle"),
+               doc(3, "needle newest")
+             ])
+
+    # Overwrite seq 3 to remove the term; limit=2 must backfill to include seq 1.
+    assert :ok = Index.transfer("agt-bf", "ses-bf", [doc(3, "replaced without term")])
+
+    assert {:ok, rows} = Index.search("agt-bf", "ses-bf", ["needle"], 3, 4, 0, 2)
+    assert Enum.map(rows, & &1["seq"]) == [2, 1]
+  end
+
+  test "search returns cold_unavailable when backfill rounds are exhausted", %{database: database} do
+    post!("SYSTEM STOP MERGES #{database}.agent_session_history")
+
+    assert :ok =
+             Index.transfer(
+               "agt-bf-cap",
+               "ses-bf-cap",
+               for(seq <- 1..6, do: doc(seq, "needle #{seq}"))
+             )
+
+    assert :ok =
+             Index.transfer(
+               "agt-bf-cap",
+               "ses-bf-cap",
+               for(seq <- 2..6, do: doc(seq, "replaced #{seq}"))
+             )
+
+    assert {:error, :cold_unavailable} =
+             Index.search("agt-bf-cap", "ses-bf-cap", ["needle"], 6, 7, 0, 1)
+  end
+
   defp doc(seq, text),
     do: %{
       "seq" => seq,
@@ -158,5 +286,10 @@ defmodule SalixAnalytics.SessionHistoryIndexTest do
 
   defp post!(body) do
     {:ok, %{status: 200}} = Req.post(@url, body: body, retry: false)
+  end
+
+  defp post_body!(body) do
+    {:ok, %{status: 200, body: resp}} = Req.post(@url, body: body, retry: false)
+    String.trim(to_string(resp))
   end
 end

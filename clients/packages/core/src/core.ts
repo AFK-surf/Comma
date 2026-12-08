@@ -521,6 +521,7 @@ export class Core {
           hasActivePersonalBot: () => this.personalMeetings.suppressesLocalDetection(),
         }
       );
+      this.chat.onLocaleChange(() => this.meeting?.tasks.refreshPending());
       this.personalMeetings.onActiveChanged(() => this.meeting?.personalBotChanged());
     } else registerNoMeetingRecorder(ctx);
     if (host.voiceCall)

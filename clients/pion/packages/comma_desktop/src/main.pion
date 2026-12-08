@@ -173,6 +173,10 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
     comma_bridge::apply_settings,
   )
   let bridge = comma_bridge::Bridge::new(app.ports(fn(u : String) { let _ = hostapi::open_url(u) }, platform_now(), desktop_os() == DesktopOs::MacOS))
+  // Hold the brand boot state until the net worker finishes reading the vault and confirming the session (P1-178).
+  let _ = bridge.model.dispatch(comma_app_state::AppAction::SessionShown(comma_app_state::SessionGate::GateBooting, false))
+  // Enable first-login desktop onboarding auto-trigger once device prefs settle (P1-240).
+  bridge.enable_auto_onboarding()
   show_build(bridge.model, info)
   app.on_step(fn() { bridge.sync() })
   // The worker's results reach the core before each frame, all of one frame's in one batch.
@@ -182,22 +186,31 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
   let (updates, update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
   let feed = resolve_feed(opts.update_feed, env_get(w, "COMMA_UPDATE_FEED").unwrap_or(""), info, desktop_os())
   let mini = comma_host::install_mini_app_host(bridge, log=fn(s : String) { hostapi::log(s) })
-  let shell = install_shell(bridge, opts.channel, feed, updates, mini)
+  // (this device's desktop preferences read before the window: an icon turned off never shows; the desk worker reads and
+  // keeps them from then on)
+  let dir = data_dir(w, opts)
+  let prefs = desk_prefs_of(fs_read(w, dir + "/desktop-prefs.json").unwrap_or(""))
+  let shell = install_shell(bridge, opts.channel, feed, updates, mini, prefs~)
   // The desktop's own parts (desk.pion, audio_host.pion, quick_chat.pion; comma_host's windows, clipboard and drops),
   // their files and programs on two threads of their own.
-  let dir = data_dir(w, opts)
   let (desk_worker, desk_ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
   let (audio_worker, audio_ctx) : (ui::Worker[AudioCmd, AudioEv], ui::WorkerCtx[AudioCmd, AudioEv]) = ui::Worker::pair()
+  let (audio_util_worker, audio_util_ctx) : (ui::Worker[AudioUtilCmd, AudioEv], ui::WorkerCtx[AudioUtilCmd, AudioEv]) = ui::Worker::pair()
+  // (pictures made to fit an upload and Office files read: a thread of their own, never behind the desk's slow programs)
+  let (files_worker, files_ctx) : (ui::Worker[comma_host::FilesCmd, comma_host::FilesEv], ui::WorkerCtx[comma_host::FilesCmd, comma_host::FilesEv]) = ui::Worker::pair()
+  let files = comma_host::install_files(bridge, files_worker)
   let book = comma_host::native_window_book()
   let scripted = env_get(w, "COMMA_AUDIO_FAKE").unwrap_or("").to_int().unwrap_or(0)
-  let audio = AudioHost::new(bridge, audio_worker, dir, scripted~)
-  let desk = DeskHost::new(bridge, desk_worker, dir, book, wipe=fn() { app.wipe_store() }, audio~)
+  let audio = AudioHost::new(bridge, audio_worker, dir, scripted~, util_worker=audio_util_worker)
+  let desk = DeskHost::new(bridge, desk_worker, dir, book, wipe=fn() { app.wipe_store() }, audio~, prefs~)
   desk.on_reset_close(fn() { mini.close_all_windows() })
   follow_site_permissions(desk.sites)
   let mac = desktop_os() == DesktopOs::MacOS
   let quick = install_quick_chat(bridge, book, parse_quick_chat_shortcut(env_get(w, "COMMA_QUICK_CHAT").unwrap_or(""), mac))
   let clip = comma_host::install_clipboard(bridge)
-  shell.attach(desk~, quick~, audio~, downloads=downloads_dir(w))
+  let res = resources_dir(w)
+  shell.attach(desk~, quick~, audio~, downloads=downloads_dir(w), sounds=if res == "" { "" } else { res + "/sounds" })
+  audio.repair_recordings(notify=false)
   // (a chat file the cache does not hold is written to Downloads by the net worker as it arrives, whatever its size)
   bridge.on_stream_downloads(downloads_dir(w) != "")
   desk.probe(resources_dir(w), "", env_get(w, "PATH").unwrap_or(""))
@@ -216,7 +229,9 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
     })
     spawn(s, fn() -> Unit { update_ctx.run_loop(fn(cmd : UpdateCmd, emit : (UpdateEv) -> Unit) { update_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { desk_ctx.run_loop(fn(cmd : DeskCmd, emit : (DeskEv) -> Unit) { desk_step(w, cmd, emit) }) })
+    spawn(s, fn() -> Unit { files_ctx.run_loop(comma_host::files_step) })
     spawn(s, fn() -> Unit { audio_ctx.run_loop(fn(cmd : AudioCmd, emit : (AudioEv) -> Unit) { audio_step(w, cmd, emit) }) })
+    spawn(s, fn() -> Unit { audio_util_ctx.run_loop(fn(cmd : AudioUtilCmd, emit : (AudioEv) -> Unit) { audio_util_step(w, cmd, emit) }) })
     ui::run(
       "Comma",
       fn(root : view::View) {
@@ -237,12 +252,13 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
       },
       theme=comma_ui::ui_theme,
     )
-    // The window closed: the workers end (the net worker's streams' sockets shut down at once) and join with the scope;
-    // a recording under way is cancelled and the computer let sleep.
-    audio.cancel()
+    // The window closed: cancel any active dictation, finalize any active meeting recording cleanly to disk.
+    audio.shutdown()
     desk.awake.release()
     desk_worker.close()
+    files.close()
     audio_worker.close()
+    audio_util_worker.close()
     updates.close()
     if said_up {
       app.quit()

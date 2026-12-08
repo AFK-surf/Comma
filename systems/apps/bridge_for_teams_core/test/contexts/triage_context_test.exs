@@ -284,6 +284,16 @@ defmodule BridgeForTeams.TriageContextTest do
     end
   end
 
+  defmodule RecordingGrounder do
+    def ground_for_triage(agent_id, question, _capability) do
+      if counter = SystemsRuntime.get_env(:bridge_for_teams_core, :triage_test_grounder_counter) do
+        Elixir.Agent.update(counter, &[{agent_id, question} | &1])
+      end
+
+      {:ok, %{status: :resolved, facts: []}}
+    end
+  end
+
   defmodule ThreadReader do
     def read(authority, connect, opts) do
       SystemsRuntime.Proc.send(opts[:test_pid], {:thread_read, authority, connect})
@@ -1269,8 +1279,10 @@ defmodule BridgeForTeams.TriageContextTest do
       "inbound_agent_id" => agent_id,
       "provider" => "slack",
       "app_id" => "A-real-#{n}",
+      "app_name" => "Atlas Bot",
       "bot_user_id" => "U-real-#{n}",
       "bot_id" => "B-real-#{n}",
+      "bot_username" => "atlas-bot",
       "bot_token" => "xoxb-test-only",
       "oauth_completed_at" => 1,
       "triage_enabled" => true,
@@ -1435,6 +1447,74 @@ defmodule BridgeForTeams.TriageContextTest do
              )
 
     assert parallel_product == serial_product
+
+    {:ok, endpoint_rev} =
+      SalixIM.Triage.IdentityContract.endpoint_revision_sha256(
+        Map.merge(connect, %{
+          "connect_generation" => current_authority["connect_generation"],
+          "approved_channel_id" => current_authority["approved_channel_id"],
+          "inbound_agent_id" => current_authority["inbound_agent_id"]
+        })
+      )
+
+    ordinary_intake_input = %{
+      "schema" => "comma.triage-input-snapshot.v2",
+      "source_mode" => "clickhouse_etl",
+      "source_authority" => authority,
+      "events" => [
+        %{
+          "event_id" => "Ev-ordinary-intake",
+          "message_ts" => "200.002",
+          "actor_id" => "member-peng",
+          "text" => "Atlas 登录事故的负责人是谁？",
+          "endpoint_provenance" => %{
+            "schema" => "comma.slack-endpoint-provenance.v1",
+            "captured_at_ms" => 1_786_693_124_936,
+            "callback_api_app_id" => connect["app_id"],
+            "fast_path_bot_user_id" => connect["bot_user_id"],
+            "endpoint_revision_sha256" => endpoint_rev
+          }
+        }
+      ]
+    }
+
+    {:ok, grounder_calls} = Elixir.Agent.start_link(fn -> [] end)
+
+    previous_grounder_counter =
+      SystemsRuntime.get_env(:bridge_for_teams_core, :triage_test_grounder_counter)
+
+    SystemsRuntime.put_env(:bridge_for_teams_core, :triage_test_grounder_counter, grounder_calls)
+
+    on_exit(fn ->
+      if SystemsRuntime.Proc.alive?(grounder_calls), do: Elixir.Agent.stop(grounder_calls)
+
+      if is_nil(previous_grounder_counter),
+        do: SystemsRuntime.delete_env(:bridge_for_teams_core, :triage_test_grounder_counter),
+        else:
+          SystemsRuntime.put_env(
+            :bridge_for_teams_core,
+            :triage_test_grounder_counter,
+            previous_grounder_counter
+          )
+    end)
+
+    assert {:ok, ordinary_frozen} =
+             BridgeForTeams.TriageContext.freeze(
+               ordinary_intake_input,
+               thread_reader: {ThreadReader, test_pid: SystemsRuntime.Proc.self()},
+               sourced_context_grounder: RecordingGrounder
+             )
+
+    assert Elixir.Agent.get(grounder_calls, & &1) == []
+
+    assert Enum.map(ordinary_frozen["team_project_memory"]["facts"], & &1["kind"]) == [
+             "available_investigation_worker"
+           ]
+
+    assert SalixIM.Triage.IdentityContract.valid_raw_memory?(
+             ordinary_frozen["team_project_memory"],
+             %{"project_status" => "active"}
+           )
   end
 
   defp seed_trajectory_round!(project, agent, target, run_id) do

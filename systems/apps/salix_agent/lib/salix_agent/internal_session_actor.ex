@@ -2055,6 +2055,8 @@ defmodule SalixAgent.InternalSessionActor do
           status: "actor_failed"
         })
       )
+
+      _ = Round.report_lost_call(round_context(ctx), pending, lost_call_detail(reason))
     end
 
     activity_scope = pending[:visible_reply_scope]
@@ -2071,6 +2073,13 @@ defmodule SalixAgent.InternalSessionActor do
 
     answer(%{ctx | data: reply_direct_round_waiter(data, {:error, reason})}, driver, :ok)
   end
+
+  # What a Worker's Task is told about a lost call: only that the model did
+  # not answer in time. Any other cause is the runtime's own.
+  defp lost_call_detail({:dependency_timeout, _kind}),
+    do: %{"message" => "the model did not answer in time"}
+
+  defp lost_call_detail(_reason), do: nil
 
   # ---- model calls ----
 

@@ -1363,10 +1363,7 @@ export const ScrollArea = forwardRef<HTMLDivElement, ScrollAreaProps>(
     }, [hasViewportResizeCallback, observeResize, scheduleViewportMeasure]);
 
     useEffect(() => {
-      if (
-        typeof window === "undefined" ||
-        (orientation !== "vertical" && !maskConfig.enabled)
-      ) {
+      if (typeof window === "undefined" || orientation !== "vertical") {
         return undefined;
       }
       const mountedRoot = rootRef.current;
@@ -1388,9 +1385,6 @@ export const ScrollArea = forwardRef<HTMLDivElement, ScrollAreaProps>(
             setDatasetBoolean(root, "freezeContentInlineSize", true);
           }
         }
-        if (root && maskConfig.enabled) {
-          setDatasetBoolean(root, "windowResizing", true);
-        }
 
         if (windowResizeEndTimeoutRef.current !== null) {
           windowResizeEndTimeoutRef.current();
@@ -1399,9 +1393,6 @@ export const ScrollArea = forwardRef<HTMLDivElement, ScrollAreaProps>(
           windowResizeEndTimeoutRef.current = null;
           windowResizingRef.current = false;
           const currentRoot = rootRef.current;
-          if (currentRoot && maskConfig.enabled) {
-            setDatasetBoolean(currentRoot, "windowResizing", false);
-          }
           if (currentRoot && freezeContentInlineSizeOnWindowResize) {
             setDatasetBoolean(currentRoot, "freezeContentInlineSize", false);
             currentRoot.style.removeProperty(
@@ -1425,9 +1416,6 @@ export const ScrollArea = forwardRef<HTMLDivElement, ScrollAreaProps>(
         window.removeEventListener("resize", handleWindowResize);
         windowResizingRef.current = false;
         pendingContentResizeNotificationRef.current = false;
-        if (mountedRoot && maskConfig.enabled) {
-          setDatasetBoolean(mountedRoot, "windowResizing", false);
-        }
         if (mountedRoot && freezeContentInlineSizeOnWindowResize) {
           setDatasetBoolean(mountedRoot, "freezeContentInlineSize", false);
           mountedRoot.style.removeProperty("--scroll-area-resize-content-inline-size");
@@ -1439,7 +1427,6 @@ export const ScrollArea = forwardRef<HTMLDivElement, ScrollAreaProps>(
       };
     }, [
       freezeContentInlineSizeOnWindowResize,
-      maskConfig.enabled,
       notifyViewportResizeDuringWindowResize,
       orientation,
       scheduleMeasure,

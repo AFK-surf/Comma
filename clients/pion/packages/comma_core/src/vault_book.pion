@@ -18,6 +18,8 @@ pub struct BookCred {
 
 pub struct VaultBook {
   pub mut active : Option[BookCred]
+  // Accounts kept signed in beside the active one (secure-store.ts `kept`), at most `MAX_KEPT_CREDENTIALS`.
+  pub mut kept : Array[BookCred]
   // Issued to a sign-in, not yet committed or queued.
   issued : Map[String, BookCred]
   // Queued for revocation at the server.
@@ -26,7 +28,7 @@ pub struct VaultBook {
 }
 
 pub fn VaultBook::new() -> VaultBook {
-  VaultBook::{ active: None, issued: Map::new(), pending: [], next_ref: 1L }
+  VaultBook::{ active: None, kept: [], issued: Map::new(), pending: [], next_ref: 1L }
 }
 
 pub fn VaultBook::new_ref(self : VaultBook) -> String {
@@ -38,22 +40,37 @@ pub fn VaultBook::new_ref(self : VaultBook) -> String {
 // `vault` as the core may know it: no bearer.
 pub fn VaultBook::read(self : VaultBook) -> BearerVault {
   let active = match self.active {
-    Some(a) =>
-    Some(BearerCredential::{
-      ref_: a.ref_,
-      audience: a.audience,
-      session_id: a.session_id,
-      user_id: a.user_id,
-      email: a.email,
-      expires_at: a.expires_at,
-    })
+    Some(a) => Some(public_cred(a))
     None => None
   }
   let pending : Array[PendingRevocation] = []
   for p in self.pending {
     pending.push(PendingRevocation::{ ref_: p.ref_, audience: p.audience })
   }
-  BearerVault::Readable(active, pending)
+  let kept : Array[BearerCredential] = []
+  for k in self.kept {
+    kept.push(public_cred(k))
+  }
+  BearerVault::Readable(active, pending, kept)
+}
+
+fn public_cred(a : BookCred) -> BearerCredential {
+  BearerCredential::{ ref_: a.ref_, audience: a.audience, session_id: a.session_id, user_id: a.user_id, email: a.email, expires_at: a.expires_at }
+}
+
+// (the kept credentials but those `drop` says go)
+fn VaultBook::keep_kept(self : VaultBook, drop : (BookCred) -> Bool) -> Unit {
+  let keep : Array[BookCred] = []
+  for k in self.kept {
+    if !drop(k) {
+      keep.push(k)
+    }
+  }
+  self.kept = keep
+}
+
+fn same_account(a : BookCred, b : BookCred) -> Bool {
+  a.user_id != "" && a.user_id == b.user_id && a.audience == b.audience
 }
 
 fn VaultBook::queue(self : VaultBook, c : BookCred) -> Unit {
@@ -88,6 +105,17 @@ pub fn VaultBook::change(self : VaultBook, c : VaultChange) -> BookMove {
         }
         self.issued.remove(ref_)
         self.active = Some(cred)
+        // (a kept credential of the same account is retired with the same write, utility-protocol.ts:81)
+        let gone : Array[BookCred] = []
+        for k in self.kept {
+          if same_account(k, cred) {
+            gone.push(k)
+          }
+        }
+        for k in gone {
+          self.queue(k)
+        }
+        self.keep_kept(fn(k : BookCred) { same_account(k, cred) })
         BookMove::Wrote
       }
     }
@@ -99,6 +127,17 @@ pub fn VaultBook::change(self : VaultBook, c : VaultChange) -> BookMove {
         a.user_id = user_id
         a.email = email
         a.expires_at = expires_at
+        // (the server named this account: a kept copy of it is not kept beside it)
+        let dup : Array[BookCred] = []
+        for k in self.kept {
+          if same_account(k, a) {
+            dup.push(k)
+          }
+        }
+        for k in dup {
+          self.queue(k)
+        }
+        self.keep_kept(fn(k : BookCred) { same_account(k, a) })
         BookMove::Wrote
       } else {
         BookMove::Unchanged
@@ -166,7 +205,60 @@ pub fn VaultBook::change(self : VaultBook, c : VaultChange) -> BookMove {
         }
       }
       self.pending = keep
+      self.keep_kept(fn(k : BookCred) { k.audience != origin })
       BookMove::Wrote
+    }
+    // (secure-store.ts:348 `keepActive`: none active, or at the limit, changes nothing)
+    VaultChange::Keep =>
+    match self.active {
+      Some(a) =>
+      if self.kept.length() >= MAX_KEPT_CREDENTIALS {
+        BookMove::Unchanged
+      } else {
+        self.keep_kept(fn(k : BookCred) { same_account(k, a) })
+        self.kept.push(a)
+        self.active = None
+        BookMove::Wrote
+      }
+      None => BookMove::Unchanged
+    }
+    // (secure-store.ts:370 `activateKept`)
+    VaultChange::Activate(ref_) => {
+      let mut next : Option[BookCred] = None
+      for k in self.kept {
+        if k.ref_ == ref_ {
+          next = Some(k)
+        }
+      }
+      match next {
+        None => BookMove::Unchanged
+        Some(n) => {
+          self.keep_kept(fn(k : BookCred) { k.ref_ == ref_ })
+          match self.active {
+            Some(a) => self.kept.push(a)
+            None => ()
+          }
+          self.active = Some(n)
+          BookMove::Wrote
+        }
+      }
+    }
+    // (secure-store.ts:393 `forgetKept`)
+    VaultChange::Forget(ref_) => {
+      let mut gone : Option[BookCred] = None
+      for k in self.kept {
+        if k.ref_ == ref_ {
+          gone = Some(k)
+        }
+      }
+      match gone {
+        None => BookMove::Unchanged
+        Some(g) => {
+          self.keep_kept(fn(k : BookCred) { k.ref_ == ref_ })
+          self.queue(g)
+          BookMove::Wrote
+        }
+      }
     }
   }
 }
@@ -183,6 +275,11 @@ pub fn VaultBook::bearer_of(self : VaultBook, ref_ : String) -> Option[String] {
   for p in self.pending {
     if p.ref_ == ref_ {
       return Some(p.bearer)
+    }
+  }
+  for k in self.kept {
+    if k.ref_ == ref_ {
+      return Some(k.bearer)
     }
   }
   None
@@ -204,8 +301,9 @@ pub fn VaultBook::authorization(
       if !open {
         return Err("Session lease changed")
       }
+      // (the active bearer only for its own session's lease: another account made active meanwhile is not this one's)
       match self.active {
-        Some(a) => Ok(Some("Bearer " + a.bearer))
+        Some(a) => if a.session_id == l.session_id { Ok(Some("Bearer " + a.bearer)) } else { Err("Session lease changed") }
         None => Err("Session lease changed")
       }
     }
@@ -294,11 +392,16 @@ pub fn VaultBook::to_document(self : VaultBook) -> String {
     Some(c) => cred_json(c)
     None => json::Json::Null
   }
+  let kept : Array[json::Json] = []
+  for k in self.kept {
+    kept.push(cred_json(k))
+  }
   comma_protocol::encode(json::Json::obj([
     ("version", json::Json::Int(1L)),
     ("next_ref", json::Json::Int(self.next_ref)),
     ("active", active),
     ("pending", json::Json::Array(pending)),
+    ("kept", json::Json::Array(kept)),
   ]))
 }
 
@@ -366,6 +469,25 @@ pub fn VaultBook::from_document(text : String) -> Option[VaultBook] {
               max_ref = rn
             }
             b.pending.push(c)
+          }
+          None => return None
+        }
+      }
+    }
+    Some(_) => return None
+  }
+  // (a document written before accounts were kept has none)
+  match doc.get("kept") {
+    None => ()
+    Some(json::Json::Array(ks)) => {
+      for k in ks {
+        match cred_of(k) {
+          Some(c) => {
+            let rn = cred_ref_num(c.ref_)
+            if rn > max_ref {
+              max_ref = rn
+            }
+            b.kept.push(c)
           }
           None => return None
         }

@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { installBrowserTestSession } from "../../../e2e/helpers/browser-auth";
+import { openFloatingRouter } from "../../../e2e/helpers/floating-router";
 import {
   chatSmokeTaskConversation,
   chatSmokeWorkspace,
@@ -19,11 +20,11 @@ test("archive hides a task everywhere and Settings restores its status", async (
       email: "archive@comma.local",
       token: "comma_sess_archive",
     });
-    // The icon rail holds no task list, so the card's own menu is where a task
-    // is archived from.
+    // The icon rail holds no task list, so the Split rail row's own menu is
+    // where a task is archived from.
     await page.goto("/#/tasks");
-    const card = page.locator('[data-slot="task-card"]').first();
-    await expect(card).toBeVisible();
+    const row = page.getByTestId("tasks-inbox-row").first();
+    await expect(row).toBeVisible();
     await page.goto(
       `/#/tasks/${chatSmokeWorkspace.id}/${chatSmokeWorkspace.group_id}/${chatSmokeTaskConversation.id}`
     );
@@ -31,9 +32,9 @@ test("archive hides a task everywhere and Settings restores its status", async (
       page.getByText("This task is archived and read-only.", { exact: false })
     ).toHaveCount(0);
     await page.goto("/#/tasks");
-    await card.click({ button: "right" });
+    await row.click({ button: "right" });
     await page.getByRole("menuitem", { name: "Archive task", exact: true }).click();
-    await expect(page.locator('[data-slot="task-card"]')).toHaveCount(0);
+    await expect(page.getByTestId("tasks-inbox-row")).toHaveCount(0);
     await page.goto(
       `/#/tasks/${chatSmokeWorkspace.id}/${chatSmokeWorkspace.group_id}/${chatSmokeTaskConversation.id}`
     );
@@ -62,7 +63,7 @@ test("archive hides a task everywhere and Settings restores its status", async (
       page.getByRole("button", { name: "Unarchive", exact: true })
     ).toHaveCount(0);
     await page.goto("/#/tasks");
-    await expect(page.locator('[data-slot="task-card"]').first()).toBeVisible();
+    await expect(page.getByTestId("tasks-inbox-row").first()).toBeVisible();
     const response = await page.request.get(
       `${stub.baseUrl}/v1/comma/groups/${chatSmokeWorkspace.group_id}/conversations/${chatSmokeTaskConversation.id}`
     );
@@ -84,9 +85,9 @@ test("running tasks hide Archive in the card menu", async ({ page }) => {
       token: "comma_sess_archive_running",
     });
     await page.goto("/#/tasks");
-    const card = page.locator('[data-slot="task-card"]').first();
-    await expect(card).toBeVisible();
-    await card.click({ button: "right" });
+    const row = page.getByTestId("tasks-inbox-row").first();
+    await expect(row).toBeVisible();
+    await row.click({ button: "right" });
     await expect(page.getByRole("menuitem", { name: /Archive task/ })).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Archive task", exact: true })
@@ -114,7 +115,7 @@ test("inline task keeps prose geometry and archives from its own context menu", 
       token: "comma_sess_archive_inline",
     });
     await page.goto("/");
-    const content = page.getByRole("region", { name: "Content" });
+    const content = await openFloatingRouter(page);
     const composer = content.locator(".comma-chat-composer");
     await composer.getByRole("textbox", { name: "AI prompt" }).fill("Show the task");
     await composer.getByRole("button", { name: "Send" }).click();

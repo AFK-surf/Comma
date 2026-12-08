@@ -120,6 +120,7 @@ type Input =
       reply: Reply;
     }
   | { kind: "acknowledge"; receiptId: number }
+  | { kind: "snapshot"; reply: Reply }
   /** The meeting's ending grace ran out. */
   | { kind: "ending"; meetingKey: string; generation: number }
   /** The ends of the steps the fiber started. */
@@ -344,10 +345,26 @@ export class MeetingRecorder {
           }),
       },
       "meetingRecorder.retryTaskSync": {
-        run: () =>
-          Effect.ignore(this.tasks.retryPending(true)).pipe(
-            Effect.map(() => this.#snapshot)
-          ),
+        run: (p) => {
+          const raw = p as {
+            occurrenceId?: unknown;
+            rebindToActive?: unknown;
+          } | null;
+          const occurrenceId =
+            typeof raw?.occurrenceId === "string" && raw.occurrenceId.trim()
+              ? raw.occurrenceId.trim()
+              : undefined;
+          const rebindToActive = raw?.rebindToActive === true;
+          return Effect.ignore(
+            this.tasks.retryPending({
+              person: true,
+              ...(occurrenceId ? { occurrenceId } : {}),
+              ...(rebindToActive ? { rebindToActive: true } : {}),
+            })
+          ).pipe(
+            Effect.flatMap(() => this.#ask((reply) => ({ kind: "snapshot", reply })))
+          );
+        },
       },
       "meetingRecorder.discardPendingSync": {
         run: (p) =>
@@ -355,8 +372,9 @@ export class MeetingRecorder {
             const occurrenceId = (p as { occurrenceId?: unknown } | null)?.occurrenceId;
             if (typeof occurrenceId !== "string" || !occurrenceId.trim())
               return Effect.fail(CoreError.invalid("occurrenceId"));
-            return Effect.ignore(this.tasks.discardPending(occurrenceId)).pipe(
-              Effect.map(() => this.#snapshot)
+            return this.tasks.discardPending(occurrenceId).pipe(
+              Effect.mapError((error) => new CoreError("unavailable", error.message)),
+              Effect.flatMap(() => this.#ask((reply) => ({ kind: "snapshot", reply })))
             );
           }),
       },
@@ -500,6 +518,9 @@ export class MeetingRecorder {
           this.#snapshot.saved?.receiptId === input.receiptId
         )
           this.#set({ saved: null });
+        return;
+      case "snapshot":
+        this.#answer(input.reply);
         return;
       case "started":
         return this.#started(input);
@@ -835,27 +856,22 @@ export class MeetingRecorder {
     const ports = this.#ports;
     this.#step(
       Effect.gen({ self: this }, function* () {
-        yield* tasks
-          .enter(meeting, { rebindActive: true })
-          .pipe(
-            Effect.catch((error) =>
-              Effect.sync(() =>
-                this.#offer({ kind: "taskError", key: meeting.key, error })
-              )
-            )
-          );
-        // Audio remains available when Task sync is blocked.
-        const startTarget = yield* tasks.startTarget(meeting.key).pipe(
-          Effect.orElseSucceed(() => {
-            const localStorageWorkspaceId = localStorageWorkspaceIdFor(
-              this.#workspaces,
-              this.#ctx.session.current()
-            );
-            return {
-              archiveAtMs: undefined,
-              ...(localStorageWorkspaceId ? { localStorageWorkspaceId } : {}),
-            };
-          })
+        // Receive startTarget directly from enter (resolved immediately after local persist,
+        // before network sync runs) so local audio capture never blocks on network requests.
+        const startTarget = yield* tasks.enter(meeting, { rebindActive: true }).pipe(
+          Effect.catch((error) =>
+            Effect.sync(() => {
+              this.#offer({ kind: "taskError", key: meeting.key, error });
+              const localStorageWorkspaceId = localStorageWorkspaceIdFor(
+                this.#workspaces,
+                this.#ctx.session.current()
+              );
+              return {
+                archiveAtMs: undefined,
+                ...(localStorageWorkspaceId ? { localStorageWorkspaceId } : {}),
+              };
+            })
+          )
         );
         return yield* meetingCommand(ports, "start", {
           lease,

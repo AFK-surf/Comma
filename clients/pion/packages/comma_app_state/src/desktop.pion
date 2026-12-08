@@ -2,7 +2,9 @@
 // grammar: apps/electron/src/main/{task-link,mini-app-link,launcher-link}.ts), the shell's preferences (launch at
 // login, the menu bar's or tray's icon), the updater as Settings shows it, the tasks that newly need review (a system
 // notification each), and a security check's answer as its page says it. The host (comma_desktop) does the system's
-// part and tells the model through actions.
+// part and tells the model through actions. Also the browser's partitions this device holds data under
+// (sidebar.pion `browser_partition_of`), kept by name so that a workspace's sign-ins can all be let go of: at
+// Settings › Browser's clear, and once a Team workspace is no longer the account's (browser-sidebar/partition-store.ts).
 
 ///|
 /// A link the app was opened with: Home, a task (its workspace, group and task ids), a Mini App's link token. A
@@ -183,6 +185,87 @@ pub fn parse_app_link(url : String, scheme : String) -> Option[AppLink] {
 }
 
 ///|
+/// An App's address as the Router gives it (`https://app.comma.surf/#/apps/<workspace>/<app>/run`): the app and its
+/// Workspace, or an address of that shape whose ids do not hold (said as an app that cannot be opened).
+#derive(Eq, Debug)
+pub enum MiniAppRunLink {
+  RunLink(String, String)
+  BadRunLink
+}
+
+// (config/src/index.ts `commaConfigs`' `webBaseUrl`s: the hosted channels and the loopback development server)
+let run_link_origins : Array[String] = ["http://127.0.0.1:5173", "https://app-staging.comma.surf", "https://app.comma.surf"]
+
+///|
+/// The App that `url` names (`parseMiniAppRunLink`, config/src/index.ts): an http(s) address on a hosted channel's
+/// origin or this machine's, with no user, at the root, whose fragment is `#/apps/<workspace>/<app>/run`; None for any
+/// other address, which opens as a link does.
+pub fn parse_mini_app_run_link(url : String) -> Option[MiniAppRunLink] {
+  let lower = lower_ascii(url)
+  let scheme_len = if lower.starts_with("https://") { 8 } else if lower.starts_with("http://") { 7 } else { return None }
+  let body = url.slice(scheme_len, url.length())
+  let mut end = body.length()
+  for i in 0..<body.length() {
+    let u = body.code_unit_at(i)
+    if u == 0x2F || u == 0x3F || u == 0x23 {
+      end = i
+      break
+    }
+  }
+  let authority = lower_ascii(body.slice(0, end))
+  if authority == "" || authority.contains("@") {
+    return None
+  }
+  let rest = body.slice(end, body.length())
+  let (before_hash, hash) = cut_at(rest, 0x23)
+  let (path, _) = cut_at(before_hash, 0x3F)
+  if path != "" && path != "/" {
+    return None
+  }
+  // (the origin: its default port dropped, as URL's is)
+  let origin_auth = if scheme_len == 8 && authority.ends_with(":443") { authority.slice(0, authority.length() - 4) } else if scheme_len == 7 && authority.ends_with(":80") { authority.slice(0, authority.length() - 3) } else { authority }
+  let origin = lower.slice(0, scheme_len) + origin_auth
+  let host = if origin_auth.starts_with("[") { cut_at(origin_auth, 0x5D).0 + "]" } else { cut_at(origin_auth, 0x3A).0 }
+  let local = host == "localhost" || host == "127.0.0.1" || host == "[::1]"
+  if !local && !run_link_origins.contains(origin) {
+    return None
+  }
+  let route = match hash {
+    Some(h) => h
+    None => return None
+  }
+  if !route.starts_with("/apps/") {
+    return None
+  }
+  let (pathname, _) = cut_at(route, 0x3F)
+  if !pathname.ends_with("/run") && !pathname.ends_with("/run/") {
+    return None
+  }
+  let trimmed = if pathname.ends_with("/") { pathname.slice(0, pathname.length() - 1) } else { pathname }
+  let segs : Array[String] = []
+  for x in trimmed.split("/") {
+    segs.push(x.to_string())
+  }
+  // ("", "apps", workspace, app, "run")
+  if segs.length() != 5 || segs[2] == "" || segs[3] == "" {
+    return Some(MiniAppRunLink::BadRunLink)
+  }
+  let ws = percent_decode(segs[2], false)
+  let app = percent_decode(segs[3], false)
+  for id in [ws, app] {
+    if id.trim(" ") == "" || id.contains("/") || id.contains("\\") {
+      return Some(MiniAppRunLink::BadRunLink)
+    }
+    for i in 0..<id.length() {
+      if id.code_unit_at(i) < 32 {
+        return Some(MiniAppRunLink::BadRunLink)
+      }
+    }
+  }
+  Some(MiniAppRunLink::RunLink(ws, app))
+}
+
+///|
 /// The shell's own preferences (Settings › General): start at login (with optional macOS `requires-approval`
 /// status), and keep an icon in the menu bar (macOS) or the system tray (Windows, Linux) while the window is closed.
 #derive(Eq, Debug)
@@ -315,4 +398,86 @@ pub fn captcha_frame_html(url : String, challenge_id : String) -> String {
   "addEventListener(\"message\",function(e){if(e.origin!==o||e.source!==f.contentWindow)return;var d=e.data;" +
   "if(!d||d.type!==\"comma.captcha\"||d.challengeId!==c||typeof d.token!==\"string\"||!d.token||d.token.length>" + captcha_token_max.to_string() + ")return;" +
   "if(window.mbuiHost)window.mbuiHost.post(c+\"\\n\"+d.token)});f.src=" + js_string(url) + "})()</script></body></html>"
+}
+
+// --- The browser's partitions kept on this device ----------------------------------------------------------------------
+
+///|
+/// How many partitions are kept by name (this device's `browserPartitions`): past it the one used longest ago is let go
+/// of, its data with it.
+pub let browser_partitions_most : Int = 64
+
+///|
+/// The partitions named in this device's `browserPartitions` (a line each, the one used last at the end).
+pub fn browser_partitions_read(kept : String) -> Array[String] {
+  let out : Array[String] = []
+  for line in kept.split("\n") {
+    let p = line.to_string()
+    if p != "" && !out.contains(p) {
+      out.push(p)
+    }
+  }
+  out
+}
+
+///|
+/// `kept` as `browserPartitions` holds it.
+pub fn browser_partitions_text(kept : Array[String]) -> String {
+  kept.join("\n")
+}
+
+///|
+/// `kept` with `partition` used now (the last of it), and the ones past `most` that are let go of, the oldest first.
+pub fn browser_partitions_with(kept : Array[String], partition : String, most~ : Int = browser_partitions_most) -> (Array[String], Array[String]) {
+  let all : Array[String] = []
+  for p in kept {
+    if p != partition {
+      all.push(p)
+    }
+  }
+  all.push(partition)
+  let gone : Array[String] = []
+  let next : Array[String] = []
+  for n, p in all {
+    if n < all.length() - most { gone.push(p) } else { next.push(p) }
+  }
+  (next, gone)
+}
+
+///|
+/// The partitions of `kept` that are `base`'s: itself and its Tasks' own.
+pub fn browser_partitions_under(kept : Array[String], base : String) -> Array[String] {
+  let out : Array[String] = [base]
+  for p in kept {
+    if p != base && p.starts_with(base + browser_partition_task) {
+      out.push(p)
+    }
+  }
+  out
+}
+
+///|
+/// The partitions of `kept` that belong to a Team workspace the account no longer has (`workspaces`: the ids it has
+/// now): their data is let go of. The shared partition and its Tasks' are never among them.
+pub fn browser_partitions_gone(kept : Array[String], workspaces : Array[String]) -> Array[String] {
+  let bases : Array[String] = []
+  for w in workspaces {
+    bases.push(browser_partition_team + partition_part(w))
+  }
+  let out : Array[String] = []
+  for p in kept {
+    if !p.starts_with(browser_partition_team) {
+      continue
+    }
+    let mut theirs = false
+    for b in bases {
+      if p == b || p.starts_with(b + browser_partition_task) {
+        theirs = true
+      }
+    }
+    if !theirs {
+      out.push(p)
+    }
+  }
+  out
 }

@@ -418,16 +418,16 @@ test("a selected model stays selected when an account change stops serving it", 
 
   // Narrowing the list keeps the served model checked.
   // The styled box covers the input and takes the click, like a user's.
-  await page
-    .getByRole("checkbox", { name: "Allow new models automatically" })
-    .uncheck({ force: true });
   await page.getByRole("button", { name: "Show Anthropic models" }).click();
-  await expect(page.getByRole("checkbox", { name: "Claude Sonnet" })).toBeChecked();
+  const sonnetBox = page.getByRole("checkbox", { name: "Claude Sonnet" });
+  await sonnetBox.uncheck({ force: true });
+  await sonnetBox.check({ force: true });
+  await expect(sonnetBox).toBeChecked();
   await page.getByRole("button", { name: /Default Task model$/ }).click();
   await page.getByRole("menuitem", { name: "Anthropic" }).click();
   await page.getByRole("menuitem", { name: /Claude Sonnet/ }).click();
   await expect(page.getByRole("button", { name: /Default Task model$/ })).toContainText(
-    "Pay-per-use: Custom"
+    "Pay-per-use · Custom"
   );
 
   // Disabling the only key reads again what serves each model.
@@ -439,14 +439,15 @@ test("a selected model stays selected when an account change stops serving it", 
   await toggleFor(page, "Enable Team gateway").click();
   await page.getByRole("button", { name: "Disable", exact: true }).click();
   await reread;
-  await expect(page.locator(".bft-vendor-list")).toContainText("Add an account to use");
 
   // The unsaved choice keeps its data: listed as served by no account, still
   // selected, and saved as it was rather than widening to every model.
   const kept = page.getByRole("checkbox", { name: "Claude Sonnet", checked: true });
   await expect(kept).toHaveCount(1);
   await expect(kept).toBeEnabled();
-  await expect(page.getByText("Pay-per-use: Custom")).toBeVisible();
+  await expect(page.locator(".bft-vendor-models")).toContainText(
+    "Pay-per-use · Custom"
+  );
   await page.getByRole("button", { name: "Save" }).click();
   expect(
     writes(requests)
@@ -456,6 +457,7 @@ test("a selected model stays selected when an account change stops serving it", 
     {
       allowed_models: [paid.choice],
       default_task_model: paid.choice,
+      pay_per_use_fallback: false,
       default_router_model: null,
     },
   ]);

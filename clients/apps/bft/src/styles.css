@@ -1476,6 +1476,97 @@ p.bft-health-reasons {
   text-overflow: clip;
 }
 
+/* The Monoid page's right-aligned actions stay clear of the page's overlay scrollbar. */
+.bft-stillfail-page {
+  padding-right: 16px;
+}
+
+/* The swarm's one Monoid: connect it, and whether it is the Router. */
+.bft-monoid-card {
+  display: flex;
+  max-width: 640px;
+  flex-direction: column;
+  gap: 14px;
+  border: 1px solid var(--bft-line);
+  border-radius: var(--bft-radius);
+  margin: 4px 0 24px;
+  padding: 16px 18px;
+}
+
+.bft-monoid-intro {
+  margin: 0;
+  color: var(--bft-text-2);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.bft-monoid-row {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.bft-monoid-identity {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 12px;
+}
+
+.bft-monoid-identity strong {
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bft-monoid-line {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+}
+
+.bft-monoid-line .bft-code {
+  min-width: 0;
+  flex: 1;
+  margin: 0;
+}
+
+.bft-monoid-setting {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  border-top: 1px solid var(--bft-line);
+  padding-top: 14px;
+}
+
+.bft-monoid-setting-text {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.bft-monoid-setting-label {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.bft-monoid-setting-hint {
+  color: var(--bft-text-3);
+  font-size: 12.5px;
+}
+
+/* Room for the "Disconnect" text button, wider than an icon action. */
+.bft-table .bft-stillfail-col-actions {
+  width: 120px;
+}
+
 /* Schedules & Org Schedules (First-principles 3-tier Quiet UI hierarchy) */
 .bft-sched-page-scroll {
   min-height: 0;
@@ -1501,15 +1592,25 @@ p.bft-health-reasons {
 }
 
 .bft-sched-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
   margin: 0;
-  padding: 8px 12px;
-  border: 1px solid var(--bft-usage-card-line);
-  border-left: 3px solid var(--bft-warn);
-  border-radius: 8px;
-  background: var(--bft-sidebar);
-  color: var(--bft-text-2);
-  font-size: 12.5px;
-  line-height: 1.45;
+  padding: 9px 14px;
+  border: 1px solid color-mix(in srgb, var(--bft-warn) 22%, var(--bft-canvas));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bft-warn) 7%, var(--bft-canvas));
+  color: color-mix(in srgb, var(--bft-warn) 45%, var(--bft-text));
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.bft-sched-banner-icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  margin-top: 2px;
+  color: var(--bft-warn);
 }
 
 .bft-sched-dot {
@@ -1530,6 +1631,86 @@ p.bft-health-reasons {
 
 .bft-sched-dot[data-tone="error"] {
   background: var(--bft-error);
+}
+
+.bft-sched-dot[data-tone="info"] {
+  background: var(--bft-brand);
+}
+
+/* A row's state as a tinted badge: running, paused, stopped, ended. */
+.bft-sched-state {
+  --bft-sched-tone: var(--bft-text-3);
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--bft-sched-tone) 11%, var(--bft-canvas));
+  color: color-mix(in srgb, var(--bft-sched-tone) 82%, var(--bft-text));
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+.bft-sched-state[data-tone="ok"] {
+  --bft-sched-tone: var(--bft-ok);
+}
+
+.bft-sched-state[data-tone="warn"] {
+  --bft-sched-tone: var(--bft-warn);
+}
+
+.bft-sched-state[data-tone="error"] {
+  --bft-sched-tone: var(--bft-error);
+}
+
+.bft-sched-state[data-tone="info"] {
+  --bft-sched-tone: var(--bft-brand);
+}
+
+.bft-sched-next {
+  color: var(--bft-text);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+/* Group headers: running first, then paused or stopped, then private. */
+.bft-table tbody tr.bft-sched-group-row:hover {
+  background: transparent;
+}
+
+.bft-table.bft-sched-table th[scope="colgroup"] {
+  padding-top: 14px;
+  padding-bottom: 6px;
+  border-top: 1px solid var(--bft-line);
+  background: var(--bft-sidebar);
+  color: var(--bft-text-2);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+}
+
+.bft-sched-group:first-of-type th[scope="colgroup"] {
+  border-top: 0;
+}
+
+.bft-sched-group-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.bft-sched-group-count {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--bft-hover);
+  color: var(--bft-text-3);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  line-height: 18px;
 }
 
 .bft-sched-panel {
@@ -1682,7 +1863,7 @@ p.bft-health-reasons {
 }
 
 .bft-sched-col-status {
-  width: 146px;
+  width: 156px;
 }
 
 .bft-sched-col-target {
@@ -1690,7 +1871,7 @@ p.bft-health-reasons {
 }
 
 .bft-sched-col-owner {
-  width: 156px;
+  width: 180px;
 }
 
 .bft-sched-table th.bft-sched-col-menu,
@@ -1771,11 +1952,6 @@ p.bft-health-reasons {
   color: var(--bft-brand-strong);
 }
 
-.bft-sched-row[data-paused="true"] .bft-sched-title {
-  color: var(--bft-text-2);
-  font-weight: 400;
-}
-
 .bft-sched-headline-private {
   padding-left: 26px;
 }
@@ -1822,7 +1998,7 @@ p.bft-health-reasons {
   display: flex;
   min-width: 0;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   color: var(--bft-text);
   font-size: 13px;
   font-variant-numeric: tabular-nums;
@@ -1840,7 +2016,6 @@ p.bft-health-reasons {
 }
 
 .bft-sched-status-sub {
-  padding-left: 13px;
   margin-top: 3px;
   color: var(--bft-text-3);
   font-size: 12px;
@@ -1870,18 +2045,49 @@ p.bft-health-reasons {
   text-underline-offset: 2px;
 }
 
-/* Tier 3: Quiet Owner & High-Signal Scope */
-.bft-sched-owner-name {
+/* Creator: avatar, name, and email or where it was made. */
+.bft-sched-owner {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.bft-sched-owner-avatar {
+  display: inline-grid;
+  width: 22px;
+  height: 22px;
+  flex: none;
+  place-items: center;
+  border: 1px solid var(--bft-line-strong);
+  border-radius: 50%;
   color: var(--bft-text-2);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.bft-sched-owner-text {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+}
+
+.bft-sched-owner-name {
+  color: var(--bft-text);
   font-size: 13px;
-  font-weight: 450;
+  font-weight: 500;
   line-height: 20px;
 }
 
 .bft-sched-owner-name[data-system="true"] {
   color: var(--bft-text-3);
-  font-size: 12.5px;
   font-weight: 400;
+}
+
+.bft-sched-owner .bft-sched-sub {
+  margin-top: 0;
 }
 
 .bft-sched-sub {
@@ -1889,10 +2095,6 @@ p.bft-health-reasons {
   font-size: 12px;
   line-height: 1.45;
   margin-top: 3px;
-}
-
-.bft-sched-sub[data-personal="true"] {
-  color: var(--bft-text-2);
 }
 
 .bft-sched-menu-trigger {
@@ -3006,6 +3208,76 @@ p.bft-health-reasons {
   gap: var(--spacing-md);
 }
 
+/* Under the accounts: whether a used-up subscription hands over to a key. */
+.bft-model-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-xl);
+  margin-top: var(--spacing-md);
+  border: 1px solid var(--bft-line);
+  border-radius: var(--bft-radius);
+  background: var(--bft-sidebar);
+  padding: var(--spacing-lg) var(--spacing-xl);
+}
+
+.bft-model-fallback-text {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.bft-model-fallback-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.bft-model-fallback-hint {
+  color: var(--bft-text-3);
+  font-size: 12.5px;
+}
+
+/* Beside "Available models": how wide the list is, and a way back to all. */
+.bft-model-scope {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-md);
+  color: var(--bft-text-3);
+  font-size: 13px;
+}
+
+/* The platform model, apart from the vendors: always available. */
+.bft-model-platform {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-lg);
+  border: 1px solid var(--bft-line);
+  border-radius: var(--bft-radius);
+  background: var(--bft-sidebar);
+  padding: var(--spacing-lg) var(--spacing-xl);
+  color: var(--bft-text-2);
+  font-size: 13px;
+}
+
+.bft-model-platform strong {
+  color: var(--bft-text);
+  font-weight: 600;
+}
+
+.bft-model-platform-note {
+  flex: none;
+  color: var(--bft-text-3);
+}
+
+.bft-vendor-group-title {
+  margin: var(--spacing-xs) 0 calc(var(--spacing-md) * -1);
+  color: var(--bft-text-3);
+  font-size: 13px;
+  font-weight: 500;
+}
+
 .bft-vendors .bft-model-filter {
   margin-bottom: 0;
 }
@@ -3033,9 +3305,17 @@ p.bft-health-reasons {
   padding: 0 var(--spacing-xl);
 }
 
-/* The platform row has no button: its cells sit in the row itself. */
-.bft-vendor-row:not(:has(.bft-vendor-toggle)) {
-  grid-template-columns: 16px 20px minmax(0, 1fr) auto 16px;
+/* A vendor no account serves: no check, its way to add an account instead. */
+.bft-vendor-row-locked {
+  grid-template-columns: minmax(0, 1fr) auto 16px;
+}
+
+.bft-vendor-toggle-locked {
+  grid-template-columns: 20px minmax(0, 1fr);
+}
+
+.bft-vendor-row-locked > .bft-vendor-chevron {
+  justify-content: center;
 }
 
 .bft-vendor-row[data-open] {
@@ -3120,7 +3400,40 @@ p.bft-health-reasons {
   background: var(--bft-sidebar);
 }
 
-/* A model's check lines up under its vendor's logo, its name under the name. */
+/* A model's check lines up under its vendor's logo, its name under the name;
+   how it runs sits on the right of each row. */
+.bft-vendor-model {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-lg);
+}
+
+.bft-vendor-model-route {
+  flex: none;
+  color: var(--bft-text-3);
+  font-size: 12.5px;
+}
+
+.bft-vendor-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0;
+  background: var(--bft-sidebar);
+  padding: var(--spacing-xs) var(--spacing-xl) var(--spacing-lg)
+    calc(var(--spacing-xl) + 20px + var(--spacing-lg));
+  list-style: none;
+  color: var(--bft-text-2);
+  font-size: 13.5px;
+}
+
+.bft-vendor-preview li {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--spacing-lg);
+}
+
 .bft-vendor-models {
   display: flex;
   flex-direction: column;
@@ -3148,6 +3461,16 @@ p.bft-health-reasons {
 .bft-model-menu-trigger {
   width: 100%;
   justify-content: space-between;
+  gap: var(--spacing-md);
+}
+
+/* The Button wraps its label in a span: let it take the row. */
+.bft-model-menu-trigger > span:has(> .bft-model-menu-value) {
+  flex: 1;
+}
+
+.bft-model-menu-value .bft-model-menu-source {
+  margin-left: auto;
 }
 
 .bft-model-menu-trigger[data-destructive] {
@@ -3156,6 +3479,8 @@ p.bft-health-reasons {
 
 .bft-model-menu-value {
   display: flex;
+  width: 100%;
+  flex: 1;
   min-width: 0;
   align-items: center;
   gap: var(--spacing-sm);
@@ -3173,6 +3498,11 @@ p.bft-health-reasons {
   font-weight: 400;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* A model's row names what serves it beside its name. */
+.bft-model-submenu [data-slot="menu"] {
+  width: min(400px, calc(100vw - 24px));
 }
 
 .bft-field-hint {
@@ -6613,4 +6943,69 @@ p.bft-health-reasons {
   .bft-table .bft-usage-col-calls {
     display: none;
   }
+}
+
+/* What's new: one toast at the window's bottom-right corner, where the
+   shared toast stack sits in the Comma app. */
+.bft-whats-new-toast {
+  position: fixed;
+  right: var(--toast-viewport-inset);
+  bottom: var(--toast-viewport-inset);
+  z-index: var(--z-index-modal-overlay);
+  display: flex;
+  max-width: calc(100vw - var(--toast-viewport-inset) * 2);
+  animation: bft-whats-new-enter var(--motion-duration-toast-enter)
+    var(--motion-easing-surface-smooth-out) both;
+}
+
+@keyframes bft-whats-new-enter {
+  from {
+    opacity: 0;
+    transform: translateY(var(--spacing-md));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bft-whats-new-toast {
+    animation: none;
+  }
+}
+
+.bft-whats-new-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-xl);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.bft-whats-new-entry {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-xs);
+}
+
+.bft-whats-new-entry h3 {
+  margin: 0;
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+}
+
+.bft-whats-new-entry time {
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+}
+
+.bft-whats-new-entry ul {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-xs);
+  margin: var(--spacing-xs) 0 0;
+  padding-left: var(--spacing-xl);
+  list-style: disc;
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
 }

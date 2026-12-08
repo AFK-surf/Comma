@@ -14,6 +14,14 @@ pub let PLUGIN_REQUEST_TIMEOUT_MS : Int64 = 30000L
 pub let PLUGIN_AUTHORIZATION_MS : Int64 = 120000L
 pub let PLUGIN_CHECK_EVERY_MS : Int64 = 2000L
 
+// An install by a scan (Lark, Feishu; plugins.ts:73 `SCAN_FAILED_CHECKS`, :1008): checks failed in a row that end it, and
+// what a registration that names no interval or lifetime is asked at and lasts (`intervalS ?? 5`, `expiresInS ?? 600`).
+pub let PLUGIN_SCAN_FAILED_CHECKS : Int = 3
+pub let PLUGIN_SCAN_EVERY_MS : Int64 = 5000L
+pub let PLUGIN_SCAN_MS : Int64 = 600000L
+// A registration answered `slowDown`: asked this much more slowly from then on (plugins.ts:1330).
+pub let PLUGIN_SCAN_SLOW_DOWN_MS : Int64 = 5000L
+
 pub fn plugins_path(workspace : String) -> String {
   "/v1/comma/workspaces/" + enc(workspace) + "/plugins"
 }
@@ -82,7 +90,8 @@ pub fn decode_plugin_tool_groups(v : json::Json, path : String) -> Result[Array[
   Ok(out)
 }
 
-// `pluginPersonalSourcesSchema` (comma/schemas.ts:225).
+// `pluginPersonalSourcesSchema` (comma/schemas.ts:225): `candidates` are the accounts' ids, `mcp_ids` the MCPs a
+// `native_mcp_oauth` grant authorizes.
 #derive(Eq, Debug)
 pub struct PluginPersonalSource {
   pub binding_id : Option[String]
@@ -90,6 +99,10 @@ pub struct PluginPersonalSource {
   pub toolkit : String
   pub kind : String
   pub state : String
+  pub selected_account_id : Option[String]
+  pub account_labels : Array[String]
+  pub candidates : Array[String]
+  pub mcp_ids : Array[String]
   pub missing_scopes : Array[String]
 }
 
@@ -99,16 +112,69 @@ pub fn decode_plugin_personal_sources(v : json::Json, path : String) -> Result[A
   for i, r in req_array(v, "sources", path)? {
     let p = path + ".sources[" + i.to_string() + "]"
     let _ = obj_of(r, p)?
+    let candidates : Array[String] = []
+    for j, c in req_array(r, "candidates", p)? {
+      let cp = p + ".candidates[" + j.to_string() + "]"
+      let _ = obj_of(c, cp)?
+      candidates.push(req_str(c, "id", cp)?)
+    }
     out.push(PluginPersonalSource::{
       binding_id: nullish_str(r, "bindingId", p)?,
       connection_id: req_str(r, "connectionId", p)?,
       toolkit: req_str(r, "toolkit", p)?,
-      kind: req_str(r, "kind", p)?,
-      state: req_str(r, "state", p)?,
+      kind: req_enum(r, "kind", p, ["composio", "managed_oauth", "native_mcp_oauth", "im_connect", "oauth_code_paste"])?,
+      state: req_enum(r, "state", p, ["ready", "needs_confirmation", "needs_authorization", "needs_reauthorization"])?,
+      selected_account_id: nullish_str(r, "selectedAccountId", p)?,
+      account_labels: opt_str_array(r, "accountLabels", p)?.unwrap_or([]),
+      candidates,
+      mcp_ids: opt_str_array(r, "mcpIds", p)?.unwrap_or([]),
       missing_scopes: opt_str_array(r, "missingScopes", p)?.unwrap_or([]),
     })
   }
   Ok(out)
+}
+
+// An account of a source to switch to or check, asked first (`personal-sources/prepare`, plugins.ts:1633;
+// plugin_connections.ex `prepare_existing`): who it is, and the attempt `confirm` or `cancel` names.
+pub fn plugin_sources_prepare_path(workspace : String, plugin : String) -> String {
+  plugin_personal_sources_path(workspace, plugin) + "/prepare"
+}
+
+pub fn plugin_sources_prepare_body(toolkit : String, account : String) -> json::Json {
+  jobj([("toolkit", jstr(toolkit)), ("connection_id", jstr(account))])
+}
+
+pub fn plugin_sources_confirm_path(workspace : String, plugin : String) -> String {
+  plugin_personal_sources_path(workspace, plugin) + "/confirm"
+}
+
+// The attempt let go (plugins.ts:1474 `#letGo`).
+pub fn plugin_sources_cancel_path(workspace : String, plugin : String) -> String {
+  plugin_personal_sources_path(workspace, plugin) + "/cancel"
+}
+
+// The body of `confirm` and of `cancel`: the attempt's state.
+pub fn plugin_sources_state_body(state : String) -> json::Json {
+  jobj([("state", jstr(state))])
+}
+
+// `pluginAccountConfirmationSchema` (comma/schemas.ts:264).
+#derive(Eq, Debug)
+pub struct PluginAccountConfirmation {
+  pub state : String
+  pub toolkit : String
+  pub connection_id : String
+  pub identity : String
+}
+
+pub fn decode_plugin_account_confirmation(v : json::Json, path : String) -> Result[PluginAccountConfirmation, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(PluginAccountConfirmation::{
+    state: req_str_bounded(v, "state", path, 1, 1000000)?,
+    toolkit: req_str(v, "toolkit", path)?,
+    connection_id: req_str(v, "connectionId", path)?,
+    identity: req_str(v, "identity", path)?,
+  })
 }
 
 // The install body without a credential, a device or a verification (plugins.ts:1170).
@@ -116,10 +182,25 @@ pub fn plugin_install_body() -> json::Json {
   jobj([("contract", jstr("unified_v1"))])
 }
 
+// The install with the credential the person typed (plugins.ts:1180 `config_values`; `attempt_id` the setup's, if any).
+pub fn plugin_install_config_body(key : String, value : String, attempt_id : String) -> json::Json {
+  let pairs : Array[(String, json::Json)] = [("contract", jstr("unified_v1")), ("config_values", jobj([(key, jstr(value))]))]
+  if attempt_id != "" {
+    pairs.push(("attempt_id", jstr(attempt_id)))
+  }
+  jobj(pairs)
+}
+
 // The same request asking only whether the sign-in of `state` finished (plugins.ts:1153 `verify`; the server's
 // `opts["authorization_state"]` and `opts["verify_only"]`, plugin_connections.ex:1008). It starts nothing.
 pub fn plugin_install_verify_body(state : String) -> json::Json {
   jobj([("contract", jstr("unified_v1")), ("authorization_state", jstr(state)), ("verify_only", json::Json::Bool(true))])
+}
+
+// The same request asking how the scan of `registration` went (plugins.ts:1151 `{ registration }`; the server's
+// `opts["registration"]`, plugin_connections.ex:584 and :945): the sealed token the last answer gave.
+pub fn plugin_install_scan_body(registration : String) -> json::Json {
+  jobj([("contract", jstr("unified_v1")), ("registration", jstr(registration))])
 }
 
 // A reconnect's (plugins.ts:1158; plugin_connections.ex:599).
@@ -167,6 +248,52 @@ pub fn signal_path(workspace : String) -> String {
   "/v1/comma/workspaces/" + enc(workspace) + "/integrations/signal"
 }
 
+// A WeChat attempt: POST starts one, DELETE cancels it (channels.ts:150, :191); `/poll` checks it (channels.ts:388).
+pub fn wechat_connect_path(workspace : String) -> String {
+  wechat_path(workspace) + "/connect"
+}
+
+pub fn wechat_poll_path(workspace : String) -> String {
+  wechat_connect_path(workspace) + "/poll"
+}
+
+// `wechat.cancel`'s body, and a check's: the attempt, with the pairing code the person typed ("" none).
+pub fn wechat_attempt_body(attempt : String, code~ : String = "") -> json::Json {
+  let pairs : Array[(String, json::Json)] = [("attempt_id", jstr(attempt))]
+  if code != "" {
+    pairs.push(("verify_code", jstr(code)))
+  }
+  jobj(pairs)
+}
+
+// The pairing code as it is sent: its digits, 16 at most (channels.ts:169).
+pub fn wechat_code(typed : String) -> String {
+  let out = StringBuilder::new()
+  let mut n = 0
+  for i in 0..<typed.length() {
+    let c = typed.code_unit_at(i)
+    if c >= 0x30 && c <= 0x39 && n < 16 {
+      out.write_string(typed.slice(i, i + 1))
+      n = n + 1
+    }
+  }
+  out.to_string()
+}
+
+// POST makes a Signal connection code, DELETE of one cancels it (channels.ts:237, :268).
+pub fn signal_claims_path(workspace : String) -> String {
+  signal_path(workspace) + "/claims"
+}
+
+pub fn signal_claim_path(workspace : String, claim : String) -> String {
+  signal_claims_path(workspace) + "/" + enc(claim)
+}
+
+// The workspace's Signal number, its own or the platform's (channels.ts:522).
+pub fn signal_number_path(workspace : String) -> String {
+  signal_path(workspace) + "/number"
+}
+
 // DELETE ends a Signal chat's binding (channels.ts:296).
 pub fn signal_binding_path(workspace : String, binding : String) -> String {
   signal_path(workspace) + "/bindings/" + enc(binding)
@@ -177,7 +304,45 @@ pub struct PluginResource {
   pub name : String
 }
 
-// `pluginSchema` (comma/schemas.ts:82); `credentialSetup` stays in `raw`.
+// `pluginCredentialSetupSchema` (comma/schemas.ts:68): the credential a plugin is installed with (`format` "": typed as a
+// secret, "show": a line shown to copy (`value`, plugin_connections.ex:1070), "oauth_code": a code pasted back).
+#derive(Eq, Debug)
+pub struct PluginCredentialSetup {
+  pub key : String
+  pub label : String
+  pub help_url : String
+  pub format : String
+  pub value : String
+  pub attempt_id : String
+  pub error : String
+}
+
+fn decode_credential_setup(v : json::Json, path : String) -> Result[Option[PluginCredentialSetup], DecodeError] {
+  match v {
+    json::Json::Null => Ok(None)
+    _ => {
+      let _ = obj_of(v, path)?
+      Ok(Some(PluginCredentialSetup::{
+        key: req_str(v, "key", path)?,
+        label: req_str(v, "label", path)?,
+        help_url: req_str(v, "helpUrl", path)?,
+        format: opt_enum(v, "format", path, ["show", "oauth_code"])?.unwrap_or(""),
+        value: opt_str(v, "value", path)?.unwrap_or(""),
+        attempt_id: opt_str(v, "attemptId", path)?.unwrap_or(""),
+        error: opt_str(v, "error", path)?.unwrap_or(""),
+      }))
+    }
+  }
+}
+
+fn opt_credential_setup(v : json::Json, key : String, path : String) -> Result[Option[PluginCredentialSetup], DecodeError] {
+  match v.get(key) {
+    Some(c) => decode_credential_setup(c, path + "." + key)
+    None => Ok(None)
+  }
+}
+
+// `pluginSchema` (comma/schemas.ts:82).
 pub struct Plugin {
   pub id : String
   pub name : String
@@ -187,6 +352,7 @@ pub struct Plugin {
   pub category : String
   pub installed : Bool
   pub locked : Bool
+  pub credential_setup : Option[PluginCredentialSetup]
   pub tool_groups : Bool
   pub stations : Bool
   pub mcps : Array[PluginResource]
@@ -216,6 +382,7 @@ pub fn decode_plugin(v : json::Json, path : String) -> Result[Plugin, DecodeErro
     category: req_str(v, "category", path)?,
     installed: req_bool(v, "installed", path)?,
     locked: req_bool(v, "locked", path)?,
+    credential_setup: opt_credential_setup(v, "credentialSetup", path)?,
     tool_groups: opt_bool(v, "toolGroups", path)?.unwrap_or(false),
     stations: opt_bool(v, "stations", path)?.unwrap_or(false),
     mcps: decode_resources(v, "mcps", path)?,
@@ -230,10 +397,53 @@ pub struct PluginAuthorization {
   pub state : String
 }
 
+// `pluginRegistrationSchema` (comma/schemas.ts:115; plugin_connections.ex:1105, :1232, :1528): a plugin installed by a
+// scan. `waiting` carries the sealed `token` to ask again with and the `url` the member confirms; `step` "member" is the
+// member's own sign-in with the app the scan made. Seconds are the server's (`intervalS`, `expiresInS`; 0 not said).
+#derive(Eq, Debug)
+pub struct PluginRegistration {
+  // waiting | denied | expired | failed
+  pub state : String
+  pub url : String
+  pub interval_s : Int64
+  pub expires_in_s : Int64
+  pub slow_down : Bool
+  pub token : String
+  pub error : String
+  pub step : String
+}
+
+fn decode_registration(v : json::Json, path : String) -> Result[PluginRegistration, DecodeError] {
+  let _ = obj_of(v, path)?
+  let positive = fn(key : String) -> Result[Int64, DecodeError] {
+    match opt_int(v, key, path)? {
+      Some(n) if n > 0L => Ok(n)
+      Some(_) => Err(DecodeError::new(path + "." + key, "expected a positive integer"))
+      None => Ok(0L)
+    }
+  }
+  Ok(PluginRegistration::{
+    state: req_enum(v, "state", path, ["waiting", "denied", "expired", "failed"])?,
+    url: opt_str(v, "url", path)?.unwrap_or(""),
+    interval_s: positive("intervalS")?,
+    expires_in_s: positive("expiresInS")?,
+    slow_down: opt_bool(v, "slowDown", path)?.unwrap_or(false),
+    token: opt_str(v, "token", path)?.unwrap_or(""),
+    error: opt_str(v, "error", path)?.unwrap_or(""),
+    step: opt_enum(v, "step", path, ["member"])?.unwrap_or(""),
+  })
+}
+
 // `installAnswerSchema` (plugins.ts:132): an install result, or (a server from before it) the plugin alone.
 pub struct PluginInstallAnswer {
   pub plugin : Plugin
   pub authorization : Option[PluginAuthorization]
+  // The credential the install waits for (`configuration`, plugins.ts:1031).
+  pub configuration : Option[PluginCredentialSetup]
+  // An install by a scan (`registration`, plugins.ts:993).
+  pub registration : Option[PluginRegistration]
+  // True when a personal-source reconnect completed and replaced/verified the grant (#6811).
+  pub reauthorized : Bool
 }
 
 pub fn decode_plugin_install(v : json::Json, path : String) -> Result[PluginInstallAnswer, DecodeError] {
@@ -250,9 +460,13 @@ pub fn decode_plugin_install(v : json::Json, path : String) -> Result[PluginInst
         }
         None => return Err(DecodeError::new(path + ".authorization", "expected object or null"))
       }
-      Ok(PluginInstallAnswer::{ plugin: decode_plugin(p, path + ".plugin")?, authorization })
+      let registration = match v.get("registration") {
+        Some(r) => Some(decode_registration(r, path + ".registration")?)
+        None => None
+      }
+      Ok(PluginInstallAnswer::{ plugin: decode_plugin(p, path + ".plugin")?, authorization, configuration: opt_credential_setup(v, "configuration", path)?, registration, reauthorized: opt_bool(v, "reauthorized", path)?.unwrap_or(false) })
     }
-    None => Ok(PluginInstallAnswer::{ plugin: decode_plugin(v, path)?, authorization: None })
+    None => Ok(PluginInstallAnswer::{ plugin: decode_plugin(v, path)?, authorization: None, configuration: None, registration: None, reauthorized: false })
   }
 }
 
@@ -284,14 +498,31 @@ pub fn decode_mcp_servers(v : json::Json, path : String) -> Result[Array[McpServ
   Ok(out)
 }
 
-// `wechatConnectionSchema` (comma/schemas.ts:880), the fields the status shows.
+// `wechatConnectionSchema` (comma/schemas.ts:913; wechat_connects.ex:91 `public`), the fields the status shows.
 pub struct WeChatConnection {
   pub connect_id : String
   // pending | prepared | connected | error
   pub status : String
   pub login_status : String
   pub connection_active : Bool
+  // The address the QR code holds, while the attempt waits.
+  pub qrcode_url : Option[String]
+  // Unix seconds.
   pub expires_at : Int64
+  pub wechat_id : Option[String]
+}
+
+// An attempt's record alone: what a start and a check answer.
+pub fn decode_wechat_record(v : json::Json, path : String) -> Result[WeChatConnection, DecodeError] {
+  match decode_wechat_connection(v, path)? {
+    Some(c) => Ok(c)
+    None => Err(DecodeError::new(path, "expected object"))
+  }
+}
+
+// An attempt that waits for the phone and is checked: none of the answers that stop it (`STOPPED`, channels.ts:32).
+pub fn wechat_waits(c : WeChatConnection) -> Bool {
+  c.status == "pending" && !["need_verifycode", "expired", "verify_code_blocked", "binded_redirect"].contains(c.login_status)
 }
 
 fn decode_wechat_connection(v : json::Json, path : String) -> Result[Option[WeChatConnection], DecodeError] {
@@ -306,7 +537,9 @@ fn decode_wechat_connection(v : json::Json, path : String) -> Result[Option[WeCh
           "wait", "scaned", "need_verifycode", "expired", "verify_code_blocked", "binded_redirect", "confirmed",
         ])?,
         connection_active: req_bool(v, "connection_active", path)?,
+        qrcode_url: nullish_str(v, "qrcode_url", path)?,
         expires_at: req_int(v, "expires_at", path)?,
+        wechat_id: nullish_str(v, "wechat_id", path)?,
       }))
     }
   }
@@ -341,13 +574,53 @@ pub struct SignalBinding {
   pub kind : String
   pub peer : String
   pub display_name : Option[String]
+  // Unix ms.
+  pub bound_at : Option[Double]
+  // The Signal number the chat talks with.
   pub number : Option[String]
+}
+
+// A connection code not used yet. `expires_at` is Unix ms here (signal_connects.ex:190), not seconds.
+#derive(Eq, Debug)
+pub struct SignalClaim {
+  pub claim_id : String
+  pub expires_at : Int64
+}
+
+// A new code's message and the number it goes to: only in the answer that made it.
+#derive(Eq, Debug)
+pub struct SignalCode {
+  pub claim_id : String
+  pub command : String
+  pub number : String
 }
 
 pub struct SignalIntegration {
   pub account_e164 : Option[String]
   pub bindings : Array[SignalBinding]
-  pub pending_claims : Int
+  pub pending_claims : Array[SignalClaim]
+  pub claim : Option[SignalCode]
+}
+
+// `signalNumberSchema`: the workspace's own number and the platform's.
+pub struct SignalNumber {
+  pub own : Option[String]
+  pub platform : Option[String]
+}
+
+fn e164_of(v : json::Json, key : String, path : String) -> Result[Option[String], DecodeError] {
+  match v.get(key) {
+    Some(json::Json::Null) | None => Ok(None)
+    Some(a) => {
+      let _ = obj_of(a, path + "." + key)?
+      nullish_str(a, "e164", path + "." + key)
+    }
+  }
+}
+
+pub fn decode_signal_number(v : json::Json, path : String) -> Result[SignalNumber, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(SignalNumber::{ own: e164_of(v, "override", path)?, platform: e164_of(v, "platform", path)? })
 }
 
 pub fn decode_signal(v : json::Json, path : String) -> Result[SignalIntegration, DecodeError] {
@@ -362,14 +635,27 @@ pub fn decode_signal(v : json::Json, path : String) -> Result[SignalIntegration,
       kind: req_enum(r, "kind", p, ["user", "group"])?,
       peer: req_str_bounded(r, "peer", p, 1, 1000000)?,
       display_name: nullish_str(r, "display_name", p)?,
+      bound_at: nullish_num(r, "bound_at", p)?,
       number: nullish_str(r, "number", p)?,
     })
   }
-  let claims = req_array(v, "pending_claims", path)?
-  let account_e164 = match v.get("account") {
-    Some(json::Json::Null) => None
-    Some(a) => nullish_str(a, "e164", path + ".account")?
-    None => None
+  let claims : Array[SignalClaim] = []
+  for i, r in req_array(v, "pending_claims", path)? {
+    let p = path + ".pending_claims[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    claims.push(SignalClaim::{ claim_id: req_str_bounded(r, "claim_id", p, 1, 1000000)?, expires_at: req_num(r, "expires_at", p)?.to_int64() })
   }
-  Ok(SignalIntegration::{ account_e164, bindings, pending_claims: claims.length() })
+  let claim = match v.get("claim") {
+    Some(json::Json::Null) | None => None
+    Some(c) => {
+      let p = path + ".claim"
+      let _ = obj_of(c, p)?
+      Some(SignalCode::{
+        claim_id: req_str_bounded(c, "claim_id", p, 1, 1000000)?,
+        command: req_str_bounded(c, "command", p, 1, 1000000)?,
+        number: nullish_str(c, "number", p)?.unwrap_or(""),
+      })
+    }
+  }
+  Ok(SignalIntegration::{ account_e164: e164_of(v, "account", path)?, bindings, pending_claims: claims, claim })
 }

@@ -38,10 +38,26 @@ defmodule SalixIM.LarkSuiteWhitelistRequestsTest do
       ["open-apis" | path] = conn.path_info
       SystemsRuntime.Proc.send(test_pid, {:open_api, conn.method, path, body})
 
+      # A test may script a directory or chat read by its path.
+      scripted = SystemsRuntime.get_env(:salix_im, :whitelist_test_api, %{})
+
       data =
         case path do
+          _scripted when is_map_key(scripted, path) ->
+            case scripted[path] do
+              :error -> %{"code" => 40_004, "msg" => "no permission"}
+              data -> %{"code" => 0, "msg" => "ok", "data" => data}
+            end
+
           ["auth", "v3", "tenant_access_token", "internal"] ->
             %{"code" => 0, "tenant_access_token" => "t", "expire" => 7200}
+
+          # The directory names the applicant's department.
+          ["contact", "v3", "users", "ou_alice"] ->
+            %{"code" => 0, "data" => %{"user" => %{"department_ids" => ["od_sales"]}}}
+
+          ["contact", "v3", "departments", "od_sales"] ->
+            %{"code" => 0, "data" => %{"department" => %{"name" => "Field Sales"}}}
 
           ["im", "v1", "messages"] ->
             if SystemsRuntime.get_env(:salix_im, :whitelist_test_send_fails) do
@@ -66,6 +82,24 @@ defmodule SalixIM.LarkSuiteWhitelistRequestsTest do
 
     defp report(message) do
       SystemsRuntime.Proc.send(SystemsRuntime.get_env(:salix_im, :whitelist_test_pid), message)
+      :ok
+    end
+  end
+
+  defmodule Decisions do
+    @moduledoc "The whitelist port: adds as in production, and reports each card decision."
+    @behaviour SalixIM.Ports.InboundWhitelist
+
+    @impl true
+    def add_member(group_id, key), do: Salix.Bindings.InboundWhitelist.add_member(group_id, key)
+
+    @impl true
+    def record_decision(group_id, facts) do
+      SystemsRuntime.Proc.send(
+        SystemsRuntime.get_env(:salix_im, :whitelist_test_pid),
+        {:decision, group_id, facts}
+      )
+
       :ok
     end
   end
@@ -100,6 +134,7 @@ defmodule SalixIM.LarkSuiteWhitelistRequestsTest do
           feishu_message_mirror_outbox: Capture,
           lark_message_record_mod: Capture,
           lark_message_record_outbox: Capture,
+          inbound_whitelist_mod: Decisions,
           provider_app_store_mod: AppStore
         ],
         do: SystemsRuntime.Test.put_env(:salix_im, key, value)
@@ -181,7 +216,8 @@ defmodule SalixIM.LarkSuiteWhitelistRequestsTest do
       "event" => %{
         "sender" => %{
           "sender_id" => %{"open_id" => Keyword.get(opts, :from, @applicant)},
-          "sender_type" => "user"
+          "sender_type" => "user",
+          "tenant_key" => Keyword.get(opts, :tenant_key, "tk_whitelist")
         },
         "message" => %{
           "message_id" => message_id,
@@ -359,6 +395,11 @@ defmodule SalixIM.LarkSuiteWhitelistRequestsTest do
       assert notice["receive_id"] == @applicant
       refute notice["content"] =~ "a secret question"
 
+      # It names the leads who were asked, so the applicant knows whom to ask.
+      notice_text = Jason.decode!(notice["content"])["text"]
+      assert notice_text =~ ~s(<at user_id="#{@lead}"></at>)
+      assert notice_text =~ ~s(<at user_id="#{@other_lead}"></at>)
+
       # A mention in a group while the request is pending asks nobody again.
       assert answered?(socket(provider, connect, mention("om_three")))
       assert cards_sent() == []
@@ -369,6 +410,130 @@ defmodule SalixIM.LarkSuiteWhitelistRequestsTest do
       refute_received {:mirror, _kind, _row}
       for id <- ~w(om_one om_two om_three), do: refute(router_input?(group_id, connect, id))
       assert members(group_id) == []
+    end
+
+    @tag provider: provider
+    test "#{provider}: the card says the applicant is internal and names their department; an outsider is never asked about",
+         ctx do
+      %{connect: connect} = ctx
+      provider = connect["provider"]
+
+      # Another tenant's person, or one whose tenant is unknown, while
+      # `deny_external` is off: refused by the whitelist, and nobody is asked.
+      for {id, tenant_key} <- [{"om_ext", "tk_other"}, {"om_unknown", ""}] do
+        assert answered?(socket(provider, connect, p2p(id, tenant_key: tenant_key)))
+        assert cards_sent() == []
+      end
+
+      assert answered?(socket(provider, connect, p2p("om_internal")))
+      cards = cards_sent()
+      assert length(cards) == 2
+
+      for {_lead, %{card: card}} <- cards do
+        text = card_text(card)
+
+        if provider == "feishu" do
+          assert text =~ "身份：本企业成员"
+          assert text =~ "部门：Field Sales"
+        else
+          assert text =~ "a member of your organization"
+          assert text =~ "Department: Field Sales"
+        end
+      end
+    end
+
+    @tag provider: provider
+    test "#{provider}: each request is graded once; the card and the pending list show it", ctx do
+      %{connect: connect, group_id: group_id} = ctx
+      provider = connect["provider"]
+      connect_id = connect["connect_id"]
+      user = &["contact", "v3", "users", &1]
+      dept = &["contact", "v3", "departments", &1]
+
+      SystemsRuntime.Test.put_env(:salix_im, :whitelist_test_api, %{
+        # A member of a sub-department of a selected one.
+        user.("ou_child") => %{"user" => %{"department_ids" => ["od_team"]}},
+        user.("ou_guest") => %{"user" => %{"department_ids" => ["od_team"]}},
+        dept.("od_team") => %{
+          "department" => %{"name" => "Team", "parent_department_id" => "od_root"}
+        },
+        dept.("od_root") => %{"department" => %{"name" => "Root", "parent_department_id" => "0"}},
+        # A member of another department.
+        user.("ou_other") => %{"user" => %{"department_ids" => ["od_ops"]}},
+        dept.("od_ops") => %{"department" => %{"name" => "Ops", "parent_department_id" => "0"}},
+        # No department, and nobody the directory knows.
+        user.("ou_nodept") => %{"user" => %{"department_ids" => []}},
+        user.("ou_ghost") => :error,
+        # A group marked external, and one whose read fails.
+        ["im", "v1", "chats", "oc_external"] => %{"external" => true},
+        ["im", "v1", "chats", "oc_unknown"] => :error
+      })
+
+      SalixAgent.TestSupport.create_control_group!(group_id, %{
+        "inbound_whitelist" => %{
+          "restricted" => true,
+          "members" => [],
+          "departments" => [
+            %{
+              "connect_id" => connect_id,
+              "department_id" => "od_root",
+              "include_children" => true
+            }
+          ]
+        }
+      })
+
+      mention_in = fn id, from, chat ->
+        message(id,
+          from: from,
+          chat_id: chat,
+          mentions: [%{"key" => "@_user_1", "id" => %{"open_id" => @bot}, "name" => "SelfBot"}]
+        )
+      end
+
+      asks = [
+        {p2p("om_child", from: "ou_child"), "normal", "in_department", "grey"},
+        {p2p("om_other", from: "ou_other"), "attention", "other_department", "orange"},
+        {p2p("om_nodept", from: "ou_nodept"), "high", "no_department", "red"},
+        {p2p("om_ghost", from: "ou_ghost"), "high", "no_directory", "red"},
+        {mention_in.("om_ext", "ou_guest", "oc_external"), "high", "external_chat", "red"},
+        # The chat read failing grades high, and the cards still go out.
+        {mention_in.("om_unk", @applicant, "oc_unknown"), "high", "chat_unknown", "red"}
+      ]
+
+      for {env, level, reason, template} <- asks do
+        from = get_in(env, ["event", "sender", "sender_id", "open_id"])
+        _ = collect()
+        assert answered?(socket(provider, connect, env))
+        cards = cards_sent()
+        assert length(cards) == 2, "#{from} #{reason}"
+
+        for {_lead, %{card: card}} <- cards do
+          assert card["header"]["template"] == template
+          assert card["header"]["title"]["content"] =~ " · "
+        end
+
+        {:ok, record} =
+          CasRecord.get(
+            Keys.ctl_im_whitelist_request(group_id, Keys.whitelist_request_slot(connect_id, from))
+          )
+
+        assert {record["level"], record["reason"]} == {level, reason}
+      end
+
+      {:ok, pending} = LarkSuiteWhitelistRequests.pending(group_id)
+
+      assert pending |> Enum.map(&{&1["id"], &1["level"], &1["reason"]}) |> Enum.sort() ==
+               Enum.sort([
+                 {"ou_child", "normal", "in_department"},
+                 {"ou_other", "attention", "other_department"},
+                 {"ou_nodept", "high", "no_department"},
+                 {"ou_ghost", "high", "no_directory"},
+                 {"ou_guest", "high", "external_chat"},
+                 {@applicant, "high", "chat_unknown"}
+               ])
+
+      assert Enum.find(pending, &(&1["id"] == "ou_child"))["department"] == "Team"
     end
 
     @tag provider: provider
@@ -416,15 +581,32 @@ defmodule SalixIM.LarkSuiteWhitelistRequestsTest do
           shown(deliver.(provider, connect, press(@lead, "om_to_" <> @lead, approve, event_id)))
 
         assert response["toast"]["type"] == "success"
+        assert response["card"]["data"]["header"]["template"] == "green"
         assert card_text(response) =~ "<at id=#{@lead}></at>"
         refute Enum.any?(response["card"]["data"]["body"]["elements"], &(&1["tag"] == "button"))
       end
 
       assert members(group_id) == [key.(@applicant)]
 
-      # The other lead's card says it was decided, once.
-      patches = for {:open_api, "PATCH", path, _body} <- collect(), do: path
-      assert patches == [["im", "v1", "messages", "om_to_" <> @other_lead]]
+      # Nothing is pending once a lead decided.
+      assert {:ok, []} = LarkSuiteWhitelistRequests.pending(group_id)
+
+      # The decision reaches CFT's audit once.
+      connect_id = connect["connect_id"]
+
+      assert_received {:decision, ^group_id,
+                       %{"decision" => "approved", "connect_id" => ^connect_id, "via" => "p2p"}}
+
+      refute_received {:decision, _, _}
+
+      # The other lead's card says it was decided, once, in the same green
+      # card: approved, by whom and when.
+      patches = for {:open_api, "PATCH", path, body} <- collect(), do: {path, body}
+      assert [{["im", "v1", "messages", "om_to_" <> @other_lead], body}] = patches
+      patched = Jason.decode!(body["content"])
+      assert patched["header"]["template"] == "green"
+      assert card_text(patched) =~ "<at id=#{@lead}></at>"
+      assert card_text(patched) =~ "<local_datetime"
 
       # A reject after the approval changes nothing.
       reject = cards[@other_lead].values["reject"]
@@ -459,7 +641,9 @@ defmodule SalixIM.LarkSuiteWhitelistRequestsTest do
         )
 
       assert card_text(response) =~ "<at id=#{@other_lead}></at>"
+      assert response["card"]["data"]["header"]["template"] == "grey"
       assert members(group_id) == []
+      assert_received {:decision, ^group_id, %{"decision" => "rejected"}}
 
       approve = cards[@lead].values["approve"]
       _ = socket(provider, connect, press(@lead, "om_to_" <> @lead, approve, "ev_late"))
@@ -701,5 +885,36 @@ defmodule SalixIM.LarkSuiteWhitelistRequestsTest do
       assert answered?(socket(provider, connect, p2p("om_nobody")))
       assert collect() == []
     end
+  end
+
+  @tag provider: "feishu"
+  test "the pending list finds a new request among more than 1,000 old ones and prunes 200",
+       ctx do
+    SystemsClock.manual()
+    on_exit(&SystemsClock.reset/0)
+    %{connect: connect, group_id: group_id} = ctx
+
+    for n <- 1..1_100 do
+      slot = Keys.whitelist_request_slot(connect["connect_id"], "ou_old_#{n}")
+
+      {:ok, _} =
+        CasRecord.create(Keys.ctl_im_whitelist_request(group_id, slot), %{
+          "request_id" => String.duplicate("a", 32),
+          "slot" => slot,
+          "connect_id" => connect["connect_id"],
+          "applicant_open_id" => "ou_old_#{n}",
+          "status" => "approved",
+          "created_at" => 1,
+          "decided_at" => 1
+        })
+    end
+
+    SystemsClock.advance(9 * 24 * 60 * 60 * 1000)
+    assert answered?(socket("feishu", connect, p2p("om_new")))
+
+    assert {:ok, [%{"id" => @applicant}]} = LarkSuiteWhitelistRequests.pending(group_id)
+
+    {:ok, left} = SalixStore.S3.list_all(Keys.ctl_im_whitelist_requests_prefix(group_id))
+    assert length(left) == 1_100 - 200 + 1
   end
 end

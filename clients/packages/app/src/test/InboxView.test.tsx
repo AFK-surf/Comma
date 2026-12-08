@@ -107,6 +107,64 @@ describe("InboxView", () => {
     expect(screen.queryByTestId("inbox-list")).toBeNull();
   });
 
+  it("refreshes task requests and collaborations again each time a kept-mounted popover re-opens", async () => {
+    const calls: string[] = [];
+    const trackingCore = createScriptedCore({
+      calls: (name) => {
+        calls.push(name);
+        return null;
+      },
+    });
+    const list: ProductInboxListResult = {
+      source: "live-sync",
+      lastSyncedAt: 500,
+      items: [item()],
+    };
+    let setActivePopover!: (next: boolean) => void;
+    function PopoverHost() {
+      const [active, setActive] = useState(true);
+      setActivePopover = setActive;
+      return (
+        <TaskSequenceSourceProvider>
+          <InboxView active={active} result={list} variant="popover" />
+        </TaskSequenceSourceProvider>
+      );
+    }
+    const rootRoute = createRootRoute({
+      component: PopoverHost,
+    });
+    const indexRoute = createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/",
+      component: () => null,
+    });
+    const router = createRouter({
+      routeTree: rootRoute.addChildren([indexRoute]),
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+
+    render(
+      trackingCore.wrap(
+        <InboxFiltersProvider>
+          <RouterProvider router={router} />
+        </InboxFiltersProvider>
+      )
+    );
+    await flush();
+    expect(calls.filter((name) => name === "taskRequests.refresh")).toHaveLength(1);
+    expect(calls.filter((name) => name === "collaborations.refresh")).toHaveLength(1);
+
+    act(() => setActivePopover(false));
+    await flush();
+    expect(calls.filter((name) => name === "taskRequests.refresh")).toHaveLength(1);
+    expect(calls.filter((name) => name === "collaborations.refresh")).toHaveLength(1);
+
+    act(() => setActivePopover(true));
+    await flush();
+    expect(calls.filter((name) => name === "taskRequests.refresh")).toHaveLength(2);
+    expect(calls.filter((name) => name === "collaborations.refresh")).toHaveLength(2);
+  });
+
   it("renders synced conversation titles in the compact rail", async () => {
     renderInbox({
       source: "live-sync",

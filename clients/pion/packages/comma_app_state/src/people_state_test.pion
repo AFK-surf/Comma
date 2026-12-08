@@ -1,0 +1,58 @@
+// People's Task together and a person's Tasks without IO: the key made again when whom it is with changes and kept
+// for a retry; an address kept once, trimmed and in lower case; a refusal said until edited; a person's Tasks grouped
+// as PersonTasks.tsx groups them.
+
+test "together: whom it is with changes the key, a retry keeps it; addresses once, lower case; refused until edited" {
+  let m = AppModel::new(route=Route::Place(Nav::People), people=[])
+  let _ = m.dispatch(AppAction::People(PeopleAct::TogetherOpen(["u_a"], false)))
+  let k0 = match m.together.get() { Some(d) => d.key; None => "" }
+  debug_assert(k0 != "", "opened")
+  let _ = m.dispatch(AppAction::People(PeopleAct::TogetherWith(["u_a", "u_b"], [])))
+  let k1 = match m.together.get() { Some(d) => d.key; None => "" }
+  debug_assert(k1 != k0, "another key for other people")
+  let _ = m.dispatch(AppAction::People(PeopleAct::TogetherAddEmail(" C@X.com ")))
+  let _ = m.dispatch(AppAction::People(PeopleAct::TogetherAddEmail("c@x.com")))
+  let _ = m.dispatch(AppAction::People(PeopleAct::TogetherAddEmail("not an address")))
+  let d = match m.together.get() { Some(x) => x; None => abort("none") }
+  debug_assert(d.emails == ["c@x.com"], "one address, kept as typed once")
+  let fx = m.dispatch(AppAction::People(PeopleAct::TogetherStart(" Plan it ", "ws_a")))
+  debug_assert(fx == [Effect::StartTogether(d.key, "ws_a", ["u_a", "u_b"], ["c@x.com"], "Plan it")], "started with both")
+  debug_assert(m.dispatch(AppAction::People(PeopleAct::TogetherStart("Plan it", "ws_a"))).length() == 0, "once while it starts")
+  let _ = m.dispatch(AppAction::People(PeopleAct::TogetherFailed(d.key, "limit")))
+  debug_assert(match m.together.get() { Some(x) => x.stage == TogetherStage::TogetherRefused("limit") && x.key == d.key; None => false }, "refused, the key kept for a retry")
+  let _ = m.dispatch(AppAction::People(PeopleAct::TogetherEdited))
+  debug_assert(match m.together.get() { Some(x) => x.stage == TogetherStage::TogetherEditing; None => false }, "edited: the notice goes")
+  let _ = m.dispatch(AppAction::People(PeopleAct::TogetherCancel))
+  debug_assert(m.together.get() is None && m.person_open.get() == Some("u_a"), "back to the first person")
+  // (opened by email and closed with no address: back where it was)
+  let _ = m.dispatch(AppAction::People(PeopleAct::TogetherOpen([], true)))
+  let _ = m.dispatch(AppAction::People(PeopleAct::TogetherInviting(false)))
+  debug_assert(m.together.get() is None, "nothing left to write")
+  debug_assert(email_valid("a@b.co") && !email_valid("a@b") && !email_valid("a b@c.de") && !email_valid("@b.co"), "addresses")
+}
+
+test "person tasks: Tasks together they share, Tasks together others host, requests either way; waiting first, ended last" {
+  let now = fixture_now_ms
+  let tasks = [
+    TaskItem::{ id: "t1", title: "Together", state: TaskState::InProgress, assignee: "", priority: 0, updated_ms: now - 1000L, report: "" },
+    TaskItem::{ id: "t2", title: "From their request", state: TaskState::Done, assignee: "", priority: 0, updated_ms: now - 2000L, report: "" },
+  ]
+  let metas = [TaskMeta::{ id: "t1", activity: "", labels: [], origin: "", pull: None, repeats: None, together: ["p1"], together_count: 1, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" }]
+  let collabs = [CollabRow::{ id: "c1", invited: true, title: "Hosted by them", task: "t9", group: "g", workspace: "w", host: "p1", host_name: "Host", host_avatar: "", members: [], member_people: [], at_ms: now - 500L }]
+  let incoming = [
+    IncomingRequestRow::{ id: "r1", sender_id: "p1", task: "t2", sender: "P", email: "", title: "From their request", content: "", status: "accepted", created_ms: now - 9000L, decline_reason: "", cft: None },
+    IncomingRequestRow::{ id: "r2", sender_id: "p2", task: "", sender: "Q", email: "", title: "Someone else", content: "", status: "pending", created_ms: now, decline_reason: "", cft: None },
+  ]
+  let sent = [
+    SentRequestRow::{ id: "s1", to_id: "p1", to: "P", email: "", title: "Asked of them", content: "", status: "declined", decline_reason: "", task_status: "", reply: "", updated_ms: now - 3000L },
+    SentRequestRow::{ id: "s2", to_id: "p1", to: "P", email: "", title: "Withdrawn", content: "", status: "withdrawn", decline_reason: "", task_status: "", reply: "", updated_ms: now },
+  ]
+  let rows = person_task_rows("p1", tasks, metas, collabs, incoming, sent)
+  debug_assert(rows.length() == 4, "four rows: \{rows.length()}")
+  let groups = person_task_groups(rows)
+  debug_assert(groups.length() == 4, "waiting, in progress, done, cancelled: \{groups.length()}")
+  debug_assert(groups[0].0 is None && groups[0].1[0].key == "member:c1" && groups[0].1[0].open == PersonOpen::PersonInbox, "an invite waits, opens the Inbox")
+  debug_assert(groups[1].0 == Some(TaskState::InProgress) && groups[1].1[0].key == "host:t1", "the Task together in progress")
+  debug_assert(groups[2].0 == Some(TaskState::Done) && groups[2].1[0].key == "from:r1" && groups[2].1[0].open == PersonOpen::PersonTask("t2"), "their request's Task, done")
+  debug_assert(groups[3].0 == Some(TaskState::Cancelled) && groups[3].1[0].word == "declined" && groups[3].1[0].action == "delete", "the declined one: its word, delete")
+}

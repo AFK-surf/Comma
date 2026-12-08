@@ -1,0 +1,128 @@
+// Shell chrome gate tests: collapsed left rail preserves 4px left margin (P2-080), right sidebar toggle swaps outlined
+// and filled icon (P2-086), Chinese locale localizes window bar and menu close backdrop labels (P2-381), and unread or
+// locale changes keep the left rail and open account menu alive (P2-396).
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+test "collapsed left rail keeps space_xs left inset matching right edge" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=450.0, h=700.0)
+  // Narrow enough that Home (425 + 68 = 493) hides the left rail.
+  let t = tester(m, w=450.0, h=700.0)
+  t.run_shown(300.0)
+  debug_assert(!m.rail_shown(), "rail collapsed at 450px on Home")
+  // The main panel surface is the large rounded white card under the window bar.
+  let mut panel_x = -1.0
+  let mut panel_r = -1.0
+  for d in t.drawn() {
+    if d.w > 400.0 && d.h > 500.0 && d.ground != 0L {
+      if panel_x < 0.0 || d.w < (panel_r - panel_x) {
+        panel_x = d.x
+        panel_r = d.x + d.w
+      }
+    }
+  }
+  debug_assert(panel_x >= comma_tokens::space_xs - 0.5, "collapsed rail keeps 4px left inset: x=\{panel_x}")
+  debug_assert((450.0 - panel_r - comma_tokens::space_xs).abs() < 1.0, "right inset is also 4px: right=\{450.0 - panel_r}")
+  t.dispose()
+}
+
+test "right sidebar toggle switches outlined and filled icon" {
+  let m = comma_app_state::AppModel::new(w=1200.0, h=800.0)
+  let t = tester(m, w=1200.0, h=800.0)
+  t.run_shown(300.0)
+  let label = msg("settings_toggle_right_sidebar")
+  let btn0 = t.get(view::Role::Button, label=label)
+  let r0 = btn0.rect
+  let icon_key_in = fn(r : (Double, Double, Double, Double)) -> String {
+    for d in t.drawn() {
+      if d.x >= r.0 - 2.0 && d.x <= r.0 + r.2 + 2.0 && d.y >= r.1 - 2.0 && d.y <= r.1 + r.3 + 2.0 {
+        match d.image {
+          Some((k, _, _)) => return k
+          None => ()
+        }
+      }
+    }
+    ""
+  }
+  let closed_open = m.right_sidebar_open.get()
+  let before_k = icon_key_in(r0)
+  t.click(view::Role::Button, label=label)
+  t.run_shown(300.0)
+  debug_assert(m.right_sidebar_open.get() != closed_open, "toggle flipped right_sidebar_open")
+  let btn1 = t.get(view::Role::Button, label=label)
+  let r1 = btn1.rect
+  let after_k = icon_key_in(r1)
+  debug_assert(btn1.id == btn0.id, "right sidebar toggle keeps the same button node so keyboard focus is preserved")
+  debug_assert(before_k != "" && after_k != "" && before_k != after_k, "outlined and filled icons draw distinct SVGs: \{before_k} vs \{after_k}")
+  t.dispose()
+}
+
+test "Chinese locale localizes window bar controls and menu close backdrop" {
+  let m = comma_app_state::AppModel::new(w=1200.0, h=800.0)
+  set_locale(comma_i18n::Locale::ZhCn)
+  comma_ui::set_dark(Some(false))
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1200.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  let back = comma_i18n::format(comma_i18n::Locale::ZhCn, comma_i18n::m_shell_back, [])
+  let forward = comma_i18n::format(comma_i18n::Locale::ZhCn, comma_i18n::m_shell_forward, [])
+  let search = msg("shell_search_hint", args=[("shortcut", search_keys(m))])
+  let acct_label = m.account.get().workspace
+  let acct_menu = comma_i18n::format(comma_i18n::Locale::ZhCn, comma_i18n::m_nav_account_menu, [])
+  debug_assert(t.query(view::Role::Button, label=back) is Some(_), "Back button localized in ZhCn")
+  debug_assert(t.query(view::Role::Button, label=forward) is Some(_), "Forward button localized in ZhCn")
+  debug_assert(t.query(view::Role::Button, label=search) is Some(_), "Search trigger localized in ZhCn")
+  debug_assert(t.query(view::Role::Button, label="Back") is None && t.query(view::Role::Button, label="Forward") is None, "no hardcoded English Back/Forward")
+  t.click(view::Role::Button, label=acct_label)
+  t.run_shown(300.0)
+  let close_prefix = comma_i18n::format(comma_i18n::Locale::ZhCn, comma_i18n::m_common_close, [])
+  debug_assert(t.query(view::Role::Button, label=close_prefix + acct_menu) is Some(_), "menu close backdrop localized in ZhCn")
+  set_locale(comma_i18n::Locale::En)
+  t.dispose()
+}
+
+test "left rail stays alive and account menu stays open on unread and locale changes" {
+  let m = comma_app_state::AppModel::new(w=1200.0, h=800.0)
+  let t = tester(m, w=1200.0, h=800.0)
+  t.run_shown(300.0)
+  let ws_label = m.account.get().workspace
+  let acct_btn = t.get(view::Role::Button, label=ws_label)
+  let acct_id = acct_btn.id
+  t.click(view::Role::Button, label=ws_label)
+  t.run_shown(300.0)
+  let menu_label = msg("nav_account_menu")
+  debug_assert(t.query(view::Role::Menu, label=menu_label) is Some(_), "account menu opened")
+  // Mutate unread counts (inbox + router) and switch locale: neither should rebuild the rail or close the menu.
+  m.inbox_unread.set(["u-new-1", "u-new-2"])
+  m.router_unread.set(3L)
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::Menu, label=menu_label) is Some(_), "account menu stays open after unread change")
+  debug_assert(t.get(view::Role::Button, label=ws_label).id == acct_id, "rail account button kept its node identity")
+  set_locale(comma_i18n::Locale::ZhCn)
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::Menu, label=menu_label) is Some(_), "account menu stays open after locale switch")
+  debug_assert(t.get(view::Role::Button, label=ws_label).id == acct_id, "rail account button kept its node identity across locale switch")
+  set_locale(comma_i18n::Locale::En)
+  t.dispose()
+}
+
+test "window focus on Home emits OpenArea(incoming_requests) effect via m.act" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=1200.0, h=800.0)
+  let fx = effects_of(m)
+  let t = tester(m, w=1200.0, h=800.0)
+  t.run_shown(200.0)
+  fx.clear()
+  t.set_window_state(0, true, false)
+  t.run_shown(50.0)
+  t.set_window_state(0, true, true)
+  t.run_shown(50.0)
+  debug_assert(
+    fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::OpenArea("incoming_requests"))),
+    "regaining window focus on Home dispatches OpenArea(incoming_requests) effect to bridge",
+  )
+  t.dispose()
+}

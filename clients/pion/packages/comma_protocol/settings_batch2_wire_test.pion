@@ -1,0 +1,76 @@
+// Settings › Labels' proposals and Settings › Task requests' invites, chat account links, own-request mode and Comma
+// for Teams links, as router.ex and task-requests.ts / labels.ts send and read them.
+
+import "json"
+
+fn bj(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => {
+      debug_assert(false, "bad json in test: " + s)
+      json::Json::Null
+    }
+  }
+}
+
+test "labels: a pending create proposal is listed, a decided one is not, and resolve posts the decision" {
+  let cat = bj(
+    "{\"approval_policy\":\"ask\",\"labels\":[],\"colors\":[],\"proposals\":[" +
+    "{\"id\":\"p1\",\"op\":\"create\",\"status\":\"pending\",\"summary\":\"Crashes\",\"payload\":{\"labels\":[{\"name\":\"Bug\",\"color\":\"#E5484D\"}],\"conversation_id\":\"t1\",\"conversation_title\":\"Fix login\"}}," +
+    "{\"id\":\"p2\",\"op\":\"create\",\"status\":\"rejected\",\"payload\":{\"name\":\"Old\"}}," +
+    "{\"id\":\"p3\",\"op\":\"apply\",\"status\":\"approved\",\"application_status\":\"conflict\",\"payload\":{\"name\":\"Ops\"}}]}",
+  )
+  match decode_label_catalog(cat, "$") {
+    Ok(c) => {
+      debug_assert(c.pending == 1, "one pending")
+      debug_assert(c.proposals.length() == 2 && c.proposals[0].id == "p1" && c.proposals[1].id == "p3", "pending and conflicted listed")
+      debug_assert(c.proposals[0].labels == [("Bug", "")] && c.proposals[0].conversation_title == "Fix login", "batch names")
+      debug_assert(c.proposals[1].labels == [("Ops", "")], "single-label payload")
+    }
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(label_proposal_resolve_path("g 1", "p/1") == "/v1/comma/groups/g%201/task-labels/proposals/p%2F1/resolve", "resolve path")
+  debug_assert(encode(label_proposal_resolve_body(true)) == "{\"decision\":\"approve\"}", "approve body")
+}
+
+test "task requests: invite and chat account link tokens, previews and acceptance" {
+  let tok = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO_-"
+  debug_assert(task_request_invite_token("https://comma.surf/?invite=" + tok) == Some(tok), "invite link")
+  debug_assert(task_request_invite_token("  " + tok + " ") == Some(tok), "bare token")
+  debug_assert(task_request_invite_token("https://comma.surf/?invite=" + tok + "x") == None, "too long")
+  debug_assert(task_request_invite_token("https://comma.surf/?link=" + tok) == None, "a link is no invite")
+  debug_assert(provider_link_token("https://comma.surf/?a=1&link=" + tok + "#x") == Some(tok), "chat account link")
+  match decode_invite_preview(bj("{\"workspace\":{\"id\":\"w1\",\"name\":\"Acme\",\"owner\":{\"id\":\"u1\",\"name\":\"Alice\",\"email\":null}},\"own\":false,\"back\":{\"workspace\":{\"id\":\"w2\",\"name\":\"Mine\"},\"mode\":\"review\"},\"expires_at\":1800000000}"), "$") {
+    Ok(p) => debug_assert(p.owner_name == "Alice" && !p.own && p.back == Some(("w2", "Mine", false)) && p.expires_at == Some(1800000000.0), "invite preview")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(task_request_invite_accept_path(tok) == "/v1/comma/task-request-invites/" + tok + "/accept", "accept path")
+  debug_assert(encode(invite_accept_body("w2")) == "{\"workspace_id\":\"w2\"}", "accept body")
+  match decode_created_invite(bj("{\"id\":\"g1\",\"status\":\"invited\",\"mode\":\"review\",\"daily_limit\":20,\"pending_limit\":5,\"grantee\":null,\"invite_url\":\"https://comma.surf/?invite=x\",\"invite_expires_at\":1800000000}"), "$") {
+    Ok(i) => debug_assert(i.url == "https://comma.surf/?invite=x" && i.expires_at == Some(1800000000.0), "created invite")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_link_preview(bj("{\"provider\":\"slack\",\"name\":\"alice\"}"), "$") {
+    Ok(p) => debug_assert(p == ("slack", "alice"), "link preview")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+}
+
+test "task requests: linked accounts, own mode and Comma for Teams links" {
+  match decode_provider_links(bj("{\"data\":[{\"id\":\"l1\",\"provider\":\"slack\",\"name\":null,\"email\":\"lin@example.com\",\"workspace\":\"Acme\",\"bot\":null}]}"), "$") {
+    Ok(rows) => debug_assert(rows.length() == 1 && rows[0].provider == "slack" && rows[0].email == "lin@example.com" && rows[0].name == "", "links")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(provider_link_path("l 1") == "/v1/comma/provider-links/l%201", "unlink path")
+  match decode_own_mode(bj("{\"mode\":\"auto_accept\"}"), "$") {
+    Ok(auto) => debug_assert(auto, "own auto")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(decode_own_mode(bj("{\"mode\":\"sometimes\"}"), "$").is_err(), "unknown own mode refused")
+  debug_assert(task_request_own_path("w1") == "/v1/comma/workspaces/w1/task-request-own", "own path")
+  match decode_cft_personal_links(bj("{\"links\":[{\"org_id\":\"o1\",\"org_name\":\"Acme Teams\"}]}"), "$") {
+    Ok(rows) => debug_assert(rows == [CftPersonalLink::{ org_id: "o1", org_name: "Acme Teams" }], "cft links")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(cft_personal_link_path("o1") == "/v1/comma/me/cft-personal-links/o1", "cft unlink path")
+}

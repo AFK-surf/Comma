@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { openFloatingRouter } from "../../../e2e/helpers/floating-router";
 
 // Run against an isolated instance with the test-only model override.
 test("production Compose logs in, provisions a workspace, and serves its source", async ({
@@ -50,10 +51,12 @@ test("production Compose logs in, provisions a workspace, and serves its source"
   expect(
     requests.filter((url) => /https?:\/\/(salix|app)(-staging)?\.comma\.surf/.test(url))
   ).toEqual([]);
+  await openFloatingRouter(page);
   await page.getByRole("textbox", { name: "AI prompt" }).fill("Hello from selfhost");
   await page.getByRole("button", { name: /^Send(?: message)?$/ }).click();
   await expect(page.getByText(/LOCAL_CHAT_OK/).first()).toBeVisible();
   await page.reload();
+  await openFloatingRouter(page);
   await expect(page.getByText(/LOCAL_CHAT_OK/).first()).toBeVisible();
   await page.getByRole("textbox", { name: "AI prompt" }).fill("LOCAL_CREATE_TASK");
   await page.getByRole("button", { name: /^Send(?: message)?$/ }).click();

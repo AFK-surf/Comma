@@ -45,10 +45,12 @@ pub fn CredentialVault::change(self : CredentialVault, c : comma_core::VaultChan
   if !self.readable {
     return comma_core::VaultAnswer::Failed("the credential store is unreadable")
   }
-  // A session that ends closes the gate with it (the core also says so with `Gate`, after the answer).
+  // A session that ends or is set aside closes the gate with it (the core also says so with `Gate`, after the answer):
+  // once another account's bearer is active (`keep`, `activate`), no request of the lease before carries it.
   match c {
     comma_core::VaultChange::Invalidate(_) => self.gate = None
     comma_core::VaultChange::SignOut => self.gate = None
+    comma_core::VaultChange::Keep | comma_core::VaultChange::Activate(_) => self.gate = None
     _ => ()
   }
   match self.book.change(c) {

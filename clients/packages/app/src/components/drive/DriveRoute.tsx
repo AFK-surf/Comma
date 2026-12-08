@@ -30,6 +30,7 @@ import {
   MAX_ATTACHMENTS_PER_MESSAGE,
 } from "@comma/core/chat";
 import { resolveWorkspaceChat } from "../chat/useWorkspaceChat";
+import { useOptionalRouterChatFloatingActions } from "../router-floating/RouterChatFloatingContext";
 import type { DriveFileMenuAction } from "./DriveFileMenu";
 import { driveFileWritable, driveSpacesRoot } from "./driveStore";
 import { DriveFileList } from "./DriveFileList";
@@ -95,6 +96,7 @@ export function DriveRoute() {
     commaDriveSpaceRailWidth
   );
   const call = useCall();
+  const routerFloating = useOptionalRouterChatFloatingActions();
   const transferDeps = useMemo(
     () => ({ call, bridge, locale }),
     [bridge, call, locale]
@@ -290,7 +292,11 @@ export function DriveRoute() {
           );
           lease.channel.attachFiles(admitted);
           clearSelection();
-          await navigate({ to: "/" });
+          if (routerFloating?.enabled) {
+            routerFloating.open({ focus: true });
+          } else {
+            await navigate({ to: "/" });
+          }
         });
       } catch (error) {
         if (!isStaleChatSessionError(error)) {
@@ -311,6 +317,7 @@ export function DriveRoute() {
       messages,
       navigate,
       registry,
+      routerFloating,
       store,
     ]
   );

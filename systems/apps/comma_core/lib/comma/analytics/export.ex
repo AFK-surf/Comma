@@ -81,7 +81,7 @@ defmodule Comma.Analytics.Export do
 
     plans =
       entries
-      |> Enum.filter(&(&1.event in [:profile, :registration]))
+      |> Enum.filter(&(&1.event in [:profile, :registration, :deleted_anonymize]))
       |> Enum.flat_map(&List.wrap(users[&1.user_id]))
       |> Enum.filter(&eligible?/1)
       |> plans()
@@ -91,12 +91,24 @@ defmodule Comma.Analytics.Export do
         case users[entry.user_id] do
           %User{} = user ->
             cond do
-              not eligible?(user) -> []
-              user.status == "deleted" and Analytics.person_deletion_configured?() -> []
-              entry.event == :profile -> profile_events(user, plans)
-              entry.event == :registration -> registration_events(user, entry, plans)
-              user.status != "active" -> []
-              true -> [activity_event(user, entry)]
+              not eligible?(user) ->
+                []
+
+              user.status == "deleted" and Analytics.person_deletion_configured?() and
+                  entry.event != :deleted_anonymize ->
+                []
+
+              entry.event in [:profile, :deleted_anonymize] ->
+                profile_events(user, plans)
+
+              entry.event == :registration ->
+                registration_events(user, entry, plans)
+
+              user.status != "active" ->
+                []
+
+              true ->
+                [activity_event(user, entry)]
             end
 
           nil ->

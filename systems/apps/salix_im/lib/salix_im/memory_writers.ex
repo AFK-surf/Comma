@@ -31,6 +31,7 @@ defmodule SalixIM.MemoryWriters do
          "inbound_whitelist" => inbound_whitelist_of(group),
          "lead_principals" => keys(group["lead_principals"]),
          "department_principals" => keys(group["department_principals"]),
+         "inbound_sync" => inbound_sync_of(group),
          "strict_governance" => group["strict_governance"] == true,
          "lead_user_ids" => keys(group["lead_user_ids"]),
          "connects" => Enum.map(connects, &connect/1)
@@ -66,9 +67,18 @@ defmodule SalixIM.MemoryWriters do
     with {:ok, _group} <- group(group_id, tenant_id),
          {:ok, connect} <- ConnectPeople.connect(tenant_id, group_id, connect_id) do
       case connect["provider"] do
-        "feishu" -> SalixIM.Provider.Feishu.Directory.list_departments(connect)
-        "lark" -> SalixIM.Provider.Lark.Directory.list_departments(connect)
-        _other -> {:ok, %{"departments" => [], "complete" => true}}
+        "feishu" ->
+          connect
+          |> SalixIM.Provider.Feishu.Directory.list_departments()
+          |> classify_directory_error(connect)
+
+        "lark" ->
+          connect
+          |> SalixIM.Provider.Lark.Directory.list_departments()
+          |> classify_directory_error(connect)
+
+        _other ->
+          {:ok, %{"departments" => [], "complete" => true}}
       end
     end
   end
@@ -83,15 +93,65 @@ defmodule SalixIM.MemoryWriters do
     with {:ok, _group} <- group(group_id, tenant_id),
          {:ok, connect} <- ConnectPeople.connect(tenant_id, group_id, connect_id) do
       case connect["provider"] do
-        "feishu" -> SalixIM.Provider.Feishu.Directory.department_member_open_ids(connect, rules)
-        "lark" -> SalixIM.Provider.Lark.Directory.department_member_open_ids(connect, rules)
-        _other -> {:ok, []}
+        "feishu" ->
+          connect
+          |> SalixIM.Provider.Feishu.Directory.department_member_open_ids(rules)
+          |> classify_directory_error(connect)
+
+        "lark" ->
+          connect
+          |> SalixIM.Provider.Lark.Directory.department_member_open_ids(rules)
+          |> classify_directory_error(connect)
+
+        _other ->
+          {:ok, []}
       end
     end
   end
 
   def department_members(_tenant_id, _group_id, _connect_id, _rules),
     do: {:error, :invalid_query}
+
+  @doc """
+  The Group's recent refused or only observed Feishu and Lark events,
+  metadata only (`SalixIM.LarkSuiteInboundBlocks`). Only the CFT Data policy
+  page of an Organization owner or admin asks it.
+  """
+  @spec recent_blocks(String.t(), String.t()) :: {:ok, [map()]} | {:error, term()}
+  def recent_blocks(tenant_id, group_id) do
+    with {:ok, _group} <- group(group_id, tenant_id),
+         do: SalixIM.LarkSuiteInboundBlocks.recent(group_id)
+  end
+
+  @doc """
+  The Group's whitelist requests still waiting for a lead, with their grade
+  (`SalixIM.LarkSuiteWhitelistRequests.pending/1`). Only the CFT Data policy
+  page of an Organization owner or admin asks it.
+  """
+  @spec pending_requests(String.t(), String.t()) :: {:ok, [map()]} | {:error, term()}
+  def pending_requests(tenant_id, group_id) do
+    with {:ok, _group} <- group(group_id, tenant_id),
+         do: SalixIM.LarkSuiteWhitelistRequests.pending(group_id)
+  end
+
+  # The CFT inbound principal sync's last outcome (`inbound_sync`).
+  defp inbound_sync_of(%{"inbound_sync" => %{} = sync}), do: sync
+  defp inbound_sync_of(_group), do: nil
+
+  defp classify_directory_error({:ok, _result} = ok, _connect), do: ok
+
+  defp classify_directory_error({:error, reason}, connect) when is_binary(reason) do
+    case SalixIM.Provider.LarkSuite.API.missing_scope(reason) do
+      nil ->
+        {:error, :directory_read_failed}
+
+      scope ->
+        _ = ProviderConnects.note_missing_scope(connect, scope)
+        {:error, {:missing_scope, scope}}
+    end
+  end
+
+  defp classify_directory_error({:error, _reason} = error, _connect), do: error
 
   # As `SalixIM.LarkSuiteInboundGate` reads it: a `"cxo"` Group is restricted
   # even when its record lacks the field.

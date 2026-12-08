@@ -17871,19 +17871,19 @@
         }
       }
     },
-    "When Comma finishes a task or needs your review, it shows up here." : {
+    "Your tasks and notifications show up here." : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "When Comma finishes a task or needs your review, it shows up here."
+            "value" : "Your tasks and notifications show up here."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Comma 完成任务或需要你审核时，会显示在这里。"
+            "value" : "你的任务和通知会显示在这里。"
           }
         }
       }
@@ -23171,6 +23171,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "分享为图片"
+          }
+        }
+      }
+    },
+    "Share image preview" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Share image preview"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "分享图片预览"
           }
         }
       }

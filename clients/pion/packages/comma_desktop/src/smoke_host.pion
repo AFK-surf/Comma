@@ -102,7 +102,7 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
     audio_step(w, AudioCmd::Record("", dir + "/recording-device.wav", 0, ctl2), fn(ev : AudioEv) {
       device[0] = match ev {
         AudioEv::Started(rate, ch) => "opened " + rate.to_string() + " Hz x" + ch.to_string()
-        AudioEv::Unavailable(_) => "unavailable"
+        AudioEv::Unavailable => "unavailable"
         AudioEv::Denied => "denied"
         AudioEv::NoAudio => if device[0].starts_with("opened") { device[0] + ", stopped" } else { "no audio" }
         AudioEv::Failed(e) => "failed: " + e
@@ -118,7 +118,7 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
   // The desk worker: what it keeps, read back; the reset removes the desktop's files and only those.
   let sites = comma_host::SitePermissions::new()
   sites.change("https://meet.google.com", "microphone", comma_host::SiteChoice::Allow)
-  let prefs = DeskPrefs::{ awake_while_working: true }
+  let prefs = DeskPrefs::{ awake_while_working: true, in_menu_bar: false }
   desk_step(w, DeskCmd::Save(dir + "/site-permissions.json", sites.to_json()), fn(_e : DeskEv) { () })
   desk_step(w, DeskCmd::Save(dir + "/desktop-prefs.json", prefs.to_json()), fn(_e : DeskEv) { () })
   desk_step(w, DeskCmd::Load(dir), fn(e : DeskEv) {

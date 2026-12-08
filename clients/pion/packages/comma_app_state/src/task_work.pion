@@ -1,0 +1,1166 @@
+// A Task's work beside its conversation, as its details and the sidebar's tabs show it: a coding Task's sandbox, changes
+// and pull request (app/src/components/chat/tasks/CodingSession.tsx, CodingChangesPanel.tsx); a Task together's files with
+// the snapshots imported into it (TaskFilesSection.tsx, RepoSnapshotDialog.tsx, RepoSnapshotPrDialog.tsx,
+// TaskDocSnapshots.tsx) and its people (people/TaskMembers.tsx); an email's or a still.fail chat's preview
+// (MailPreviewPanel.tsx, StillfailPreviewPanel.tsx). The bridge feeds it (`MoreFeed::Work`) and carries out what is asked
+// (`MoreCmd::Work`); each thing asked ends once (`WorkEnd`): said in a notice here, or in the dialog that asked. No IO.
+
+import "signals"
+
+// --- A coding Task ------------------------------------------------------------------------------------------------
+
+///|
+/// A pull request's checks: how many passed (the skipped among them), failed, were skipped, of all.
+#derive(Eq, Debug)
+pub struct PullChecks {
+  passed : Int
+  failed : Int
+  skipped : Int
+  total : Int
+}
+
+///|
+/// A coding Task's pull request (`CodingPullRequest`): its number (0 not said), title, description and head commit (""
+/// not said), `state` open, draft, merged or closed, `mergeable` mergeable, conflicting or unknown, its checks, and
+/// whether the branch moved past a merged one.
+#derive(Eq, Debug)
+pub struct PullView {
+  url : String
+  number : Int64
+  title : String
+  body : String
+  head : String
+  state : String
+  mergeable : String
+  checks : Option[PullChecks]
+  new_commits : Bool
+}
+
+///|
+/// A file a branch or a change holds: its path, `status` (added, deleted, removed, renamed, else modified), its lines
+/// added and removed (-1 not counted), whether it is binary or cut, and its diff (None too long, or binary).
+#derive(Eq, Debug)
+pub struct ChangedFile {
+  path : String
+  status : String
+  additions : Int
+  deletions : Int
+  binary : Bool
+  truncated : Bool
+  patch : Option[String]
+}
+
+///|
+/// A commit of the branch: its sha, first line, author ("" not said) and when (Unix ms, 0 not said).
+#derive(Eq, Debug)
+pub struct ChangeCommit {
+  sha : String
+  title : String
+  author : String
+  at_ms : Int64
+}
+
+///|
+/// The branch's changes (`CodingChanges`): `github` where the sandbox is gone and they come from what it pushed.
+#derive(Eq, Debug)
+pub struct ChangesView {
+  github : Bool
+  base : String
+  branch : String
+  files : Array[ChangedFile]
+  commits : Array[ChangeCommit]
+  uncommitted : Bool
+}
+
+///|
+/// The lines added and removed over `files`.
+pub fn changed_lines(files : Array[ChangedFile]) -> (Int, Int) {
+  let mut a = 0
+  let mut d = 0
+  for f in files {
+    if f.additions > 0 {
+      a += f.additions
+    }
+    if f.deletions > 0 {
+      d += f.deletions
+    }
+  }
+  (a, d)
+}
+
+///|
+/// A Task's sandbox (`ChatTaskRun` `place {kind: sandbox}`, with its `facts`): its repository ("" none), the branch it
+/// starts from and its own, its state (starting, ready, stopped, lost, failed, ended) and why, who may see its screen
+/// ("" none), and what the server kept of its changes (files, lines added, removed) and pull request.
+#derive(Eq, Debug)
+pub struct SandboxView {
+  owner : String
+  name : String
+  base : String
+  branch : String
+  state : String
+  reason : String
+  screen_owner : String
+  totals : Option[(Int, Int, Int)]
+  pull : Option[PullView]
+}
+
+///|
+/// `owner/name`, "" for a sandbox with no repository.
+pub fn SandboxView::repo(self : SandboxView) -> String {
+  if self.owner != "" && self.name != "" { self.owner + "/" + self.name } else { "" }
+}
+
+///|
+/// A sandbox Task's work as its surfaces show it: its sandbox (None not said yet), whether its Agent works now, the whole
+/// branch's changes (None not read) and whether the last read of them failed, the changes of the scope read beside them,
+/// the scope whose read failed ("-" none) and the one gone ("" none), its pull request once known, whether a request
+/// about it is on its way, and what of it is being opened (`terminal`, `screen`, "" nothing).
+#derive(Eq, Debug)
+pub struct CodingTask {
+  task : String
+  sandbox : Option[SandboxView]
+  working : Bool
+  changes : Option[ChangesView]
+  failed : Bool
+  scoped : Option[(String, ChangesView)]
+  scope_failed : String
+  scope_gone : String
+  pull_known : Bool
+  pull : Option[PullView]
+  busy : Bool
+  opening : String
+}
+
+///|
+/// Whether a pull request can be made of the branch now (CodingSession.tsx `proposable`): it has none, its last was
+/// closed, or one merged left work.
+pub fn pull_proposable(p : Option[PullView]) -> Bool {
+  match p {
+    Some(x) => x.state == "closed" || (x.state == "merged" && x.new_commits)
+    None => true
+  }
+}
+
+///|
+/// Whether an open pull request cannot merge as it stands.
+pub fn PullView::conflicting(self : PullView) -> Bool {
+  self.mergeable == "conflicting" && (self.state == "open" || self.state == "draft")
+}
+
+///|
+/// Whether it can be edited, marked ready or merged.
+pub fn PullView::live(self : PullView) -> Bool {
+  self.state == "open" || self.state == "draft"
+}
+
+///|
+/// Whether a merge can name it: its number and the commit its head is at are known (`mergeTarget`).
+pub fn PullView::mergeable_now(self : PullView) -> Bool {
+  self.state == "open" && !self.conflicting() && self.number > 0L && self.head.length() == 40
+}
+
+///|
+/// How its checks stand (`checksStanding`): `failed`, `passed` or `pending`; "" none known.
+pub fn PullView::checks_standing(self : PullView) -> String {
+  match self.checks {
+    Some(c) => if c.total == 0 { "" } else if c.failed > 0 { "failed" } else if c.passed >= c.total { "passed" } else { "pending" }
+    None => ""
+  }
+}
+
+///|
+/// Where a pull request's word stands (`pullRequestStanding`), as its message's key.
+pub fn PullView::standing_key(self : PullView) -> String {
+  if self.conflicting() {
+    return "coding_pr_conflicting"
+  }
+  match self.state {
+    "merged" => "coding_pr_state_merged"
+    "closed" => "coding_pr_state_closed"
+    "draft" => "coding_pr_state_draft"
+    _ => "coding_pr_state_open"
+  }
+}
+
+///|
+/// A line of a diff: what it is (`hunk`, `meta`, `add`, `del`, `context`), its words, and its number in the file (the
+/// old file's for a removed line; 0 none).
+#derive(Eq, Debug)
+pub struct DiffRow {
+  kind : String
+  text : String
+  number : Int
+}
+
+fn diff_kind(line : String) -> String {
+  if line.starts_with("@@") {
+    "hunk"
+  } else if line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("\\") {
+    "meta"
+  } else if line.starts_with("+") {
+    "add"
+  } else if line.starts_with("-") {
+    "del"
+  } else {
+    "context"
+  }
+}
+
+// (the number at `at` in `s`, and where it ends; -1 none)
+fn number_at(s : String, at : Int) -> (Int, Int) {
+  let mut i = at
+  let mut n = 0
+  while i < s.length() && s.code_unit_at(i) >= 0x30 && s.code_unit_at(i) <= 0x39 {
+    n = n * 10 + (s.code_unit_at(i) - 0x30)
+    i += 1
+  }
+  if i == at { (-1, at) } else { (n, i) }
+}
+
+// (a hunk header's first lines: `@@ -12,3 +14,5 @@`)
+fn hunk_starts(line : String) -> Option[(Int, Int)] {
+  let a = line.index_of("-")
+  let b = line.index_of("+")
+  if !line.starts_with("@@ -") || b < a {
+    return None
+  }
+  let (old, _) = number_at(line, a + 1)
+  let (new, _) = number_at(line, b + 1)
+  if old < 0 || new < 0 { None } else { Some((old, new)) }
+}
+
+///|
+/// A unified diff's lines with their numbers (CodingSession.tsx `diffRows`): a hunk header starts both counts; context
+/// moves both, a side its own.
+pub fn diff_rows(diff : String) -> Array[DiffRow] {
+  let out : Array[DiffRow] = []
+  let whole = if diff.ends_with("\n") { diff.slice(0, diff.length() - 1) } else { diff }
+  let mut old = 0
+  let mut new = 0
+  let mut within = false
+  for raw in whole.split("\n") {
+    let line = raw.to_string()
+    let kind = diff_kind(line)
+    let mut number = 0
+    if kind == "hunk" {
+      match hunk_starts(line) {
+        Some((o, n)) => {
+          old = o
+          new = n
+          within = true
+        }
+        None => ()
+      }
+    } else if within && kind != "meta" {
+      if kind == "del" {
+        number = old
+        old += 1
+      } else {
+        number = new
+        new += 1
+        if kind == "context" {
+          old += 1
+        }
+      }
+    }
+    out.push(DiffRow::{ kind, text: line, number })
+  }
+  out
+}
+
+///|
+/// What to do while the sandbox is not running (CodingSession.tsx `sandboxHint`), as its message's key and why it failed
+/// ("" not said); "" while it runs or stands as this client does not know.
+pub fn sandbox_hint(s : SandboxView) -> (String, String) {
+  let plain = if s.repo() == "" { "_no_repo" } else { "" }
+  match s.state {
+    "starting" | "stopped" | "lost" | "ended" => ("coding_hint_" + s.state + plain, "")
+    "failed" => if s.reason != "" { ("coding_hint_failed", s.reason) } else { ("coding_hint_failed_unknown", "") }
+    _ => ("", "")
+  }
+}
+
+///|
+/// Where the branch's changes are on GitHub: its pull request, else the branch against its base, else its tree.
+pub fn changes_address(pull : Option[PullView], repo : String, base : String, branch : String) -> String {
+  match pull {
+    Some(p) => return p.url
+    None => ()
+  }
+  if repo == "" {
+    return ""
+  }
+  let at = "https://github.com/" + repo
+  if branch == "" { at } else if base != "" { at + "/compare/" + base + "..." + branch } else { at + "/tree/" + branch }
+}
+
+// --- A Task together's files ----------------------------------------------------------------------------------------
+
+///|
+/// A file of a Task as its Files list it: its preview's key (a message's attachment `att:<message>:<index>`, a Task
+/// together's own `file:<path>`), its message and index ("" and -1 for a folder's), its name, type ("" not said), whether
+/// it is a picture, its size and when it came (Unix ms, 0 not said).
+#derive(Eq, Debug)
+pub struct TaskFileRow {
+  key : String
+  message : String
+  index : Int
+  name : String
+  mime : String
+  image : Bool
+  size : Int64
+  at_ms : Int64
+}
+
+///|
+/// A GitHub repository's snapshot in a Task together (`RepoSnapshot`).
+#derive(Eq, Debug)
+pub struct RepoSnapshotRow {
+  slug : String
+  owner : String
+  repo : String
+  reference : String
+  sha : String
+  size : Int64
+  removable : Bool
+  file : TaskFileRow
+}
+
+///|
+/// `owner/repo`.
+pub fn RepoSnapshotRow::name(self : RepoSnapshotRow) -> String {
+  self.owner + "/" + self.repo
+}
+
+///|
+/// A Feishu or Lark document's snapshot (`TaskDocSnapshot`): its title and where it lives "" where not said.
+#derive(Eq, Debug)
+pub struct DocSnapshotRow {
+  slug : String
+  provider : String
+  title : String
+  source : String
+  removable : Bool
+  file : TaskFileRow
+}
+
+///|
+/// A Task's files: whether they were read, being indexed or failed (`status` ready, indexing, error, "" not read yet),
+/// the files, and, in a Team Workspace's Task together (`team`), its snapshots, the sandbox changes to them (with their
+/// deleted list, "" none) and the slugs being refreshed or removed. A Task together keeps its files in its own folder.
+#derive(Eq, Debug)
+pub struct TaskFilesView {
+  task : String
+  status : String
+  files : Array[TaskFileRow]
+  team : Bool
+  repos : Array[RepoSnapshotRow]
+  docs : Array[DocSnapshotRow]
+  changes : Array[(String, String)]
+  busy : Array[String]
+}
+
+///|
+/// The first files a long list shows before its fold, and the most it shows whole (TaskFilesSection.tsx `FILE_FOLD`).
+pub let task_files_head : Int = 5
+
+///|
+pub let task_files_whole : Int = 8
+
+///|
+/// A document link's provider by its host (doc-snapshots.ts `docProviderOfHost`), where `text` is one supported link and
+/// nothing else (`parseDocLink`): `https://<host>/docx/<token>` or `/wiki/<token>`; "" otherwise.
+pub fn doc_link_provider(text : String) -> String {
+  let t = text.trim(" \t\r\n").to_string()
+  if !t.starts_with("https://") {
+    return ""
+  }
+  let rest = t.slice(8, t.length())
+  let slash = rest.index_of("/")
+  if slash <= 0 {
+    return ""
+  }
+  let host = rest.slice(0, slash)
+  for i in 0..<rest.length() {
+    let c = rest.code_unit_at(i)
+    if c <= 0x20 || c >= 0x7F || c == 0x22 || c == 0x3C || c == 0x3E {
+      return ""
+    }
+  }
+  let path = rest.slice(slash, rest.length())
+  let token = if path.starts_with("/docx/") || path.starts_with("/wiki/") { path.slice(6, path.length()) } else { "" }
+  if token == "" || !word_unit(token.code_unit_at(0)) {
+    return ""
+  }
+  // (what a sentence puts after a link is not part of it)
+  let last = token.code_unit_at(token.length() - 1)
+  if [0x2E, 0x2C, 0x3B, 0x3A, 0x21, 0x3F, 0x29, 0x5D, 0x27].contains(last) {
+    return ""
+  }
+  let low = lower(host)
+  for x in [("feishu.cn", "feishu"), ("larkoffice.com", "feishu"), ("larksuite.com", "lark")] {
+    if low == x.0 || low.ends_with("." + x.0) {
+      return x.1
+    }
+  }
+  ""
+}
+
+fn word_unit(c : Int) -> Bool {
+  (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x5F || c == 0x2D
+}
+
+///|
+/// The new branch a pull request of a reviewed change starts with (repo-snapshot-branch.ts `defaultRepoSnapshotBranch`).
+pub fn snapshot_branch_default(proposal : String) -> String {
+  "comma/changes-" + (if proposal.length() > 8 { proposal.slice(0, 8) } else { proposal })
+}
+
+///|
+/// Why `branch` cannot be a pull request's new branch into `base` (`repoSnapshotBranchProblem`): `invalid`, `base` the
+/// base branch itself, "" it can.
+pub fn snapshot_branch_problem(branch : String, base : String) -> String {
+  let n = branch.length()
+  if n == 0 || n > 200 || branch == "HEAD" {
+    return "invalid"
+  }
+  let mut hex = n == 40
+  for i in 0..<n {
+    let c = branch.code_unit_at(i)
+    if !(word_unit(c) || c == 0x2E || c == 0x2F) {
+      return "invalid"
+    }
+    if !((c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66)) {
+      hex = false
+    }
+  }
+  let first = branch.code_unit_at(0)
+  if hex || first == 0x2D || first == 0x2F || first == 0x2E || branch.ends_with("/") || branch.ends_with(".") || branch.ends_with(".lock") {
+    return "invalid"
+  }
+  for part in ["..", "//", "/.", ".lock/"] {
+    if branch.contains(part) {
+      return "invalid"
+    }
+  }
+  let bare = if base.starts_with("refs/heads/") { base.slice(11, base.length()) } else { base }
+  if lower(branch) == lower(bare) { "base" } else { "" }
+}
+
+///|
+/// A sandbox's change to a snapshot under review (`PreviewState`): what it is of, being read, read (what names it, the
+/// base it goes into, its files), or refused.
+#derive(Eq, Debug)
+pub struct ChangeReview {
+  task : String
+  slug : String
+  changes : String
+  loading : Bool
+  proposal : String
+  base : String
+  sha : String
+  files : Array[ChangedFile]
+  refused : Option[WorkEnd]
+}
+
+///|
+/// The files of a reviewed change not shown whole, which the person confirms before it opens (`unshown`).
+pub fn ChangeReview::unshown(self : ChangeReview) -> Array[String] {
+  let out : Array[String] = []
+  for f in self.files {
+    if f.binary || f.truncated {
+      out.push(f.path)
+    }
+  }
+  out
+}
+
+///|
+/// The repositories an import chooses from: `status` loading, ready, failed or `unconnected` (no GitHub account), each
+/// by owner, name and default branch; and the chosen one's branches (None being read).
+#derive(Eq, Debug)
+pub struct RepoChoices {
+  status : String
+  repos : Array[(String, String, String)]
+  branches_for : String
+  branches : Option[Array[String]]
+}
+
+// --- A Task together's people -------------------------------------------------------------------------------------
+
+///|
+/// Someone in a Task together (TaskMembers.tsx `Row`): who (their User id, else their seat's address), by name, the
+/// address of a guest who joined by name ("" none), the host's seat a fresh link is sent for ("" none), whether their
+/// face is an "@" (not on Comma yet), whether they joined by the emailed link, and their part: host, invited, active.
+#derive(Eq, Debug)
+pub struct TaskPerson {
+  id : String
+  name : String
+  email : String
+  seat : String
+  at_sign : Bool
+  guest : Bool
+  role : String
+}
+
+///|
+/// A Task together's people: the account's part (`host`, `member`), its membership ("" the host's), who is in it, and,
+/// where the host can add people after it started (`open`), how many it takes and has.
+#derive(Eq, Debug)
+pub struct TaskPeople {
+  task : String
+  role : String
+  membership : String
+  people : Array[TaskPerson]
+  open : Bool
+  limit : Int
+  count : Int
+}
+
+///|
+/// The room left in a Task that takes people.
+pub fn TaskPeople::left(self : TaskPeople) -> Int {
+  if self.open && self.limit > self.count { self.limit - self.count } else { 0 }
+}
+
+///|
+/// The most people one add takes (contract.ts `COLLABORATION_MAX_ADDED_PEOPLE`).
+pub let task_people_added_most : Int = 20
+
+// --- What a tab previews ------------------------------------------------------------------------------------------
+
+///|
+/// A run of a mail's line: its words, and where they go ("" words alone).
+#derive(Eq, Debug)
+pub struct MailRun {
+  text : String
+  href : String
+}
+
+///|
+/// An email as the sidebar reads it (MailPreviewPanel.tsx): its paragraphs of lines, each a list item or not.
+#derive(Eq, Debug)
+pub struct MailView {
+  href : String
+  title : String
+  sender : String
+  recipients : String
+  at_ms : Int64
+  body : Array[Array[(Bool, Array[MailRun])]]
+}
+
+///|
+/// A still.fail chat's message: its number, whether a person wrote it, its words, when, and its card: what was chosen,
+/// whether it is closed, its options.
+#derive(Eq, Debug)
+pub struct StillfailRow {
+  seq : Int64
+  person : Bool
+  text : String
+  at_ms : Int64
+  card : Option[(String, Bool, Array[String])]
+}
+
+///|
+/// A still.fail chat (StillfailPreviewPanel.tsx): `status` need, running, done or failed.
+#derive(Eq, Debug)
+pub struct StillfailView {
+  href : String
+  title : String
+  station : String
+  status : String
+  note : String
+  offline : Bool
+  messages : Array[StillfailRow]
+}
+
+///|
+/// What a link tab shows: read, an email, a still.fail chat, or nothing it can show.
+#derive(Eq, Debug)
+pub enum LinkView {
+  LinkLoading
+  LinkMail(MailView)
+  LinkStillfail(StillfailView)
+  LinkGone
+}
+
+///|
+/// Whether a link is a still.fail chat's (useLinkPreview.ts `isStillfailChatLink`) or an email's (`isMailPreviewLink`):
+/// `stillfail`, `mail`, "" neither: what opens it opens it as a tab of the sidebar.
+pub fn link_tab_kind(href : String) -> String {
+  let h = href.trim(" \t\r\n").to_string()
+  for base in ["https://app.youdid.wtf/o/", "https://still.fail/o/"] {
+    if h.starts_with(base) {
+      let parts = h.slice(base.length(), h.length()).split("/")
+      let mut n = 0
+      for p in parts {
+        if p.to_string() == "" {
+          break
+        }
+        n += 1
+      }
+      return if n >= 3 { "stillfail" } else { "" }
+    }
+  }
+  for base in ["https://outlook.office.com/", "https://outlook.office365.com/", "https://outlook.live.com/", "https://mail.google.com/"] {
+    if h.starts_with(base) {
+      return "mail"
+    }
+  }
+  ""
+}
+
+///|
+/// The provider a mail link is of (`providerFromHref`): its brand and name.
+pub fn mail_provider(href : String) -> (String, String) {
+  if href.starts_with("https://mail.google.com/") { ("gmail", "Gmail") } else { ("outlook", "Outlook") }
+}
+
+// --- What is asked, and how it ends ---------------------------------------------------------------------------------
+
+///|
+/// What the Task's details and the sidebar's tabs ask of the host. A Task is its conversation's id.
+#derive(Eq, Debug)
+pub enum WorkCmd {
+  ReadTask(String)
+  // (the scope: "" the whole branch, `uncommitted`, or a commit's sha)
+  ReadChanges(String, String)
+  OpenPull(String, Bool)
+  // (its title "" left as it is, its description None left; a draft marked ready)
+  UpdatePull(String, String, Option[String], Bool)
+  MergePull(String, Int64, String)
+  OpenTerminal(String)
+  OpenScreen(String)
+  ReadFiles(String)
+  ReadRepos
+  ReadBranches(String, String)
+  // (task, owner, repo, ref; whether it is one already there, refreshed)
+  ImportRepo(String, String, String, String, Bool)
+  RemoveRepo(String, RepoSnapshotRow)
+  ImportDoc(String, String, Bool)
+  RemoveDoc(String, String)
+  // (task, the snapshot's slug and commit, the change and its deleted list)
+  ReviewChange(String, String, String, String, String)
+  // (… the proposal reviewed, the new branch, title, description)
+  OpenChange(String, String, String, (String, String), String, String, String, String)
+  ReadPeople(String)
+  // Subscribe/unsubscribe live member status for a collaborative Task (e.g. HoverCard on board cards).
+  WatchPeople(String, Bool)
+  // (task, who; their name)
+  RemovePerson(String, String, String)
+  // (task, the seat; its address)
+  ResendInvite(String, String, String)
+  AddPeople(String, Array[String])
+  // (task, its membership)
+  LeaveTask(String, String)
+  // (the attachment's id, task, message, index)
+  StoreFile(Int, String, String, Int)
+  // (read again though kept)
+  ReadLink(String, String, Bool)
+}
+
+///|
+/// The end of something asked (comma_core `WorkDone`): what it was, its Task and what of it, whether it was done, the
+/// server's code and status where not, what the answer says of it, and words for what went wrong where the model says
+/// it ("" none).
+#derive(Eq, Debug)
+pub struct WorkEnd {
+  op : String
+  task : String
+  key : String
+  ok : Bool
+  code : String
+  status : Int
+  says : Array[(String, String)]
+  words : String
+}
+
+///|
+/// What the answer says under `key` ("" nothing).
+pub fn WorkEnd::said(self : WorkEnd, key : String) -> String {
+  for x in self.says {
+    if x.0 == key {
+      return x.1
+    }
+  }
+  ""
+}
+
+///|
+/// What the bridge tells of a Task's work.
+#derive(Eq, Debug)
+pub enum WorkFeed {
+  // (the account's User id)
+  Me(String)
+  Coding(Array[CodingTask])
+  // (the folders of the Tasks together shown)
+  Folders(Array[TaskFilesView])
+  // (the details of the Task whose conversation the sidebar shows)
+  SideDetail(Option[TaskDetail])
+  // (its conversation is read for the first time)
+  SideLoading(Bool)
+  People(Array[TaskPeople])
+  Links(Array[(String, LinkView)])
+  Review(Option[ChangeReview])
+  Repos(RepoChoices)
+  Ended(WorkEnd)
+}
+
+///|
+/// A Task's work in the model: what was read, what ended last (its number, for the dialog that waits on it), and what
+/// this client asked that is said another way (a snapshot refreshed, not imported).
+pub struct TaskWork {
+  me : signals::Signal[String]
+  coding : signals::Signal[Array[CodingTask]]
+  folders : signals::Signal[Array[TaskFilesView]]
+  side_detail : signals::Signal[Option[TaskDetail]]
+  side_loading : signals::Signal[Bool]
+  people : signals::Signal[Array[TaskPeople]]
+  links : signals::Signal[Array[(String, LinkView)]]
+  review : signals::Signal[Option[ChangeReview]]
+  repos : signals::Signal[RepoChoices]
+  ended : signals::Signal[(Int, Option[WorkEnd])]
+  priv mut refreshing : Array[String]
+}
+
+///|
+/// No repositories read.
+pub let repo_choices_none : RepoChoices = RepoChoices::{ status: "loading", repos: [], branches_for: "", branches: None }
+
+fn TaskWork::new() -> TaskWork {
+  TaskWork::{
+    me: signals::signal(""),
+    coding: signals::signal([]),
+    folders: signals::signal([]),
+    side_detail: signals::signal(None),
+    side_loading: signals::signal(false),
+    people: signals::signal([]),
+    links: signals::signal([]),
+    review: signals::signal(None),
+    repos: signals::signal(repo_choices_none),
+    ended: signals::signal((0, None)),
+    refreshing: [],
+  }
+}
+
+fn TaskWork::forget(self : TaskWork) -> Unit {
+  self.me.set("")
+  self.coding.set([])
+  self.folders.set([])
+  self.side_detail.set(None)
+  self.side_loading.set(false)
+  self.people.set([])
+  self.links.set([])
+  self.review.set(None)
+  self.repos.set(repo_choices_none)
+  self.refreshing = []
+}
+
+///|
+/// The account's User id ("" not known).
+pub fn AppModel::user_id(self : AppModel) -> String {
+  self.more.work.me.get()
+}
+
+///|
+/// Task `task`'s coding work (None: not a sandbox Task, or nothing known of it).
+pub fn AppModel::coding_task(self : AppModel, task : String) -> Option[CodingTask] {
+  for c in self.more.work.coding.get() {
+    if c.task == task {
+      return Some(c)
+    }
+  }
+  None
+}
+
+///|
+/// Task `task`'s details beyond its listed self, where it is the one open or the one beside it.
+pub fn AppModel::task_detail_of(self : AppModel, task : String) -> Option[TaskDetail] {
+  for s in [self.more.task_detail, self.more.work.side_detail] {
+    match s.get() {
+      Some(d) if d.id == task => return Some(d)
+      _ => ()
+    }
+  }
+  None
+}
+
+///|
+/// Whether Task `task`'s Agent is in a turn (its participants as the Tasks' stream says them, or its conversation's
+/// status).
+pub fn AppModel::activity_working(self : AppModel, task : String) -> Bool {
+  for p in self.more.task_participants.get() {
+    if p.conversation == task && p.state == "active" {
+      return true
+    }
+  }
+  match self.more.participant_status.get() {
+    Some(p) => p.thread == task && p.state == "active"
+    None => false
+  }
+}
+
+///|
+/// Task `task`'s files as read (None not read): a Task together's folder, else the files its Agents attached.
+pub fn AppModel::task_files_view(self : AppModel, task : String) -> Option[TaskFilesView] {
+  for v in self.more.work.folders.get() {
+    if v.task == task {
+      return Some(v)
+    }
+  }
+  match self.task_detail_of(task) {
+    Some(d) if d.files_status != "" => Some(TaskFilesView::{ task, status: d.files_status, files: d.files, team: false, repos: [], docs: [], changes: [], busy: [] })
+    _ => None
+  }
+}
+
+///|
+/// Task `task`'s people (None: no Task together, or not read).
+pub fn AppModel::task_people(self : AppModel, task : String) -> Option[TaskPeople] {
+  for p in self.more.work.people.get() {
+    if p.task == task {
+      return Some(p)
+    }
+  }
+  None
+}
+
+///|
+/// A Task's file by its preview's key, whichever of the Tasks shown has it; a document's snapshot by its title.
+pub fn AppModel::task_file_row(self : AppModel, key : String) -> Option[TaskFileRow] {
+  for v in self.more.work.folders.get() {
+    for f in v.files {
+      if f.key == key {
+        return Some(f)
+      }
+    }
+    for r in v.repos {
+      if r.file.key == key {
+        return Some(r.file)
+      }
+    }
+    for d in v.docs {
+      if d.file.key == key {
+        return Some(if d.title != "" { TaskFileRow::{ ..d.file, name: d.title + ".md" } } else { d.file })
+      }
+    }
+  }
+  for s in [self.more.task_detail, self.more.work.side_detail] {
+    match s.get() {
+      Some(d) => {
+        for f in d.files {
+          if f.key == key {
+            return Some(f)
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  None
+}
+
+///|
+/// What link `href` previews as (None never asked).
+pub fn AppModel::link_view(self : AppModel, href : String) -> Option[LinkView] {
+  for l in self.more.work.links.get() {
+    if l.0 == href {
+      return Some(l.1)
+    }
+  }
+  None
+}
+
+///|
+/// Something a Task's details or a tab asks of the host.
+pub fn AppModel::ask_work(self : AppModel, c : WorkCmd) -> Unit {
+  self.act(AppAction::More(MoreAct::Do(MoreCmd::Work(c))))
+}
+
+// (what is asked, noted where its end is said another way)
+fn AppModel::note_work(self : AppModel, c : WorkCmd) -> Unit {
+  let w = self.more.work
+  match c {
+    WorkCmd::ImportRepo(task, owner, repo, _, true) => w.refreshing.push("repo:" + task + ":" + owner + "/" + repo)
+    WorkCmd::ImportDoc(task, url, true) => w.refreshing.push("doc:" + task + ":" + url)
+    WorkCmd::ReviewChange(_, _, _, _, _) => w.review.set(None)
+    _ => ()
+  }
+}
+
+fn AppModel::was_refreshing(self : AppModel, key : String) -> Bool {
+  let keep : Array[String] = []
+  let mut was = false
+  for k in self.more.work.refreshing {
+    if k == key && !was { was = true } else { keep.push(k) }
+  }
+  self.more.work.refreshing = keep
+  was
+}
+
+fn AppModel::work_fed(self : AppModel, f : WorkFeed) -> Array[Effect] {
+  let w = self.more.work
+  match f {
+    WorkFeed::Me(id) => if signals::untracked(fn() { w.me.get() }) != id { w.me.set(id) }
+    WorkFeed::Coding(xs) => if signals::untracked(fn() { w.coding.get() }) != xs { w.coding.set(xs) }
+    WorkFeed::Folders(xs) => if signals::untracked(fn() { w.folders.get() }) != xs { w.folders.set(xs) }
+    WorkFeed::SideDetail(x) => if signals::untracked(fn() { w.side_detail.get() }) != x { w.side_detail.set(x) }
+    WorkFeed::SideLoading(on) => if signals::untracked(fn() { w.side_loading.get() }) != on { w.side_loading.set(on) }
+    WorkFeed::People(xs) => if signals::untracked(fn() { w.people.get() }) != xs { w.people.set(xs) }
+    WorkFeed::Links(xs) => {
+      if signals::untracked(fn() { w.links.get() }) != xs {
+        w.links.set(xs)
+      }
+      self.links_named(xs)
+    }
+    WorkFeed::Review(x) => if signals::untracked(fn() { w.review.get() }) != x { w.review.set(x) }
+    WorkFeed::Repos(x) => if signals::untracked(fn() { w.repos.get() }) != x { w.repos.set(x) }
+    WorkFeed::Ended(e) => {
+      let fx = self.work_ended(e)
+      w.ended.set((signals::untracked(fn() { w.ended.get() }).0 + 1, Some(e)))
+      return fx
+    }
+  }
+  []
+}
+
+///|
+/// Why a repository was not imported or refreshed (RepoSnapshotDialog.tsx `repoSnapshotFailure`), as its message's key.
+pub fn repo_snapshot_failure(code : String, status : Int) -> String {
+  match code {
+    "github_not_connected" => return "repo_snapshot_not_connected"
+    "github_reauthorization_required" => return "repo_snapshot_reauthorize"
+    "repository_too_large" => return "repo_snapshot_too_large"
+    "repository_not_found" => return "repo_snapshot_not_found"
+    "github_failed" => return "repo_snapshot_github_failed"
+    _ => ()
+  }
+  match status {
+    413 => "repo_snapshot_too_large"
+    422 => "repo_snapshot_not_found"
+    400 => "repo_snapshot_invalid"
+    403 | 404 => "repo_snapshot_forbidden"
+    502 => "repo_snapshot_github_failed"
+    _ => "repo_snapshot_failed"
+  }
+}
+
+///|
+/// Why a document was not imported (docImportFailure.ts): its message's key and arguments, and whether the way out is to
+/// connect the account again. A size is given in bytes (`bytes`): the view writes it as its words need.
+pub fn doc_import_failure(e : WorkEnd) -> (String, Array[(String, String)], Bool) {
+  match e.code {
+    "feishu_not_connected" => ("doc_import_error_not_connected_feishu", [], true)
+    "lark_not_connected" => ("doc_import_error_not_connected_lark", [], true)
+    "feishu_reauthorization_required" => ("doc_import_error_reauthorize_feishu", [], true)
+    "lark_reauthorization_required" => ("doc_import_error_reauthorize_lark", [], true)
+    "doc_scope_missing" => if e.said("scope") != "" { ("doc_import_error_scope", [("scope", e.said("scope"))], true) } else { ("doc_import_error_scope_unknown", [], true) }
+    "doc_access_denied" => ("doc_import_error_access_denied", [], false)
+    "doc_not_found" => ("doc_import_error_not_found", [], false)
+    "unsupported_doc_type" => ("doc_import_error_unsupported", [], false)
+    "doc_too_large" => if e.said("limit_bytes") != "" { ("doc_import_error_too_large", [("bytes", e.said("limit_bytes"))], false) } else { ("doc_import_error_too_large_unknown", [], false) }
+    "invalid_doc_url" => ("doc_import_link_invalid", [], false)
+    "task_closed" => ("doc_import_error_task_closed", [], false)
+    "doc_fetch_failed" => ("doc_import_error_fetch_failed", [], false)
+    _ => ("doc_import_failed", [], false)
+  }
+}
+
+///|
+/// What a refused preview or pull request of a change says (RepoSnapshotPrDialog.tsx `repoSnapshotPrFailure`): its
+/// message's key and arguments, and what the person can do: `reload` the diff, `connect` GitHub, "" nothing here.
+pub fn snapshot_pr_failure(e : WorkEnd, repo : String, branch : String) -> (String, Array[(String, String)], String) {
+  let at = e.said("branch")
+  match e.code {
+    "proposal_changed" => ("repo_snapshot_pr_changed", [], "reload")
+    "base_sha_mismatch" | "snapshot_changed" => ("repo_snapshot_pr_snapshot_changed", [], "reload")
+    "github_not_connected" => ("repo_snapshot_pr_not_connected", [], "connect")
+    "github_reauthorization_required" => ("repo_snapshot_pr_reauthorize", [], "connect")
+    "branch_exists" => ("repo_snapshot_pr_branch_exists", [("branch", if at != "" { at } else { branch })], "")
+    "github_write_forbidden" => ("repo_snapshot_pr_write_forbidden", [("repo", repo)], "")
+    "workflow_files_not_allowed" => ("repo_snapshot_pr_workflows", [], "")
+    "base_ref_not_branch" => ("repo_snapshot_pr_base_not_branch", [], "")
+    "repository_not_found" => ("repo_snapshot_pr_repo_not_found", [("repo", repo)], "")
+    "task_closed" => ("repo_snapshot_pr_task_closed", [], "")
+    "changes_too_large" => ("repo_snapshot_pr_too_large", [("limit", if e.said("limit_files") != "" { e.said("limit_files") } else { "500" })], "")
+    "pull_request_failed" => if at != "" { ("repo_snapshot_pr_partly_failed", [("branch", at)], "") } else { ("repo_snapshot_pr_failed", [], "") }
+    "invalid_changes" => ("repo_snapshot_pr_invalid_changes", [("reason", e.said("message"))], "")
+    "no_changes" => ("repo_snapshot_pr_no_changes", [], "")
+    "changes_not_found" => ("repo_snapshot_pr_changes_not_found", [], "")
+    "github_failed" => ("repo_snapshot_pr_github_failed", [], "")
+    _ =>
+      match e.status {
+        403 | 404 => ("repo_snapshot_pr_forbidden", [], "")
+        502 => ("repo_snapshot_pr_github_failed", [], "")
+        _ => ("repo_snapshot_pr_failed", [], "")
+      }
+  }
+}
+
+///|
+/// Why people were not added (people/startFailure.ts `addMembersFailure`): its message's key and arguments.
+pub fn add_people_failure(e : WorkEnd, limit : Int) -> (String, Array[(String, String)]) {
+  match e.code {
+    "members_fixed" => ("people_member_add_failed_fixed", [])
+    "task_closed" => ("people_member_add_failed_closed", [])
+    "member_limit_reached" => ("people_member_add_failed_limit", [("limit", limit.to_string())])
+    "invite_daily_limit_reached" => ("people_start_failed_invite_daily_limit", [])
+    _ => ("task_requests_failed", [])
+  }
+}
+
+// (how what was asked ended, said where the person is, and what follows from it)
+fn AppModel::work_ended(self : AppModel, e : WorkEnd) -> Array[Effect] {
+  let good = fn(said : String, args : Array[(String, String)], actions : Array[(String, AppAction)]) { self.say("", said~, said_args=args, tone=NoticeTone::NoticeDone, actions~) }
+  let bad = fn(said : String, args : Array[(String, String)], detail : String) { self.say("", said~, said_args=args, detail~, tone=NoticeTone::NoticeFailed) }
+  let plugins = [("doc_import_error_connect", AppAction::Navigate(Route::Place(Nav::Plugins)))]
+  match e.op {
+    "pull_open" | "pull_update" | "pull_ready" | "pull_merge" =>
+      if e.ok {
+        match e.op {
+          // (the card shows it in place; the toast opens it on GitHub for one who wants to go there now)
+          "pull_open" => good("coding_pr_opened", [], [("coding_pr_open", AppAction::Surface(SurfaceAct::OpenExternal(e.said("url"))))])
+          "pull_update" => good("coding_pr_updated", [], [])
+          "pull_ready" => good("coding_pr_readied", [], [])
+          _ => good("coding_pr_merged", [], [])
+        }
+      } else {
+        bad("coding_pr_failed", [("reason", e.code)], "")
+      }
+    "terminal" => if e.ok { return self.open_terminal(e.task, e.said("url")) } else { bad("coding_terminal_unavailable", [], "") }
+    "screen" =>
+      if e.ok {
+        return self.sidebar_open_tab(SideTab::Screen(ScreenTab::{ device: e.said("device"), task: e.task }))
+      } else {
+        bad(match e.code {
+          "forbidden" => "coding_screen_owner_only"
+          "sandbox_has_no_screen" => "coding_screen_none"
+          "sandbox_not_running" => "coding_screen_unavailable"
+          "sandbox_unreachable" => "coding_screen_unreachable"
+          _ => "coding_screen_failed"
+        }, [], "")
+      }
+    "repo_import" => {
+      let name = e.said("name")
+      if self.was_refreshing("repo:" + e.task + ":" + name) {
+        if e.ok { good("task_panel_snapshot_refreshed", [("name", name)], []) } else { bad(repo_snapshot_failure(e.code, e.status), [], "") }
+      }
+    }
+    "repo_remove" => if e.ok { good("task_panel_snapshot_removed", [("name", e.said("name"))], []) } else { bad("task_panel_snapshot_remove_failed", [], "") }
+    "doc_import" =>
+      if self.was_refreshing("doc:" + e.task + ":" + e.said("link")) {
+        if e.ok {
+          good("doc_import_refreshed", [], [])
+        } else {
+          self.say("", said="doc_import_refresh_failed", detail=e.words, tone=NoticeTone::NoticeFailed, actions=if doc_import_failure(e).2 { plugins } else { [] })
+        }
+      } else if e.ok {
+        good("doc_import_done", [], [])
+      }
+    "doc_remove" => if e.ok { good("doc_snapshot_removed", [], []) } else { bad("doc_snapshot_remove_failed", [], "") }
+    "change_open" => if e.ok { good("repo_snapshot_pr_opened", [("number", e.said("number"))], [("repo_snapshot_pr_view", AppAction::Surface(SurfaceAct::OpenExternal(e.said("url"))))]) }
+    "person_remove" => if e.ok { good("people_member_removed_toast", [("name", e.said("name"))], []) } else { bad("task_requests_failed", [], "") }
+    "person_resend" => if e.ok { good("people_member_resent_toast", [("email", e.said("name"))], []) } else { bad(if e.code == "invite_daily_limit_reached" { "people_start_failed_invite_daily_limit" } else { "task_requests_failed" }, [], "") }
+    "person_add" =>
+      if e.ok {
+        good("people_member_added_toast", [("count", e.said("count"))], [])
+      } else {
+        let limit = match signals::untracked(fn() { self.task_people(e.task) }) { Some(p) => p.limit; None => 0 }
+        let (key, args) = add_people_failure(e, limit)
+        bad(key, args, "")
+      }
+    "leave" =>
+      if e.ok {
+        good("people_member_left_toast", [], [])
+        // (the Task is gone from the account's lists: it goes back to them, without it left behind)
+        let fx = self.sidebar_close(["task:" + e.task])
+        match signals::untracked(fn() { self.route.get() }) {
+          Route::Tasks(v, f, Some(id)) if id == e.task => {
+            self.route.set(Route::Tasks(v, f, None))
+            for x in self.sidebar_follow() {
+              fx.push(x)
+            }
+          }
+          Route::Tasks(TasksView::Inbox, _, None) if signals::untracked(fn() { self.split.selected.get() }) == Some(e.task) => {
+            self.split.selected.set(None)
+            self.split.pending_created.set(None)
+            for x in self.sidebar_follow() {
+              fx.push(x)
+            }
+          }
+          _ => ()
+        }
+        return fx
+      } else {
+        bad("task_requests_failed", [], "")
+      }
+    "store_file" => {
+      let id = int_of(e.key)
+      if e.ok {
+        self.set_attachment(id, AttachStage::Attached(e.said("path")))
+      } else {
+        self.drop_attachment(id)
+        bad("task_panel_file_attach_failed", [], "")
+      }
+    }
+    _ => ()
+  }
+  []
+}
+
+fn int_of(s : String) -> Int {
+  let (n, _) = number_at(s, 0)
+  n
+}
+
+fn AppModel::drop_attachment(self : AppModel, id : Int) -> Unit {
+  let keep : Array[Attachment] = []
+  for a in signals::untracked(fn() { self.ui.attachments.get() }) {
+    if a.id != id {
+      keep.push(a)
+    }
+  }
+  self.ui.attachments.set(keep)
+}
+
+///|
+/// A Task's file added to the message being written in `thread` by reference (TaskFileMenu.tsx `onAttachFile`): its
+/// tile stands in the composer at once; a Task together's is in its folder already, a message's attachment is put in the
+/// workspace's files first. One already there is not added twice.
+pub fn AppModel::attach_task_file(self : AppModel, thread : String, task : String, f : TaskFileRow) -> Unit {
+  for a in signals::untracked(fn() { self.attachments_for(thread) }) {
+    if a.name == f.name && a.size == f.size {
+      return
+    }
+  }
+  let id = self.ui.next()
+  let now = signals::untracked(fn() { self.ui.attachments.get() }).copy()
+  let here = f.key.starts_with("file:")
+  now.push(Attachment::{ id, name: f.name, size: f.size, thread, stage: if here { AttachStage::Attached(f.key.slice(5, f.key.length())) } else { AttachStage::Attaching } })
+  self.ui.attachments.set(now)
+  if !here {
+    self.ask_work(WorkCmd::StoreFile(id, task, f.message, f.index))
+  }
+}
+
+///|
+/// A Task's file opened in the sidebar's preview.
+pub fn AppModel::open_task_row(self : AppModel, f : TaskFileRow) -> Unit {
+  self.note_preview_name(f.key, f.name)
+  self.act(AppAction::SetSidebarTab(SidebarTab::Files))
+  self.act(AppAction::More(MoreAct::PreviewOpen(f.key)))
+}
+
+///|
+/// The file of preview `key` (`chat_file_by_key`), or where no message read carries it, the one a Task's files list.
+pub fn AppModel::previewed_file(self : AppModel, key : String) -> Option[ChatFile] {
+  match self.chat_file_by_key(key) {
+    Some(f) => Some(f)
+    None =>
+      match self.task_file_row(key) {
+        Some(f) => Some(ChatFile::{ message: f.message, index: f.index, name: f.name, mime: f.mime, kind: if f.image { "image" } else { "file" }, path: "", size: f.size, local: false })
+        None => None
+      }
+  }
+}

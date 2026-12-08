@@ -40,6 +40,7 @@ import {
   activeSidebarChat,
   chatSidebarBrowserPageSessionId,
   chatSidebarHostKey,
+  peopleSidebarHost,
   useChatSidebar,
   useRegisterChatSidebarHost,
   type ChatSidebarHost,
@@ -161,9 +162,11 @@ vi.mock("../../chat/conversation/useConversation", () => {
 vi.mock("../../chat/conversation/ConversationView", () => ({
   ConversationView: ({
     onOpenConversationRef,
+    onOpenInCommaBrowser,
     onOpenPage,
     state,
   }: {
+    onOpenInCommaBrowser?: (url: string) => void;
     onOpenConversationRef?: (conversationRef: {
       conversationId: string;
       groupId: string;
@@ -178,6 +181,16 @@ vi.mock("../../chat/conversation/ConversationView", () => ({
       {onOpenPage ? (
         <button onClick={onOpenPage} type="button">
           Open task
+        </button>
+      ) : null}
+      {state.testConversationId === "task-people" ? (
+        <button
+          onClick={() =>
+            onOpenInCommaBrowser?.("https://still.fail/o/ws_link/station/chat-1")
+          }
+          type="button"
+        >
+          Open still.fail link
         </button>
       ) : null}
       {state.testConversationId === "task-a" ? (
@@ -998,6 +1011,18 @@ describe("ChatSidebar", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open task" }));
     await waitFor(() =>
       expect(router.state.location.pathname).toBe("/tasks/workspace-1/grp_test/task-a")
+    );
+  });
+
+  it("reads a link opened from a Task beside People in the Task's Workspace", async () => {
+    const { router } = renderSidebarRouter();
+    await act(() => router.navigate({ to: "/people" } as never));
+    expect(await screen.findByTestId("mock-conversation-task-people")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Open still.fail link" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("people-preview-workspaces")).toHaveTextContent(
+        "ws_task"
+      )
     );
   });
 
@@ -3359,8 +3384,35 @@ function resetBrowserSidebarMocks() {
   nativeBridge.platform = "web";
 }
 
+/** A page's host (People) with a Task open beside it, in a Workspace of its own. */
+function PeoplePageRoute() {
+  const { getSessionForHost, openChat } = useChatSidebar();
+  const host = peopleSidebarHost("ws_people");
+  useRegisterChatSidebarHost(host);
+  useEffect(() => {
+    openChat(peopleSidebarHost("ws_people"), {
+      conversationId: "task-people",
+      groupId: "grp_task",
+      kind: "agent_task",
+      title: "People task",
+      workspaceId: "ws_task",
+    });
+  }, [openChat]);
+  const previews = getSessionForHost?.(host)?.stillfailPreviews ?? [];
+  return (
+    <output data-testid="people-preview-workspaces">
+      {previews.map((preview) => preview.workspaceId).join(",")}
+    </output>
+  );
+}
+
 function renderSidebarRouter({ strictMode = false } = {}) {
   const rootRoute = createRootRoute({ component: SidebarLayout });
+  const peopleRoute = createRoute({
+    component: PeoplePageRoute,
+    getParentRoute: () => rootRoute,
+    path: "/people",
+  });
   const commaCenterRoute = createRoute({
     component: CommaCenterRoute,
     getParentRoute: () => rootRoute,
@@ -3378,7 +3430,12 @@ function renderSidebarRouter({ strictMode = false } = {}) {
   });
   const router = createRouter({
     history: createMemoryHistory({ initialEntries: ["/"] }),
-    routeTree: rootRoute.addChildren([commaCenterRoute, taskRoute, unsupportedRoute]),
+    routeTree: rootRoute.addChildren([
+      commaCenterRoute,
+      taskRoute,
+      unsupportedRoute,
+      peopleRoute,
+    ]),
   });
 
   const app = (

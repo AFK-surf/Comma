@@ -240,15 +240,14 @@ async function installHomeReturnFrameProbe(page: Page) {
     };
     type BadHomeFrame = {
       at: number;
-      chat: ElementFrame;
       composerInsideChat: boolean;
       composerPresent: boolean;
-      greet: ElementFrame;
+      deck: ElementFrame;
+      floating: ElementFrame;
+      floatingOpen: string | null;
+      greeting: ElementFrame;
       hash: string;
       layout: ElementFrame;
-      orderedColumns: boolean;
-      tasks: ElementFrame;
-      tasksSection: ElementFrame;
     };
     type HomeReturnFrameProbe = {
       badFrames: BadHomeFrame[];
@@ -336,79 +335,58 @@ async function installHomeReturnFrameProbe(page: Page) {
       }
 
       probe.frameSamples += 1;
-      const composer = routeOutlet?.querySelector<HTMLElement>(".comma-chat-composer");
-      const homeRoute = routeOutlet?.querySelector<HTMLElement>(
+      const desk = routeOutlet?.querySelector<HTMLElement>(
+        '[data-testid="home-first-principles"]'
+      );
+      const layout = desk?.querySelector<HTMLElement>(
+        ':scope > [data-testid="home-desk-layout"]'
+      );
+      const greeting = layout?.querySelector<HTMLElement>(
+        ':scope > [data-testid="fp-greeting-column"]'
+      );
+      const deck = layout?.querySelector<HTMLElement>(
+        '[data-testid="fp-deck-hemisphere"]'
+      );
+      const floatingWindow = routeOutlet?.querySelector<HTMLElement>(
+        '[data-testid="floating-router-window"]'
+      );
+      const homeRoute = floatingWindow?.querySelector<HTMLElement>(
         '.comma-chat-route[data-variant="home"]'
       );
-      const layout = homeRoute?.querySelector<HTMLElement>(
-        ':scope > [data-testid="home-responsive-layout"]'
-      );
-      const greet = layout?.querySelector<HTMLElement>(
-        ':scope > [data-testid="home-greet-rail"]'
-      );
-      const chat = layout?.querySelector<HTMLElement>(":scope > .comma-home-chat");
-      const tasks = layout?.querySelector<HTMLElement>(
-        ':scope > [data-testid="home-tasks-rail"]'
-      );
-      const tasksSection = tasks?.querySelector<HTMLElement>(
-        '[data-testid="home-tasks-section"]'
-      );
+      const composer = homeRoute?.querySelector<HTMLElement>(".comma-chat-composer");
       const layoutFrame = elementFrame(layout ?? null);
-      const greetFrame = elementFrame(greet ?? null);
-      const chatFrame = elementFrame(chat ?? null);
-      const tasksFrame = elementFrame(tasks ?? null);
-      const tasksSectionFrame = elementFrame(tasksSection ?? null);
-      // The rails' collapse handles are absolutely positioned overlays that
-      // ride the column boundaries, not columns of their own, so they are
-      // taken out of the grid before it is checked — and only while they
-      // really are out of flow, so an overlay that became a column would
-      // still be caught here.
-      const layoutChildren = Array.from(layout?.children ?? []);
-      const overlays = layoutChildren.filter(
-        (child) =>
-          child.classList.contains("comma-home-rail-handle") &&
-          getComputedStyle(child).position === "absolute"
-      );
-      const columns = layoutChildren.filter((child) => !overlays.includes(child));
-      const orderedColumns = Boolean(
-        layout &&
-        columns.length === 3 &&
-        columns[0] === greet &&
-        columns[1] === chat &&
-        columns[2] === tasks
-      );
-      const composerInsideChat = Boolean(!composer || chat?.contains(composer));
-      const starter = Boolean(routeOutlet?.querySelector('[data-testid="chat-empty"]'));
+      const greetingFrame = elementFrame(greeting ?? null);
+      const deckFrame = elementFrame(deck ?? null);
+      const floatingFrame = elementFrame(floatingWindow ?? null);
+      const composerInsideChat = Boolean(!composer || homeRoute?.contains(composer));
+      const starter = Boolean(homeRoute?.querySelector('[data-testid="chat-empty"]'));
       const history = homeRoute?.querySelector(
         '[data-message-id="msg-assistant-smoke"]'
       );
       const canonicalHome =
-        document.querySelectorAll('.comma-chat-route[data-variant="home"]').length ===
+        document.querySelectorAll('[data-testid="home-first-principles"]').length ===
           1 &&
-        document.querySelectorAll('[data-testid="home-responsive-layout"]').length ===
-          1 &&
-        orderedColumns &&
+        document.querySelectorAll('[data-testid="home-desk-layout"]').length === 1 &&
+        floatingWindow?.getAttribute("data-open") === "true" &&
         composerInsideChat &&
         Boolean(history) &&
         !starter &&
         isVisibleFrame(layoutFrame) &&
-        isVisibleFrame(greetFrame) &&
-        isVisibleFrame(chatFrame) &&
-        isVisibleFrame(tasksFrame) &&
-        isVisibleFrame(tasksSectionFrame);
+        isVisibleFrame(greetingFrame) &&
+        isVisibleFrame(deckFrame) &&
+        isVisibleFrame(floatingFrame);
 
       if (!canonicalHome && probe.badFrames.length < 20) {
         probe.badFrames.push({
           at: performance.now(),
-          chat: chatFrame,
           composerInsideChat,
           composerPresent: Boolean(composer),
-          greet: greetFrame,
+          deck: deckFrame,
+          floating: floatingFrame,
+          floatingOpen: floatingWindow?.getAttribute("data-open") ?? null,
+          greeting: greetingFrame,
           hash: window.location.hash,
           layout: layoutFrame,
-          orderedColumns,
-          tasks: tasksFrame,
-          tasksSection: tasksSectionFrame,
         });
       }
     };
@@ -696,7 +674,10 @@ test(
         processType: "undefined",
       });
 
-      await appWindow.getByRole("link", { name: "Inbox", exact: true }).click();
+      // The Inbox page stays at its address; the rail's bell now opens a popover.
+      await appWindow.evaluate(() => {
+        window.location.hash = "#/inbox";
+      });
       const inboxHeader = appWindow
         .getByTestId("inbox-conversation-rail")
         .locator('[data-slot="content-header"]');
@@ -877,37 +858,35 @@ test(
     try {
       useApi(chatStub.server);
       await signIn({ email: SHELL_E2E_EMAIL, userId: chatStub.userId });
-      // This test probes the classic three-column Home layout across Settings modal return.
-      await appWindow.evaluate(() => {
-        window.localStorage.setItem("comma.home.desk.v1", "0");
-        window.dispatchEvent(
-          new StorageEvent("storage", { key: "comma.home.desk.v1", newValue: "0" })
-        );
-      });
       await setElectronWindowContentSize(app, appWindow, { width: 1_600, height: 900 });
 
-      await expect(
-        appWindow.getByRole("region", { name: "Comma assistant" })
-      ).toBeVisible();
-      await expect(appWindow.getByTestId("home-responsive-layout")).toBeVisible();
+      await expect(appWindow.getByTestId("home-first-principles")).toBeVisible();
+      await expect(appWindow.getByTestId("home-desk-layout")).toBeVisible();
+      await expect(appWindow.getByTestId("fp-greeting-column")).toBeVisible();
+      await expect(appWindow.getByTestId("fp-deck-hemisphere")).toBeVisible();
       await expect
         .poll(() =>
           appWindow
-            .locator('.comma-chat-route[data-variant="home"]')
+            .getByTestId("home-first-principles")
             .evaluate((element) => element.getBoundingClientRect().width)
         )
         .toBeGreaterThan(1_100);
-      await expect(appWindow.getByTestId("home-greet-rail")).toBeVisible();
-      await expect(appWindow.getByTestId("home-tasks-rail")).toBeVisible();
 
-      const prompt = appWindow.getByRole("textbox", { name: "AI prompt" });
+      await appWindow.getByTestId("floating-router-button").click();
+      const floatingWindow = appWindow.getByTestId("floating-router-window");
+      await expect(floatingWindow).toHaveAttribute("data-open", "true");
+      await expect(
+        floatingWindow.getByRole("region", { name: "Comma assistant" })
+      ).toBeVisible();
+
+      const prompt = floatingWindow.getByRole("textbox", { name: "AI prompt" });
       await prompt.fill("keep this through settings");
-      await appWindow.getByRole("button", { name: "Send" }).click();
-      const assistantMessage = appWindow.locator(
+      await floatingWindow.getByRole("button", { name: "Send" }).click();
+      const assistantMessage = floatingWindow.locator(
         '[data-message-id="msg-assistant-smoke"]'
       );
       await expect(assistantMessage).toBeVisible();
-      await expect(appWindow.getByTestId("chat-empty")).toHaveCount(0);
+      await expect(floatingWindow.getByTestId("chat-empty")).toHaveCount(0);
 
       await openAppSettingsFromRail(appWindow);
       // Settings is a modal over the shell, not a location: the window stays on
@@ -960,11 +939,10 @@ test(
       // Home is behind the card the whole time, so dismissing it is the return.
       await appWindow.keyboard.press("Escape");
       await expect(settingsCard).toHaveCount(0);
-      await expect(
-        appWindow.getByRole("region", { name: "Comma assistant" })
-      ).toBeVisible();
+      await expect(appWindow.getByTestId("home-desk-layout")).toBeVisible();
+      await expect(floatingWindow).toHaveAttribute("data-open", "true");
       await expect(assistantMessage).toBeVisible();
-      await expect(appWindow.getByTestId("chat-empty")).toHaveCount(0);
+      await expect(floatingWindow.getByTestId("chat-empty")).toHaveCount(0);
       await waitForPaintFrames(appWindow);
 
       const probe = await finishHomeReturnFrameProbe(appWindow);
@@ -973,14 +951,6 @@ test(
       expect(probe.legacyAddedNodes).toBe(0);
       expect(probe.badFrames).toEqual([]);
     } finally {
-      await appWindow
-        .evaluate(() => {
-          window.localStorage.removeItem("comma.home.desk.v1");
-          window.dispatchEvent(
-            new StorageEvent("storage", { key: "comma.home.desk.v1", newValue: null })
-          );
-        })
-        .catch(() => undefined);
       await chatStub.close();
     }
   }

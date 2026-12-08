@@ -1,0 +1,96 @@
+// The Task Feed between the page and the core (useTaskFeed.ts over core/src/task-feed.ts): the page's commands become
+// comma_core's `TaskFeedCmd`s; the core's feed becomes the model's `TaskFeedData`, fed only as it changes.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+
+// (a status bucket as the feed's columns name it)
+fn feed_state(b : comma_protocol::TaskBucket) -> comma_app_state::TaskState {
+  match b {
+    comma_protocol::TaskBucket::NeedsReview => comma_app_state::TaskState::NeedsReview
+    comma_protocol::TaskBucket::Done => comma_app_state::TaskState::Done
+    comma_protocol::TaskBucket::Cancelled => comma_app_state::TaskState::Cancelled
+    comma_protocol::TaskBucket::Loops => comma_app_state::TaskState::Loops
+    _ => comma_app_state::TaskState::InProgress
+  }
+}
+
+///|
+/// The core's feed as the page reads it.
+pub fn task_feed_data(v : comma_core::TaskFeedView) -> comma_app_state::TaskFeedData {
+  let entries : Array[comma_app_state::FeedEntry] = []
+  for e in v.entries {
+    let milestones : Array[comma_app_state::FeedMilestone] = []
+    for s in e.milestones {
+      milestones.push(comma_app_state::FeedMilestone::{ title: s.title, at_ms: s.at_ms, message_id: s.message_id })
+    }
+    let media : Array[comma_app_state::FeedMedia] = []
+    for x in e.media {
+      media.push(comma_app_state::FeedMedia::{ attachment_id: x.attachment_id, mime_type: x.mime_type, width: x.width, height: x.height, filename: x.filename })
+    }
+    let files : Array[comma_app_state::FeedFile] = []
+    for f in e.files {
+      files.push(comma_app_state::FeedFile::{ name: f.name, mime_type: f.mime_type })
+    }
+    entries.push(comma_app_state::FeedEntry::{
+      id: e.id,
+      conversation: e.conversation_id,
+      group: e.group_id,
+      title: e.task_title,
+      state: feed_state(e.bucket),
+      occurred_ms: e.occurred_ms,
+      review_version: e.review_version,
+      trigger_text: e.trigger_text,
+      outcome_text: e.outcome_text,
+      outcome_message_id: e.outcome_message_id,
+      milestones,
+      milestone_count: e.milestone_count,
+      media,
+      files,
+      pull: match e.pull { Some(p) => Some(comma_app_state::TaskPull::{ number: p.number, state: p.state, url: p.url }); None => None },
+    })
+  }
+  comma_app_state::TaskFeedData::{
+    entries,
+    has_more: v.has_more,
+    loaded: v.loaded,
+    loading: v.loading,
+    error: v.error,
+    more_loading: v.more_loading,
+    more_failed: v.more_failed,
+    last_seen_ms: v.last_seen_ms,
+    accepts: v.accepts,
+    replies: v.replies,
+  }
+}
+
+// A page's command for the feed, carried to the core.
+fn Bridge::task_feed_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
+  let go = fn(k : comma_core::TaskFeedCmd) { (self.ports.dispatch)(comma_core::CoreCmd::TaskFeed(k)) }
+  match c {
+    comma_app_state::MoreCmd::FeedShow(attention) => go(comma_core::TaskFeedCmd::Show(attention))
+    comma_app_state::MoreCmd::FeedHide => go(comma_core::TaskFeedCmd::Hide)
+    comma_app_state::MoreCmd::FeedRefresh => go(comma_core::TaskFeedCmd::Refresh)
+    comma_app_state::MoreCmd::FeedLoadMore => go(comma_core::TaskFeedCmd::LoadMore)
+    comma_app_state::MoreCmd::FeedMarkSeen(at) => go(comma_core::TaskFeedCmd::MarkSeen(at))
+    comma_app_state::MoreCmd::FeedAccept(g, conv, version) => go(comma_core::TaskFeedCmd::Accept(g, conv, version))
+    comma_app_state::MoreCmd::FeedReply(g, conv, text) => go(comma_core::TaskFeedCmd::Reply(g, conv, text))
+    _ => ()
+  }
+}
+
+// The core's feed fed to the model as it changes.
+fn Bridge::task_feed_from_core(self : Bridge) -> Unit {
+  let x = self.wire
+  let v = self.ports.core.version_task_feed()
+  if v == x.task_feed_ver {
+    return
+  }
+  x.task_feed_ver = v
+  let data = task_feed_data(self.ports.core.task_feed())
+  if data != x.task_feed_seen {
+    x.task_feed_seen = data
+    self.fed(comma_app_state::MoreFeed::TaskFeed(data))
+  }
+}

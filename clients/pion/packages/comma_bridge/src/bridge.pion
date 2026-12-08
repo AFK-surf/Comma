@@ -45,12 +45,8 @@ pub struct BridgePorts {
 enum CardRef {
   // A question card: conversation, question message.
   QuestionRef(String, String)
-  // An Agent request decided by allow or deny: group, conversation, request.
-  DecisionRef(String, String, String)
-  // An Agent request filled in on the card: group, conversation, request.
-  InputRef(String, String, String)
-  // An Agent request finished on a page in the browser: group, conversation, request, the page.
-  PageRef(String, String, String, String)
+  // An Agent's request: group, conversation, request.
+  AskRef(String, String, String)
   // Generated UI shown as a card (no answer goes to the core).
   UiRef
 }
@@ -61,6 +57,23 @@ pub struct Bridge {
   // What the bridge last saw or did, so each change crosses once.
   mut signed_in : Bool
   mut auth_error : Option[String]
+  // The sign-in's error count, code count and wait on an address last seen; whether the core's request was in flight;
+  // whether the sign-in under way is Google's (its refusal is said under Google's button); the session as last shown.
+  mut auth_error_rev : Int
+  mut challenge_seen : Int
+  mut in_flight_seen : Bool
+  mut cooldown_seen : Option[(String, Int64)]
+  mut google_current : Bool
+  mut gate_seen : (comma_app_state::SessionGate, Bool)
+  mut kept_accounts_seen : Array[(String, String)]
+  mut login_account_note_seen : Int
+  mut user_id_seen : String
+  mut guest_state_seen : (Bool, Bool, Bool)
+  mut guest_imports_seen : Int
+  mut rename_rev_seen : Int
+  mut rename_error_seen : Int
+  mut auto_onboarding : Bool
+  mut prefs_ready_seen : Bool
   mut captcha : String
   mut tasks_seen : Array[comma_protocol::TaskConversation]
   mut tasks_moved : Bool
@@ -82,13 +95,27 @@ pub struct Bridge {
   mut account_seen : String
   // The desktop shell's part of the model's effects (login items, the tray, updates, notifications).
   mut shell : (comma_app_state::Effect) -> Unit
+  // The host's way to read this device's position for a location request (`Bridge::on_locate`); none: it has none.
+  mut locate : Option[(String, Bool) -> Unit]
+  // A plugin an Agent request's card asked to add: waiting for the catalog to be read (`ask_install`, "" none), and
+  // followed until its install is over (`ask_watch`), so its sign-in in the browser is checked though no Plugins page
+  // shows.
+  mut ask_install : String
+  mut ask_watch : String
   // The security check's page shown in the app's own web view (the desktop shell), not the browser.
   pub mut captcha_in_view : Bool
-  // Home's Router chat: opened this session, the thread and unread count last given, the reply marked read.
+  // Home's Router chat: opened this session, the thread and unread count last given, the reply marked read, where
+  // its resolution was last said to be, the words sent before it was known (given back should it fail), and the
+  // Retries asked for that were taken.
   mut home_opened : Bool
   mut home_seen : Array[comma_app_state::Message]
   mut home_unread_seen : Int64
   mut home_read_for : String
+  mut home_read_focus_req : Int
+  mut home_shown_seen : Bool
+  mut home_status_seen : String
+  home_waiting : Array[String]
+  mut home_retries_seen : Int
   // The Inbox: the feed last given, its rows' Inbox ids by conversation, the unread ids last given, the next-page
   // asks seen.
   mut inbox_seen : Option[comma_app_state::InboxFeed]
@@ -162,6 +189,21 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     ports,
     signed_in: false,
     auth_error: None,
+    auth_error_rev: 0,
+    challenge_seen: 0,
+    in_flight_seen: false,
+    cooldown_seen: None,
+    google_current: false,
+    gate_seen: (comma_app_state::SessionGate::GateOpen, false),
+    kept_accounts_seen: [],
+    login_account_note_seen: 0,
+    user_id_seen: "",
+    guest_state_seen: (false, false, false),
+    guest_imports_seen: 0,
+    rename_rev_seen: 0,
+    rename_error_seen: 0,
+    auto_onboarding: false,
+    prefs_ready_seen: false,
     captcha: "",
     tasks_seen: [],
     tasks_moved: false,
@@ -181,11 +223,19 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     title_seen: ("", ""),
     account_seen: "",
     shell: fn(_e : comma_app_state::Effect) { () },
+    locate: None,
+    ask_install: "",
+    ask_watch: "",
     captcha_in_view: false,
     home_opened: false,
     home_seen: [],
     home_unread_seen: 0L,
     home_read_for: "",
+    home_read_focus_req: 0,
+    home_shown_seen: false,
+    home_status_seen: "",
+    home_waiting: [],
+    home_retries_seen: 0,
     inbox_seen: None,
     inbox_ids: Map::new(),
     unread_seen: [],
@@ -221,11 +271,13 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Channel(b.environment()))))
   b.read_files()
   b.install_apps_host()
+  b.install_new_task_source()
   b
 }
 
 // What a person did, with the effects the model returns carried out.
 pub fn Bridge::act(self : Bridge, a : comma_app_state::AppAction) -> Unit {
+  self.mini_note(a)
   self.model.act(a)
   self.sync()
 }
@@ -234,7 +286,15 @@ pub fn Bridge::act(self : Bridge, a : comma_app_state::AppAction) -> Unit {
 pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
   let send = self.ports.dispatch
   match e {
-    comma_app_state::Effect::RequestCode(addr) => send(comma_core::CoreCmd::RequestEmailCode(addr))
+    // (asked on the code step, another code for its address (Resend); on the address step, a code, or back to the one
+    // under way for it)
+    comma_app_state::Effect::RequestCode(addr) => {
+      self.google_current = false
+      match signals::untracked(fn() { self.model.login.get() }) {
+        comma_app_state::LoginStage::Code(_, _) => send(comma_core::CoreCmd::ResendEmailCode(addr))
+        _ => send(comma_core::CoreCmd::RequestEmailCode(addr))
+      }
+    }
     // (the code and Google are read from the model's sign-in stage in `from_model`, where every way to them ends; a
     // code asked for again with the stage unchanged is Try again: the same six characters sent once more)
     comma_app_state::Effect::VerifyCode(_, code) =>
@@ -246,15 +306,30 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
         send(comma_core::CoreCmd::VerifyEmailCode(code))
       }
     }
-    comma_app_state::Effect::StartGoogle => ()
+    // (each press is a new attempt: the core retires the one before and closes its browser wait; the return page in
+    // the pages' language)
+    comma_app_state::Effect::StartGoogle => {
+      self.google_current = true
+      send(comma_core::CoreCmd::SetPageLocale(match comma_app::locale() { comma_i18n::Locale::ZhCn => "zh-CN"; comma_i18n::Locale::En => "en" }))
+      send(comma_core::CoreCmd::SignInWithGoogle)
+    }
+    comma_app_state::Effect::RetrySession => send(comma_core::CoreCmd::RetrySession)
+    comma_app_state::Effect::RenameAssistant(name) => send(comma_core::CoreCmd::RenameRouter(name))
+    comma_app_state::Effect::RequestHostPermission(_) | comma_app_state::Effect::LocalComputeRefresh => (self.shell)(e)
     comma_app_state::Effect::SendMessage(thread, words) =>
     if thread == "home" {
-      // (Home's thread is the workspace's Router chat: the core holds the words until it is resolved)
+      // (Home's thread is the workspace's Router chat: the core holds the words until it is resolved, and they come
+      // back to the composer should it fail (RouteScreens.tsx `setPendingDraft`))
+      if self.ports.core.home_chat().status != "ready" {
+        self.home_waiting.push(words)
+      }
       send(comma_core::CoreCmd::SendHomeMessage(words))
     } else {
       send(comma_core::CoreCmd::SetComposer(thread, words))
       send(comma_core::CoreCmd::Send(thread))
     }
+    // (a message sent while its files upload: the core holds it, sending, till they are in: queued_send.pion)
+    comma_app_state::Effect::SendAfterUploads(thread, words, files) => send(comma_core::CoreCmd::SendAfterUploads(thread, words, files.to_imm()))
     comma_app_state::Effect::StopRun(thread) =>
     if thread == "home" {
       send(comma_core::CoreCmd::StopHomeReply)
@@ -265,6 +340,7 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
     comma_app_state::Effect::OpenSearch => ()
     comma_app_state::Effect::StartTask(key, words) => send(comma_core::CoreCmd::StartTask(key, words))
     comma_app_state::Effect::StartCollaboration(key, ws, people, words) => send(comma_core::CoreCmd::StartCollaboration(key, ws, people.to_imm(), words))
+    comma_app_state::Effect::StartTogether(key, ws, people, emails, words) => send(comma_core::CoreCmd::StartTogether(key, ws, people.to_imm(), emails.to_imm(), words))
     comma_app_state::Effect::StartCloudTask(key, words, model) => send(comma_core::CoreCmd::StartTaskAt(key, "", words, comma_protocol::TaskPlace::CloudModelPlace(model)))
     comma_app_state::Effect::SendTaskRequest(key, grant, words) => send(comma_core::CoreCmd::SendTaskRequest(key, grant, words))
     comma_app_state::Effect::KeepNewTaskChoice(place, model) => send(comma_core::CoreCmd::KeepNewTaskChoice("", place, model))
@@ -279,11 +355,13 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
       send(comma_core::CoreCmd::SignOut)
     }
     comma_app_state::Effect::AnswerCard(id, pick) => self.answer_card(id, pick)
+    // (a request card's values: the phone app's own card still sends them so)
     comma_app_state::Effect::FillRequest(id, values) =>
     match self.card_ref(id) {
-      Some(CardRef::InputRef(group, conv, req)) => send(comma_core::CoreCmd::SubmitRequest(group, conv, req, values.to_imm()))
+      Some(CardRef::AskRef(group, conv, req)) => send(comma_core::CoreCmd::SubmitRequest(group, conv, req, values.to_imm()))
       _ => ()
     }
+    comma_app_state::Effect::Ask(fx) => self.ask_effect(fx)
     comma_app_state::Effect::SetPlugin(id, on) => self.set_plugin(id, on)
     // (the app the model runs is opened in `from_model`, where every way to it ends: a run, a close, a link)
     comma_app_state::Effect::RunApp(_) => ()
@@ -293,13 +371,28 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
     (self.shell)(e)
     comma_app_state::Effect::Surface(fx) => self.surface_effect(fx)
     comma_app_state::Effect::Settings(c) => self.settings_effect(c)
-    comma_app_state::Effect::SendReply(_, _, _) | comma_app_state::Effect::RefreshRecommendations |
+    comma_app_state::Effect::SendReply(_, _, _) | comma_app_state::Effect::StartRecommendations | comma_app_state::Effect::RefreshRecommendations |
     comma_app_state::Effect::HandleRecommendation(_, _) | comma_app_state::Effect::DismissRecommendation(_, _) |
     comma_app_state::Effect::SetTaskFacets(_) | comma_app_state::Effect::LoadMoreTasks |
     comma_app_state::Effect::StartTaskAt(_, _, _) | comma_app_state::Effect::ListTaskDevices |
     comma_app_state::Effect::OauthResume(_) | comma_app_state::Effect::RevisitRecommendations |
     comma_app_state::Effect::RefreshChannels => self.followups_effect(e)
     comma_app_state::Effect::More(c) => self.more_effect(c)
+    comma_app_state::Effect::RunMiniAppVersion(app_id, version, _conv, collab_group, collab_task) =>
+      self.mini_open_version(app_id, version, collab_group, collab_task)
+    comma_app_state::Effect::ProbeMiniAppCard(app_id, version, collab_group, collab_task) =>
+      self.mini_probe_card(app_id, version, collab_group, collab_task)
+    comma_app_state::Effect::PublishMiniAppVersion(app_id, group_id, conv_id, review_ver, version, visibility) =>
+      self.mini_publish_version(app_id, group_id, conv_id, review_ver, version, visibility)
+    comma_app_state::Effect::OpenMacAppItem(item) =>
+      if self.ports.platform == comma_app_state::Platform::MacOS {
+        match mac_app_item_url(item) {
+          Some(url) => (self.ports.open_url)(url)
+          None => ()
+        }
+      }
+    comma_app_state::Effect::DismissCreditWarning => send(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::DismissCreditWarning))
+    comma_app_state::Effect::WatchCreditWarning(active) => send(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::WatchCreditWarning(active)))
   }
   self.sync()
 }
@@ -345,21 +438,13 @@ fn Bridge::answer_card(self : Bridge, id : String, pick : String) -> Unit {
         send(comma_core::CoreCmd::AnswerCard(conv, question, picks.to_imm(), None, pick == ""))
       }
     }
-    Some(CardRef::DecisionRef(group, conv, req)) =>
-    if pick == "" {
-      send(comma_core::CoreCmd::DeclineRequest(group, conv, req))
-    } else {
-      send(comma_core::CoreCmd::DecideRequest(group, conv, req, pick == ALLOW))
-    }
-    Some(CardRef::PageRef(group, conv, req, page)) =>
-    if pick == OPEN_PAGE {
-      (self.ports.open_url)(page)
-    } else {
-      send(comma_core::CoreCmd::DeclineRequest(group, conv, req))
-    }
-    Some(CardRef::InputRef(group, conv, req)) => if pick == "" { send(comma_core::CoreCmd::DeclineRequest(group, conv, req)) }
-    Some(CardRef::UiRef) | None => ()
+    Some(CardRef::AskRef(_, _, _)) | Some(CardRef::UiRef) | None => ()
   }
+}
+
+// Enable first-login desktop onboarding auto-trigger once device preferences settle (P1-240, called by comma_desktop).
+pub fn Bridge::enable_auto_onboarding(self : Bridge) -> Unit {
+  self.auto_onboarding = true
 }
 
 // Where the shell's effects go.
@@ -447,6 +532,7 @@ fn Bridge::model_do(self : Bridge, a : comma_app_state::AppAction) -> Unit {
 fn Bridge::forget_session(self : Bridge) -> Unit {
   self.account_seen = ""
   self.auth_error = None
+  self.google_current = false
   self.captcha = ""
   self.tasks_seen = []
   self.tasks_moved = false
@@ -458,6 +544,10 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
   self.home_seen = []
   self.home_unread_seen = 0L
   self.home_read_for = ""
+  self.home_read_focus_req = 0
+  self.home_shown_seen = false
+  self.home_status_seen = ""
+  self.home_waiting.clear()
   self.inbox_seen = None
   self.inbox_ids.clear()
   self.unread_seen = []
@@ -474,6 +564,8 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
   self.drive_text.clear()
   self.preview_seen = None
   self.plugins_opened = false
+  self.ask_install = ""
+  self.ask_watch = ""
   self.plugins_ver = -1
   self.auth_page_seen = ""
   self.place_seen = ""
@@ -505,42 +597,173 @@ fn Bridge::from_core(self : Bridge) -> Unit {
   }
   let session = s.session.get()
   let on = session.phase_name() == "signed_in"
+  let active_uid = match session.phase {
+    comma_protocol::SessionPhase::SignedIn(p, _) => p.user_id
+    _ => ""
+  }
   if on != self.signed_in {
     self.signed_in = on
     if on {
       self.verified = ""
       self.forget_session()
       self.model_do(comma_app_state::AppAction::SignedIn)
+      if active_uid != "" {
+        self.user_id_seen = active_uid
+        self.model_do(comma_app_state::AppAction::AccountSwitched(active_uid))
+      }
       // (the model filters the board itself: the core holds every bucket)
       (self.ports.dispatch)(comma_core::CoreCmd::SetTaskFilter(None))
       self.filter_seen = None
     } else {
+      self.user_id_seen = ""
       self.forget_session()
       (self.shell)(comma_app_state::Effect::More(comma_app_state::MoreCmd::DiscardMeeting))
       self.model_do(comma_app_state::AppAction::SignedOut)
     }
+  } else if on && active_uid != "" && active_uid != self.user_id_seen {
+    // P1-5: Direct SignedIn(A) -> SignedIn(B) account switch resets onboarding & assistant state for B.
+    self.user_id_seen = active_uid
+    self.forget_session()
+    self.model_do(comma_app_state::AppAction::AccountSwitched(active_uid))
+    (self.ports.dispatch)(comma_core::CoreCmd::SetTaskFilter(None))
+    self.filter_seen = None
+  }
+  let guest_avail = self.ports.core.guest_available()
+  let is_guest = self.ports.core.is_guest()
+  let guest_handoff = match session.phase {
+    comma_protocol::SessionPhase::SignedOut(comma_protocol::SignedOutReason::GuestHandoff) => true
+    _ => false
+  }
+  let gstate = (guest_avail, is_guest, guest_handoff)
+  if gstate != self.guest_state_seen {
+    self.guest_state_seen = gstate
+    self.model_do(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::GuestState(guest_avail, is_guest, guest_handoff))))
+  }
+  let gimp = self.ports.core.guest_imports()
+  if gimp > self.guest_imports_seen {
+    self.guest_imports_seen = gimp
+    self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("auth_guest_chat_imported"), "", comma_app_state::NoticeTone::NoticeDone)))
+  }
+  // The session as the sign-in page shows it over the sign-in (AuthGate.tsx): booting/initializing (brand loader,
+  // no login flash: P1-178), signing out, a refused session checked, a problem to try again on; and a sign-out still
+  // finishing with the server.
+  let gate = match session.phase {
+    comma_protocol::SessionPhase::Transient(comma_protocol::TransientPhase::Initializing) => comma_app_state::SessionGate::GateBooting
+    comma_protocol::SessionPhase::Transient(comma_protocol::TransientPhase::SigningOut) => comma_app_state::SessionGate::GateSigningOut
+    comma_protocol::SessionPhase::Transient(comma_protocol::TransientPhase::Invalidating) => comma_app_state::SessionGate::GateChecking
+    comma_protocol::SessionPhase::Indeterminate(p) =>
+    match p.operation {
+      // (a failed sign-out never recovers by itself: a probe that went through would sign the person back in)
+      comma_protocol::ProblemOperation::SignOut => comma_app_state::SessionGate::GateProblem(p.code.name())
+      _ => if p.retryable { comma_app_state::SessionGate::GateOffline } else { comma_app_state::SessionGate::GateProblem(p.code.name()) }
+    }
+    _ => comma_app_state::SessionGate::GateOpen
+  }
+  let pending = match session.cleanup {
+    comma_protocol::Cleanup::Pending(n) => n > 0
+    _ => false
+  }
+  if (gate, pending) != self.gate_seen {
+    self.gate_seen = (gate, pending)
+    self.model_do(comma_app_state::AppAction::SessionShown(gate, pending))
+  }
+  // Multi-account kept on this device (`VaultBook.kept`): synced both signed-out and signed-in (P1-115).
+  let kept = self.ports.core.other_accounts()
+  if kept != self.kept_accounts_seen {
+    self.kept_accounts_seen = kept
+    self.model_do(comma_app_state::AppAction::KeptAccountsLoaded(kept))
+  }
+  // P1-3 & P1-4: Consume core account_note both signed-out and signed-in so failed switch/forget never locks login rows.
+  let (note_turn, note_what, _note_email) = self.ports.core.account_note()
+  if note_turn != self.login_account_note_seen {
+    self.login_account_note_seen = note_turn
+    if note_what == "switch_failed" {
+      self.model_do(comma_app_state::AppAction::AccountSwitchFailed(comma_app::msg("settings_switch_account_failed")))
+    } else if note_what == "sign_out_failed" {
+      self.kept_accounts_seen = kept
+      self.model_do(comma_app_state::AppAction::KeptAccountsLoaded(kept))
+      self.model_do(comma_app_state::AppAction::AccountForgetFailed(comma_app::msg("settings_sign_out_account_failed")))
+    } else if note_what == "add_failed" {
+      self.model_do(comma_app_state::AppAction::AccountSwitchFailed(comma_app::msg("settings_add_account_failed")))
+    }
+  }
+  // P1-6: Router assistant rename confirmation / refusal from real PATCH /agents/:agent_id.
+  let rs = self.ports.core.rename_state()
+  if rs.rev != self.rename_rev_seen {
+    self.rename_rev_seen = rs.rev
+    self.model_do(comma_app_state::AppAction::AssistantRenamed(true, rs.name))
+  }
+  if rs.error_rev != self.rename_error_seen {
+    self.rename_error_seen = rs.error_rev
+    self.model_do(comma_app_state::AppAction::AssistantRenamed(false, comma_app::msg("onboarding_name_save_failed")))
+  }
+  // P1-7: When desktop onboarding opens on the Connect Apps step, trigger real workspace plugin catalog load.
+  if on && !self.plugins_opened {
+    let ob_apps = match signals::untracked(fn() { m.more.onboarding.get() }) {
+      Some(o) => o.desktop && o.phase == comma_app_state::OnboardingPhase::Conversation && o.card == Some("apps")
+      None => false
+    }
+    if ob_apps {
+      self.plugins_opened = true
+      (self.ports.dispatch)(comma_core::CoreCmd::OpenPlugins)
+    }
+  }
+  if self.auto_onboarding && self.extra.prefs_given && !self.prefs_ready_seen {
+    self.prefs_ready_seen = true
+    self.model_do(comma_app_state::AppAction::PrefsReady)
   }
   // The sign-in under way.
   let auth = s.auth.get()
   if !on {
-    if auth.awaiting_code {
-      match m.login.get() {
-        comma_app_state::LoginStage::Code(_, _) => ()
-        _ => self.model_do(comma_app_state::AppAction::CodeSent(auth.email))
+    // (a code sent, or the one under way gone back to: its page, the code typed afresh)
+    if auth.challenge_rev != self.challenge_seen {
+      self.challenge_seen = auth.challenge_rev
+      if auth.awaiting_code {
+        self.verified = ""
+        // (the answer to the person's Continue: the code step crosses in as their act's)
+        comma_ui::cause(fn() { self.model_do(comma_app_state::AppAction::CodeSent(auth.email)) })
       }
     }
-    if auth.error != self.auth_error {
+    if auth.error != self.auth_error || auth.error_rev != self.auth_error_rev {
       self.auth_error = auth.error
+      self.auth_error_rev = auth.error_rev
       match auth.error {
         Some(code) => {
-          let words = comma_app::msg(auth_error_key(code))
+          let words = comma_app::msg(auth_error_key(code, m.can(comma_app_state::web_sign_in)))
           match m.login.get() {
             comma_app_state::LoginStage::Code(_, _) => {
               // (the same code is not sent twice: a new one is typed)
               self.verified = ""
               self.model_do(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::CodeRejected(words)))
             }
-            _ => self.model_do(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::Refused(words)))
+            // (Google's refusal is said under its button: LoginScreen.tsx `googleErrorMessage`)
+            _ =>
+            if self.google_current {
+              self.google_current = false
+              self.model_do(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::GoogleRefused(words)))
+            } else {
+              self.model_do(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::Refused(words)))
+            }
+          }
+        }
+        None => ()
+      }
+    }
+    // (what was asked has its answer: the page takes input again)
+    if auth.in_flight != self.in_flight_seen {
+      self.in_flight_seen = auth.in_flight
+      if !auth.in_flight && m.login_busy.get() {
+        self.model_do(comma_app_state::AppAction::LoginSettled)
+      }
+    }
+    // (429's `retry-after` on an address: Continue counts it down)
+    if auth.cooldown != self.cooldown_seen {
+      self.cooldown_seen = auth.cooldown
+      match auth.cooldown {
+        Some((addr, until)) => {
+          let left = until - self.ports.core.now_ms()
+          if left > 0L {
+            self.model_do(comma_app_state::AppAction::LoginCooldown(addr, ((left + 999L) / 1000L).to_int()))
           }
         }
         None => ()
@@ -594,11 +817,17 @@ fn Bridge::from_core(self : Bridge) -> Unit {
       self.home_seen = []
       self.home_unread_seen = 0L
       self.home_read_for = ""
+      self.home_read_focus_req = 0
+      self.home_shown_seen = false
+      self.home_status_seen = ""
+      self.home_waiting.clear()
       self.drive_opened = false
       self.drive_ver = -1
       self.drive_text.clear()
       self.preview_seen = None
       self.plugins_opened = false
+      self.ask_install = ""
+      self.ask_watch = ""
       self.plugins_ver = -1
       self.auth_page_seen = ""
       self.place_seen = ""
@@ -680,6 +909,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     self.plugins_from_core()
     self.mini_from_core()
     self.new_task_from_core()
+    self.people_together_from_core()
     self.surfaces_from_core()
     self.extra_from_core()
     self.followups_from_core()
@@ -694,7 +924,12 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     self.scheme_seen = Some(st.theme)
     let scheme = scheme_of(st.theme)
     self.model_do(comma_app_state::AppAction::SetScheme(scheme))
-    apply_settings(st)
+    // Desktop/Web default theme on first open is fixed Light (P2-347); phone clients and Custom+System follow OS.
+    if st.theme != comma_core::Theme::System || self.ports.core.is_phone() || self.model.theme.untracked() == comma_app_state::ThemeChoice::Custom {
+      apply_settings(st)
+    } else if comma_ui::dark_override() == None {
+      comma_ui::set_dark(Some(false))
+    }
   }
   if self.locale_seen != Some(st.locale) {
     self.locale_seen = Some(st.locale)
@@ -714,7 +949,8 @@ fn name_of_email(e : String) -> String {
   e
 }
 
-fn auth_error_key(code : String) -> String {
+// (operation-error-message.ts `sessionOperationDisplayError`)
+fn auth_error_key(code : String, browser : Bool) -> String {
   if code == "invalid_challenge" || code == "invalid_verification_code" || code == "invalid_code" {
     "auth_verification_code_invalid"
   } else if code == "challenge_expired" || code == "verification_code_expired" {
@@ -725,6 +961,10 @@ fn auth_error_key(code : String) -> String {
     "auth_rate_limited"
   } else if code == "provider_unavailable" {
     "auth_temporarily_unavailable"
+  } else if code == "conflict" {
+    "auth_attempt_stale"
+  } else if code == "unsupported" {
+    if browser { "auth_browser_unsupported" } else { "auth_desktop_unsupported" }
   } else {
     "auth_sign_in_failed"
   }
@@ -736,7 +976,8 @@ fn same_tasks(a : Array[comma_protocol::TaskConversation], b : Array[comma_proto
   }
   for i, t in a {
     let u = b[i]
-    if t.id != u.id || t.title != u.title || t.status != u.status || t.loop_state != u.loop_state || t.updated_at != u.updated_at || t.labels != u.labels {
+    if t.id != u.id || t.title != u.title || t.status != u.status || t.loop_state != u.loop_state || t.updated_at != u.updated_at || t.labels != u.labels ||
+    t.origin != u.origin || t.task_loop != u.task_loop || t.pull_request != u.pull_request || t.runs_on != u.runs_on || t.together_count != u.together_count || t.requested_by != u.requested_by {
       return false
     }
   }
@@ -901,7 +1142,61 @@ fn user_parts_of_decoded(decoded : comma_protocol::DecodedUserMessage) -> Array[
   parts
 }
 
-fn assistant_parts_of(msg : comma_protocol::SalixMessage) -> Array[comma_app_state::Part] {
+fn is_uuid36(s : String) -> Bool {
+  if s.length() != 36 {
+    return false
+  }
+  for i in 0..<36 {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66) || c == 0x2D
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+fn is_contact_id(s : String) -> Bool {
+  if s.length() == 0 || s.length() > 128 {
+    return false
+  }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x3A || c == 0x5F || c == 0x2D
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Native macOS URL for opening a Mac app chat item (`mac-apps/index.ts` `itemUrl`).
+pub fn mac_app_item_url(item : comma_app_state::MacAppItemCard) -> Option[String] {
+  match item.app {
+    "reminders" => if is_uuid36(item.item_id) { Some("x-apple-reminderkit://REMCDReminder/" + item.item_id) } else { None }
+    "contacts" => if is_contact_id(item.item_id) { Some("addressbook://" + item.item_id) } else { None }
+    "maps" => {
+      let query = "q=" + comma_protocol::enc(item.title)
+      match (item.latitude, item.longitude) {
+        (Some(lat), Some(lon)) => Some("maps://?" + query + "&ll=" + lat.to_string() + "," + lon.to_string())
+        _ => Some("maps://?" + query)
+      }
+    }
+    "calendar" => Some("file:///System/Applications/Calendar.app")
+    "notes" => Some("file:///System/Applications/Notes.app")
+    _ => None
+  }
+}
+
+fn assistant_parts_of(
+  msg : comma_protocol::SalixMessage,
+  conv_id~ : String = "",
+  group_id~ : String = "",
+  review_version~ : Int64 = 0L,
+  collab_group~ : String = "",
+  collab_task~ : String = "",
+) -> Array[comma_app_state::Part] {
   let parts : Array[comma_app_state::Part] = []
   let has_platform = match msg.raw.get("platform_message") {
     Some(json::Json::Null) | None => false
@@ -912,6 +1207,10 @@ fn assistant_parts_of(msg : comma_protocol::SalixMessage) -> Array[comma_app_sta
   if stripped.trim().to_string() != "" {
     parts.push(comma_app_state::Part::Markdown(stripped))
   }
+  let from_agent = match msg.agent_id {
+    Some(id) => id != ""
+    None => false
+  }
   for p in msg.content {
     match p {
       comma_protocol::ContentPart::Other("conversation_ref", block) =>
@@ -919,26 +1218,56 @@ fn assistant_parts_of(msg : comma_protocol::SalixMessage) -> Array[comma_app_sta
           Some(cid) if cid != "" => parts.push(comma_app_state::Part::TaskCard(cid))
           _ => ()
         }
-      comma_protocol::ContentPart::Other("mini_app", block) => {
-        let name = block.get_str("name").unwrap_or("")
-        let summary = block.get_str("summary").unwrap_or(block.get_str("text").unwrap_or(""))
-        let md = if name != "" && summary != "" && summary != name {
-          "**" + name + "**\n\n" + summary
-        } else if summary != "" {
-          summary
-        } else {
-          name
+      comma_protocol::ContentPart::Other("mini_app", block) =>
+        match comma_protocol::decode_mini_app_block(block, from_agent~) {
+          Some(b) => {
+            let cid = block.get_str("conversation_id").unwrap_or(conv_id)
+            parts.push(comma_app_state::Part::Card(comma_app_state::Card::MiniApp(comma_app_state::MiniAppCard::{
+              id: "mini-app:" + msg.message_id + ":" + b.app_id + ":" + b.version.to_string(),
+              app_id: b.app_id,
+              version: b.version,
+              name: b.name,
+              summary: b.summary,
+              conversation_id: cid,
+              group_id,
+              review_version,
+              collab_group,
+              collab_task,
+              gone: "",
+            })))
+          }
+          None => parts.push(comma_app_state::Part::Markdown(comma_protocol::mini_app_block_fallback(block)))
         }
-        if md != "" {
-          parts.push(comma_app_state::Part::Markdown(md))
+      comma_protocol::ContentPart::Other("mac_app_item", block) =>
+        match comma_protocol::decode_mac_app_item(block) {
+          Some(it) =>
+            parts.push(comma_app_state::Part::Card(comma_app_state::Card::MacAppItem(comma_app_state::MacAppItemCard::{
+              id: "mac-app:" + msg.message_id + ":" + it.app + ":" + parts.length().to_string(),
+              app: it.app,
+              item_id: it.item_id,
+              title: it.title,
+              start: it.start,
+              end: it.end,
+              all_day: it.all_day,
+              calendar: it.calendar,
+              color: it.color,
+              location: it.location,
+              due: it.due,
+              completed: it.completed,
+              list: it.list,
+              folder: it.folder,
+              detail: it.detail,
+              address: it.address,
+              latitude: it.latitude,
+              longitude: it.longitude,
+              category: it.category,
+            })))
+          None => ()
         }
-      }
-      comma_protocol::ContentPart::Other("question_answer", block) => {
-        let ans = block.get_str("summary").unwrap_or(block.get_str("text").unwrap_or(""))
-        if ans != "" {
-          parts.push(comma_app_state::Part::Markdown(ans))
-        }
-      }
+      // (a `question_answer` block draws nothing of its own (MessageInlineElements.tsx `"question-answer"`: the answer's
+      // words are its message's, the card shows what was picked, the citation over the bubble names the question): its
+      // `summary` is never a second bubble)
+      comma_protocol::ContentPart::Other("question_answer", _) => ()
       _ => ()
     }
   }
@@ -959,15 +1288,27 @@ pub fn preview_thread_of(messages : Array[comma_protocol::SalixMessage]) -> Arra
   thread_rows_of(rows)
 }
 
-pub fn thread_of(v : Option[comma_core::ChatView]) -> Array[comma_app_state::Message] {
+pub fn thread_of(
+  v : Option[comma_core::ChatView],
+  review_version~ : Int64 = 0L,
+  collab_group~ : String = "",
+  collab_task~ : String = "",
+) -> Array[comma_app_state::Message] {
   match v {
     None => []
-    Some(c) => thread_rows_of(c.rows)
+    Some(c) => thread_rows_of(c.rows, conv_id=c.conversation_id, group_id=c.group_id, review_version~, collab_group~, collab_task~)
   }
 }
 
 // (a conversation's rows as the thread shows them: thread_of's)
-fn thread_rows_of(rows : Array[comma_core::ChatRow]) -> Array[comma_app_state::Message] {
+fn thread_rows_of(
+  rows : Array[comma_core::ChatRow],
+  conv_id~ : String = "",
+  group_id~ : String = "",
+  review_version~ : Int64 = 0L,
+  collab_group~ : String = "",
+  collab_task~ : String = "",
+) -> Array[comma_app_state::Message] {
   let out : Array[comma_app_state::Message] = []
   for r in rows {
     match r {
@@ -993,9 +1334,14 @@ fn thread_rows_of(rows : Array[comma_core::ChatRow]) -> Array[comma_app_state::M
             out.push(comma_app_state::Message::{ id: msg.message_id, from: "", at_ms: at, parts })
           }
         } else {
-          let parts = assistant_parts_of(msg)
+          let parts = assistant_parts_of(msg, conv_id~, group_id~, review_version~, collab_group~, collab_task~)
           if parts.length() > 0 || has_attachment_block(msg) {
-            out.push(comma_app_state::Message::{ id: msg.message_id, from: msg.role_label.unwrap_or("Comma"), at_ms: at, parts })
+            // (the Router is never "delegator" to the reader (AssistantResponseRow `actorSourceLabel`): its name, Comma's)
+            let from = match msg.role_label {
+              Some("delegator") | None => comma_app_state::ASSISTANT_BRAND_NAME
+              Some(l) => l
+            }
+            out.push(comma_app_state::Message::{ id: msg.message_id, from, at_ms: at, parts })
           }
         }
       }
@@ -1031,6 +1377,54 @@ fn thread_rows_of(rows : Array[comma_core::ChatRow]) -> Array[comma_app_state::M
   out
 }
 
+// Who wrote each message `thread_rows_of` shows (conversationChannel.ts: `role`, `messageActorRole`, `actorId`,
+// `participant_id`, `createdBy`, `guestAuthorOf`; MessageRow.tsx `otherWriter`), in a Task (`task`) or Home's Router chat,
+// `me` the account's user id ("" a page with no account: every writer it names is someone else); a send not yet taken
+// roots its own thread (messageRelationships.ts `messageThreadRoots`).
+pub fn chat_senders_of(rows : Array[comma_core::ChatRow], me : String, task : Bool) -> Array[comma_app_state::ChatSender] {
+  let out : Array[comma_app_state::ChatSender] = []
+  for r in rows {
+    match r {
+      comma_core::ChatRow::Message(msg) => {
+        if msg.is_hidden_in_chat() {
+          continue
+        }
+        let platform = match msg.raw.get("platform_message") {
+          Some(json::Json::Null) | None => false
+          Some(_) => true
+        }
+        let root = msg.thread_root_message_id.unwrap_or(msg.message_id)
+        let user = msg.user_id.unwrap_or("")
+        let role = if msg.is_effective_user() {
+          if user != "" && user != "current" && user != me { "member" } else { "self" }
+        } else if msg.actor_type == "system" {
+          "system"
+        } else if !task || msg.role_label == Some("delegator") {
+          "router"
+        } else {
+          "worker"
+        }
+        let actor = if msg.is_effective_user() { user } else { msg.agent_id.unwrap_or("") }
+        let name = if user.starts_with("guest:") {
+          match msg.raw.get("metadata") {
+            Some(meta) => meta.get_str("author_name").unwrap_or("").trim().to_string()
+            None => ""
+          }
+        } else {
+          ""
+        }
+        let participant = msg.raw.get_str("participant_id").unwrap_or("")
+        out.push(comma_app_state::ChatSender::{ message: msg.message_id, role, actor, participant, name, platform, root })
+      }
+      comma_core::ChatRow::Outgoing(p) => {
+        out.push(comma_app_state::ChatSender::{ message: p.client_request_id, role: "self", actor: me, participant: "", name: "", platform: false, root: p.client_request_id })
+      }
+      comma_core::ChatRow::Draft(_) => ()
+    }
+  }
+  out
+}
+
 // --- Model → core ------------------------------------------------------------------------------------------------------
 
 fn Bridge::from_model(self : Bridge) -> Unit {
@@ -1042,7 +1436,8 @@ fn Bridge::from_model(self : Bridge) -> Unit {
     let was = self.login_seen
     self.login_seen = login
     match login {
-      comma_app_state::LoginStage::GooglePending => send(comma_core::CoreCmd::SignInWithGoogle)
+      // (Google's sign-in is started by its press, `Effect::StartGoogle`)
+      comma_app_state::LoginStage::GooglePending => ()
       comma_app_state::LoginStage::Code(_, code) =>
       if code.length() == 6 && code != self.verified {
         self.verified = code
@@ -1054,10 +1449,12 @@ fn Bridge::from_model(self : Bridge) -> Unit {
       }
       comma_app_state::LoginStage::Email =>
       match was {
-        // ("Use a different email": the attempt the code was for ends)
+        // ("Use a different email": a Google link's attempt ends; an emailed code stays, the address typed again goes
+        // back to it: LoginScreen.tsx handleUseDifferentEmail)
         comma_app_state::LoginStage::Code(_, _) =>
-        if s.auth.get().awaiting_code {
+        if s.auth.get().awaiting_code && s.auth.get().kind != "email" {
           self.verified = ""
+          self.google_current = false
           send(comma_core::CoreCmd::CancelSignIn)
         }
         _ => ()
@@ -1082,8 +1479,14 @@ fn Bridge::from_model(self : Bridge) -> Unit {
   let route = m.route.get()
   let want = match route {
     comma_app_state::Route::Tasks(_, _, Some(id)) => id
+    comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, _, None) =>
+      match m.split.selected.get() {
+        Some(id) => id
+        None => ""
+      }
     comma_app_state::Route::Chat(id) => id
-    comma_app_state::Route::InboxOpen(id) => id
+    // (a request or collaboration invitation opened in the Inbox is no conversation: none is opened for it)
+    comma_app_state::Route::InboxOpen(id) => if comma_app_state::inbox_request_of(id).is_some() || comma_app_state::inbox_collab_of(id).is_some() { "" } else { id }
     _ => ""
   }
   if want != self.open_conv && self.signed_in {
@@ -1135,16 +1538,14 @@ fn Bridge::from_model(self : Bridge) -> Unit {
       send(comma_core::CoreCmd::SetHue(studio.hue))
     }
   }
-  // (the theme chosen draws the app: its sample, and, once a person chose one on this device (`theme` kept), light or
-  // dark where it says (a preset, or Theme Studio's Light or Dark); else, and for Theme Studio's System, the core's
-  // theme says (apply_settings))
+  // (the theme chosen draws the app: its sample, and once a person chose one on this device (`theme` kept), light or
+  // dark where it says (including Custom+System -> None); initial Default -> Light is pinned once in sync())
   let (dark, sample) = comma_app::appearance_of(m.theme.get(), studio)
   if comma_ui::theme_sample() != sample {
     comma_ui::set_theme(sample)
   }
-  match dark {
-    Some(_) => if m.pref("theme", "") != "" && comma_ui::dark_override() != dark { comma_ui::set_dark(dark) }
-    None => ()
+  if m.pref("theme", "") != "" && comma_ui::dark_override() != dark {
+    comma_ui::set_dark(dark)
   }
 }
 

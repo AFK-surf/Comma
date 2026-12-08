@@ -109,8 +109,8 @@
       "item": {
         "decision": "signal",
         "role": "reference",
-        "relationship": "web_mention_of_your_work",
-        "toolkit": "web_radar",
+        "relationship": "mentions_your_work",
+        "toolkit": "gmail",
         "title": "DEX 周刊 #373 特别推荐 Medalsmith",
         "url": "https://dexweekly.example/issues/373",
         "excerpt": "dingyi 称赞 Medalsmith 把涂鸦和 SVG 变成金属珐琅质感 3D 勋章的交互非常惊艳。",

@@ -42,6 +42,7 @@ struct HomeView: View {
                 pager.rowsAbove[0] = 0
                 pager.rowsAbove[1] = 0
             }
+            pager.rowsTopAtRest = nil
             measureEmpty()
         }
         .transaction(value: keyboardVisible) { $0.animation = nil }
@@ -95,9 +96,9 @@ struct HomeView: View {
                 List {
                     if !wide {
                         HomeHeader(store: store, openBriefing: { routineSheet = .briefing }, openSearch: { navigation.openSearch() })
-                            .id(Self.top)
                             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measureRowAbove(0, $0) }
                             .commaListRow()
+                            .id(Self.top)
                         // Clear of the greeting, so the cards read as their own group.
                         PlatformCarousel(store: store) { routineSheet = .platform($0) }
                             .padding(.top, 12).padding(.bottom, 8)
@@ -106,10 +107,10 @@ struct HomeView: View {
                     }
                     HomeTaskHeader(query: query, pager: pager, openFilters: { filtersOpen = true },
                                    openArchive: { archivedOpen = true }, openNewTask: { navigation.newTaskOpen = true }, showsActions: !actionsInToolbar)
-                        .id(wide ? Self.top : "home-task-header")
-                        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { pager.rowsTop = $0 }
+                        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { pager.updateRowsTop($0) }
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measureRowAbove(2, $0) }
                         .commaListRow()
+                        .id(wide ? Self.top : "home-task-header")
                     HomeTaskRows(store: store, query: query, rows: rows, pager: pager, emptyHeight: emptyHeight,
                                  renaming: $renaming, sharing: $sharing)
                 }
@@ -125,11 +126,29 @@ struct HomeView: View {
                 .refreshable { await refresh() }
                 .contentMargins(.bottom, footer)
                 // The content margin kept for the switcher is not among the scroll view's insets.
-                .onScrollGeometryChange(for: CGFloat.self) { geometry in
-                    geometry.containerSize.height - geometry.contentInsets.top - geometry.contentInsets.bottom - footer
-                } action: { _, height in
-                    pager.visibleHeight = height
+                .onScrollGeometryChange(for: ScrollReading.self) { geometry in
+                    ScrollReading(
+                        visibleHeight: geometry.containerSize.height - geometry.contentInsets.top - geometry.contentInsets.bottom - footer,
+                        scrollOffset: geometry.contentOffset.y + geometry.contentInsets.top
+                    )
+                } action: { _, reading in
+                    pager.visibleHeight = reading.visibleHeight
+                    pager.updateScrollOffset(reading.scrollOffset)
                     measureEmpty()
+                }
+                .onChange(of: pager.moving) { _, moving in
+                    // Switching status while scrolled down brings the list back to the top in step with the horizontal
+                    // turn, so a shorter target list never clamps `contentOffset` after arrival and jumps vertically.
+                    if moving, pager.scrollOffset > 0.5 {
+                        withAnimation(reduceMotion ? nil : Self.scrollHome) {
+                            scroller.scrollTo(Self.top, anchor: .top)
+                        }
+                    }
+                }
+                .onChange(of: query.selectedBucket) { _, _ in
+                    if !pager.moving, pager.scrollOffset > 0.5 {
+                        scroller.scrollTo(Self.top, anchor: .top)
+                    }
                 }
                 .toolbarVisibility(actionsInToolbar ? .visible : .hidden, for: .navigationBar)
                 .navigationTitle(wide ? String(localized: "Tasks") : "")
@@ -212,6 +231,11 @@ struct HomeView: View {
     private func scrub(_ position: CGFloat?) {
         guard let position, !reduceMotion else { return pager.release() }
         pager.track(position, from: pager.pending ?? query.selectedBucket)
+    }
+
+    private struct ScrollReading: Equatable {
+        let visibleHeight: CGFloat
+        let scrollOffset: CGFloat
     }
 
     /// Pull to refresh reads the Tasks and the briefing side by side.

@@ -1,0 +1,74 @@
+// What the thread's rows know of who wrote each message and how a question's answer reads, as conversationChannel.ts
+// maps a SalixMessage (`messageActorRole`, `createdBy`, `guestAuthorOf`) and MessageRow.tsx draws it (`otherWriter`,
+// a `question_answer` block drawing nothing of its own).
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "json"
+
+fn ctb_msg(raw : String) -> comma_protocol::SalixMessage {
+  let v = match json::parse(raw) {
+    Ok(v) => v
+    Err(_) => panic("bad json")
+  }
+  match comma_protocol::decode_message(v, "$") {
+    Ok(m) => m
+    Err(e) => panic(e.to_string())
+  }
+}
+
+fn ctb_rows(raws : Array[String]) -> Array[comma_core::ChatRow] {
+  let out : Array[comma_core::ChatRow] = []
+  for r in raws {
+    out.push(comma_core::ChatRow::Message(ctb_msg(r)))
+  }
+  out
+}
+
+test "senders: a Task's delegator is its Router, its other agent a Worker, another person's message a member's, the account's own its own" {
+  let rows = ctb_rows([
+    "{\"message_id\":\"u1\",\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"user-lin\",\"content\":[{\"type\":\"text\",\"text\":\"Go\"}]}",
+    "{\"message_id\":\"r1\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag-r\",\"role_label\":\"delegator\",\"thread_root_message_id\":\"u1\",\"content\":[{\"type\":\"text\",\"text\":\"Assigned.\"}]}",
+    "{\"message_id\":\"w1\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag-w\",\"role_label\":\"worker\",\"participant_id\":\"p-w\",\"thread_root_message_id\":\"u1\",\"content\":[{\"type\":\"text\",\"text\":\"Done.\"}]}",
+    "{\"message_id\":\"k1\",\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"user-kai\",\"content\":[{\"type\":\"text\",\"text\":\"Thanks\"}]}",
+    "{\"message_id\":\"g1\",\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"guest:abc\",\"metadata\":{\"author_name\":\" Mia \"},\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]}",
+  ])
+  let ss = chat_senders_of(rows, "user-lin", true)
+  debug_assert(ss.length() == 5, "one each: \{ss.length()}")
+  debug_assert(ss[0].role == "self" && ss[1].role == "router" && ss[2].role == "worker" && ss[3].role == "member" && ss[4].role == "member", "roles")
+  debug_assert(ss[1].root == "u1" && ss[0].root == "u1" && ss[2].participant == "p-w", "roots and participants")
+  debug_assert(ss[3].actor == "user-kai" && ss[4].name == "Mia", "who: \{ss[4].name}")
+  // (Home's Router chat: every agent its Router; the person's `current` their own)
+  let home = chat_senders_of(ctb_rows([
+    "{\"message_id\":\"h1\",\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"current\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]}",
+    "{\"message_id\":\"h2\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag-r\",\"content\":[{\"type\":\"text\",\"text\":\"Hello\"}]}",
+  ]), "user-lin", false)
+  debug_assert(home[0].role == "self" && home[1].role == "router", "Home")
+  // (the thread's rows never name the Router by its role)
+  let v = comma_core::ChatView::{ conversation_id: "c", group_id: "g", title: "", rows, composer: "", has_older: false, loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, activity: None }
+  let msgs = thread_of(Some(v))
+  debug_assert(msgs[1].from == comma_app_state::ASSISTANT_BRAND_NAME, "the Router by its name: \{msgs[1].from}")
+}
+
+test "#9: a question_answer block's summary is never a second bubble; the person's answer cites the question it names" {
+  let rows = ctb_rows([
+    "{\"message_id\":\"q1\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag-r\",\"content\":[{\"type\":\"text\",\"text\":\"Pick one\"},{\"type\":\"question\",\"prompt\":\"Ship it?\",\"choices\":[{\"id\":\"now\",\"label\":\"Now\"}]}]}",
+    "{\"message_id\":\"a1\",\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"current\",\"content\":[{\"type\":\"text\",\"text\":\"Ship it now.\"},{\"type\":\"question_answer\",\"question_message_id\":\"q1\",\"choice_ids\":[\"now\"],\"summary\":\"Now\"}]}",
+    "{\"message_id\":\"s1\",\"kind\":\"message\",\"actor_type\":\"system\",\"content\":[{\"type\":\"question_answer\",\"question_message_id\":\"q1\",\"choice_ids\":[\"now\"],\"summary\":\"Now\"}]}",
+  ])
+  let v = comma_core::ChatView::{ conversation_id: "c", group_id: "g", title: "", rows, composer: "", has_older: false, loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, activity: None }
+  let msgs = thread_of(Some(v))
+  let mut summaries = 0
+  for m in msgs {
+    for p in m.parts {
+      if p == comma_app_state::Part::Markdown("Now") {
+        summaries += 1
+      }
+    }
+  }
+  debug_assert(summaries == 0, "no summary bubble: \{summaries}")
+  debug_assert(msgs.length() == 2 && msgs[1].parts == [comma_app_state::Part::Said("Ship it now.")], "the answer's words alone: \{msgs.length()}")
+  let links = chat_replies_of_view(v)
+  debug_assert(links.length() == 1 && links[0].message == "a1" && links[0].reply_to == "q1", "the answer cites its question")
+}

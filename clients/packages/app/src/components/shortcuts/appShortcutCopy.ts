@@ -58,6 +58,10 @@ const copyMessages: Record<AppShortcutId, { title: Message; description: Message
     title: messages.settings_toggle_right_sidebar,
     description: messages.settings_toggle_right_sidebar_description,
   },
+  "toggle-comma-chat": {
+    title: messages.settings_toggle_comma_chat,
+    description: messages.settings_toggle_comma_chat_description,
+  },
 };
 
 /** What Settings and the command palette call each app shortcut command. */

@@ -15,6 +15,10 @@ pub let filled_arrow_corner_down_left : Icon = Icon::{ view: 24.0, svg: "<svg xm
 pub let filled_arrow_inbox : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M4 14C4.55228 14 5 14.4477 5 15V18C5 18.5523 5.44772 19 6 19H18C18.5523 19 19 18.5523 19 18V15C19 14.4477 19.4477 14 20 14C20.5523 14 21 14.4477 21 15V18C21 19.6569 19.6569 21 18 21H6C4.34315 21 3 19.6569 3 18V15C3 14.4477 3.44772 14 4 14Z\" fill=\"currentColor\"/><path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M12 15.5C12.2652 15.5 12.5196 15.3946 12.7071 15.2071L16.2071 11.7071C16.5976 11.3166 16.5976 10.6834 16.2071 10.2929C15.8166 9.90237 15.1834 9.90237 14.7929 10.2929L13 12.0858V4C13 3.44771 12.5523 3 12 3C11.4477 3 11 3.44771 11 4V12.0858L9.20711 10.2929C8.81658 9.90237 8.18342 9.90237 7.79289 10.2929C7.40237 10.6834 7.40237 11.3166 7.79289 11.7071L11.2929 15.2071C11.4804 15.3946 11.7348 15.5 12 15.5Z\" fill=\"currentColor\"/></svg>" }
 
 ///|
+/// @central-icons-react/round-filled-radius-2-stroke-2/IconBell (used by iconRegistry.ts, packages/ui/src/components/icons/index.tsx).
+pub let filled_bell : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M12 2C7.7922 2 4.14828 5.17264 3.70001 9.35647L3.00652 14.0627C2.7396 15.8741 4.1435 17.5 5.97447 17.5H18.0255C19.8565 17.5 21.2604 15.8741 20.9935 14.0627L20.3 9.35648C19.8517 5.17264 16.2078 2 12 2Z\" fill=\"currentColor\"/><path d=\"M16.5839 19H7.41602C8.18758 20.7659 9.94966 22 12 22C14.0503 22 15.8124 20.7659 16.5839 19Z\" fill=\"currentColor\"/></svg>" }
+
+///|
 /// @central-icons-react/round-filled-radius-2-stroke-2/IconBox2 (used by iconRegistry.ts, packages/ui/src/components/icons/index.tsx).
 pub let filled_box_2 : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M6.00004 3.00001L18 3C19.6569 3 21 4.34315 21 6V12H15.874C15.4177 12 15.0193 12.3089 14.9056 12.7507C14.5725 14.0449 13.3965 15 12 15C10.6035 15 9.42755 14.0449 9.09446 12.7507C8.98073 12.3089 8.58231 12 8.12603 12H3.00003L3.00004 6C3.00004 4.34315 4.34319 3.00001 6.00004 3.00001Z\" fill=\"currentColor\"/><path d=\"M21 14V18C21 19.6569 19.6569 21 18 21H6C4.34314 21 2.99999 19.6569 3 18L3.00003 12V14H7.41638C8.18784 15.7655 9.94878 17 12 17C14.0512 17 15.8122 15.7655 16.5836 14H21Z\" fill=\"currentColor\"/></svg>" }
 
@@ -843,6 +847,10 @@ pub let outlined_microphone_off : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"
 pub let outlined_microsoft : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M3 3H11.5V11.5H3V3Z\" fill=\"currentColor\"/><path d=\"M3 12.5H11.5V21H3V12.5Z\" fill=\"currentColor\"/><path d=\"M12.5 3H21V11.5H12.5V3Z\" fill=\"currentColor\"/><path d=\"M12.5 12.5H21V21H12.5V12.5Z\" fill=\"currentColor\"/></svg>" }
 
 ///|
+/// @central-icons-react/round-outlined-radius-2-stroke-2/IconMinimize45 (used by iconRegistry.ts, packages/ui/src/components/icons/index.tsx).
+pub let outlined_minimize_45 : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M14 4V10M14 10H20M14 10L20.25 3.75\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M10 20V14M10 14H4M10 14L3.75 20.25\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>" }
+
+///|
 /// @central-icons-react/round-outlined-radius-2-stroke-2/IconMinusLarge (used by iconRegistry.ts, packages/ui/src/components/icons/index.tsx).
 pub let outlined_minus_large : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M4 12H20\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"/></svg>" }
 
@@ -1255,6 +1263,7 @@ pub fn registry() -> Array[(String, Icon)] {
     ("MediaDownloadIcon", filled_arrow_inbox),
     ("MediaExpandIcon", filled_expand_simple),
     ("Expand45Icon", outlined_expand_45),
+    ("Minimize45Icon", outlined_minimize_45),
     ("SquareArrowBottomLeftCornerIcon", outlined_square_arrow_bottom_left_corner),
     ("PictureInPictureIcon", outlined_picture_in_picture),
     ("SearchIcon", outlined_magnifying_glass),
@@ -1321,6 +1330,7 @@ pub fn registry() -> Array[(String, Icon)] {
     ("FolderOpenIcon", outlined_folder_open),
     ("CircleCheckFilledIcon", filled_circle_check),
     ("HomeFilledIcon", filled_home_roof),
+    ("BellFilledIcon", filled_bell),
     ("InboxFilledIcon", filled_box_2),
     ("Folder2FilledIcon", filled_folder_2),
     ("ListChecksFilledIcon", filled_planning),

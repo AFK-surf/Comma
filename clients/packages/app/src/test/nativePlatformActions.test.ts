@@ -139,6 +139,40 @@ describe("native platform user actions", () => {
     expect(popup.close).not.toHaveBeenCalled();
   });
 
+  it("closes an optional reserved browser window when no URL is returned, and rejects if a needed popup was blocked", async () => {
+    installNativeBridgeMock({ platform: "web" });
+    const popup = {
+      close: vi.fn(),
+      location: { href: "about:blank" },
+      opener: {} as Window | null,
+    };
+    const open = vi
+      .spyOn(window, "open")
+      .mockReturnValueOnce(popup as unknown as Window);
+
+    await expect(
+      openNativePlatformExternalUrlFromUserAction(async () => undefined, {
+        optional: true,
+      })
+    ).resolves.toBeUndefined();
+    expect(popup.close).toHaveBeenCalledOnce();
+
+    open.mockReturnValueOnce(null);
+    await expect(
+      openNativePlatformExternalUrlFromUserAction(async () => undefined, {
+        optional: true,
+      })
+    ).resolves.toBeUndefined();
+
+    open.mockReturnValueOnce(null);
+    await expect(
+      openNativePlatformExternalUrlFromUserAction(
+        async () => "https://connect.composio.dev/gmail",
+        { optional: true }
+      )
+    ).rejects.toThrow("blocked by the browser");
+  });
+
   it("does not report a denied legacy clipboard write as copied", async () => {
     installNativeBridgeMock({ platform: "web" });
     Object.defineProperty(navigator, "clipboard", {

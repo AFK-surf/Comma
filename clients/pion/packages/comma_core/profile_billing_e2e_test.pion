@@ -1,0 +1,225 @@
+// End-to-end runs of Settings › Profile and Settings › Usage & billing through `FakeHost` (the host, its credential
+// book, the server's scripted answers): each request on its real path with its real body (billing.ts, profile.ts,
+// email-change.ts, account-deletion.ts, electron-lifecycle.ts), what the server refuses kept where the pages read it.
+
+import "comma_protocol"
+
+fn pb_signed_in(h : FakeHost, user : String, email : String, bearer : String) -> Unit {
+  h.cmd(CoreCmd::RequestEmailCode(email))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_" + user + "\"}"), "login asked")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_" + user + "\",\"token\":\"" + bearer + "\",\"user\":{\"id\":\"" + user + "\",\"email\":\"" + email + "\",\"name\":\"Lin\"}}"), "verify asked")
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"" + user + "\",\"email\":\"" + email + "\",\"name\":\"Lin\",\"avatar_id\":\"av_1\",\"locale\":\"en\"}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"}]}")
+  let _ = h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\"}}")
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[]}")
+}
+
+fn pb_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  pb_signed_in(h, "u_1", "lin@example.com", "bearer-1")
+  h
+}
+
+fn pb_body(h : FakeHost, method : String, prefix : String) -> String {
+  match h.find(method, prefix) {
+    Some(r) => r.req.body.unwrap_or("")
+    None => {
+      debug_assert(false, "no " + method + " " + prefix)
+      ""
+    }
+  }
+}
+
+fn pb_email(h : FakeHost) -> String {
+  match h.core.session().phase {
+    comma_protocol::SessionPhase::SignedIn(p, _) => p.email
+    _ => ""
+  }
+}
+
+let PB_PLANS : String = "{\"data\":[{\"plan_key\":\"pro-monthly\",\"package_code\":\"pro\",\"package_version\":\"1\",\"mode\":\"subscription\",\"name\":\"Pro\",\"currency\":\"usd\",\"amount_minor\":2000,\"grant_credits\":20000,\"billing_period\":\"month\"},{\"plan_key\":\"max-monthly\",\"package_code\":\"max\",\"package_version\":\"1\",\"mode\":\"subscription\",\"name\":\"Max\",\"currency\":\"usd\",\"amount_minor\":10000,\"grant_credits\":120000,\"billing_period\":\"month\"},{\"plan_key\":\"pack-10\",\"package_code\":\"pack10\",\"package_version\":\"1\",\"mode\":\"payment\",\"name\":\"10 dollars\",\"currency\":\"usd\",\"amount_minor\":1000,\"grant_credits\":10000}]}"
+
+let PB_SUMMARY : String = "{\"billing_account_id\":\"ba\",\"current_credits\":12800,\"non_llm_credits\":\"500\",\"non_llm_credits_expires_at\":\"2026-12-31T00:00:00Z\",\"workspace_kind\":\"standard\",\"active_subscription\":{\"package_code\":\"pro\",\"package_version\":\"1\",\"status\":\"active\",\"source_id\":\"sub_1\",\"plan\":{\"plan_key\":\"pro-monthly\",\"package_code\":\"pro\",\"package_version\":\"1\",\"mode\":\"subscription\",\"name\":\"Pro\",\"currency\":\"usd\",\"amount_minor\":2000,\"grant_credits\":20000,\"billing_period\":\"month\"},\"source_metadata\":{\"cancel_at_period_end\":false,\"current_period_end\":1798675200}},\"active_grants\":[{\"id\":\"gr_1\",\"package_code\":\"pro\",\"package_version\":\"1\",\"original_credits\":20000,\"remaining_credits\":12800,\"valid_from\":\"2026-12-01T00:00:00Z\",\"expires_at\":\"2026-12-31T00:00:00Z\",\"source_type\":\"subscription_cycle\",\"source_id\":\"sub_1\"}]}"
+
+fn pb_usage(h : FakeHost) -> Unit {
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("usage")))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/billing/summary", 200, PB_SUMMARY), "summary")
+  debug_assert(h.respond("GET", "/v1/comma/billing/plans", 200, PB_PLANS), "plans")
+}
+
+test "billing e2e: the summary's grants make the allowance (64% of 20,000) and the subscription credits' end" {
+  let h = pb_host()
+  pb_usage(h)
+  let v = h.core.extra()
+  match v.summary {
+    Some(s) => {
+      debug_assert(comma_protocol::credit_allowance(s, v.plans) == Some((64, 20000L)), "64% of 20,000 left")
+      debug_assert(s.non_llm_expires_at == "2026-12-31T00:00:00Z" && s.grants.length() == 1 && s.grants[0].source_type == "subscription_cycle", "the grants and the non-model credits' end")
+    }
+    None => debug_assert(false, "no summary")
+  }
+  debug_assert(v.plans.length() == 3 && v.plans[2].mode == "payment" && v.plans[0].package_code == "pro", "the packs come with the plans")
+}
+
+test "billing e2e: a plan change is quoted first, made only once confirmed under the quote, and never checks out" {
+  let h = pb_host()
+  pb_usage(h)
+  h.cmd(CoreCmd::Extra(ExtraCmd::PreviewChange("max-monthly")))
+  debug_assert(pb_body(h, "POST", "/v1/comma/workspaces/ws_1/billing/subscription/preview").contains("\"plan_key\":\"max-monthly\""), "the quote asked")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/billing/subscription/preview", 200, "{\"amount_minor\":8000,\"currency\":\"usd\",\"proration_date\":1796700000,\"current_price_id\":\"price_pro\",\"period_end\":1798675200,\"effect\":\"upgrade\"}"), "quoted")
+  match h.core.extra().preview {
+    Some((plan, p)) => debug_assert(plan == "max-monthly" && p.effect == "upgrade" && p.amount_minor == 8000L, "the quote waits to be confirmed")
+    None => debug_assert(false, "no quote")
+  }
+  debug_assert(!h.has_request("POST", "/v1/comma/workspaces/ws_1/billing/subscription/change"), "nothing changed before the confirmation")
+  h.cmd(CoreCmd::Extra(ExtraCmd::ConfirmChange))
+  let body = pb_body(h, "POST", "/v1/comma/workspaces/ws_1/billing/subscription/change")
+  debug_assert(body.contains("\"current_price_id\":\"price_pro\"") && body.contains("\"proration_date\":1796700000") && body.contains("\"period_end\":1798675200") && body.contains("status=subscription"), "made under the quote: \{body}")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/billing/subscription/change", 201, "{\"id\":\"chg_1\",\"provider\":\"stripe\",\"effect\":\"payment_required\",\"url\":\"https://billing.example.com/pay\"}"), "changed")
+  let v = h.core.extra()
+  debug_assert(v.preview is None && v.page == Some((1, "https://billing.example.com/pay")), "the payment page opens once")
+  debug_assert(h.has_request("GET", "/v1/comma/workspaces/ws_1/billing/summary") && h.has_request("GET", "/v1/comma/billing/plans"), "the balance and plans read again")
+  debug_assert(!h.has_request("POST", "/v1/comma/workspaces/ws_1/billing/checkout"), "a subscriber's change never checks out")
+}
+
+test "billing e2e: an upgrade answered without a payment page fails; the renewal cancels; a 503 summary is said" {
+  let h = pb_host()
+  pb_usage(h)
+  h.cmd(CoreCmd::Extra(ExtraCmd::PreviewChange("max-monthly")))
+  let _ = h.respond("POST", "/v1/comma/workspaces/ws_1/billing/subscription/preview", 200, "{\"amount_minor\":8000,\"currency\":\"usd\",\"proration_date\":1,\"current_price_id\":\"p\",\"period_end\":2,\"effect\":\"upgrade\"}")
+  h.cmd(CoreCmd::Extra(ExtraCmd::ConfirmChange))
+  let _ = h.respond("POST", "/v1/comma/workspaces/ws_1/billing/subscription/change", 201, "{\"id\":\"c\",\"provider\":\"stripe\",\"effect\":\"upgraded\"}")
+  debug_assert(h.core.extra().failed == Some(("billing:change:max-monthly", "subscription_payment_failed")) && h.core.extra().preview is Some(_), "refused, the quote kept")
+  h.cmd(CoreCmd::Extra(ExtraCmd::DropPreview))
+  debug_assert(h.core.extra().preview is None, "dropped")
+  let _ = h.respond("GET", "/v1/comma/workspaces/ws_1/billing/summary", 200, PB_SUMMARY)
+  let _ = h.respond("GET", "/v1/comma/billing/plans", 200, PB_PLANS)
+  h.cmd(CoreCmd::Extra(ExtraCmd::CancelRenewal))
+  debug_assert(pb_body(h, "POST", "/v1/comma/workspaces/ws_1/billing/subscription/cancel").contains("\"client_request_id\":"), "cancel body")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/billing/subscription/cancel", 200, "{\"id\":\"c2\",\"provider\":\"stripe\",\"effect\":\"cancellation_scheduled\",\"effective_at\":1798675200}"), "cancelled")
+  debug_assert(h.has_request("GET", "/v1/comma/workspaces/ws_1/billing/summary"), "read again")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/billing/summary", 503, "{}"), "503")
+  debug_assert(h.core.extra().billing_error == Some("http_503"), "the summary's refusal kept as its code")
+  h.cmd(CoreCmd::Extra(ExtraCmd::OpenBillingPortal))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/billing/portal", 500, "{}"), "portal 500")
+  debug_assert(h.core.extra().failed == Some(("billing:portal", "http_500")), "the portal's refusal")
+}
+
+test "billing e2e: the window back reads the summary alone; a redeem's refusal is kept until the next code is typed" {
+  let h = pb_host()
+  pb_usage(h)
+  h.cmd(CoreCmd::Extra(ExtraCmd::RefreshBilling))
+  debug_assert(h.has_request("GET", "/v1/comma/workspaces/ws_1/billing/summary") && !h.has_request("GET", "/v1/comma/billing/plans"), "the summary only")
+  let _ = h.respond("GET", "/v1/comma/workspaces/ws_1/billing/summary", 200, PB_SUMMARY)
+  h.cmd(CoreCmd::Extra(ExtraCmd::Redeem("ab")))
+  debug_assert(!h.has_request("POST", "/v1/comma/workspaces/ws_1/billing/redeem"), "fewer than 3 characters send nothing")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Redeem(" GIFT-1 ")))
+  debug_assert(pb_body(h, "POST", "/v1/comma/workspaces/ws_1/billing/redeem").contains("\"code\":\"GIFT-1\""), "trimmed")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/billing/redeem", 409, "{\"error\":\"redeem_code_expired\"}"), "expired")
+  debug_assert(h.core.extra().failed == Some(("billing:redeem", "redeem_code_expired")), "its code kept")
+  h.cmd(CoreCmd::Extra(ExtraCmd::ClearBillingNotice))
+  debug_assert(h.core.extra().failed is None, "put away as the next is typed")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Redeem("GIFT-2")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/billing/redeem", 201, "{\"idempotent\":false}"), "redeemed")
+  debug_assert(h.core.extra().redeemed == "ok", "redeemed")
+  h.cmd(CoreCmd::Extra(ExtraCmd::ClearBillingNotice))
+  debug_assert(h.core.extra().redeemed == "", "the notice put away")
+}
+
+test "profile e2e: the account's deletion stops for a renewing subscription or an organization owned alone; reopened, it starts over" {
+  let h = pb_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestDeletionCode))
+  debug_assert(h.respond("POST", "/v1/comma/me/account-deletion/code", 409, "{\"error\":\"subscription_active\"}"), "renewing")
+  debug_assert(h.core.extra().deletion_block == Some(("subscription", [])), "the subscription stops it")
+  h.cmd(CoreCmd::Extra(ExtraCmd::ResetFlow("deletion")))
+  debug_assert(h.core.extra().deletion_block is None && h.core.extra().failed is None, "reopened: from its first step")
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestDeletionCode))
+  debug_assert(h.respond("POST", "/v1/comma/me/account-deletion/code", 409, "{\"error\":\"sole_owner_must_transfer\",\"orgs\":[{\"id\":\"o1\",\"name\":\"Acme\",\"slug\":\"acme\"},{\"id\":\"o2\",\"name\":\" Beta \",\"slug\":\"beta\"},{\"id\":\"o3\",\"name\":\"Acme\"}]}"), "sole owner")
+  debug_assert(h.core.extra().deletion_block == Some(("sole_owner", ["Acme", "Beta"])), "the organizations named, trimmed, once each")
+  h.cmd(CoreCmd::Extra(ExtraCmd::ResetFlow("deletion")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestDeletionCode))
+  debug_assert(h.respond("POST", "/v1/comma/me/account-deletion/code", 200, "{\"challenge_id\":\"del_1\"}"), "mailed")
+  debug_assert(h.core.extra().deletion == Some("del_1"), "the code sent")
+  h.cmd(CoreCmd::Extra(ExtraCmd::ResetFlow("deletion")))
+  debug_assert(h.core.extra().deletion is None, "cancelled and reopened: back to the first step")
+}
+
+test "profile e2e: the email change goes back where its refusal says; reopened, it starts over" {
+  let h = pb_host()
+  let to_new_email = fn() {
+    h.cmd(CoreCmd::Extra(ExtraCmd::RequestEmailCode))
+    let _ = h.respond("POST", "/v1/comma/me/email-change/code", 200, "{\"challenge_id\":\"em_1\"}")
+    h.cmd(CoreCmd::Extra(ExtraCmd::EmailHeldCode("123456")))
+    h.cmd(CoreCmd::Extra(ExtraCmd::SendNewEmailCode("kai@example.com")))
+  }
+  to_new_email()
+  debug_assert(h.respond("POST", "/v1/comma/me/email-change/new-email-code", 400, "{\"error\":\"invalid_verification_code\"}"), "wrong code")
+  debug_assert(h.core.extra().email_step == 1 && h.core.extra().failed == Some(("email:new", "invalid_verification_code")), "back to the held address's code")
+  h.cmd(CoreCmd::Extra(ExtraCmd::EmailHeldCode("654321")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::SendNewEmailCode("kai@example.com")))
+  debug_assert(pb_body(h, "POST", "/v1/comma/me/email-change/new-email-code").contains("\"challenge_id\":\"em_1\",\"code\":\"654321\""), "the same challenge, the new code")
+  debug_assert(h.respond("POST", "/v1/comma/me/email-change/new-email-code", 409, "{\"error\":\"email_taken\"}"), "taken")
+  debug_assert(h.core.extra().email_step == 0 && h.core.extra().failed == Some(("email:new", "email_taken")), "back to the start")
+  to_new_email()
+  debug_assert(h.respond("POST", "/v1/comma/me/email-change/new-email-code", 429, "{\"error\":\"rate_limited\"}"), "too many")
+  debug_assert(h.core.extra().email_step == 2 && h.core.extra().failed == Some(("email:new", "rate_limited")), "stays where it is")
+  h.cmd(CoreCmd::Extra(ExtraCmd::ResetFlow("email")))
+  debug_assert(h.core.extra().email_step == 0 && h.core.extra().failed is None, "reopened: intro")
+}
+
+test "profile e2e: a name shows at once and comes back when refused; an avatar is sent as one multipart part" {
+  let h = pb_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::SaveName("  Lin Chen  ")))
+  debug_assert(pb_body(h, "PATCH", "/v1/comma/me/profile") == "{\"name\":\"Lin Chen\"}" && h.core.extra().profile_name == "Lin Chen", "shown at once, trimmed")
+  debug_assert(h.respond("PATCH", "/v1/comma/me/profile", 500, "{\"error\":\"profile_unavailable\"}"), "refused")
+  debug_assert(h.core.extra().profile_name == "Lin" && h.core.extra().name_failures == 1, "the saved name back, the refusal counted")
+  // (65 characters: never sent)
+  let long = StringBuilder::new()
+  long.write_string("名")
+  for _i in 0..<64 {
+    long.write_string("x")
+  }
+  h.cmd(CoreCmd::Extra(ExtraCmd::SaveName(long.to_string())))
+  debug_assert(!h.has_request("PATCH", "/v1/comma/me/profile"), "too long")
+  let picture : ImmArray[Byte] = [b'\xFF', b'\xD8', b'\xFF', b'\xE0', b'j', b'p', b'e', b'g'].to_imm()
+  h.cmd(CoreCmd::Extra(ExtraCmd::UploadAvatar(picture, "image/jpeg", "me.jpg")))
+  match h.find("PUT", "/v1/comma/me/avatar") {
+    Some(r) => {
+      let ct = match comma_protocol::header_value(r.req.headers, "content-type") { Some(c) => c; None => "" }
+      let body = r.req.body.unwrap_or("")
+      debug_assert(ct.starts_with("multipart/form-data; boundary=comma-") && body.contains("name=\"avatar\"; filename=\"me.jpg\"") && body.contains("Content-Type: image/jpeg"), "one part named avatar: \{ct}")
+    }
+    None => debug_assert(false, "no avatar sent")
+  }
+  debug_assert(h.core.extra().avatar_pending is Some(_), "shown at once from its bytes")
+  debug_assert(h.respond("PUT", "/v1/comma/me/avatar", 500, "{\"error\":\"profile_unavailable\"}"), "refused")
+  debug_assert(h.core.extra().avatar_pending is None && h.core.extra().avatar_id == "av_1" && h.core.extra().failed == Some(("profile:avatar", "profile_unavailable")), "the saved avatar back")
+  h.cmd(CoreCmd::Extra(ExtraCmd::UploadAvatar(picture, "image/jpeg", "me.jpg")))
+  debug_assert(h.respond("PUT", "/v1/comma/me/avatar", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"avatar_id\":\"av_2\",\"locale\":\"en\"}"), "saved")
+  debug_assert(h.core.extra().avatar_id == "av_2" && h.core.extra().avatar_pending is None, "the new avatar")
+}
+
+test "accounts e2e: another account added keeps this one; a switch swaps them; one signed out leaves the list and the device" {
+  let h = pb_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::AddAccount))
+  debug_assert(h.core.session().phase_name() == "signed_out", "signed out for the next sign-in")
+  debug_assert(h.pending_revocations() == 0, "the account in use kept, not revoked")
+  pb_signed_in(h, "u_2", "kai@example.com", "bearer-2")
+  debug_assert(pb_email(h) == "kai@example.com" && h.core.extra().accounts == [("u_1", "lin@example.com")], "the first listed beside the second")
+  // (the book, as the native vault keeps it, keeps the account across a restart)
+  match VaultBook::from_document(h.book.to_document()) {
+    Some(b) => debug_assert(b.kept.length() == 1 && b.kept[0].email == "lin@example.com" && b.kept[0].bearer == "bearer-1", "kept in the document")
+    None => debug_assert(false, "unreadable")
+  }
+  h.cmd(CoreCmd::Extra(ExtraCmd::SwitchAccount("u_1")))
+  debug_assert(pb_email(h) == "lin@example.com" && h.core.extra().accounts == [("u_2", "kai@example.com")], "switched: the second kept in turn")
+  debug_assert(h.core.extra().account_note.1 == "switched" && h.core.extra().account_note.2 == "lin@example.com", "said once")
+  debug_assert(h.active_bearer() == Some("bearer-1"), "the first's bearer active again")
+  h.cmd(CoreCmd::Extra(ExtraCmd::SignOutAccount("u_2")))
+  debug_assert(h.core.extra().accounts == [] && pb_email(h) == "lin@example.com", "the second gone, the first still in use")
+  debug_assert(h.has_request("POST", "/v1/comma/auth/sessions/revoke") || h.pending_revocations() >= 1, "its credential revoked")
+  h.cmd(CoreCmd::Extra(ExtraCmd::SwitchAccount("u_9")))
+  debug_assert(h.core.extra().account_note.1 == "switch_failed", "no such account")
+}

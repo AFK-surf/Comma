@@ -422,7 +422,8 @@ pub fn PreviewTabs::open(self : PreviewTabs, key : String) -> PreviewTabs {
 }
 
 ///|
-/// A tab closed: the active one goes to the tab before it (or after it, the first closed); none left, nothing shows.
+/// A tab closed: where it is the active one, the tab after it is (the last closed, the one before): closeFilePreview;
+/// none left, nothing shows.
 pub fn PreviewTabs::close(self : PreviewTabs, key : String) -> PreviewTabs {
   let mut at = -1
   let kept : Array[String] = []
@@ -438,12 +439,8 @@ pub fn PreviewTabs::close(self : PreviewTabs, key : String) -> PreviewTabs {
   }
   let active = if self.active != Some(key) {
     self.active
-  } else if kept.length() == 0 {
-    None
-  } else if at > 0 {
-    Some(kept[at - 1])
   } else {
-    Some(kept[0])
+    after_closed(kept, at)
   }
   PreviewTabs::{ tabs: kept, active }
 }
@@ -681,6 +678,8 @@ pub struct Onboarding {
   pub shortcut : Bool
   // The assistant's name as the thread shows it.
   pub speaker : String
+  // True for the full 6-step desktop onboarding flow; false for the web intro card.
+  pub desktop : Bool
 }
 
 pub fn Onboarding::new(permissions : Bool, shortcut : Bool, stored_name : String) -> Onboarding {
@@ -691,6 +690,19 @@ pub fn Onboarding::new(permissions : Bool, shortcut : Bool, stored_name : String
     results: [],
     shortcut,
     speaker: onboarding_assistant_name(stored_name),
+    desktop: false,
+  }
+}
+
+pub fn Onboarding::new_desktop(permissions : Bool, shortcut : Bool, stored_name : String) -> Onboarding {
+  Onboarding::{
+    items: onboarding_items(permissions),
+    phase: OnboardingPhase::Intro,
+    card: None,
+    results: [],
+    shortcut,
+    speaker: onboarding_assistant_name(stored_name),
+    desktop: true,
   }
 }
 
@@ -742,6 +754,50 @@ pub fn Onboarding::answer(self : Onboarding, result : OnboardingResult) -> Onboa
 /// The Open Comma shortcut pressed: the welcome page.
 pub fn Onboarding::shortcut_pressed(self : Onboarding) -> Onboarding {
   if self.phase == OnboardingPhase::Shortcut { Onboarding::{ ..self, phase: OnboardingPhase::Welcome } } else { self }
+}
+
+///|
+/// Skip shortcut practice and proceed directly to the welcome page.
+pub fn Onboarding::skip_shortcut(self : Onboarding) -> Onboarding {
+  if self.phase == OnboardingPhase::Shortcut { Onboarding::{ ..self, phase: OnboardingPhase::Welcome } } else { self }
+}
+
+///|
+/// Step back one step in desktop onboarding: Welcome -> Shortcut (if enabled) or last item;
+/// Shortcut -> last item; Conversation -> previous item (dropping its recorded result) or Intro.
+pub fn Onboarding::back(self : Onboarding) -> Onboarding {
+  match self.phase {
+    OnboardingPhase::Intro | OnboardingPhase::Exit => self
+    OnboardingPhase::Welcome =>
+      if self.shortcut {
+        Onboarding::{ ..self, phase: OnboardingPhase::Shortcut }
+      } else if self.results.length() > 0 {
+        let next_results = self.results.copy()
+        let last = next_results.pop()
+        let prev_card = match last { Some(r) => Some(r.item()); None => if self.items.length() > 0 { Some(self.items[0]) } else { None } }
+        Onboarding::{ ..self, phase: OnboardingPhase::Conversation, card: prev_card, results: next_results }
+      } else {
+        Onboarding::{ ..self, phase: OnboardingPhase::Intro, card: None }
+      }
+    OnboardingPhase::Shortcut =>
+      if self.results.length() > 0 {
+        let next_results = self.results.copy()
+        let last = next_results.pop()
+        let prev_card = match last { Some(r) => Some(r.item()); None => if self.items.length() > 0 { Some(self.items[0]) } else { None } }
+        Onboarding::{ ..self, phase: OnboardingPhase::Conversation, card: prev_card, results: next_results }
+      } else {
+        Onboarding::{ ..self, phase: OnboardingPhase::Intro, card: None }
+      }
+    OnboardingPhase::Conversation =>
+      if self.results.length() == 0 {
+        Onboarding::{ ..self, phase: OnboardingPhase::Intro, card: None }
+      } else {
+        let next_results = self.results.copy()
+        let last = next_results.pop()
+        let prev_card = match last { Some(r) => Some(r.item()); None => if self.items.length() > 0 { Some(self.items[0]) } else { None } }
+        Onboarding::{ ..self, card: prev_card, results: next_results }
+      }
+  }
 }
 
 pub fn Onboarding::finish(self : Onboarding) -> Onboarding {
@@ -847,7 +903,9 @@ pub fn QuickChat::sent(self : QuickChat, failed : Option[String]) -> QuickChat {
 
 ///|
 /// Dictation into the composer: a ticket asked, the microphone listening (what was heard so far), the last words
-/// finishing, then the text given to the composer once; a failure says why.
+/// finishing, the recording transcribed where nothing was heard live (dictationController.ts `phase: "transcribing"`),
+/// then the text given to the composer once; a failure says why (`transcribe:<kind>` the transcription's, else the
+/// microphone's words).
 #derive(Eq, Debug)
 pub enum Dictation {
   DictationIdle
@@ -855,6 +913,7 @@ pub enum Dictation {
   // final text so far, the words still changing
   Listening(String, String)
   Finishing(String)
+  Transcribing
   DictationFailed(String)
 }
 
@@ -870,6 +929,11 @@ pub enum DictationEvent {
   Ended(String)
   Error(String)
   Dismiss
+  // cancelled by the person (the strip's ×, Escape): nothing goes in
+  Cancel
+  // the recording's transcription: its words, or why there are none
+  Transcribed(String)
+  TranscribeFailed(String)
 }
 
 fn join_words(a : String, b : String) -> String {
@@ -889,9 +953,18 @@ pub fn dictation_step(s : Dictation, e : DictationEvent) -> (Dictation, Option[S
     (Dictation::Finishing(done), DictationEvent::Heard(w, true)) => (Dictation::Finishing(join_words(done, w)), None)
     (Dictation::Finishing(done), DictationEvent::Ended(last)) | (Dictation::Listening(done, _), DictationEvent::Ended(last)) => {
       let text = join_words(done, last)
-      (Dictation::DictationIdle, if text == "" { None } else { Some(text) })
+      // (nothing heard live: the recording is transcribed, its words come then)
+      if text == "" { (Dictation::Transcribing, None) } else { (Dictation::DictationIdle, Some(text)) }
     }
-    (Dictation::Requesting, DictationEvent::Error(why)) | (Dictation::Listening(_, _), DictationEvent::Error(why)) | (Dictation::Finishing(_), DictationEvent::Error(why)) =>
+    (Dictation::Finishing(_), DictationEvent::Transcribed(t)) | (Dictation::Transcribing, DictationEvent::Transcribed(t)) => {
+      let text = t.trim(" \t\r\n").to_string()
+      if text == "" { (Dictation::DictationFailed("transcribe:empty"), None) } else { (Dictation::DictationIdle, Some(text)) }
+    }
+    (Dictation::Finishing(_), DictationEvent::TranscribeFailed(why)) | (Dictation::Transcribing, DictationEvent::TranscribeFailed(why)) =>
+      (Dictation::DictationFailed("transcribe:" + why), None)
+    (Dictation::Requesting, DictationEvent::Cancel) | (Dictation::Listening(_, _), DictationEvent::Cancel) | (Dictation::Finishing(_), DictationEvent::Cancel) | (Dictation::Transcribing, DictationEvent::Cancel) =>
+      (Dictation::DictationIdle, None)
+    (Dictation::Requesting, DictationEvent::Error(why)) | (Dictation::Listening(_, _), DictationEvent::Error(why)) | (Dictation::Finishing(_), DictationEvent::Error(why)) | (Dictation::Transcribing, DictationEvent::Error(why)) =>
       (Dictation::DictationFailed(why), None)
     (Dictation::DictationFailed(_), DictationEvent::Dismiss) => (Dictation::DictationIdle, None)
     _ => (s, None)
@@ -973,6 +1046,8 @@ pub enum MeetingEvent {
   MeetingGone
   // start recording at (by hand, or the detected one accepted)
   Record(Int64)
+  // manual start recording entry (application menu / tray / settings)
+  StartManual(Int64)
   MicDropped
   MicBack
   // stop at
@@ -989,17 +1064,17 @@ pub fn meeting_step(s : MeetingRecorder, e : MeetingEvent) -> MeetingRecorder {
     (MeetingRecorder::NotRecording, MeetingEvent::MeetingFound(app)) => MeetingRecorder::Detected(app)
     (MeetingRecorder::Detected(_), MeetingEvent::MeetingGone) => MeetingRecorder::NotRecording
     (MeetingRecorder::NotRecording, MeetingEvent::Record(at)) | (MeetingRecorder::Detected(_), MeetingEvent::Record(at)) => MeetingRecorder::Recording(at, false)
+    (MeetingRecorder::NotRecording, MeetingEvent::StartManual(at)) | (MeetingRecorder::Detected(_), MeetingEvent::StartManual(at)) | (MeetingRecorder::UploadFailed(_, _), MeetingEvent::StartManual(at)) => MeetingRecorder::Recording(at, false)
     (MeetingRecorder::Recording(at, _), MeetingEvent::MicDropped) => MeetingRecorder::Recording(at, true)
     (MeetingRecorder::Recording(at, _), MeetingEvent::MicBack) => MeetingRecorder::Recording(at, false)
     (MeetingRecorder::Recording(at, _), MeetingEvent::StopRecording(end)) => MeetingRecorder::Uploading(if end > at { end - at } else { 0L })
     (MeetingRecorder::Recording(at, _), MeetingEvent::MeetingGone) => MeetingRecorder::Recording(at, false)
     // (the recording ended on its own (the capture stopped under it): what it kept is saved, never lost in Recording)
     (MeetingRecorder::Recording(_, _), MeetingEvent::Uploaded(path)) => MeetingRecorder::Saved(path)
-    (MeetingRecorder::Recording(at, _), MeetingEvent::UploadError(why)) => MeetingRecorder::UploadFailed(why, 0L)
+    (MeetingRecorder::Recording(_, _), MeetingEvent::UploadError(why)) => MeetingRecorder::UploadFailed(why, 0L)
+    (MeetingRecorder::Recording(_, _), MeetingEvent::Discard) => MeetingRecorder::NotRecording
     (MeetingRecorder::Uploading(_), MeetingEvent::Uploaded(task)) => MeetingRecorder::Saved(task)
     (MeetingRecorder::Uploading(len), MeetingEvent::UploadError(why)) => MeetingRecorder::UploadFailed(why, len)
-    // (the microphone never started, or stopped with nothing kept: nothing to upload, said)
-    (MeetingRecorder::Recording(_, _), MeetingEvent::UploadError(why)) => MeetingRecorder::UploadFailed(why, 0L)
     (MeetingRecorder::UploadFailed(_, len), MeetingEvent::Retry) => MeetingRecorder::Uploading(len)
     (MeetingRecorder::UploadFailed(_, _), MeetingEvent::Discard) | (MeetingRecorder::Saved(_), MeetingEvent::Acknowledge) => MeetingRecorder::NotRecording
     _ => s

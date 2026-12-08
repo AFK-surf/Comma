@@ -121,4 +121,6 @@ fn Core::on_group_upload(self : Core, key : String, r : Result[json::Json, Strin
   }
   d.uploads.set(key, next)
   self.bump_drive()
+  // (a message waiting on this file may go now)
+  self.release_held()
 }

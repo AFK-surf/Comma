@@ -1,0 +1,165 @@
+// People end to end through the bridge and the core to the server's requests (React PeopleRoute.tsx, PersonTasks.tsx,
+// collaboration_endpoints.ex, task_request_endpoints.ex): a Task together goes with `people` and `emails` and a refusal
+// is said in People's words; a person's first workspace
+// that takes no request gives way to one that does; a failed read of the grants is said and both are read again.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "signals"
+
+struct PgRun {
+  host : comma_core::FakeHost
+  b : Bridge
+  settle : () -> Unit
+}
+
+let pg_grants : String = "/v1/comma/workspaces/ws_1/task-request-grants"
+
+let pg_targets : String = "/v1/comma/task-request-targets?workspace_id=ws_1"
+
+// (signed in as Ana in ws_1, People on and opened)
+fn pg_people() -> PgRun {
+  let host = comma_core::FakeHost::new(test_info())
+  let core_signals = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: core_signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = core_signals.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    let _ = core_signals.apply(host.core)
+    b.sync()
+  }
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("ana@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"tok_1\",\"user\":{\"id\":\"u_1\",\"email\":\"ana@example.com\"}}")
+  settle()
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"ana@example.com\",\"name\":\"Ana\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"W\",\"status\":\"ready\"}]}")
+  let _ = host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"W\"}}")
+  settle()
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
+  settle()
+  PgRun::{ host, b, settle }
+}
+
+fn pg_grant(id : String, user : String, name : String) -> String {
+  "{\"id\":\"" + id + "\",\"status\":\"active\",\"mode\":\"review\",\"daily_limit\":20,\"pending_limit\":5,\"grantee\":{\"id\":\"" + user + "\",\"name\":\"" + name + "\",\"email\":\"" + user + "@example.com\"},\"created_at\":1}"
+}
+
+fn pg_target(grant : String, user : String, name : String, ws : String, sent : Int, limit : Int) -> String {
+  "{\"grant_id\":\"" + grant + "\",\"workspace\":{\"id\":\"" + ws + "\",\"name\":\"" + ws + "\",\"owner\":{\"id\":\"" + user + "\",\"name\":\"" + name + "\",\"email\":\"" + user + "@example.com\"}},\"mode\":\"review\",\"daily_limit\":" + limit.to_string() + ",\"pending_limit\":5,\"sent_today\":" + sent.to_string() + ",\"pending\":0,\"accepted_at\":1}"
+}
+
+fn pg_body(r : PgRun, method : String, path : String) -> String {
+  let mut out = ""
+  for s in r.host.sent {
+    if s.req.method == method && s.req.path.starts_with(path) {
+      out = s.req.body.unwrap_or("")
+    }
+  }
+  out
+}
+
+fn pg_asked(r : PgRun, method : String, path : String) -> Int {
+  let mut n = 0
+  for s in r.host.sent {
+    if s.req.method == method && s.req.path.starts_with(path) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn pg_do(r : PgRun, c : comma_app_state::SettingsCmd) -> Unit {
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(c)))
+  (r.settle)()
+}
+
+test "people together: People checked and an address go as people and emails; the daily invite limit is said in People's words" {
+  let r = pg_people()
+  let m = r.b.model
+  debug_assert(r.host.respond("GET", pg_grants, 200, "[" + pg_grant("g1", "u_a", "Ann") + "," + pg_grant("g2", "u_b", "Bo") + "]"), "grants read")
+  debug_assert(r.host.respond("GET", pg_targets, 200, "{\"data\":[]}"), "targets read")
+  (r.settle)()
+  let people = fn(a : comma_app_state::PeopleAct) {
+    r.b.act(comma_app_state::AppAction::People(a))
+    (r.settle)()
+  }
+  people(comma_app_state::PeopleAct::TogetherOpen(["u_a"], false))
+  people(comma_app_state::PeopleAct::TogetherWith(["u_a", "u_b"], []))
+  people(comma_app_state::PeopleAct::TogetherAddEmail(" C@X.com "))
+  people(comma_app_state::PeopleAct::TogetherStart("Plan the offsite", "ws_1"))
+  let path = "/v1/comma/workspaces/ws_1/collaborations"
+  let body = pg_body(r, "POST", path)
+  debug_assert(body.contains("\"people\":[\"u_a\",\"u_b\"]") && body.contains("\"emails\":[\"c@x.com\"]") && body.contains("\"content\":\"Plan the offsite\""), "people and emails: " + body)
+  debug_assert(r.host.respond("POST", path, 429, "{\"error\":\"invite_daily_limit_reached\",\"limit\":20,\"retry_after_seconds\":3600}"), "refused")
+  (r.settle)()
+  match signals::untracked(fn() { m.together.get() }) {
+    Some(d) => debug_assert(d.stage == comma_app_state::TogetherStage::TogetherRefused(comma_app::msg("people_start_failed_invite_daily_limit")), "said in People's words")
+    None => debug_assert(false, "the Task together stays")
+  }
+  // (tried again with the same people: the same key, so the same Task; started, it opens)
+  people(comma_app_state::PeopleAct::TogetherStart("Plan the offsite", "ws_1"))
+  debug_assert(r.host.respond("POST", path, 201, "{\"task\":{\"id\":\"t_new\",\"group_id\":\"g_1\"}}"), "started")
+  (r.settle)()
+  debug_assert(signals::untracked(fn() { m.together.get() }) is None, "the pane goes")
+  match signals::untracked(fn() { m.route.get() }) {
+    comma_app_state::Route::Tasks(_, _, Some(t)) => debug_assert(t == "t_new", "the Task opens")
+    _ => debug_assert(false, "the Task opens")
+  }
+}
+
+test "people request: a person's first workspace that takes no request gives way to one that does" {
+  let r = pg_people()
+  let m = r.b.model
+  debug_assert(r.host.respond("GET", pg_grants, 200, "[]"), "grants read")
+  debug_assert(r.host.respond("GET", pg_targets, 200, "{\"data\":[" + pg_target("g_full", "u_a", "Ann", "Ann Home", 20, 20) + "," + pg_target("g_open", "u_a", "Ann", "Ann Lab", 3, 20) + "]}"), "targets read")
+  (r.settle)()
+  let ps = comma_app::people_of(m)
+  debug_assert(ps.length() == 1 && ps[0].receives == "g_open", "the open one")
+  let ts = signals::untracked(fn() { m.settings_feed.get().targets })
+  debug_assert(ts.length() == 2 && ts[0].full && !ts[1].full && ts[1].sent_today == 3 && ts[1].daily_limit == 20, "both listed, the first full")
+}
+
+test "people read failed: the grants refused leave no list of targets alone; Retry reads grants and targets again" {
+  let r = pg_people()
+  let m = r.b.model
+  debug_assert(r.host.respond("GET", pg_targets, 200, "{\"data\":[" + pg_target("g_t", "u_a", "Ann", "Ann Home", 0, 20) + "]}"), "targets read")
+  debug_assert(r.host.respond("GET", pg_grants, 500, "{\"error\":\"internal\"}"), "grants refused")
+  (r.settle)()
+  let f = signals::untracked(fn() { m.settings_feed.get() })
+  debug_assert(f.people is None && f.people_failed != "", "failed, no partial list")
+  let grants_before = pg_asked(r, "GET", pg_grants)
+  let targets_before = pg_asked(r, "GET", pg_targets)
+  pg_do(r, comma_app_state::SettingsCmd::OpenArea("people"))
+  debug_assert(pg_asked(r, "GET", pg_grants) == grants_before + 1 && pg_asked(r, "GET", pg_targets) == targets_before + 1, "both read again")
+  debug_assert(signals::untracked(fn() { m.settings_feed.get().people_failed }) == "", "reading again, the failure not said meanwhile")
+}
+
+test "people tasks: the requests either side sent and the Tasks together others host are read with People" {
+  let r = pg_people()
+  debug_assert(r.host.has_request("GET", "/v1/comma/workspaces/ws_1/task-requests?status=all"), "received")
+  debug_assert(r.host.has_request("GET", "/v1/comma/sent-task-requests?workspace_id=ws_1"), "sent")
+  debug_assert(r.host.respond("GET", "/v1/comma/collaborations?workspace_id=ws_1", 200, "{\"data\":[{\"id\":\"c1\",\"status\":\"active\",\"title\":\"Offsite\",\"task\":{\"id\":\"t_c\",\"group_id\":\"g_h\",\"workspace_id\":\"ws_h\"},\"host\":{\"id\":\"u_h\",\"name\":\"Hal\",\"email\":null},\"members\":[{\"person\":{\"id\":\"u_a\",\"name\":\"Ann\",\"email\":null},\"status\":\"active\"},{\"person\":{\"id\":\"u_1\",\"name\":\"Ana\",\"email\":null},\"status\":\"active\"}],\"member_count\":2,\"invited_at\":1719990000}]}"), "collaborations")
+  debug_assert(r.host.respond("GET", "/v1/comma/workspaces/ws_1/task-requests?status=all", 200, "{\"data\":[{\"id\":\"rq1\",\"grant_id\":\"g1\",\"sender\":{\"id\":\"u_a\",\"name\":\"Ann\",\"email\":null},\"title\":\"Check the deck\",\"content\":\"Please\",\"status\":\"pending\",\"task\":null,\"created_at\":1719990000,\"decline_reason\":null}],\"next_cursor\":null}"), "received read")
+  (r.settle)()
+  let m = r.b.model
+  let sf = signals::untracked(fn() { m.settings_feed.get() })
+  let rows = comma_app_state::person_task_rows("u_a", [], [], sf.collabs.unwrap_or([]), sf.incoming_requests.unwrap_or([]), sf.sent_requests.unwrap_or([]))
+  debug_assert(rows.length() == 2 && rows[0].key == "member:c1" && rows[0].together && rows[1].key == "from:rq1" && rows[1].waiting, "Ann's Task together and her request: \{rows.length()}")
+}

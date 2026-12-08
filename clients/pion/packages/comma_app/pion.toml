@@ -8,11 +8,15 @@ license = "UNLICENSED"
 [dependencies]
 comma_app_state = { workspace = true }
 comma_ui = { workspace = true }
+utf16 = { workspace = true }
 comma_tokens = { workspace = true }
 comma_icons = { workspace = true }
 comma_i18n = { workspace = true }
 player = { workspace = true }
 signals = { workspace = true }
+# (the To decide feed's cards gliding to their places, and the cleared note's burst)
+motion = { workspace = true }
+dmath = { workspace = true }
 hostapi = { workspace = true }
 view = { workspace = true }
 headless = { workspace = true }
@@ -23,5 +27,7 @@ paint = { workspace = true }
 pixels = { workspace = true }
 text = { workspace = true }
 markdown = { workspace = true }
+# (the codes a phone scans to connect WeChat, iMessage and LINE)
+qrcode = { workspace = true }
 ooxml_zip = { workspace = true }
 xml = { workspace = true }

@@ -1,0 +1,301 @@
+// What a question nobody answered on its card becomes (questionStates.ts), an Agent's requests answered from here
+// (agentRequests.ts: a refusal kept by its request, a position shared once), and the workspace's Task requests in the
+// Inbox (task-requests.ts: pages, a request accepted where chosen, a held Comma for Teams reply, the requests sent), each
+// over the core and a scripted server: the paths, the bodies as the server reads them, and what a refusal or an
+// answer that came too late leaves.
+
+import "comma_protocol"
+import "json"
+
+fn rp_question(id : String, seq : Int) -> String {
+  "{\"message_id\":\"" + id + "\",\"seq\":" + seq.to_string() + ",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"content\":[{\"type\":\"text\",\"text\":\"One thing\"},{\"type\":\"question\",\"prompt\":\"Ship " + id + "?\",\"choices\":[{\"id\":\"now\",\"label\":\"Now\"},{\"id\":\"later\",\"label\":\"Later\"}]}]}"
+}
+
+fn rp_answer(id : String, seq : Int, question : String) -> String {
+  "{\"message_id\":\"" + id + "\",\"seq\":" + seq.to_string() + ",\"kind\":\"message\",\"actor_type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Now\"},{\"type\":\"question_answer\",\"question_message_id\":\"" + question + "\",\"choice_ids\":[\"now\"]}]}"
+}
+
+fn rp_chat(history : String) -> FakeHost {
+  let h = lv_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "t_run"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_run/messages?limit=50", 200, "{\"data\":[" + history + "]}"), "history")
+  h
+}
+
+fn rp_states(h : FakeHost) -> String {
+  let out : Array[String] = []
+  for q in h.core.chat_cards("t_run").questions {
+    out.push(q.card.message_id + "=" + (match q.state {
+      CardState::Open => "open"
+      CardState::Sending => "sending"
+      CardState::Answered(_) => "answered"
+      CardState::AnswerFailed(_) => "failed"
+      CardState::Replaced => "replaced"
+      CardState::Replied => "replied"
+    }))
+  }
+  out.join(" ")
+}
+
+test "Questions: three in a row fold the first two as replaced; words in the chat fold an unanswered one as replied; an answer closes only its own card" {
+  // Three questions, nothing of the person's between them: only the newest still asks.
+  let h = rp_chat(lv_text_msg("m_1", 1, "user", "hi") + "," + rp_question("q_1", 2) + "," + rp_question("q_2", 3) + "," + rp_question("q_3", 4))
+  debug_assert(rp_states(h) == "q_1=replaced q_2=replaced q_3=open", "the first two replaced, the newest open: " + rp_states(h))
+  // The person wrote in the chat instead of answering: the question before their words is replied, the one after open.
+  let h2 = rp_chat(rp_question("q_1", 1) + "," + lv_text_msg("m_2", 2, "user", "just ship it") + "," + rp_question("q_2", 3))
+  debug_assert(rp_states(h2) == "q_1=replied q_2=open", "replied in the chat: " + rp_states(h2))
+  // An Agent's message between the question and the person's later words claims those words: the card still asks.
+  let h3 = rp_chat(rp_question("q_1", 1) + "," + lv_text_msg("m_2", 2, "agent", "Also, the build is green.") + "," + lv_text_msg("m_3", 3, "user", "nice"))
+  debug_assert(rp_states(h3) == "q_1=open", "an Agent's message between: still open: " + rp_states(h3))
+  // An answer addresses its own question: the older one is replaced by the newer question, not answered or replied.
+  let h4 = rp_chat(rp_question("q_1", 1) + "," + rp_question("q_2", 2) + "," + rp_answer("m_3", 3, "q_2"))
+  debug_assert(rp_states(h4) == "q_1=replaced q_2=answered", "the answer closes its card alone: " + rp_states(h4))
+  // Words still on their way count as the person's: the card folds as they are sent, not when the server lists them.
+  let h5 = rp_chat(rp_question("q_1", 1))
+  debug_assert(rp_states(h5) == "q_1=open", "open before anything is written")
+  h5.cmd(CoreCmd::SetComposer("t_run", "let me think"))
+  h5.cmd(CoreCmd::Send("t_run"))
+  debug_assert(rp_states(h5) == "q_1=replied", "replied while the words are sent: " + rp_states(h5))
+}
+
+fn rp_num(v : json::Json, key : String) -> Double {
+  match v.get(key) {
+    Some(json::Json::Float(f)) => f
+    Some(json::Json::Int(i)) => i.to_double()
+    _ => -1.0
+  }
+}
+
+let RP_EVENTS : String = "/v1/comma/groups/g_1/conversations/t_run/requests/events"
+
+fn rp_requests(rows : String) -> FakeHost {
+  let h = rp_chat(lv_text_msg("m_1", 1, "user", "hi"))
+  h.cmd(CoreCmd::WatchRequests("g_1", "t_run"))
+  debug_assert(h.stream_accept(RP_EVENTS, 200, ""), "the requests' stream opened")
+  debug_assert(h.stream_push(RP_EVENTS, "event: snapshot\ndata: {\"data\":[" + rows + "]}\n\n"), "the snapshot")
+  h
+}
+
+fn rp_failure(h : FakeHost, request : String) -> String {
+  for f in h.core.chat_cards("t_run").request_failures {
+    if f.0 == request {
+      return f.1
+    }
+  }
+  ""
+}
+
+let RP_SECRET : String = "{\"id\":\"rq_key\",\"type\":\"oauth_authorization\",\"status\":\"pending\",\"expires_at\":1800000120,\"source_message_id\":\"m_1\",\"oauth\":{\"provider\":\"secret\",\"alias\":\"didi\",\"reason\":\"To book the ride\",\"input\":{\"kind\":\"secret\",\"label\":\"DiDi API key\",\"help_url\":\"https://example.com/keys\"}}}"
+
+let RP_DEVICE : String = "{\"id\":\"rq_gh\",\"type\":\"oauth_authorization\",\"status\":\"pending\",\"oauth\":{\"provider\":\"cli\",\"alias\":\"gh\",\"reason\":\"To open the pull request\",\"authorization_url\":\"https://github.com/login/device\",\"input\":{\"kind\":\"device\",\"code\":\"ABCD-1234\"}}}"
+
+let RP_LOCATION : String = "{\"id\":\"rq_loc\",\"type\":\"location\",\"status\":\"pending\",\"location\":{\"reason\":\"To find a cafe near you\"}}"
+
+test "Agent requests: a refusal is kept by its request (403 not yours, 500 failed) until it is answered again; a late answer to a gone session changes nothing" {
+  let h = rp_requests(RP_SECRET + "," + RP_DEVICE)
+  let fill = "/v1/comma/groups/g_1/conversations/t_run/requests/rq_key/input"
+  // 403: the request is not this person's to fill.
+  h.cmd(CoreCmd::SubmitRequest("g_1", "t_run", "rq_key", [(comma_protocol::FILL_VALUE, "sk-test")].to_imm()))
+  debug_assert(lv_body(h, "POST", fill) == "{\"value\":\"sk-test\"}", "the value as typed: " + lv_body(h, "POST", fill))
+  debug_assert(h.core.chat_cards("t_run").requests_busy.contains("rq_key"), "busy while it is sent")
+  debug_assert(h.respond("POST", fill, 403, "{\"error\":{\"code\":\"forbidden\"}}"), "refused")
+  debug_assert(rp_failure(h, "rq_key") == "forbidden" && rp_failure(h, "rq_gh") == "", "the refusal is its request's alone")
+  debug_assert(!h.core.chat_cards("t_run").requests_busy.contains("rq_key"), "no longer busy")
+  // 500: sent again, it failed; the refusal before is replaced, not added to.
+  h.cmd(CoreCmd::SubmitRequest("g_1", "t_run", "rq_key", [(comma_protocol::FILL_VALUE, "sk-test")].to_imm()))
+  debug_assert(rp_failure(h, "rq_key") == "", "asked again: the refusal is gone while the answer is on its way")
+  debug_assert(h.respond("POST", fill, 500, "{\"error\":{\"code\":\"server_error\"}}"), "failed")
+  debug_assert(rp_failure(h, "rq_key") == "server_error" && h.core.chat_cards("t_run").request_failures.length() == 1, "one refusal a request")
+  // Taken: the request as the server answers it, no refusal left.
+  h.cmd(CoreCmd::SubmitRequest("g_1", "t_run", "rq_key", [(comma_protocol::FILL_VALUE, "sk-test")].to_imm()))
+  debug_assert(h.respond("POST", fill, 200, "{\"id\":\"rq_key\",\"type\":\"oauth_authorization\",\"status\":\"completed\",\"outcome\":\"connected\",\"oauth\":{\"provider\":\"secret\",\"alias\":\"didi\",\"reason\":\"To book the ride\",\"account\":\"lin@example.com\"}}"), "saved")
+  let mut saved = false
+  for r in h.core.chat_cards("t_run").requests {
+    if r.id == "rq_key" {
+      saved = r.status == "completed" && r.outcome == Some("connected") && r.account() == Some("lin@example.com")
+    }
+  }
+  debug_assert(saved && rp_failure(h, "rq_key") == "", "completed with its account, nothing refused")
+  // A request that no longer waits takes no second answer.
+  let before = lv_count(h, "POST", fill)
+  h.cmd(CoreCmd::SubmitRequest("g_1", "t_run", "rq_key", [(comma_protocol::FILL_VALUE, "again")].to_imm()))
+  debug_assert(lv_count(h, "POST", fill) == before, "not sent again")
+  // An answer under way when the person signs out is another session's: nothing of it is applied.
+  h.cmd(CoreCmd::DeclineRequest("g_1", "t_run", "rq_gh"))
+  h.cmd(CoreCmd::SignOut)
+  let _ = h.respond("POST", "/v1/comma/groups/g_1/conversations/t_run/requests/rq_gh/decline", 200, "{\"id\":\"rq_gh\",\"type\":\"oauth_authorization\",\"status\":\"cancelled\",\"outcome\":\"declined\",\"oauth\":{\"provider\":\"cli\",\"alias\":\"gh\",\"reason\":\"x\"}}")
+  debug_assert(h.core.chat_cards("t_run").requests.length() == 0, "nothing of the session before is kept")
+}
+
+test "Agent requests: a device code, a help page and an app's redirect URL are read; a position goes once as latitude, longitude and accuracy_m" {
+  let h = rp_requests(RP_SECRET + "," + RP_DEVICE + "," + RP_LOCATION)
+  let mut code = ""
+  let mut page = ""
+  let mut help = ""
+  for r in h.core.chat_cards("t_run").requests {
+    match r.kind {
+      comma_protocol::AgentRequestKind::OAuth(provider, alias, _, _, url, Some(comma_protocol::RequestInput::InputDevice(c))) => {
+        debug_assert(provider == "cli" && alias == "gh", "a command-line tool's login")
+        code = c
+        page = url.unwrap_or("")
+      }
+      comma_protocol::AgentRequestKind::OAuth(_, _, _, _, _, Some(comma_protocol::RequestInput::InputSecret(label))) => {
+        debug_assert(label == Some("DiDi API key"), "the secret's label")
+        help = r.help_url().unwrap_or("")
+        debug_assert(r.expires_at == Some(1800000120000L), "its deadline in ms")
+      }
+      _ => ()
+    }
+  }
+  debug_assert(code == "ABCD-1234" && page == "https://github.com/login/device", "the device code and the page it is entered on")
+  debug_assert(help == "https://example.com/keys", "where the value is found (https only)")
+  // The position shared once.
+  h.cmd(CoreCmd::ShareRequestLocation("g_1", "t_run", "rq_loc", 31.2304, 121.4737, Some(12.5)))
+  let at = "/v1/comma/groups/g_1/conversations/t_run/requests/rq_loc/location"
+  let body = match json::parse(lv_body(h, "POST", at)) {
+    Ok(v) => v
+    Err(_) => json::Json::Null
+  }
+  debug_assert(rp_num(body, "latitude") == 31.2304 && rp_num(body, "longitude") == 121.4737 && rp_num(body, "accuracy_m") == 12.5, "latitude, longitude, accuracy_m: " + lv_body(h, "POST", at))
+  debug_assert(h.respond("POST", at, 200, "{\"id\":\"rq_loc\",\"type\":\"location\",\"status\":\"completed\",\"outcome\":\"shared\",\"location\":{\"reason\":\"To find a cafe near you\"}}"), "shared")
+  let mut shared = false
+  for r in h.core.chat_cards("t_run").requests {
+    if r.id == "rq_loc" {
+      shared = r.status == "completed" && r.outcome == Some("shared")
+    }
+  }
+  debug_assert(shared && lv_count(h, "POST", at) == 1, "shared once")
+  // Without an accuracy none is sent.
+  debug_assert(comma_protocol::encode(comma_protocol::agent_location_body(1.5, 2.5, None)) == "{\"latitude\":1.5,\"longitude\":2.5}", "no accuracy_m without one: " + comma_protocol::encode(comma_protocol::agent_location_body(1.5, 2.5, None)))
+}
+
+test "Agent request cards: each sits in the reply that owns it; one still asked whose reply has not come is the newest turn's; a finished one whose turn is not loaded shows nowhere" {
+  let req = fn(id : String, status : String, source : Option[String], created : Int64) -> comma_protocol::AgentRequest {
+    comma_protocol::AgentRequest::{ id, kind: comma_protocol::AgentRequestKind::Location("why"), status, outcome: None, expires_at: None, created_at: Some(created), source_message_id: source, raw: json::Json::Null }
+  }
+  let thread = [("u1", false), ("a1", true), ("a2", true), ("u2", false)]
+  let placed = comma_protocol::anchor_agent_requests([
+    req("late", "pending", Some("u1"), 30L),
+    req("early", "completed", Some("u1"), 10L),
+    req("waiting", "pending", Some("u2"), 40L),
+    req("unloaded", "completed", Some("u0"), 5L),
+    req("unloaded-pending", "pending", Some("u0"), 6L),
+  ], thread)
+  let said : Array[String] = []
+  for p in placed {
+    said.push(p.0.id + "@" + p.1.unwrap_or("tail"))
+  }
+  debug_assert(said.join(" ") == "unloaded-pending@tail early@a1 late@a1 waiting@tail", "in the Agent's first reply after its message, oldest first; never in the person's message: " + said.join(" "))
+}
+
+let RP_REQUESTS : String = "/v1/comma/workspaces/ws_1/task-requests"
+
+fn rp_incoming(id : String, status : String, more : String, task~ : String = "null") -> String {
+  "{\"id\":\"" + id + "\",\"sender\":{\"id\":\"u2\",\"name\":\"Kai\",\"email\":\"kai@example.com\"},\"title\":\"Review spec\",\"content\":\"Please review the spec\",\"status\":\"" + status + "\",\"decline_reason\":null,\"task\":" + task + ",\"created_at\":1719900000,\"expires_at\":null" + more + "}"
+}
+
+fn rp_cft(reply_status : String) -> String {
+  ",\"cft\":{\"kind\":\"swarm\",\"org_name\":\"Acme\",\"swarm_name\":\"Support\",\"destination\":{\"provider\":\"slack\",\"chat_id\":\"C1\",\"thread_id\":\"T1\"},\"reply\":{\"status\":\"" + reply_status + "\",\"draft\":\"Draft reply\",\"published_content\":null,\"published_at\":null}}"
+}
+
+fn rp_inbox(first_page : String) -> FakeHost {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::Open("incoming_requests")))
+  debug_assert(h.respond("GET", RP_REQUESTS + "?status=all", 200, first_page), "the first page")
+  debug_assert(h.respond("GET", "/v1/comma/sent-task-requests?workspace_id=ws_1", 200, "{\"data\":[{\"id\":\"sr_1\",\"workspace\":{\"id\":\"ws_9\",\"name\":\"Mia's workspace\",\"owner\":{\"id\":\"u9\",\"name\":\"Mia\",\"email\":\"mia@example.com\"}},\"title\":\"Book a room\",\"content\":\"Please book a room\",\"status\":\"accepted\",\"decline_reason\":null,\"task_status\":\"done\",\"reply\":\"**Booked** room 4.\",\"created_at\":1719900000,\"decided_at\":1719900100,\"task_updated_at\":1719900200},{\"id\":\"sr_2\",\"workspace\":null,\"title\":\"Waiting\",\"content\":\"Still waiting\",\"status\":\"pending\",\"decline_reason\":null,\"task_status\":null,\"reply\":null,\"created_at\":1719900300}]}"), "the requests sent")
+  h
+}
+
+test "Inbox requests: a second page is read by its cursor and kept across a re-read; a page asked with a cursor the list no longer has is dropped" {
+  let h = rp_inbox("{\"data\":[" + rp_incoming("rq_old", "declined", "") + "],\"next_cursor\":\"cur_2\"}")
+  let x = h.core.extra()
+  debug_assert(x.incoming_requests_more && x.incoming_requests.unwrap_or([]).length() == 1, "one row and more to read")
+  let sent = x.sent_requests.unwrap_or([])
+  debug_assert(sent.length() == 2 && sent[0].owner_name == "Mia" && sent[0].task_status == Some("done") && sent[0].reply == Some("**Booked** room 4.") && sent[1].workspace_name == "" && sent[1].status == "pending", "the requests sent, with the Task's status and reply")
+  // The next page: the pending request the first page did not hold.
+  h.cmd(wx(ExtraCmd::MoreTaskRequests))
+  debug_assert(h.has_request("GET", RP_REQUESTS + "?status=all&cursor=cur_2") && h.core.extra().busy.contains("task_requests_more"), "asked by its cursor, once")
+  h.cmd(wx(ExtraCmd::MoreTaskRequests))
+  debug_assert(lv_count(h, "GET", RP_REQUESTS + "?status=all&cursor=cur_2") == 1, "not asked twice while it is read")
+  debug_assert(h.respond("GET", RP_REQUESTS + "?status=all&cursor=cur_2", 200, "{\"data\":[" + rp_incoming("rq_new", "pending", "") + "],\"next_cursor\":null}"), "the second page")
+  let rows = h.core.extra().incoming_requests.unwrap_or([])
+  debug_assert(rows.length() == 2 && rows[1].id == "rq_new" && rows[1].status == "pending" && !h.core.extra().incoming_requests_more, "the pending request shows; no more pages")
+  // The first page read again does not drop what the second brought.
+  h.cmd(wx(ExtraCmd::Open("incoming_requests")))
+  debug_assert(h.respond("GET", RP_REQUESTS + "?status=all", 200, "{\"data\":[" + rp_incoming("rq_old", "declined", "") + "],\"next_cursor\":\"cur_2\"}"), "the first page again")
+  let again = h.core.extra().incoming_requests.unwrap_or([])
+  debug_assert(again.length() == 2 && again[1].id == "rq_new", "kept across the re-read")
+  // A page asked with a cursor, answered after the list moved on to another cursor: dropped.
+  h.cmd(wx(ExtraCmd::Open("incoming_requests")))
+  h.cmd(wx(ExtraCmd::MoreTaskRequests))
+  debug_assert(h.respond("GET", RP_REQUESTS + "?status=all", 200, "{\"data\":[" + rp_incoming("rq_old", "declined", "") + "],\"next_cursor\":\"cur_9\"}"), "the list moved on")
+  debug_assert(h.respond("GET", RP_REQUESTS + "?status=all&cursor=cur_2", 200, "{\"data\":[" + rp_incoming("rq_stale", "pending", "") + "],\"next_cursor\":null}"), "the stale page answered")
+  let mut stale = false
+  for r in h.core.extra().incoming_requests.unwrap_or([]) {
+    if r.id == "rq_stale" {
+      stale = true
+    }
+  }
+  debug_assert(!stale && h.core.extra().incoming_requests_more && !h.core.extra().busy.contains("task_requests_more"), "the stale page is not shown and the newer cursor stands")
+}
+
+test "Inbox requests: accepted where chosen, the Task it became is told once; one closed first (409) and a failed one (500) are refusals; a sent one is withdrawn or hidden" {
+  let h = rp_inbox("{\"data\":[" + rp_incoming("rq_1", "pending", "") + "," + rp_incoming("rq_2", "pending", "") + "]}")
+  let accept = RP_REQUESTS + "/rq_1/accept"
+  // In Comma's cloud on a catalog model: a personal workspace bills the person (`allow_paid`).
+  h.cmd(wx(ExtraCmd::AcceptTaskRequestOn("rq_1", comma_protocol::AcceptPlace::PlaceCloud("claude-opus"))))
+  debug_assert(wx_body(h, "POST", accept) == "{\"to\":\"task\",\"model\":{\"kind\":\"catalog\",\"model\":\"claude-opus\",\"allow_paid\":true}}", "the placement: " + wx_body(h, "POST", accept))
+  debug_assert(h.respond("POST", accept, 200, rp_incoming("rq_1", "accepted", "", task="{\"id\":\"t1\",\"group_id\":\"g_1\"}")), "accepted")
+  let x = h.core.extra()
+  debug_assert(x.accepted_task == Some(("rq_1", "g_1", "t1")) && x.accepted_count == 1 && !x.busy.contains("task_request:rq_1"), "the Task it became, told once")
+  debug_assert(h.has_request("GET", RP_REQUESTS + "?status=all"), "the requests read again")
+  // The bodies of the other placements.
+  debug_assert(comma_protocol::encode(comma_protocol::accept_task_request_body_on(comma_protocol::AcceptPlace::PlaceDefault, true)) == "{\"to\":\"task\"}", "the workspace's default names no place")
+  debug_assert(comma_protocol::encode(comma_protocol::accept_task_request_body_on(comma_protocol::AcceptPlace::PlaceCloud(""), true)) == "{\"to\":\"task\",\"model\":{\"kind\":\"platform\",\"tier\":\"worker\"}}", "Comma's built-in model")
+  debug_assert(comma_protocol::encode(comma_protocol::accept_task_request_body_on(comma_protocol::AcceptPlace::PlaceCloud("m"), false)) == "{\"to\":\"task\",\"model\":{\"kind\":\"catalog\",\"model\":\"m\"}}", "a team's workspace never says allow_paid")
+  // 409: the sender withdrew it first. 500: it failed. Each is its request's refusal; no Task is told.
+  h.cmd(wx(ExtraCmd::AcceptTaskRequestOn("rq_2", comma_protocol::AcceptPlace::PlaceDefault)))
+  debug_assert(h.respond("POST", RP_REQUESTS + "/rq_2/accept", 409, "{\"error\":{\"code\":\"task_request_closed\"}}"), "closed first")
+  debug_assert(h.core.extra().failed == Some(("task_request:rq_2", "task_request_closed")) && h.core.extra().accepted_count == 1, "no longer waiting; nothing opened")
+  h.cmd(wx(ExtraCmd::DeclineTaskRequest("rq_2", "")))
+  debug_assert(wx_body(h, "POST", RP_REQUESTS + "/rq_2/decline") == "{}" && h.respond("POST", RP_REQUESTS + "/rq_2/decline", 500, "{\"error\":{\"code\":\"server_error\"}}"), "declined with no reason; failed")
+  debug_assert(h.core.extra().failed == Some(("task_request:rq_2", "server_error")), "the failure is its request's")
+  // A request the person sent: withdrawn while it waits, hidden once decided; the list is read again after each.
+  h.cmd(wx(ExtraCmd::WithdrawSentRequest("sr_2")))
+  debug_assert(h.respond("POST", "/v1/comma/sent-task-requests/sr_2/withdraw?workspace_id=ws_1", 200, "{\"id\":\"sr_2\",\"workspace\":null,\"title\":\"Waiting\",\"content\":\"Still waiting\",\"status\":\"withdrawn\",\"decline_reason\":null,\"task_status\":null,\"reply\":null,\"created_at\":1719900300}"), "withdrawn")
+  debug_assert(h.respond("GET", "/v1/comma/sent-task-requests?workspace_id=ws_1", 200, "{\"data\":[]}"), "the sent requests read again")
+  h.cmd(wx(ExtraCmd::HideSentRequest("sr_1")))
+  debug_assert(h.respond("DELETE", "/v1/comma/sent-task-requests/sr_1?workspace_id=ws_1", 200, "{\"hidden\":true}"), "hidden")
+  debug_assert(h.has_request("GET", "/v1/comma/sent-task-requests?workspace_id=ws_1") && !h.core.extra().busy.contains("sent_request:sr_1"), "read again after the change")
+}
+
+test "Inbox requests: a Comma for Teams request's source and held reply are read; the draft is published as edited, kept back, or confirmed; a publish already under way is refused" {
+  let h = rp_inbox("{\"data\":[" + rp_incoming("rq_cft", "accepted", rp_cft("pending_review")) + "]}")
+  let row = h.core.extra().incoming_requests.unwrap_or([])[0]
+  match row.cft {
+    Some(c) => {
+      debug_assert(c.org_name == Some("Acme") && c.swarm_name == Some("Support") && c.destination == Some(("slack", Some("C1"), Some("T1"))), "where it came from and where its reply goes")
+      debug_assert(c.reply == Some(comma_protocol::CftReply::{ status: "pending_review", draft: Some("Draft reply"), published_content: None, published_at: None }), "the reply held for review")
+    }
+    None => debug_assert(false, "its Comma for Teams source")
+  }
+  let publish = RP_REQUESTS + "/rq_cft/cft-reply/publish"
+  // Published with the draft as the owner edited it.
+  h.cmd(wx(ExtraCmd::ReplyCftRequest("rq_cft", comma_protocol::CftReplyAction::Publish(Some("Edited reply")))))
+  debug_assert(wx_body(h, "POST", publish) == "{\"content\":\"Edited reply\"}" && h.core.extra().busy.contains("cft_reply:rq_cft"), "the edited draft, once")
+  h.cmd(wx(ExtraCmd::ReplyCftRequest("rq_cft", comma_protocol::CftReplyAction::Publish(Some("twice")))))
+  debug_assert(lv_count(h, "POST", publish) == 1, "not published twice while one is under way")
+  // 409: a publish is already under way elsewhere: refused, and the request read again as the server has it.
+  debug_assert(h.respond("POST", publish, 409, "{\"error\":{\"code\":\"cft_reply_in_flight\"}}"), "in flight")
+  debug_assert(h.core.extra().failed == Some(("cft_reply:rq_cft", "cft_reply_in_flight")), "its refusal")
+  debug_assert(h.respond("GET", RP_REQUESTS + "?status=all", 200, "{\"data\":[" + rp_incoming("rq_cft", "accepted", rp_cft("publish_uncertain")) + "]}"), "read again")
+  // Its arrival not known: confirmed.
+  h.cmd(wx(ExtraCmd::ReplyCftRequest("rq_cft", comma_protocol::CftReplyAction::Confirm)))
+  debug_assert(lv_count(h, "POST", publish) == 2 && comma_protocol::encode(comma_protocol::cft_reply_body(comma_protocol::CftReplyAction::Confirm)) == "{\"confirm_posted\":true}", "confirmed on the publish path")
+  debug_assert(h.respond("POST", publish, 200, rp_incoming("rq_cft", "accepted", rp_cft("published_confirmed"))), "confirmed")
+  let after = h.core.extra().incoming_requests.unwrap_or([])[0]
+  debug_assert(match after.cft { Some(c) => match c.reply { Some(p) => p.status == "published_confirmed"; None => false }; None => false }, "the answer is the request as it now stands")
+  // Kept back: the suppress path, an empty body. A draft published as it stands sends no content.
+  debug_assert(comma_protocol::cft_reply_path("ws_1", "rq_cft", comma_protocol::cft_reply_endpoint(comma_protocol::CftReplyAction::Suppress)) == RP_REQUESTS + "/rq_cft/cft-reply/suppress", "the suppress path")
+  debug_assert(comma_protocol::encode(comma_protocol::cft_reply_body(comma_protocol::CftReplyAction::Suppress)) == "{}" && comma_protocol::encode(comma_protocol::cft_reply_body(comma_protocol::CftReplyAction::Publish(None))) == "{}", "no content unless edited")
+}

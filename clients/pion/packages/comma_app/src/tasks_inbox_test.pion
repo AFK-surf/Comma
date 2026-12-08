@@ -129,6 +129,7 @@ test "Inbox journey: day groups, unread-only filter, live M/K/stepper conversati
     unread: ["in-1", "in-3"],
     has_more: true,
     loading_more: false,
+    more_error: "",
   }))
   let t = page(m)
   t.run_shown(600.0)
@@ -147,14 +148,15 @@ test "Inbox journey: day groups, unread-only filter, live M/K/stepper conversati
   t.click(view::Role::Button, label=msg("task_sequence_next"))
   t.run_shown(300.0)
   debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("in-3"), "Unread-only stepper skips hidden read row in-2 to reach in-3")
-  debug_assert(shows(t, "Body of inbox item three") && !shows(t, "0 / 0") && shows(t, "1 / 1"), "Unread-only stepper shows 1 / 1 on last open item: \{joined(drawn_words(t))}")
-  // Stepping again stays on in-3 and never enters hidden read rows
-  t.click(view::Role::Button, label=msg("task_sequence_next"))
+  // (TaskSequenceNavigator draws nothing for a list of one (`total > 1`): no "1 / 1")
+  debug_assert(shows(t, "Body of inbox item three") && !shows(t, "0 / 0") && !shows(t, "1 / 1") && t.query(view::Role::Button, label=msg("task_sequence_next")) is None, "Unread-only: the last open item alone, no stepper: \{joined(drawn_words(t))}")
+  // M and K stay on in-3 and never enter hidden read rows
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyM"), 0.0, false))
   t.run_shown(200.0)
-  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("in-3"), "Unread-only stepper does not jump into hidden read rows on Next")
-  t.click(view::Role::Button, label=msg("task_sequence_previous"))
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("in-3"), "Unread-only M does not jump into hidden read rows")
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyK"), 0.0, false))
   t.run_shown(200.0)
-  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("in-3"), "Unread-only stepper does not jump into hidden read rows on Previous")
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("in-3"), "Unread-only K does not jump into hidden read rows")
   // Turn off Unread-only and verify full list stepping & self-click no-bounce
   comma_ui::cause(fn() { m.act(comma_app_state::AppAction::SetInboxUnreadOnly(false)) })
   t.run_shown(250.0)

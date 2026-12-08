@@ -1,0 +1,538 @@
+// Settings' shell, General, Appearance, Model & API and About as the React app has them (Wave E-10z), each gate named by
+// the audit's item: what is drawn where, what a press does, what is said.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn spg_feed(m : comma_app_state::AppModel, f : comma_app_state::SettingsFeed) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(f)))
+}
+
+fn spg_pref(m : comma_app_state::AppModel, k : String, v : String) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(k, v))))
+}
+
+fn spg_workspaces(m : comma_app_state::AppModel, names : Array[String]) -> Unit {
+  let ws : Array[comma_app_state::WorkspaceRef] = []
+  for i, n in names {
+    ws.push(comma_app_state::WorkspaceRef::{ id: "ws-\{i}", name: n, kind: "standard", org_name: "", icon_hash: "" })
+  }
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(ws, "ws-0")))
+}
+
+// (how many toasts show)
+fn spg_toasts(t : ui::Tester) -> Int {
+  let mut n = 0
+  for d in t.drawn() {
+    if d.w == comma_tokens::toast_width_single && d.ground == comma_ui::colors().bg_popup_primary && d.alpha > 0.5 {
+      n += 1
+    }
+  }
+  n
+}
+
+// (a row of the open menu, chosen or not)
+fn spg_row(t : ui::Tester, label : String) -> Bool {
+  t.query(view::Role::MenuItem, label~) is Some(_) || t.query(view::Role::MenuItemCheckbox, label~) is Some(_) || t.query(view::Role::MenuItemRadio, label~) is Some(_)
+}
+
+fn spg_tap(t : ui::Tester, n : ui::SemNode) -> Unit {
+  let (x, y) = ssa_center(n)
+  t.tap(x, y)
+}
+
+// (Appearance with Theme Studio open on `st`, Custom chosen)
+fn spg_studio(st : comma_app_state::Studio) -> (comma_app_state::AppModel, ui::Tester) {
+  let (m, t) = ssa_page(comma_app_state::SettingsTab::Appearance, before=fn(m) { m.act(comma_app_state::AppAction::SetStudio(st)) })
+  t.click(view::Role::Button, label=spg_trigger())
+  t.run_shown(800.0)
+  (m, t)
+}
+
+fn spg_trigger() -> String {
+  msg("settings_theme_select") + ": " + msg("settings_theme_custom")
+}
+
+test "P2-045: in Chinese a provider profile's row says no English count of its models" {
+  let m = comma_app_state::AppModel::new()
+  spg_feed(m, comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    models: Some(comma_app_state::ModelsView::{
+      ..comma_app_state::models_view_empty,
+      listed: true,
+      profiles: [comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "pf-1", name: "工作密钥", source: "anthropic", provider: "Anthropic", models: ["a", "b", "c"], key_hint: "…abcd" }],
+    }),
+  })
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
+  set_locale(comma_i18n::Locale::ZhCn)
+  let t = page(m, reset_locale=false)
+  t.run_shown(800.0)
+  let words = drawn_words(t)
+  let line = msg("settings_providers_row_key_short", args=[("provider", "Anthropic")])
+  t.dispose()
+  set_locale(comma_i18n::Locale::En)
+  debug_assert(words.contains("工作密钥") && words.contains(line), "the profile and what it is: \{joined(words)}")
+  for w in words {
+    debug_assert(!w.contains("models"), "no English count: \{w}")
+  }
+}
+
+test "P2-053: About is Version and the version it runs; a check speaks in one toast: checking, how far it got, up to date, failed, ready" {
+  let fx : Array[comma_app_state::Effect] = []
+  let m = comma_app_state::AppModel::new()
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::About))
+  let t = page(m)
+  t.run_shown(800.0)
+  debug_assert(shows(t, msg("settings_about_version")) && shows(t, m.version), "its title and its description: \{joined(drawn_words(t))}")
+  debug_assert(!shows(t, msg("settings_about_version") + " " + m.version), "the version is not in the title")
+  let press = fn() {
+    t.click(view::Role::Button, label=msg("settings_about_check_updates"))
+    t.run_shown(500.0)
+  }
+  let comes = fn(u : comma_app_state::UpdateView) {
+    m.act(comma_app_state::AppAction::UpdateState(u))
+    t.run_shown(500.0)
+  }
+  press()
+  debug_assert(fx.contains(comma_app_state::Effect::CheckUpdates) && shows(t, "Checking for updates…") && spg_toasts(t) == 1, "checking, in a toast: \{joined(drawn_words(t))}")
+  debug_assert(ssa_node(t, view::Role::Button, msg("settings_about_check_updates")).disabled, "the button off meanwhile")
+  comes(comma_app_state::UpdateView::Downloading("0.2.0", 40))
+  debug_assert(shows(t, "Downloading update… 40%") && spg_toasts(t) == 1, "how far it got, in its place")
+  comes(comma_app_state::UpdateView::Downloading("0.2.0", 41))
+  debug_assert(shows(t, "Downloading update… 41%") && spg_toasts(t) == 1, "said in the same toast")
+  comes(comma_app_state::UpdateView::UpToDate)
+  debug_assert(shows(t, "You’re up to date") && spg_toasts(t) == 1, "up to date")
+  comes(comma_app_state::UpdateView::UpdateFailed("timeout"))
+  debug_assert(shows(t, "Could not check for updates") && shows(t, "Check your connection and try again.") && !shows(t, "timeout"), "failed: \{joined(drawn_words(t))}")
+  comes(comma_app_state::UpdateView::ReadyOnRestart("0.2.0"))
+  debug_assert(shows(t, msg("update_ready_title")) && shows(t, msg("update_ready_description", args=[("productName", "Comma"), ("version", "0.2.0")])), "ready")
+  debug_assert(shows(t, msg("settings_about_check_updates")), "About's button stays Check for Updates")
+  // (the offer stays till it is taken)
+  t.run_shown(4500.0)
+  t.click(view::Role::Button, label=msg("update_restart_now"))
+  t.run_shown(500.0)
+  debug_assert(fx.contains(comma_app_state::Effect::ApplyUpdate), "Restart now installs it")
+  debug_assert(spg_toasts(t) == 0, "its toast gone")
+  // (asked again with it ready: offered again)
+  press()
+  debug_assert(shows(t, msg("update_ready_title")), "offered again")
+  t.dispose()
+}
+
+test "P2-053: a build with no release feed says so in a toast, its button not off" {
+  let m = comma_app_state::AppModel::new(update=comma_app_state::UpdateView::NoFeed)
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::About))
+  let t = page(m)
+  t.run_shown(800.0)
+  debug_assert(spg_toasts(t) == 0, "nothing said till asked")
+  t.click(view::Role::Button, label=msg("settings_about_check_updates"))
+  t.run_shown(500.0)
+  debug_assert(shows(t, "Updates are not configured for this build"), "said: \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+test "P2-054: the pad: the indicators' places, size, fills and glyphs, its dots, and the readout a pill in the middle of its foot" {
+  let half = comma_tokens::theme_chroma_gain_max / 2.0
+  // (the sample in the middle of all three planes: every indicator at the pad's middle)
+  let mid = comma_app_state::Studio::{ hue: 180.0, chroma: half, lightness: 0.5, scheme: comma_app_state::Scheme::Light }
+  for ch in [channel_lightness, channel_chroma, channel_hue] {
+    debug_assert(channel_center(ch, mid, 304.0, 256.0) == (152.0, 128.0), "channel \{ch} in the middle")
+  }
+  // (a darker one, each where its own plane has it)
+  let st = comma_app_state::Studio::{ ..mid, lightness: 0.43 }
+  let (_m, t) = spg_studio(st)
+  let (px, py, pw, ph) = ssa_node(t, view::Role::Group, msg("settings_theme_custom_canvas")).rect
+  let c = comma_ui::colors()
+  let (hx, hy) = ssa_center(ssa_node(t, view::Role::Slider, msg("settings_theme_custom_hue")))
+  let (lx, ly) = ssa_center(ssa_node(t, view::Role::Slider, msg("settings_theme_custom_lightness")))
+  let (cx, cy) = ssa_center(ssa_node(t, view::Role::Slider, msg("settings_theme_custom_chroma")))
+  let near = fn(a : Double, b : Double) { (a - b).abs() <= 0.5 }
+  let down = (1.0 - half * 4.0 * 0.43 * 0.57 / comma_tokens::theme_chroma_gain_max) * ph
+  debug_assert(near(hx, px + pw / 2.0) && near(hy, py + down), "H at hue × chroma: (\{hx - px}, \{hy - py}) of \{pw}×\{ph}")
+  debug_assert(near(lx, px + pw / 2.0) && near(ly, py + ph * 0.75), "L at hue × lightness: (\{lx - px}, \{ly - py})")
+  debug_assert(near(cx, px + pw * 0.25) && near(cy, py + down), "C at lightness × chroma: (\{cx - px}, \{cy - py})")
+  // (each whole circle, 22 × 1.728 across, in its own fill)
+  for ch in [channel_lightness, channel_chroma, channel_hue] {
+    let fill = channel_fill(ch, st)
+    let mut side = 0.0
+    for d in t.drawn() {
+      if d.ground == fill && near(d.w, d.h) && d.w > 30.0 && d.w < 50.0 {
+        side = d.w
+      }
+    }
+    debug_assert((side - 38.0).abs() <= 0.5, "channel \{ch} across: \{side}")
+  }
+  let grey = channel_fill(channel_lightness, st)
+  debug_assert(((grey >> 24) & 0xFFL) == ((grey >> 16) & 0xFFL) && ((grey >> 16) & 0xFFL) == ((grey >> 8) & 0xFFL), "L is grey: \{grey}")
+  debug_assert(channel_fill(channel_hue, comma_app_state::Studio::{ ..st, chroma: 0.0 }) != channel_fill(channel_lightness, st), "H keeps 0.1 of chroma")
+  let mut glyphs = 0
+  let mut dots = 0
+  let mut pill : Option[(Double, Double, Double, Double)] = None
+  for d in t.drawn() {
+    // (the channels' glyphs, not the rail's workspace face, which shows the person's initials)
+    if (d.words == "L" || d.words == "C" || d.words == "H") && d.x > comma_ui::left_rail_width {
+      glyphs += 1
+      debug_assert(d.ink == channel_glyph_ink(st.lightness) && d.words_look.size == comma_tokens::type_micro.size, "\{d.words}'s ink and size")
+    }
+    if d.rects.length() > 100 {
+      dots = d.rects.length()
+      debug_assert(d.rects[0].color == comma_ui::alpha(c.border_primary, 0.7) && d.rects[1].x - d.rects[0].x == 12.0 && d.rects[0].w == 2.0, "a dot every 12")
+    }
+    if d.ground == comma_ui::alpha(c.bg_primary, 0.72) && d.w > 60.0 {
+      pill = Some((d.x, d.y, d.w, d.h))
+    }
+  }
+  debug_assert(glyphs == 3 && dots > 0, "three glyphs, the dots")
+  match pill {
+    Some((x, y, w, h)) => {
+      debug_assert(near(x + w / 2.0, px + pw / 2.0), "the readout in the middle: \{x + w / 2.0 - px} of \{pw}")
+      debug_assert(near(py + ph - (y + h), 12.0), "12 above the pad's foot: \{py + ph - (y + h)}")
+    }
+    None => debug_assert(false, "the readout's pill")
+  }
+  debug_assert(shows(t, "43") && shows(t, "50") && shows(t, "180°"), "its values")
+  for d in t.drawn() {
+    if d.words == "180°" {
+      debug_assert(d.ink == c.text_secondary, "a value's ink")
+    }
+  }
+  let hue = ssa_node(t, view::Role::Slider, msg("settings_theme_custom_hue"))
+  debug_assert(hue.value == "180°", "said with its value: \{hue.value}")
+  // (the header's words wrap inside the panel)
+  let (wx, _, ww, _) = ssa_node(t, view::Role::Dialog, msg("settings_theme_custom")).rect
+  for d in t.drawn() {
+    if d.words == msg("settings_theme_custom_studio_description") {
+      debug_assert(d.x >= wx && d.x + d.w <= wx + ww - 8.0 + 0.5, "the description in the panel: \{d.x}+\{d.w} in \{wx}+\{ww}")
+    }
+  }
+  // (a light sample's glyphs are dark)
+  debug_assert(channel_glyph_ink(0.62) != channel_glyph_ink(0.5), "the glyph's ink by lightness")
+  t.dispose()
+  ssa_end()
+}
+
+test "P2-055: seven presets, 40 across with a 22 chip; pressed, its hue at the default chroma and a border-brand ring" {
+  let (m, t) = spg_studio(comma_app_state::Studio::{ hue: 10.0, chroma: 0.12, lightness: 0.5, scheme: comma_app_state::Scheme::Light })
+  let group = ssa_node(t, view::Role::Group, msg("settings_theme_custom_swatches"))
+  let buttons = t.all(view::Role::Button, within=group)
+  let hues = ["263", "300", "348", "22", "48", "145", "188"]
+  debug_assert(buttons.length() == 7, "seven: \{buttons.length()}")
+  let (gx, gy, gw, gh) = group.rect
+  for i, b in buttons {
+    debug_assert(b.label.contains(hues[i]), "\{i}: \{b.label}")
+    let (x, _, w, h) = b.rect
+    debug_assert(w == 40.0 && h == 40.0, "its target 40: \{w}×\{h}")
+    if i == 0 {
+      debug_assert((x - gx).abs() < 0.5, "from the pad's start")
+    }
+    if i == 6 {
+      debug_assert((x + w - gx - gw).abs() < 0.5, "to its end")
+    }
+  }
+  let rings = fn() -> Array[(Double, Double, Int64, Double, Double)] {
+    let out : Array[(Double, Double, Int64, Double, Double)] = []
+    for d in t.drawn() {
+      if d.ring.0 == 1.5 && d.y >= gy && d.y + d.h <= gy + gh {
+        out.push((d.ring.0, d.ring.1, d.ring.2, d.x + d.w / 2.0, d.w))
+      }
+    }
+    out
+  }
+  debug_assert(rings().length() == 0, "none chosen")
+  spg_tap(t, buttons[5])
+  t.run_shown(500.0)
+  debug_assert(m.studio.get().hue == 145.0 && (m.studio.get().chroma - 0.025416).abs() <= 0.000001, "145 at the default chroma: \{m.studio.get().chroma}")
+  debug_assert(m.studio.get().lightness == 0.5, "the lightness kept")
+  let rs = rings()
+  debug_assert(rs.length() == 1, "one ringed: \{rs.length()}")
+  let (bx, _) = ssa_center(ssa_node(t, view::Role::Button, msg("settings_theme_custom_swatch", args=[("hue", "145")])))
+  debug_assert(rs[0].1 == 2.0 && rs[0].2 == comma_ui::colors().border_brand && (rs[0].3 - bx).abs() < 0.5 && rs[0].4 == 22.0, "its 22 chip ringed border-brand, 2 off it")
+  t.dispose()
+  ssa_end()
+}
+
+test "P2-123: Theme Studio hangs under its trigger; a press beside it closes it alone, Back opens the themes again, Escape closes it alone" {
+  let (m, t) = spg_studio(comma_app_state::Studio::{ hue: 180.0, chroma: 0.08, lightness: 0.43, scheme: comma_app_state::Scheme::Light })
+  let up = fn() { t.query(view::Role::Group, label=msg("settings_theme_custom_canvas")) is Some(_) }
+  let opened = fn() {
+    t.click(view::Role::Button, label=spg_trigger())
+    t.run_shown(600.0)
+    debug_assert(up(), "open")
+  }
+  debug_assert(up(), "open")
+  let (tx, ty, tw, th) = ssa_node(t, view::Role::Button, spg_trigger()).rect
+  let (px, py, pw, _) = ssa_node(t, view::Role::Dialog, msg("settings_theme_custom")).rect
+  debug_assert((px + pw - (tx + tw)).abs() <= 1.0, "its end at the trigger's: \{px + pw} \{tx + tw}")
+  debug_assert((py - (ty + th) - 4.0).abs() <= 1.0, "4 under it: \{py - (ty + th)}")
+  // (the content's own ground, beside the panel)
+  let (cx, cy, _, ch) = ssa_node(t, view::Role::ScrollArea, msg("nav_settings")).rect
+  t.tap(cx + 20.0, cy + ch - 20.0)
+  t.run_shown(600.0)
+  debug_assert(!up() && m.settings.get() == Some(comma_app_state::SettingsTab::Appearance), "closed, Settings still open")
+  opened()
+  // (Settings' scrim: the studio alone)
+  t.tap(4.0, 450.0)
+  t.run_shown(600.0)
+  debug_assert(!up() && m.settings.get() == Some(comma_app_state::SettingsTab::Appearance), "the scrim closes only it")
+  opened()
+  t.key(ui::key_escape)
+  t.run_shown(600.0)
+  debug_assert(!up() && m.settings.get() == Some(comma_app_state::SettingsTab::Appearance), "Escape closes only it")
+  opened()
+  t.click(view::Role::Button, label=msg("settings_theme_custom_back"))
+  t.run_shown(800.0)
+  debug_assert(!up(), "Back closes it")
+  debug_assert(t.query(view::Role::Menu, label=msg("settings_theme_select")) is Some(_), "the themes again")
+  t.dispose()
+  ssa_end()
+}
+
+test "P2-228: the default Home view offers People only where it is; kept as People elsewhere, it reads Home" {
+  let m = comma_app_state::AppModel::new()
+  spg_pref(m, "defaultHomeView", "people")
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  let t = page(m)
+  t.run_shown(800.0)
+  let trigger = msg("settings_default_home_view") + ": " + msg("settings_default_home_view_home")
+  t.click(view::Role::Button, label=trigger)
+  t.run_shown(400.0)
+  debug_assert(!spg_row(t, msg("nav_people")), "no People")
+  debug_assert(spg_row(t, msg("nav_plugins")), "the others")
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  spg_pref(m, "peopleEnabled", "true")
+  t.run_shown(400.0)
+  t.click(view::Role::Button, label=msg("settings_default_home_view") + ": " + msg("nav_people"))
+  t.run_shown(400.0)
+  debug_assert(spg_row(t, msg("nav_people")), "People once it is offered")
+  t.dispose()
+}
+
+test "P2-229: the system prompt refused says so; the reply style is off till it is read, and opens no menu" {
+  let m = comma_app_state::AppModel::new()
+  spg_feed(m, comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, instructions_failed: true })
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  let t = page(m)
+  t.run_shown(800.0)
+  debug_assert(shows(t, msg("settings_system_prompt_load_failed")) && !shows(t, msg("settings_system_prompt_description")), "said: \{joined(drawn_words(t))}")
+  let style = msg("settings_reply_style") + ": " + msg("settings_reply_style_default")
+  let press = fn() {
+    spg_tap(t, ssa_node(t, view::Role::Button, style))
+    t.run_shown(400.0)
+  }
+  press()
+  debug_assert(t.all(view::Role::Menu).length() == 0 && m.settings.get() == Some(comma_app_state::SettingsTab::General), "no menu, and nothing under it pressed")
+  spg_feed(m, comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, instructions: Some(""), models: Some(comma_app_state::models_view_empty) })
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("settings_system_prompt_description")), "read: \{joined(drawn_words(t))}")
+  press()
+  debug_assert(t.all(view::Role::Menu).length() == 1, "its menu once it is read")
+  t.dispose()
+}
+
+test "P2-230: with more than one workspace, what is the workspace's says whose it is; a Team Workspace's by its name" {
+  let m = comma_app_state::AppModel::new()
+  let read = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, instructions: Some("Be brief."), models: Some(comma_app_state::models_view_empty) }
+  spg_feed(m, read)
+  spg_workspaces(m, ["Mine"])
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  let t = page(m)
+  t.run_shown(800.0)
+  debug_assert(shows(t, msg("settings_reply_style_description")) && shows(t, msg("settings_system_prompt_set")), "one workspace: nothing added")
+  spg_workspaces(m, ["Mine", "Acme"])
+  t.run_shown(400.0)
+  let own = " " + msg("settings_workspace_scope_note", args=[("name", msg("workspace_personal_label"))])
+  debug_assert(shows(t, msg("settings_reply_style_description") + own) && shows(t, msg("settings_system_prompt_set") + own), "the person's own: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, msg("settings_language_description")), "the device's and the account's say nothing of it")
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Privacy))
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("settings_share_location_description") + own) && shows(t, msg("settings_usage_analytics_description")), "location sharing too")
+  spg_feed(m, comma_app_state::SettingsFeed::{ ..read, team: true })
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  t.run_shown(400.0)
+  let team = " " + msg("settings_workspace_scope_note_team", args=[("name", team_name(m))])
+  debug_assert(team_name(m) != "" && shows(t, msg("settings_reply_style_description") + team), "the Team Workspace's: \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+test "P2-242: at 720×640 the categories are a row scrolling across and no 286 rail; the last tab opens its category, the chosen one in sight" {
+  let (m, t) = ssa_page(comma_app_state::SettingsTab::General, w=720.0, h=640.0)
+  let dlg = ssa_node(t, view::Role::Dialog, msg("nav_settings"))
+  for b in t.boxes() {
+    debug_assert(!((b.w - 286.0).abs() < 0.5 && b.h > 200.0), "no rail: \{b.w}×\{b.h}")
+  }
+  let groups = comma_app_state::settings_groups_for("", tab_label, platform=m.platform)
+  let last_group = groups[groups.length() - 1].1
+  let last = last_group[last_group.length() - 1]
+  let row = {
+    let mut found : Option[ui::SemNode] = None
+    for a in t.all(view::Role::ScrollArea, within=dlg) {
+      if a.rect.3 < 60.0 {
+        found = Some(a)
+      }
+    }
+    match found {
+      Some(a) => a
+      None => { debug_assert(false, "the tab row"); panic() }
+    }
+  }
+  let (rx, ry, rw, rh) = row.rect
+  let tab_at = fn(tab : comma_app_state::SettingsTab) -> (Double, Double) {
+    for d in t.drawn() {
+      if d.words == tab_label(tab) && d.y >= ry && d.y + d.h <= ry + rh {
+        return (d.x, d.x + d.w)
+      }
+    }
+    (-1.0, 100000.0)
+  }
+  // (more of them than fit)
+  let past = tab_at(last)
+  debug_assert(past.1 > rx + rw, "they go on past the row: \{past.1} of \{rx + rw}")
+  // (a category opened from elsewhere brings its tab into sight, clear of the end's fade)
+  m.act(comma_app_state::AppAction::OpenSettings(last))
+  t.run_shown(500.0)
+  let (a, b) = tab_at(last)
+  debug_assert(a >= rx && b <= rx + rw, "the chosen tab in sight: \{a}..\{b} in \{rx}..\{rx + rw}")
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  t.run_shown(500.0)
+  let (g0, g1) = tab_at(comma_app_state::SettingsTab::General)
+  debug_assert(g0 >= rx && g1 <= rx + rw, "back at the start")
+  // (scrolled to its end by hand, the last tab pressed)
+  t.wheel_phase(rx + rw / 2.0, ry + rh / 2.0, 0.0, 0, dx=4000.0)
+  t.run_shown(600.0)
+  let (x0, x1) = tab_at(last)
+  debug_assert(x0 >= rx && x1 <= rx + rw, "scrolled there: \{x0}..\{x1}")
+  t.tap((x0 + x1) / 2.0, ry + rh / 2.0)
+  t.run_shown(500.0)
+  debug_assert(m.settings.get() == Some(last), "its category")
+  let mut title = false
+  for d in t.drawn() {
+    if d.words == page_title(last) && d.words_look.size == comma_tokens::type_scale_text_xl.size {
+      title = true
+    }
+  }
+  debug_assert(title, "the content's title is \{page_title(last)}")
+  t.dispose()
+}
+
+test "P2-243: nothing found is a title and what to try, in the middle; a category chosen, or Settings closed, clears the search" {
+  let (m, t) = ssa_page(comma_app_state::SettingsTab::General)
+  let rail = fn() -> Int {
+    let mut n = 0
+    for g in comma_app_state::settings_groups_for("", tab_label, platform=m.platform) {
+      for tab in g.1 {
+        if t.query(view::Role::Button, label=tab_label(tab)) is Some(_) {
+          n += 1
+        }
+      }
+    }
+    n
+  }
+  let whole = rail()
+  t.tap_text(msg("settings_search_placeholder"))
+  t.type_text("zzz")
+  t.run_shown(400.0)
+  // (the results' column: the 286 rail inside its `p-lg`, less the scrollbar's room)
+  let room = comma_tokens::css_scroll_area_scrollbar_size + comma_tokens::css_scroll_area_scrollbar_inset + comma_tokens::space_xs
+  let mid = ssa_node(t, view::Role::Dialog, msg("nav_settings")).rect.0 + comma_tokens::space_lg + (286.0 - 2.0 * comma_tokens::space_lg - room) / 2.0
+  let mut seen = 0
+  for d in t.drawn() {
+    if d.words == msg("settings_search_empty") || d.words == msg("settings_search_empty_description") {
+      seen += 1
+      debug_assert((d.x + d.w / 2.0 - mid).abs() <= 1.0 && d.words_center, "\{d.words} in the middle: \{d.x + d.w / 2.0}, not \{mid}")
+    }
+  }
+  debug_assert(seen == 2, "both words: \{joined(drawn_words(t))}")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Search("theme")))
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("settings_appearance")), "found under Appearance")
+  t.click(view::Role::Button, label=msg("settings_theme"))
+  t.run_shown(500.0)
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::Appearance) && m.settings_query.get() == "", "Appearance, the search cleared")
+  debug_assert(rail() == whole && whole > 10, "the whole rail again: \{rail()} of \{whole}")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Search("theme")))
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::CloseSettings)
+  t.run_shown(500.0)
+  debug_assert(m.settings_query.get() == "", "closed, the search goes with it")
+  t.dispose()
+}
+
+test "P2-355: a language the server refused is said in a toast, the pages as they were; one it took is not" {
+  let m = comma_app_state::AppModel::new()
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  let t = page(m)
+  t.run_shown(800.0)
+  choose_language(m, "zh-CN")
+  spg_feed(m, comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, busy: ["profile:locale"] })
+  t.run_shown(400.0)
+  debug_assert(locale() == comma_i18n::Locale::En && spg_toasts(t) == 0, "asked: the pages as they were")
+  spg_feed(m, comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, failed: Some(("profile:locale", "internal")) })
+  t.run_shown(400.0)
+  debug_assert(locale() == comma_i18n::Locale::En && shows(t, msg("settings_profile_save_failed")) && spg_toasts(t) == 1, "refused: \{joined(drawn_words(t))}")
+  // (what else is read does not say it again)
+  spg_feed(m, comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, failed: Some(("profile:locale", "internal")), instructions: Some("") })
+  t.run_shown(400.0)
+  debug_assert(spg_toasts(t) == 1, "said once")
+  t.dispose()
+}
+
+test "P2-411: the window transparency slider's room opens and closes its way; closing, the slider is there till it has closed" {
+  reset_backdrop_test_state()
+  let m = comma_app_state::AppModel::new()
+  let t = page(m)
+  t.set_window_backdrop_supported(true)
+  spg_pref(m, "windowTranslucency", "false")
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
+  t.run_shown(800.0)
+  // (the row under the slider goes down by the slider's room)
+  let under = fn() -> Double {
+    for d in t.drawn() {
+      if d.words == msg("settings_pointer_cursors") {
+        return d.y
+      }
+    }
+    -1.0
+  }
+  let slider = fn() -> Bool {
+    for d in t.drawn() {
+      if d.words == msg("settings_window_transparency") {
+        return true
+      }
+    }
+    false
+  }
+  let shut = under()
+  debug_assert(shut > 0.0 && !slider(), "shut")
+  let flip = fn() { t.click(view::Role::Switch, label=msg("settings_window_translucency")) }
+  flip()
+  let mut last = shut
+  let mut mid = 0.0
+  for i in 0..<15 {
+    t.run_for(8.0)
+    let y = under()
+    debug_assert(y >= last - 0.5, "down its way, never back: \{last} to \{y}")
+    last = y
+    if i == 6 {
+      mid = y
+    }
+  }
+  t.run_shown(800.0)
+  let open = under()
+  debug_assert(open > shut + 30.0 && slider(), "open: \{shut} to \{open}")
+  debug_assert(mid > shut + 0.5 && mid < open - 0.5, "at about 60 ms on its way: \{shut} < \{mid} < \{open}")
+  flip()
+  t.run_for(60.0)
+  let going = under()
+  debug_assert(going > shut + 0.5 && going < open - 0.5, "closing, on its way: \{shut} < \{going} < \{open}")
+  debug_assert(slider(), "the slider there while it closes")
+  t.run_shown(800.0)
+  debug_assert((under() - shut).abs() < 0.5 && !slider(), "shut, the slider gone")
+  t.dispose()
+  reset_backdrop_test_state()
+}

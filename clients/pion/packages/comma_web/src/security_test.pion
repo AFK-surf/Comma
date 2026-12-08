@@ -37,6 +37,12 @@ fn cap_fetch(open_code~ : Int = hostapi::http_started) -> CapFetch {
     },
     cancel: fn(wire : Int) -> Unit { c.cancelled.push(wire) },
   })
+  hostapi::set_http_open_with_credentials(Some(fn(wire : Int, method : String, url : String, headers : String, _body : Bytes, _credentials : Bool) -> Int {
+    c.wires.push(wire)
+    c.urls.push(method + " " + url)
+    c.headers.push(headers)
+    c.open_code
+  }))
   c
 }
 
@@ -71,8 +77,11 @@ fn count_header_ci(headers_json : String, target_lower : String) -> Int {
 
 test "web host security (PR #6492): WebApp::send strips caller Authorization and Cookie headers case-insensitively" {
   let f = cap_fetch()
-  let app = WebApp::new("https://api.example.test", 7L, fn(_s : comma_core::Settings) { () })
+  let app = WebApp::new("https://api.example.test", 7L, fn(_s : comma_core::Settings) { () }, page_origin="https://api.example.test")
   app.start()
+  let _ = answer(app, "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}")
+  let _ = answer(app, "/v1/comma/auth/guest", 200, "{\"enabled\":false}")
+  let base_n = f.headers.length()
 
   // 1) Unleased auth request carrying hostile uppercase/mixed Authorization & Cookie headers.
   let auth_req = comma_core::HttpRequest::{
@@ -91,18 +100,18 @@ test "web host security (PR #6492): WebApp::send strips caller Authorization and
     credential: None,
   }
   app.send(101, auth_req, false)
-  debug_assert(f.headers.length() == 1, "auth request sent")
-  let h1 = f.headers[0]
+  debug_assert(f.headers.length() == base_n + 1, "auth request sent")
+  let h1 = f.headers[base_n]
   debug_assert(count_header_ci(h1, "authorization") == 0, "zero authorization headers on unleased request: " + h1)
   debug_assert(count_header_ci(h1, "cookie") == 0, "zero cookie headers on unleased request: " + h1)
   debug_assert(!h1.contains("evil") && h1.contains("\"x-request-id\":\"req-safe-1\""), "safe header kept, hostile values absent")
   app.run(comma_core::Effect::Abort(101))
 
-  // 2) Sign in so vault holds a real bearer and active lease, then send leased request with hostile headers.
+  // 2) Sign in via Cookie so active lease is installed, then send leased request with hostile headers.
   app.dispatch(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
   debug_assert(answer(app, "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "code sent")
   app.dispatch(comma_core::CoreCmd::VerifyEmailCode("123456"))
-  debug_assert(answer(app, "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"vault-bearer-99\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "verified")
+  debug_assert(answer(app, "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "verified")
   let active_lease = app.gate
   debug_assert(active_lease.is_some(), "active lease installed")
 
@@ -122,10 +131,9 @@ test "web host security (PR #6492): WebApp::send strips caller Authorization and
   app.send(102, prod_req, false)
   debug_assert(f.headers.length() == before_n + 1, "leased request sent")
   let h2 = f.headers[before_n]
-  debug_assert(count_header_ci(h2, "authorization") == 1, "exactly one authorization header: " + h2)
+  debug_assert(count_header_ci(h2, "authorization") == 0, "zero authorization headers on web cookie request: " + h2)
   debug_assert(count_header_ci(h2, "cookie") == 0, "zero cookie headers on leased request: " + h2)
-  debug_assert(h2.contains("\"authorization\":\"Bearer vault-bearer-99\"") && !h2.contains("attacker"), "only vault bearer attached")
-  debug_assert(h2.contains("\"x-trace\":\"ok\""), "non-credential header preserved")
+  debug_assert(!h2.contains("attacker") && h2.contains("\"x-trace\":\"ok\""), "hostile headers stripped, non-credential header preserved")
 
   // 3) Stale/mismatched lease is refused by gate before http_open is called.
   let stale_lease = Some(comma_protocol::SessionLease::{
@@ -144,8 +152,11 @@ test "web host security (PR #6492): WebApp::send strips caller Authorization and
 
 test "web host headers: preserves custom multipart Content-Type and deduplicates stream Accept" {
   let f = cap_fetch()
-  let app = WebApp::new("https://api.example.test", 7L, fn(_s : comma_core::Settings) { () })
+  let app = WebApp::new("https://api.example.test", 7L, fn(_s : comma_core::Settings) { () }, page_origin="https://api.example.test")
   app.start()
+  let _ = answer(app, "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}")
+  let _ = answer(app, "/v1/comma/auth/guest", 200, "{\"enabled\":false}")
+  let h0 = f.headers.length()
 
   // Multipart upload keeps its exact content-type without appending application/json.
   let upload_req = comma_core::HttpRequest::{
@@ -157,7 +168,7 @@ test "web host headers: preserves custom multipart Content-Type and deduplicates
     credential: None,
   }
   app.send(201, upload_req, false)
-  let h_up = f.headers[0]
+  let h_up = f.headers[h0]
   debug_assert(count_header_ci(h_up, "content-type") == 1, "single content-type: " + h_up)
   debug_assert(h_up.contains("multipart/form-data; boundary=bound123") && !h_up.contains("application/json"), "multipart preserved")
 
@@ -171,7 +182,7 @@ test "web host headers: preserves custom multipart Content-Type and deduplicates
     credential: None,
   }
   app.send(202, json_req, false)
-  debug_assert(count_header_ci(f.headers[1], "content-type") == 1 && f.headers[1].contains("application/json"), "default json content-type added")
+  debug_assert(count_header_ci(f.headers[h0 + 1], "content-type") == 1 && f.headers[h0 + 1].contains("application/json"), "default json content-type added")
 
   // Stream with caller Accept deduplicates to a single text/event-stream header.
   let stream_req = comma_core::HttpRequest::{
@@ -183,18 +194,20 @@ test "web host headers: preserves custom multipart Content-Type and deduplicates
     credential: None,
   }
   app.send(203, stream_req, true)
-  let h_st = f.headers[2]
+  let h_st = f.headers[h0 + 2]
   debug_assert(count_header_ci(h_st, "accept") == 1 && h_st.contains("\"accept\":\"text/event-stream\""), "single stream accept: " + h_st)
   reset_fetch()
 }
 
 test "web host lifecycle: GoogleSignIn unsupported, Abort cancels & drops late events, http_open refusal, streams" {
   let f = cap_fetch()
-  let app = WebApp::new("https://api.example.test", 7L, fn(_s : comma_core::Settings) { () })
+  let app = WebApp::new("https://api.example.test", 7L, fn(_s : comma_core::Settings) { () }, page_origin="https://api.example.test")
   app.start()
+  let _ = answer(app, "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}")
+  let _ = answer(app, "/v1/comma/auth/guest", 200, "{\"enabled\":false}")
 
   // GoogleSignIn effect answers Err("unsupported") immediately.
-  app.run(comma_core::Effect::GoogleSignIn(1, "https://api.example.test/google", "state_1"))
+  app.run(comma_core::Effect::GoogleSignIn(1, "https://api.example.test/google", "state_1", "en"))
   debug_assert(app.inputs.length() == 1, "google answered synchronously")
   match app.inputs[0] {
     comma_core::Input::GoogleGranted(1, Err(why)) => debug_assert(why == "unsupported", "unsupported error")
@@ -244,8 +257,10 @@ test "web host lifecycle: GoogleSignIn unsupported, Abort cancels & drops late e
 
 test "web host storage, timers, non-zero payload overflow bound, and start_live/start_app smoke" {
   let _ = cap_fetch()
-  let app = WebApp::new("https://api.example.test", 7L, fn(_s : comma_core::Settings) { () })
+  let app = WebApp::new("https://api.example.test", 7L, fn(_s : comma_core::Settings) { () }, page_origin="https://api.example.test")
   app.start()
+  let _ = answer(app, "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}")
+  let _ = answer(app, "/v1/comma/auth/guest", 200, "{\"enabled\":false}")
 
   // StorePut / StoreDelete / StoreDeletePrefix safely removes only matching keys.
   app.run(comma_core::Effect::StorePut("acct:u1:profile", "p1"))
@@ -307,10 +322,18 @@ test "web host GIS Google Sign-In: attempt platform web, ID-token credential com
     },
     cancel: fn(_wire : Int) -> Unit { () },
   })
-  let app = WebApp::new("https://api.example.test", 7L, fn(_s : comma_core::Settings) { () }, google=Some(true))
+  hostapi::set_http_open_with_credentials(Some(fn(_wire : Int, method : String, url : String, _headers : String, body : Bytes, _credentials : Bool) -> Int {
+    paths.push(method + " " + url)
+    bodies.push(body.to_string())
+    hostapi::http_started
+  }))
+  let app = WebApp::new("https://api.example.test", 7L, fn(_s : comma_core::Settings) { () }, page_origin="https://api.example.test", google=Some(true))
   app.start()
+  let _ = answer(app, "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}")
+  let _ = answer(app, "/v1/comma/auth/guest", 200, "{\"enabled\":false}")
+  let b0 = bodies.length()
   app.dispatch(comma_core::CoreCmd::SignInWithGoogle)
-  debug_assert(bodies.length() == 1 && bodies[0].contains("\"platform\":\"web\""), "google attempt uses platform web: " + bodies[0])
+  debug_assert(bodies.length() == b0 + 1 && bodies[b0].contains("\"platform\":\"web\""), "google attempt uses platform web: " + bodies[b0])
   debug_assert(answer(app, "/v1/comma/auth/google/attempt", 200, "{\"attempt_id\":\"gla_web_7\",\"client_id\":\"cid-web\",\"nonce\":\"nonce-7\",\"platform\":\"web\"}"), "attempt answered")
   let mut gid = -1
   for k in app.google_pending.keys() {
@@ -322,15 +345,17 @@ test "web host GIS Google Sign-In: attempt platform web, ID-token credential com
   debug_assert(app.google_pending.get(gid).is_none(), "GIS pending cleared after poll delivery")
   let complete_body = bodies[bodies.length() - 1]
   debug_assert(complete_body.contains("\"attempt_id\":\"gla_web_7\"") && complete_body.contains("\"credential\":\"eyJ.gis.idtoken.7\"") && complete_body.contains("\"client_kind\":\"web\"") && !complete_body.contains("\"authorization_code\""), "GIS completion body: " + complete_body)
-  debug_assert(answer(app, "/v1/comma/auth/google", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_gis\",\"token\":\"gis-bearer-7\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "GIS session issued")
+  debug_assert(answer(app, "/v1/comma/auth/google", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_gis\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "GIS session issued")
   debug_assert(app.core.session().phase_name() == "signed_in" && app.gate.is_some(), "signed in via GIS")
 
   // CancelSignIn clears pending GIS attempt cleanly.
   for i in 1..<512 {
     let _ = hostapi::http_cancel(i)
   }
-  let app2 = WebApp::new("https://api.example.test", 8L, fn(_s : comma_core::Settings) { () }, google=Some(true))
+  let app2 = WebApp::new("https://api.example.test", 8L, fn(_s : comma_core::Settings) { () }, google=Some(true), page_origin="https://api.example.test")
   app2.start()
+  let _ = answer(app2, "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}")
+  let _ = answer(app2, "/v1/comma/auth/guest", 200, "{\"enabled\":false}")
   app2.dispatch(comma_core::CoreCmd::SignInWithGoogle)
   debug_assert(answer(app2, "/v1/comma/auth/google/attempt", 200, "{\"attempt_id\":\"gla_web_8\",\"client_id\":\"cid-web\",\"nonce\":\"nonce-8\",\"platform\":\"web\"}"), "attempt 2 answered")
   let mut gid2 = -1

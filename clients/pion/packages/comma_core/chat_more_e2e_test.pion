@@ -602,3 +602,38 @@ test "Wave 8A: credential-free Public Task Share summary, message paging, docume
     _ => debug_assert(false, "expected rate_limited")
   }
 }
+
+test "E-19C P1-1 & P1-2: stale in-flight ReadMemberships cannot overwrite accepted work.joined; incoming_requests fetches grants" {
+  let h = wx_host()
+  // Open incoming_requests area: must fetch incoming, sent, collabs, AND grants (P1-2).
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("incoming_requests")))
+  debug_assert(h.has_request("GET", "/v1/comma/workspaces/ws_1/task-request-grants"), "incoming_requests also fetches grants")
+  // Seed extra.collabs with an invited collaboration.
+  debug_assert(h.respond("GET", "/v1/comma/collaborations?workspace_id=ws_1", 200,
+    "{\"data\":[{\"id\":\"col_acc\",\"status\":\"invited\",\"title\":\"Joint Q4\",\"task\":{\"id\":\"t_acc\",\"group_id\":\"g_host\",\"workspace_id\":\"ws_host\"},\"host\":{\"id\":\"u_h\",\"name\":\"Maya\",\"avatar_id\":\"\"},\"members\":[],\"invited_at\":1720000000}]}"), "extra collabs loaded")
+  // Start an in-flight ReadMemberships GET BEFORE accepting and keep its request id pending.
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadMemberships))
+  let stale_id = match h.find("GET", "/v1/comma/collaborations?workspace_id=ws_1") {
+    Some(r) => r.id
+    None => { debug_assert(false, "expected in-flight ReadMemberships GET"); -1 }
+  }
+  // Accept the invitation -> 200 OK upserts active into work.joined, bumps joined_gen, and issues a fresh GET.
+  h.cmd(mx(ChatMoreCmd::AnswerCollaboration("col_acc", "accept")))
+  debug_assert(h.respond("POST", "/v1/comma/collaborations/col_acc/accept", 200, "{\"id\":\"col_acc\",\"status\":\"active\"}"), "accept 200")
+  // Now let the OLD in-flight GET return stale `invited` data; it must be ignored.
+  h.answer_id(stale_id, 200, [],
+    "{\"data\":[{\"id\":\"col_acc\",\"status\":\"invited\",\"title\":\"Joint Q4\",\"task\":{\"id\":\"t_acc\",\"group_id\":\"g_host\",\"workspace_id\":\"ws_host\"},\"host\":{\"id\":\"u_h\",\"name\":\"Maya\",\"avatar_id\":\"\"},\"members\":[],\"invited_at\":1720000000}]}".to_bytes())
+  // Immediately open the Task: the very first history GET must STILL hit the member route, never the host route.
+  h.cmd(CoreCmd::OpenChat("g_host", "t_acc"))
+  let mut saw_member = false
+  let mut saw_host = false
+  for req in h.waiting() {
+    if req.req.method == "GET" && req.req.path.contains("/collaborations/g_host/t_acc/") {
+      saw_member = true
+    }
+    if req.req.method == "GET" && req.req.path.contains("/groups/g_host/conversations/t_acc/") {
+      saw_host = true
+    }
+  }
+  debug_assert(saw_member && !saw_host, "first history GET after accept + stale GET must still hit member route")
+}

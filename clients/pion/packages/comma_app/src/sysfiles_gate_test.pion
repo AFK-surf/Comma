@@ -43,15 +43,17 @@ fn sys_create(t : ui::Tester, path : String) -> Unit {
   t.run_shown(200.0)
 }
 
-test "system files: a failed load says so with a retry, never empty folders; a loaded one shows each folder" {
+test "system files: a failed load says so with a retry, never empty folders; a loaded one lists its folders as a space does" {
   let (m, fx, t) = sys_page()
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ListSystemFiles("/"))), "loaded on entry")
   sys_feed(m, comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, load_failed: "internal_error" })
   t.run_shown(200.0)
-  debug_assert(shows(t, "System Files could not be loaded: internal_error"), "the failure said")
-  debug_assert(!shows(t, msg("drive_empty_folder_title")) && !shows(t, "memory/"), "no folder shown as empty")
+  // (old: one line "System Files could not be loaded: <code>"; now DriveNodeState's title, its reason and Try again, as
+  // Drive's own listing says a failure)
+  debug_assert(shows(t, "System Files couldn't be loaded") && shows(t, drive_load_words("internal_error")), "the failure said")
+  debug_assert(!shows(t, msg("drive_empty_folder_title")) && !shows(t, "memory"), "no folder shown as empty")
   let before = fx.length()
-  t.click(view::Role::Button, label="Try again")
+  t.click(view::Role::Button, label=msg("drive_node_retry"))
   t.run_shown(100.0)
   let mut again = false
   for i, e in fx {
@@ -62,17 +64,20 @@ test "system files: a failed load says so with a retry, never empty folders; a l
   debug_assert(again, "Try again loads them again")
   sys_feed(m, comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [sys_row("/memory/index.md"), sys_row("/Comma/Notebook.md"), sys_row("/Skills/Standup.md"), sys_row("/Instructions.md")] })
   t.run_shown(200.0)
-  for w in ["memory/", "imports/", "Comma/", "Skills/", "index.md", "Notebook.md", "Standup.md", "Instructions.md"] {
+  // (old: every root with "/" and an empty one said empty; now its folders as rows (DriveFolderRow), the instructions
+  // beside them, as React lists System Files' space: a folder is what files sit under)
+  for w in ["memory", "Comma", "Skills", "Instructions.md"] {
     debug_assert(shows(t, w), "shown: " + w)
   }
-  debug_assert(shows(t, msg("drive_empty_folder_title")), "imports/ holds nothing, said so")
-  // (a skill opened is read-only: no Save, no Delete)
-  t.tap_text("Standup.md")
+  // (a skill opened is read-only: no Edit, no Delete)
+  t.click(view::Role::Button, label=msg("drive_folder_row_open", args=[("name", "Skills")]))
+  t.run_shown(200.0)
+  t.click(view::Role::Button, label="Standup.md")
   t.run_shown(100.0)
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ReadSystemFile("/Skills/Standup.md"))), "read")
   sys_feed(m, comma_app_state::SystemFilesFeed::{ ..m.more.system_files.get(), open: Some(("/Skills/Standup.md", "# Standup", "")) })
-  t.run_shown(200.0)
-  debug_assert(shows(t, "Read-only") && shows(t, "# Standup") && !shows(t, msg("settings_profile_save")), "read-only")
+  t.run_shown(500.0)
+  debug_assert(shows(t, "Standup") && t.query(view::Role::Button, label=msg("drive_editor_edit")) is None && t.query(view::Role::Button, label=msg("drive_file_menu_delete")) is None, "read-only")
   t.dispose()
 }
 

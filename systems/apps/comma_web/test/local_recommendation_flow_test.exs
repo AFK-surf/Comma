@@ -2634,7 +2634,6 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     statements = CommaWeb.MemberPortrait.statements(Map.put(workspace, "router_agent_id", agent))
     targets = CommaWeb.MemberPortrait.targets(statements)
 
-    assert CommaWeb.MemberPortrait.web_radar_terms(statements) == []
     assert targets["work_terms"] == []
     assert targets["terms"] == ["Steam", "Hollow Knight"]
 
@@ -2795,23 +2794,12 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
     # Cancelled and discarded periodic jobs both deduplicate within their unique window
     # so 15-minute MemberSourceIngest ticks cannot re-enqueue a broken account 96x/day.
-    prev_wr_enabled = SystemsRuntime.get_env(:comma_web, :proactive_web_radar_enabled)
-    prev_exa_key = SystemsRuntime.get_env(:salix_agent, :exa_api_key)
-
-    on_exit(fn ->
-      restore_env(:comma_web, :proactive_web_radar_enabled, prev_wr_enabled)
-      restore_env(:salix_agent, :exa_api_key, prev_exa_key)
-    end)
-
-    SystemsRuntime.put_env(:comma_web, :proactive_web_radar_enabled, true)
-    SystemsRuntime.put_env(:salix_agent, :exa_api_key, "test-exa-key")
     now = SystemsClock.utc_now()
 
     for {worker, enqueue_fn} <- [
           {CommaWeb.MemberPortrait, fn -> CommaWeb.MemberPortrait.enqueue(profile) end},
           {CommaWeb.MemberGlossary, fn -> CommaWeb.MemberGlossary.enqueue(workspace["id"]) end},
-          {CommaWeb.OpenThreads, fn -> CommaWeb.OpenThreads.enqueue(profile) end},
-          {CommaWeb.ProactiveWebRadar, fn -> CommaWeb.ProactiveWebRadar.enqueue(profile) end}
+          {CommaWeb.OpenThreads, fn -> CommaWeb.OpenThreads.enqueue(profile) end}
         ] do
       assert {:ok, %Oban.Job{id: job_id, conflict?: false}} = enqueue_fn.()
 
@@ -6489,9 +6477,8 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
       request = Jason.decode!(body)
       SystemsRuntime.Proc.send(owner, {:jev_pregate_request, request})
 
-      response = %{
-        "model" => "fixture",
-        "answers" => %{
+      answers =
+        %{
           "gate" => %{
             "type" => "choice",
             "choice" => choice,
@@ -6501,7 +6488,21 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
               "escalate" => if(choice == "escalate", do: prob, else: 1.0 - prob)
             }
           }
-        },
+        }
+        |> then(fn map ->
+          if Map.has_key?(request["questions"] || %{}, "weak_signal") do
+            Map.put(map, "weak_signal", %{
+              "type" => "noul",
+              "noul" => if(choice == "quiet", do: 0.08, else: 0.82)
+            })
+          else
+            map
+          end
+        end)
+
+      response = %{
+        "model" => "fixture",
+        "answers" => answers,
         "usage" => %{"input_tokens" => 8, "output_tokens" => 1}
       }
 
@@ -6743,6 +6744,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     newsletter = Comma.Repo.get!(Comma.Data.MemberSourceItem, newsletter_item.id)
     assert newsletter.attention["outcome"] == "quiet"
     assert newsletter.attention["decision"] == "briefing"
+    assert newsletter.attention["weak_signal_bp"] == 800
 
     mention = Comma.Repo.get!(Comma.Data.MemberSourceItem, mention_item.id)
     assert mention.attention["outcome"] == "routed"
@@ -6826,6 +6828,159 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
            )
   end
 
+  test "ProactiveCheck cools down for 2 hours after provider failure cancels or discards, and OpenThreads cools down 2h on billing and 24h on permanent provider or source cancels" do
+    now = SystemsClock.utc_now()
+    pc_profile = SystemsRuntime.Proc.uuid()
+    pc_discard_profile = SystemsRuntime.Proc.uuid()
+    ot_billing_profile = %Comma.Data.RecommendationProfile{id: SystemsRuntime.Proc.uuid()}
+    ot_perm_profile = %Comma.Data.RecommendationProfile{id: SystemsRuntime.Proc.uuid()}
+    ot_source_profile = %Comma.Data.RecommendationProfile{id: SystemsRuntime.Proc.uuid()}
+    healthy_profile = %Comma.Data.RecommendationProfile{id: SystemsRuntime.Proc.uuid()}
+
+    # Manual cancels with empty errors do not trigger cooldown on either worker.
+    %Oban.Job{
+      queue: "comma_external",
+      worker: "CommaWeb.ProactiveCheck",
+      args: %{"profile_id" => pc_profile},
+      state: "cancelled",
+      cancelled_at: DateTime.add(now, -10 * 60, :second),
+      errors: []
+    }
+    |> Comma.Repo.insert!()
+
+    %Oban.Job{
+      queue: "comma_external",
+      worker: "CommaWeb.OpenThreads",
+      args: %{"profile_id" => healthy_profile.id},
+      state: "cancelled",
+      cancelled_at: DateTime.add(now, -10 * 60, :second),
+      errors: []
+    }
+    |> Comma.Repo.insert!()
+
+    refute CommaWeb.ProactiveCheck.provider_cooldown_active?(pc_profile, now)
+    refute CommaWeb.OpenThreads.cancel_cooldown_active?(healthy_profile.id, now)
+
+    # Cancelled permanent_provider_error triggers 2h provider cooldown on ProactiveCheck.
+    %Oban.Job{
+      queue: "comma_external",
+      worker: "CommaWeb.ProactiveCheck",
+      args: %{"profile_id" => pc_profile},
+      state: "cancelled",
+      cancelled_at: DateTime.add(now, -30 * 60, :second),
+      errors: [
+        %{
+          "attempt" => 1,
+          "error" =>
+            "** (Oban.PerformError) CommaWeb.ProactiveCheck failed with {:cancel, {:model_error, \"permanent_provider_error\"}}"
+        }
+      ]
+    }
+    |> Comma.Repo.insert!()
+
+    assert CommaWeb.ProactiveCheck.provider_cooldown_active?(pc_profile, now)
+    assert {:ok, :provider_cooldown} = CommaWeb.ProactiveCheck.enqueue(pc_profile)
+
+    refute CommaWeb.ProactiveCheck.provider_cooldown_active?(
+             pc_profile,
+             DateTime.add(now, 2 * 60 * 60, :second)
+           )
+
+    # Discarded transport_error also triggers 2h provider cooldown on ProactiveCheck.
+    %Oban.Job{
+      queue: "comma_external",
+      worker: "CommaWeb.ProactiveCheck",
+      args: %{"profile_id" => pc_discard_profile},
+      state: "discarded",
+      discarded_at: DateTime.add(now, -20 * 60, :second),
+      errors: [
+        %{
+          "attempt" => 3,
+          "error" =>
+            "** (Oban.PerformError) CommaWeb.ProactiveCheck failed with {:error, {:model_error, \"transport_error\"}}"
+        }
+      ]
+    }
+    |> Comma.Repo.insert!()
+
+    assert CommaWeb.ProactiveCheck.provider_cooldown_active?(pc_discard_profile, now)
+    assert {:ok, :provider_cooldown} = CommaWeb.ProactiveCheck.enqueue(pc_discard_profile)
+    refute CommaWeb.ProactiveCheck.provider_cooldown_active?(healthy_profile.id, now)
+
+    # OpenThreads billing cancel cools down for 2 hours (not 24 hours).
+    %Oban.Job{
+      queue: "comma_external",
+      worker: "CommaWeb.OpenThreads",
+      args: %{"profile_id" => ot_billing_profile.id},
+      state: "cancelled",
+      cancelled_at: DateTime.add(now, -30 * 60, :second),
+      errors: [
+        %{
+          "attempt" => 1,
+          "error" =>
+            "** (Oban.PerformError) CommaWeb.OpenThreads failed with {:cancel, :insufficient_credits}"
+        }
+      ]
+    }
+    |> Comma.Repo.insert!()
+
+    assert CommaWeb.OpenThreads.cancel_cooldown_active?(ot_billing_profile.id, now)
+    assert {:ok, :cooldown} = CommaWeb.OpenThreads.enqueue(ot_billing_profile)
+
+    refute CommaWeb.OpenThreads.cancel_cooldown_active?(
+             ot_billing_profile.id,
+             DateTime.add(now, 2 * 60 * 60, :second)
+           )
+
+    # OpenThreads permanent_provider_error and missing_scope cancels cool down for 24 hours.
+    %Oban.Job{
+      queue: "comma_external",
+      worker: "CommaWeb.OpenThreads",
+      args: %{"profile_id" => ot_perm_profile.id},
+      state: "cancelled",
+      cancelled_at: DateTime.add(now, -3 * 60 * 60, :second),
+      errors: [
+        %{
+          "attempt" => 1,
+          "error" =>
+            "** (Oban.PerformError) CommaWeb.OpenThreads failed with {:cancel, {:model_error, \"permanent_provider_error\"}}"
+        }
+      ]
+    }
+    |> Comma.Repo.insert!()
+
+    %Oban.Job{
+      queue: "comma_external",
+      worker: "CommaWeb.OpenThreads",
+      args: %{"profile_id" => ot_source_profile.id},
+      state: "cancelled",
+      cancelled_at: DateTime.add(now, -3 * 60 * 60, :second),
+      errors: [
+        %{
+          "attempt" => 1,
+          "error" =>
+            "** (Oban.PerformError) CommaWeb.OpenThreads failed with {:cancel, {:member_provider_error, \"missing_scope\"}}"
+        }
+      ]
+    }
+    |> Comma.Repo.insert!()
+
+    assert CommaWeb.OpenThreads.cancel_cooldown_active?(ot_perm_profile.id, now)
+    assert CommaWeb.OpenThreads.cancel_cooldown_active?(ot_source_profile.id, now)
+    assert {:ok, :cooldown} = CommaWeb.OpenThreads.enqueue(ot_perm_profile)
+    assert {:ok, :cooldown} = CommaWeb.OpenThreads.enqueue(ot_source_profile)
+
+    refute CommaWeb.OpenThreads.cancel_cooldown_active?(
+             ot_perm_profile.id,
+             DateTime.add(now, 22 * 60 * 60, :second)
+           )
+
+    refute CommaWeb.OpenThreads.cancel_cooldown_active?(
+             ot_source_profile.id,
+             DateTime.add(now, 22 * 60 * 60, :second)
+           )
+  end
+
   test "zero-source MemberSourceIngest skips notebook/open_threads/check churn and empty MemberPortrait skips LLM" do
     {user, workspace, profile, _token} = generation_fixture!()
 
@@ -6847,92 +7002,6 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     asked_before = length(DraftLLM.requests())
     assert :ok = perform_job(CommaWeb.MemberPortrait, %{"profile_id" => profile.id})
     assert length(DraftLLM.requests()) == asked_before
-  end
-
-  test "ProactiveWebRadar skips enqueue and Exa sweep during billing cooldown or closed signal budget" do
-    {user, workspace, profile, _token} = generation_fixture!()
-    prev_wr_enabled = SystemsRuntime.get_env(:comma_web, :proactive_web_radar_enabled)
-    prev_exa_key = SystemsRuntime.get_env(:salix_agent, :exa_api_key)
-
-    on_exit(fn ->
-      restore_env(:comma_web, :proactive_web_radar_enabled, prev_wr_enabled)
-      restore_env(:salix_agent, :exa_api_key, prev_exa_key)
-    end)
-
-    SystemsRuntime.put_env(:comma_web, :proactive_web_radar_enabled, true)
-    SystemsRuntime.put_env(:salix_agent, :exa_api_key, "test-exa-key")
-
-    {:ok, _workspace, ctx, home} =
-      CommaWeb.HomeMail.context(user, %{}, workspace["default_group_id"])
-
-    {:ok, conversation} =
-      SalixIM.Conversations.get_group_conversation_record(ctx.group_id, home)
-
-    now = SystemsClock.utc_now()
-    assert CommaWeb.ProactiveWebRadar.ready_to_sweep?(conversation, profile, now)
-
-    # 1. Closed signal notification budget (recent signal notify within 2h spacing) blocks sweep.
-    signal_key = SalixIM.MailInteraction.key("web_radar", "recent-signal-1")
-
-    {:ok, presented} =
-      SalixIM.ConversationServer.mail_interaction(
-        ctx.group_id,
-        home,
-        user["id"],
-        workspace["router_agent_id"],
-        %{
-          "action" => "present",
-          "automatic" => true,
-          "pool" => "signal",
-          "assessment" => %{"role" => "reference", "cost" => "", "signal" => true},
-          "key" => signal_key,
-          "request_id" => "present-recent-signal-1",
-          "text" => "Recent signal handoff",
-          "subject" => "Recent signal",
-          "account_id" => "web_radar",
-          "thread_id" => "recent-signal-1",
-          "message_id" => "v1",
-          "source_url" => "https://example.com/recent-signal"
-        }
-      )
-
-    {:ok, _} =
-      CommaWeb.HomeMail.action(user, %{}, workspace["default_group_id"], %{
-        "action" => "notify",
-        "key" => signal_key,
-        "generation" => presented["generation"],
-        "request_id" => "notify-recent-signal-1",
-        "reason" => "Interesting mention"
-      })
-
-    {:ok, updated_conv} =
-      SalixIM.Conversations.get_group_conversation_record(ctx.group_id, home)
-
-    refute CommaWeb.ProactiveWebRadar.ready_to_sweep?(
-             updated_conv,
-             profile,
-             SystemsClock.utc_now()
-           )
-
-    # 2. Recent ProactiveCheck billing-denied cancel blocks both enqueue/1 and ready_to_sweep?/3.
-    %Oban.Job{
-      queue: "comma_external",
-      worker: "CommaWeb.ProactiveCheck",
-      args: %{"profile_id" => profile.id},
-      state: "cancelled",
-      cancelled_at: DateTime.add(now, -20 * 60, :second),
-      errors: [
-        %{
-          "attempt" => 1,
-          "error" =>
-            "** (Oban.PerformError) CommaWeb.ProactiveCheck failed with {:cancel, :insufficient_credits}"
-        }
-      ]
-    }
-    |> Comma.Repo.insert!()
-
-    assert {:ok, :skipped} = CommaWeb.ProactiveWebRadar.enqueue(profile)
-    refute CommaWeb.ProactiveWebRadar.ready_to_sweep?(conversation, profile, now)
   end
 
   defmodule ExpiredComposioStub do

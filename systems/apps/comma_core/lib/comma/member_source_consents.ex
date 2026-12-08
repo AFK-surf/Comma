@@ -61,16 +61,18 @@ defmodule Comma.MemberSourceConsents do
   reconnection of the same provider account. The earlier account's items no
   longer have consent and are deleted.
   """
-  def replace(user, session, workspace_id, toolkit, previous_id, connection_id)
+  def replace(user, session, workspace_id, toolkit, previous_id, connection_id, subject \\ nil)
+
+  def replace(user, session, workspace_id, toolkit, previous_id, connection_id, subject)
       when is_binary(previous_id) and previous_id != connection_id do
-    with {:ok, :ok} <- record(user, session, workspace_id, toolkit, connection_id) do
+    with {:ok, :ok} <- record(user, session, workspace_id, toolkit, connection_id, subject) do
       forget(workspace_id, user["id"], toolkit, previous_id)
       {:ok, :ok}
     end
   end
 
-  def replace(user, session, workspace_id, toolkit, _previous_id, connection_id),
-    do: record(user, session, workspace_id, toolkit, connection_id)
+  def replace(user, session, workspace_id, toolkit, _previous_id, connection_id, subject),
+    do: record(user, session, workspace_id, toolkit, connection_id, subject)
 
   @doc """
   Makes `connection_id` the toolkit's only consented account, as the owner's
@@ -189,5 +191,17 @@ defmodule Comma.MemberSourceConsents do
       select: {receipt.connection_id, receipt.provider_subject}
     )
     |> Repo.all()
+  end
+
+  @doc "The member's stored provider identities keyed by connection_id across all toolkits."
+  def subjects(workspace_id, user_id) do
+    from(receipt in MemberSourceConsent,
+      where:
+        receipt.workspace_id == ^workspace_id and receipt.user_id == ^user_id and
+          not is_nil(receipt.provider_subject),
+      select: {receipt.connection_id, receipt.provider_subject}
+    )
+    |> Repo.all()
+    |> Map.new()
   end
 end

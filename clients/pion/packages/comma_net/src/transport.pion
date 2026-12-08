@@ -2,6 +2,12 @@
 // platform's TLS stack (macOS Network.framework + Security.framework, Windows Schannel, Linux OpenSSL): the system
 // trust store and hostname verification, always on. Plain HTTP is allowed only to a loopback host (the dev channel's
 // local API); a bearer never crosses a network unencrypted.
+//
+// Through the proxy proxy.pion picks, as Chromium does for Electron's Main: HTTPS in a CONNECT tunnel (TLS end to end
+// with the server, the proxy seeing only the host and port), HTTP in absolute form; `proxy-authorization` when the
+// proxy's URL names a user. A proxy that does not answer at all leaves the request direct, as the station's
+// connection to Salix does (systems/station/src/connector/sockets.ts): a proxy that went away never keeps the app
+// offline. A proxy that answers and refuses (407, 403, 502) fails the request with its status.
 
 import "comma_tls"
 
@@ -14,21 +20,117 @@ enum Conn {
   Secure(comma_tls::SecureConn)
 }
 
-fn conn_open(w : World, o : Origin, intr : comma_tls::Interrupt) -> Result[Conn, String] {
-  if o.scheme == "https" {
-    match comma_tls::secure_connect(w, o.host, o.port, intr) {
-      Ok(c) => Ok(Conn::Secure(c))
-      Err(e) => Err(e)
+fn conn_open(w : World, o : Origin, proxy : Option[ProxyServer], intr : comma_tls::Interrupt) -> Result[(Conn, Bool), String] {
+  if o.scheme != "https" && !is_loopback_host(o.host) {
+    return Err("plain http is only for a loopback API, not " + o.host)
+  }
+  // (through the proxy when it answers; an unreachable one leaves the request direct)
+  let via = match proxy {
+    Some(p) =>
+    match comma_tls::plain_connect(w, p.host, p.port, intr) {
+      Ok(fd) => Some((p, fd))
+      Err(_) => if intr.fired() { return Err("cancelled") } else { None }
     }
-  } else {
-    if !is_loopback_host(o.host) {
-      return Err("plain http is only for a loopback API, not " + o.host)
+    None => None
+  }
+  match via {
+    Some((p, fd)) =>
+    if o.scheme == "https" {
+      match tunnel_through(w, fd, p, o) {
+        Ok(_) => ()
+        Err(e) => {
+          comma_tls::plain_close(w, fd, intr)
+          return Err(if intr.fired() { "cancelled" } else { e })
+        }
+      }
+      match comma_tls::secure_over(w, fd, o.host, intr) {
+        Ok(c) => Ok((Conn::Secure(c), false))
+        Err(e) => Err(e)
+      }
+    } else {
+      Ok((Conn::Plain(fd, intr), true))
     }
-    match comma_tls::plain_connect(w, o.host, o.port, intr) {
-      Ok(fd) => Ok(Conn::Plain(fd, intr))
-      Err(e) => Err(e)
+    None =>
+    if o.scheme == "https" {
+      match comma_tls::secure_connect(w, o.host, o.port, intr) {
+        Ok(c) => Ok((Conn::Secure(c), false))
+        Err(e) => Err(e)
+      }
+    } else {
+      match comma_tls::plain_connect(w, o.host, o.port, intr) {
+        Ok(fd) => Ok((Conn::Plain(fd, intr), false))
+        Err(e) => Err(e)
+      }
     }
   }
+}
+
+// `host:port` as a request target or Host header names it (an IPv6 address in brackets).
+fn authority(host : String, port : Int) -> String {
+  (if host.contains(":") && !host.starts_with("[") { "[" + host + "]" } else { host }) + ":" + port.to_string()
+}
+
+// The CONNECT request that asks `proxy` for a tunnel to `o`.
+pub fn connect_request(proxy : ProxyServer, o : Origin) -> String {
+  let target = authority(o.host, o.port)
+  let auth = match proxy.authorization {
+    Some(a) => "proxy-authorization: " + a + "\r\n"
+    None => ""
+  }
+  "CONNECT " + target + " HTTP/1.1\r\nhost: " + target + "\r\n" + auth + "\r\n"
+}
+
+// Asks the proxy on `fd` for a tunnel to `o` and reads its answer's head: Ok once it says 2xx (the bytes after are
+// the server's), else why not.
+pub fn tunnel_through(w : World, fd : Int, proxy : ProxyServer, o : Origin) -> Result[Unit, String] {
+  if tcp_write(w, fd, connect_request(proxy, o)) < 0 {
+    return Err("the proxy closed the connection")
+  }
+  let head = StringBuilder::new()
+  let mut seen = ""
+  while true {
+    let got = tcp_read(w, fd, 1)
+    if got.length() == 0 {
+      return Err("the proxy closed the connection before it answered CONNECT")
+    }
+    head.write_string(got)
+    seen = head.to_string()
+    if seen.ends_with("\r\n\r\n") {
+      break
+    }
+    if seen.length() > 16384 {
+      return Err("the proxy's answer to CONNECT is too large")
+    }
+  }
+  let line_end = seen.index_of("\r\n")
+  let parts = seen.slice(0, line_end).split(" ")
+  let status = if parts.length() >= 2 { parts[1].to_int().unwrap_or(0) } else { 0 }
+  if status >= 200 && status < 300 {
+    Ok(())
+  } else if status == 407 {
+    Err("the proxy asks for credentials (407)")
+  } else {
+    Err("the proxy refused the tunnel to " + o.host + " (" + status.to_string() + ")")
+  }
+}
+
+// `request` (origin form) as an HTTP proxy takes it: its target absolute, and `proxy-authorization` when it has one.
+pub fn absolute_request(request : String, o : Origin, proxy : ProxyServer) -> String {
+  let line_end = request.index_of("\r\n")
+  if line_end < 0 {
+    return request
+  }
+  // METHOD SP target SP version
+  let line = request.slice(0, line_end)
+  let parts = line.split(" ")
+  if parts.length() != 3 || !parts[1].starts_with("/") {
+    return request
+  }
+  let auth = match proxy.authorization {
+    Some(a) => "\r\nproxy-authorization: " + a
+    None => ""
+  }
+  parts[0] + " http://" + o.host_header() + parts[1] + " " + parts[2] + auth + request.slice(line_end, request.length())
 }
 
 fn conn_write(w : World, c : Conn, data : String) -> Result[Unit, String] {
@@ -63,8 +165,24 @@ pub fn exchange(
   intr : comma_tls::Interrupt,
   on_event : (ResponseEvent) -> Bool,
 ) -> Result[Unit, String] {
-  let c = conn_open(w, o, intr)?
-  match conn_write(w, c, request) {
+  exchange_via(w, o, current_proxy_settings(w).for_origin(o), request, intr, on_event)
+}
+
+// `exchange` through `proxy` (None: direct).
+pub fn exchange_via(
+  w : World,
+  o : Origin,
+  proxy : Option[ProxyServer],
+  request : String,
+  intr : comma_tls::Interrupt,
+  on_event : (ResponseEvent) -> Bool,
+) -> Result[Unit, String] {
+  let (c, absolute) = conn_open(w, o, proxy, intr)?
+  let wire = match proxy {
+    Some(p) if absolute => absolute_request(request, o, p)
+    _ => request
+  }
+  match conn_write(w, c, wire) {
     Ok(_) => ()
     Err(e) => {
       conn_close(w, c)

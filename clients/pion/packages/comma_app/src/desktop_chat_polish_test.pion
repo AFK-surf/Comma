@@ -202,24 +202,25 @@ test "desktop polish: reply presentation is mutually exclusive (line vs preview)
   let msgs = [
     comma_app_state::Message::{ id: "m1", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("First question about staging release")] },
     comma_app_state::Message::{ id: "m2", from: "Worker", at_ms: comma_app_state::fixture_now_ms + 1000L, parts: [comma_app_state::Part::Markdown("Staging 0.1.106 is ready for verification.")] },
-    comma_app_state::Message::{ id: "m3", from: "", at_ms: comma_app_state::fixture_now_ms + 2000L, parts: [comma_app_state::Part::Said("Great, ship it!")] },
-    comma_app_state::Message::{ id: "m4", from: "Worker", at_ms: comma_app_state::fixture_now_ms + 3000L, parts: [comma_app_state::Part::Markdown("Following up on the original staging question.")] },
+    comma_app_state::Message::{ id: "m3", from: "", at_ms: comma_app_state::fixture_now_ms + 2000L, parts: [comma_app_state::Part::Said("Another thing: the changelog")] },
+    comma_app_state::Message::{ id: "m4", from: "Worker", at_ms: comma_app_state::fixture_now_ms + 3000L, parts: [comma_app_state::Part::Markdown("The changelog is written.")] },
+    comma_app_state::Message::{ id: "m5", from: "Worker", at_ms: comma_app_state::fixture_now_ms + 4000L, parts: [comma_app_state::Part::Markdown("Following up on the original staging question.")] },
   ]
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", msgs)])
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies([
     comma_app_state::ReplyLink::{ message: "m2", reply_to: "m1", thread_root: "m1" },
-    comma_app_state::ReplyLink::{ message: "m3", reply_to: "m2", thread_root: "m1" },
-    comma_app_state::ReplyLink::{ message: "m4", reply_to: "m1", thread_root: "m1" },
+    comma_app_state::ReplyLink::{ message: "m4", reply_to: "m3", thread_root: "m3" },
+    comma_app_state::ReplyLink::{ message: "m5", reply_to: "m2", thread_root: "m1" },
   ]))))
   let t = polish_page(m)
   t.run_shown(300.0)
-  // m2 -> m1 and m3 -> m2 are unobstructed lines (NO preview pill for m2 or user m3);
-  // m4 -> m1 crosses the occupied interval and falls back to a clickable preview pill.
-  let m4_preview_label = msg("chat_reply_view", args=[("message", "First question about staging release")])
-  let m3_preview_label = msg("chat_reply_view", args=[("message", "Staging 0.1.106 is ready for verification.")])
-  debug_assert(t.query(view::Role::Button, label=m4_preview_label) is Some(_), "obstructed assistant reply shows preview pill")
-  debug_assert(t.query(view::Role::Button, label=m3_preview_label) is None, "member reply never renders preview pill")
-  t.click(view::Role::Button, label=m4_preview_label)
+  // m2 -> m1 and m4 -> m3 are unobstructed lines (no preview pill); m5 continues m1's thread across the interval
+  // m4's line holds, so it falls back to a clickable preview of the thread's root.
+  let root_preview = msg("chat_reply_view", args=[("message", "First question about staging release")])
+  let m3_preview = msg("chat_reply_view", args=[("message", "Another thing: the changelog")])
+  debug_assert(t.query(view::Role::Button, label=root_preview) is Some(_), "obstructed assistant reply shows its thread root's preview pill")
+  debug_assert(t.query(view::Role::Button, label=m3_preview) is None, "an unobstructed reply shows its line, no pill")
+  t.click(view::Role::Button, label=root_preview)
   t.run_shown(150.0)
   debug_assert(m.reply_target.get() is None, "clicking reply preview reveals target without mutating composer reply_target")
   t.dispose()
@@ -254,20 +255,26 @@ test "desktop polish: user message with TaskMention stays right-aligned as user 
 
 test "desktop polish: Plugins resolve full-color brand SVG logos instead of PuzzleIcon" {
   let ps = [
-    comma_app_state::Plugin::{ id: "p-lin", name: "Linear", summary: "Issues", description: "Issue tracker", icon: "brand:linear", kind: comma_app_state::PluginKind::Mcp, category: "Productivity", status: comma_app_state::PluginStatus::Connected, tools: ["list_issues"], skills: [], stations: false, tool_groups: false, locked: false },
-    comma_app_state::Plugin::{ id: "p-mon", name: "Monoid", summary: "Stations", description: "Station control", icon: "monoid", kind: comma_app_state::PluginKind::Mcp, category: "Developer", status: comma_app_state::PluginStatus::NeedsSetup, tools: [], skills: [], stations: true, tool_groups: false, locked: false },
-    comma_app_state::Plugin::{ id: "p-out", name: "Outlook", summary: "Mail", description: "Mail", icon: "microsoftoutlook", kind: comma_app_state::PluginKind::Account, category: "Communication", status: comma_app_state::PluginStatus::Available, tools: [], skills: [], stations: false, tool_groups: false, locked: false },
+    comma_app_state::Plugin::{ id: "p-lin", name: "Linear", summary: "Issues", description: "Issue tracker", icon: "brand:linear", kind: comma_app_state::PluginKind::Mcp, category: "Productivity", status: comma_app_state::PluginStatus::Connected, tools: ["list_issues"], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" },
+    comma_app_state::Plugin::{ id: "p-mon", name: "Monoid", summary: "Stations", description: "Station control", icon: "monoid", kind: comma_app_state::PluginKind::Mcp, category: "Developer", status: comma_app_state::PluginStatus::NeedsSetup, tools: [], mcp_ids: [], skills: [], stations: true, tool_groups: false, locked: false, credential: "" },
+    comma_app_state::Plugin::{ id: "p-out", name: "Outlook", summary: "Mail", description: "Mail", icon: "microsoftoutlook", kind: comma_app_state::PluginKind::Account, category: "Communication", status: comma_app_state::PluginStatus::Available, tools: [], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" },
   ]
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Plugins), plugins=ps)
   let t = polish_page(m)
   t.run_shown(300.0)
   debug_assert(shows(t, "Linear") && shows(t, "Monoid") && shows(t, "Outlook"), "all plugins rendered")
-  // None of Linear, Monoid (stillfail alias), or Outlook (microsoftoutlook alias) should fall back to single-letter monogram text.
-  let words = drawn_words(t)
+  // None of Linear, Monoid (stillfail alias), or Outlook (microsoftoutlook alias) should fall back to single-letter monogram text
+  // (the page's words: the rail's workspace face shows the person's initials)
+  let words : Array[String] = []
+  for d in t.drawn() {
+    if d.words != "" && d.alpha > 0.5 && d.x > comma_ui::left_rail_width {
+      words.push(d.words)
+    }
+  }
   debug_assert(!words.contains("L") && !words.contains("M") && !words.contains("O"), "brand SVGs resolved without monogram fallback: \{joined(words)}")
-  // Detail header displays status badge for NeedsSetup.
+  // The detail header is its name alone (PluginDetailHeader: no state badge, P2-047).
   m.act(comma_app_state::AppAction::OpenPlugin(Some("p-mon")))
   t.run_shown(250.0)
-  debug_assert(shows(t, msg("plugins_personal_source_needs_authorization")), "detail header shows NeedsSetup status badge")
+  debug_assert(shows(t, "Monoid") && !shows(t, msg("plugins_personal_source_needs_authorization")), "the header its name alone")
   t.dispose()
 }

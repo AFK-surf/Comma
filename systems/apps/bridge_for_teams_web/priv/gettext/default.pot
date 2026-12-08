@@ -2831,7 +2831,7 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
 #, elixir-autogen, elixir-format
-msgid "This Agent Swarm already has the maximum number of still.fail connections."
+msgid "This Agent Swarm already has a Monoid station. Disconnect it before you add another."
 msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
@@ -3652,6 +3652,41 @@ msgstr ""
 msgid "Could not update or read always-on sandbox leases. Try again shortly."
 msgstr ""
 
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+#, elixir-autogen, elixir-format
+msgid "Monoid now runs this Agent Swarm as its Router."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+#, elixir-autogen, elixir-format
+msgid "This Agent Swarm's Router runs in the cloud again."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+#, elixir-autogen, elixir-format
+msgid "Choose a connected Monoid station to take over, or turn the takeover off."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+#, elixir-autogen, elixir-format
+msgid "This Monoid station cannot take over yet. Connect it and update Monoid, then try again."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+#, elixir-autogen, elixir-format
+msgid "This Agent Swarm is not active."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+#, elixir-autogen, elixir-format
+msgid "Couldn't change the Monoid takeover."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+#, elixir-autogen, elixir-format
+msgid "This Agent Swarm has more than one Monoid station. Keep one and disconnect the others, then try again."
+msgstr ""
+
 #: lib/bridge_for_teams_web/controllers/dashboard_usage.ex
 msgid "Only owners and admins can see usage."
 msgstr ""
@@ -3751,4 +3786,24 @@ msgstr ""
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_tasks.ex
 #, elixir-autogen
 msgid "Check the repeat: a cron needs five fields and an interval a whole number."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_data_policy.ex
+#, elixir-autogen
+msgid "The inbound whitelist already holds 500 people. Remove someone before adding more."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_data_policy.ex
+#, elixir-autogen
+msgid "Choose up to 500 people or 50 departments from this Agent Swarm's Feishu or Lark connects."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_data_policy.ex
+#, elixir-autogen
+msgid "This Feishu or Lark app lacks the %{scope} permission. Re-authorize the app in Swarm Connections or enable the scope and publish a new app version in the open platform."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_data_policy.ex
+#, elixir-autogen
+msgid "Departments could not be read from Feishu or Lark right now. Check the app's Contacts permissions and data range in Swarm Connections, then try again."
 msgstr ""

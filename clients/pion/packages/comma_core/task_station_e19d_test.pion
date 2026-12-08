@@ -1,0 +1,192 @@
+// P2-364: Tasks page lists tasks running on the user's own computer Station (GET /v1/comma/groups/:group/station-tasks,
+// `?with=station_tasks` SSE subscription, in-flight invalidation dirty flag, workspace generation isolation,
+// host metadata, and never hitting Salix `/conversations/station:...` on open or send).
+
+import "comma_protocol"
+
+// Real Elixir `conversations.ex:471-475` wire payload (no fabricated `asking` field).
+let STATION_TASKS_JSON : String = "{\"tasks\":[{\"station_id\":\"mac-mini-1\",\"device_id\":\"dev_mac_1\",\"thread\":\"42\",\"task\":null,\"title\":\"Local Mac build\",\"status\":\"active\",\"created_by\":\"u_1\",\"created_at\":100,\"last_activity_at\":500,\"runtime\":\"claude\",\"model\":\"sonnet\",\"labels\":[\"lbl_1\"],\"url\":null,\"rev\":3},{\"station_id\":\"mac-mini-1\",\"device_id\":\"dev_mac_1\",\"thread\":\"43\",\"task\":null,\"title\":\"Ready local PR\",\"status\":\"needs_review\",\"created_by\":\"u_1\",\"created_at\":100,\"last_activity_at\":460,\"runtime\":\"codex\",\"model\":\"gpt-5\",\"labels\":[],\"url\":null,\"rev\":5},{\"station_id\":\"stillfail-old\",\"device_id\":null,\"thread\":\"9\",\"task\":null,\"title\":\"Legacy reverse sync\",\"status\":\"active\",\"created_by\":null,\"created_at\":100,\"last_activity_at\":600,\"runtime\":null,\"model\":null,\"labels\":[],\"url\":null,\"rev\":1},{\"station_id\":\"mac-mini-1\",\"device_id\":\"dev_mac_1\",\"thread\":\"44\",\"task\":null,\"title\":\"Legacy URL row\",\"status\":\"active\",\"created_by\":\"u_1\",\"created_at\":100,\"last_activity_at\":550,\"runtime\":null,\"model\":null,\"labels\":[],\"url\":\"https://still.fail/c/1\",\"rev\":1}]}"
+
+fn no_salix_station_requests(h : FakeHost) -> Bool {
+  for r in h.sent {
+    if r.req.path.contains("/conversations/station:") || r.req.path.contains("/conversations/station%3A") || r.req.path.contains("/conversations/station%3a") {
+      return false
+    }
+  }
+  true
+}
+
+test "P2-364: Core subscribes with ?with=station_tasks, preserves host semantics, handles in-flight invalidation, and never hits Salix on open or send" {
+  // Unit check of protocol status mapping for both wire (`asking=None`) and future StationActivity projection (`asking=Some(...)`).
+  debug_assert(comma_protocol::station_task_status("needs_review", None) == "escalated", "needs_review without asking maps to escalated")
+  debug_assert(comma_protocol::station_task_status("needs_review", Some(false)) == "ready_for_review", "needs_review asking=false maps to ready_for_review")
+  debug_assert(comma_protocol::station_task_status("needs_review", Some(true)) == "escalated", "needs_review asking=true maps to escalated")
+
+  let h = signed_in_host()
+  // Real SSE subscription URL MUST include `?with=station_tasks` (router.ex:6382).
+  debug_assert(h.stream_open("/v1/comma/groups/g_1/conversations/events?with=station_tasks"), "tasks SSE opened with ?with=station_tasks")
+
+  // In-flight invalidation while the initial station-tasks GET is still pending:
+  // must set dirty flag and issue a follow-up GET once the in-flight GET completes.
+  debug_assert(h.stream_push("/v1/comma/groups/g_1/conversations/events?with=station_tasks", "data: {\"type\":\"station_tasks_invalidated\",\"group_id\":\"g_1\"}\n\n"), "in-flight invalidation pushed")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/station-tasks", 200, STATION_TASKS_JSON), "initial station-tasks GET answered")
+  // Because invalidation arrived while loading, a follow-up GET must immediately be queued.
+  debug_assert(h.find("GET", "/v1/comma/groups/g_1/station-tasks").is_some(), "in-flight invalidation triggers follow-up GET")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/station-tasks", 200, STATION_TASKS_JSON), "follow-up station-tasks GET answered")
+
+  let all = h.core.tasks_in(None)
+  let mut saw_active = false
+  let mut saw_ready = false
+  let mut saw_legacy = false
+  for t in all {
+    if t.id == "station:mac-mini-1:42" && t.title == "Local Mac build" && t.status == "active" {
+      saw_active = true
+      debug_assert(t.origin == Some("station"), "station task origin preserved")
+      debug_assert(t.runs_on == Some("mac-mini-1"), "station task runs_on preserved")
+      debug_assert(t.review_version == Some(3L), "station task rev preserved")
+      match t.station_host {
+        Some(host) => {
+          debug_assert(host.station_id == "mac-mini-1" && host.device_id == Some("dev_mac_1") && host.thread == "42" && host.runtime == Some("claude") && host.model == Some("sonnet") && host.rev == Some(3L), "station_host metadata preserved")
+        }
+        None => debug_assert(false, "station_host must be Some")
+      }
+    }
+    if t.id == "station:mac-mini-1:43" && t.title == "Ready local PR" && t.status == "escalated" {
+      saw_ready = true
+    }
+    if t.id == "station:stillfail-old:9" || t.id == "station:mac-mini-1:44" {
+      saw_legacy = true
+    }
+  }
+  debug_assert(saw_active, "active computer station task listed")
+  debug_assert(saw_ready, "wire needs_review mapped to escalated")
+  debug_assert(!saw_legacy, "legacy stillfail-* and external url rows filtered out")
+
+  // Opening and sending to a Station-hosted task must NEVER hit Salix /conversations/station:... or station%3A...
+  h.cmd(CoreCmd::OpenTask("station:mac-mini-1:42"))
+  debug_assert(no_salix_station_requests(h), "OpenTask must not send Salix requests for station id")
+  debug_assert(!h.stream_open("/v1/comma/groups/g_1/conversations/station:"), "OpenTask must not open Salix SSE stream for station id")
+  match h.core.station_task_host("station:mac-mini-1:42") {
+    Some(host) => debug_assert(host.station_id == "mac-mini-1" && host.thread == "42", "station_task_host returns host info")
+    None => debug_assert(false, "station_task_host must return host info for station task")
+  }
+
+  h.cmd(CoreCmd::SetComposer("station:mac-mini-1:42", "hello local station"))
+  h.cmd(CoreCmd::Send("station:mac-mini-1:42"))
+  debug_assert(no_salix_station_requests(h), "Send on station task must not hit Salix /conversations/station%3A...")
+  let mut failed_crid = ""
+  match h.core.chat_view("station:mac-mini-1:42") {
+    Some(cv) => {
+      for row in cv.rows {
+        match row {
+          ChatRow::Outgoing(ps) =>
+            match ps.status {
+              SendStatus::Failed(why) => {
+                debug_assert(why == "station_mesh_unavailable", "send fails cleanly with station_mesh_unavailable")
+                failed_crid = ps.client_request_id
+              }
+              _ => debug_assert(false, "send on station task must fail with station_mesh_unavailable")
+            }
+          _ => ()
+        }
+      }
+      debug_assert(failed_crid != "", "one failed outgoing send recorded")
+    }
+    None => debug_assert(false, "chat_view present for opened station task")
+  }
+  h.cmd(CoreCmd::RetrySend("station:mac-mini-1:42", failed_crid))
+  debug_assert(no_salix_station_requests(h), "RetrySend on station task must also not hit Salix")
+
+  // SSE station_tasks_invalidated when idle triggers re-fetch of station-tasks.
+  debug_assert(h.stream_push("/v1/comma/groups/g_1/conversations/events?with=station_tasks", "data: {\"type\":\"station_tasks_invalidated\",\"group_id\":\"g_1\"}\n\n"), "idle invalidation pushed")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/station-tasks", 200, "{\"tasks\":[{\"station_id\":\"mac-mini-1\",\"device_id\":\"dev_mac_1\",\"thread\":\"42\",\"task\":null,\"title\":\"Local Mac build done\",\"status\":\"done\",\"created_by\":\"u_1\",\"created_at\":100,\"last_activity_at\":700,\"runtime\":\"claude\",\"model\":\"sonnet\",\"labels\":[],\"url\":null,\"rev\":4}]}"), "station-tasks re-fetched after SSE invalidation")
+  let done = h.core.tasks_in(Some(comma_protocol::TaskBucket::Done))
+  let mut saw_done = false
+  for t in done {
+    if t.id == "station:mac-mini-1:42" && t.title == "Local Mac build done" {
+      saw_done = true
+    }
+  }
+  debug_assert(saw_done, "updated station task moved to Done bucket")
+}
+
+fn signed_in_two_ws_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_1", "bearer-1"))
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, PROFILE)
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"WS A\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"WS B\",\"status\":\"ready\"}]}")
+  let _ = h.respond("POST", "/v1/comma/me/bootstrap", 200, BOOTSTRAP)
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, TASKS)
+  let _ = h.stream_accept("/v1/comma/groups/g_1/conversations/events", 200, "")
+  h
+}
+
+test "P2-364: station-tasks ws_gen isolates late A->B success/error and A->B->A switch-back" {
+  let h = signed_in_two_ws_host()
+  // Capture ws_1's in-flight station-tasks GET before switching to ws_2.
+  let req_a1 = match h.find("GET", "/v1/comma/groups/g_1/station-tasks") {
+    Some(r) => r.id
+    None => { debug_assert(false, "ws_1 station-tasks GET pending"); 0 }
+  }
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  let _ = h.respond("GET", "/v1/comma/groups/g_2/conversations?archive=include", 200, "{\"data\":[]}")
+  let _ = h.stream_accept("/v1/comma/groups/g_2/conversations/events", 200, "")
+  let req_b1 = match h.find("GET", "/v1/comma/groups/g_2/station-tasks") {
+    Some(r) => r.id
+    None => { debug_assert(false, "ws_2 station-tasks GET pending"); 0 }
+  }
+  // Invalidate ws_2 while req_b1 is in-flight so ws_2 has station_dirty=true.
+  debug_assert(h.stream_push("/v1/comma/groups/g_2/conversations/events?with=station_tasks", "data: {\"type\":\"station_tasks_invalidated\",\"group_id\":\"g_2\"}\n\n"), "ws_2 invalidation pushed")
+
+  // Late A success arrives while B is active: must NOT pollute B or clear B's loading/dirty flags.
+  h.answer_id(req_a1, 200, [], "{\"tasks\":[{\"station_id\":\"mac-a\",\"device_id\":\"d_a\",\"thread\":\"1\",\"task\":null,\"title\":\"Stale A task\",\"status\":\"active\",\"created_by\":\"u_1\",\"created_at\":100,\"last_activity_at\":500,\"runtime\":null,\"model\":null,\"labels\":[],\"url\":null,\"rev\":1}]}".to_bytes())
+  for t in h.core.tasks_in(None) {
+    debug_assert(t.id != "station:mac-a:1", "late A response must not appear in ws_2")
+  }
+  // Now finish req_b1: because B's dirty flag was NOT cleared by late A, B must issue a follow-up GET!
+  h.answer_id(req_b1, 200, [], "{\"tasks\":[]}".to_bytes())
+  debug_assert(h.find("GET", "/v1/comma/groups/g_2/station-tasks").is_some(), "ws_2 dirty flag preserved after late A response")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_2/station-tasks", 200, "{\"tasks\":[]}"), "ws_2 follow-up answered")
+
+  // Late A error + A -> B -> A switch-back:
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[]}")
+  let _ = h.stream_accept("/v1/comma/groups/g_1/conversations/events", 200, "")
+  let req_a_old = match h.find("GET", "/v1/comma/groups/g_1/station-tasks") {
+    Some(r) => r.id
+    None => { debug_assert(false, "ws_1 old station-tasks GET pending"); 0 }
+  }
+  // Switch A -> B -> A without answering req_a_old
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  let req_b_mid = match h.find("GET", "/v1/comma/groups/g_2/station-tasks") {
+    Some(r) => r.id
+    None => { debug_assert(false, "ws_2 mid station-tasks GET pending"); 0 }
+  }
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[]}")
+  let _ = h.stream_accept("/v1/comma/groups/g_1/conversations/events", 200, "")
+  // Find the NEW ws_1 station-tasks GET (id != req_a_old)
+  let mut req_a_new = 0
+  for r in h.waiting() {
+    if r.req.method == "GET" && r.req.path == "/v1/comma/groups/g_1/station-tasks" && r.id != req_a_old {
+      req_a_new = r.id
+    }
+  }
+  debug_assert(req_a_new != 0, "new ws_1 station-tasks GET issued on A->B->A")
+  // Late B error arrives while A is active: must be ignored
+  h.answer_id(req_b_mid, 500, [], "{\"error\":\"boom\"}".to_bytes())
+  // Answer new A first, then late old A: old A has stale ws_gen and must NOT overwrite new A!
+  h.answer_id(req_a_new, 200, [], "{\"tasks\":[{\"station_id\":\"mac-a\",\"device_id\":\"d_a\",\"thread\":\"2\",\"task\":null,\"title\":\"Fresh A task\",\"status\":\"active\",\"created_by\":\"u_1\",\"created_at\":100,\"last_activity_at\":600,\"runtime\":null,\"model\":null,\"labels\":[],\"url\":null,\"rev\":2}]}".to_bytes())
+  h.answer_id(req_a_old, 200, [], "{\"tasks\":[{\"station_id\":\"mac-a\",\"device_id\":\"d_a\",\"thread\":\"9\",\"task\":null,\"title\":\"Ancient A task\",\"status\":\"active\",\"created_by\":\"u_1\",\"created_at\":100,\"last_activity_at\":100,\"runtime\":null,\"model\":null,\"labels\":[],\"url\":null,\"rev\":1}]}".to_bytes())
+  let mut saw_fresh = false
+  let mut saw_ancient = false
+  for t in h.core.tasks_in(None) {
+    if t.id == "station:mac-a:2" && t.title == "Fresh A task" { saw_fresh = true }
+    if t.id == "station:mac-a:9" { saw_ancient = true }
+  }
+  debug_assert(saw_fresh && !saw_ancient, "A->B->A ws_gen prevents stale A response from overwriting fresh A data")
+}

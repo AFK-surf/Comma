@@ -214,6 +214,7 @@ describe("a Task a station hosts", () => {
     expect(t.state().taskRun).toEqual({
       place: { kind: "station", deviceId: "st_b" },
       model: { kind: "runtime", provider: "codex" },
+      vendor: "openai",
     });
     // At work there while what was said there is not answered; its agent here is not its run.
     expect(t.state().reply?.working).toBe(false);
@@ -292,6 +293,7 @@ describe("a Task a station hosts", () => {
     expect(state.taskRun).toEqual({
       place: { kind: "station", deviceId: "st_a", name: "Studio" },
       model: { kind: "runtime", provider: "claude", name: "opus" },
+      vendor: "anthropic",
     });
     // What its station cannot take, its page does not offer: a run inside Comma.
     expect(state.unsupported).toEqual(["comma"]);
@@ -1266,5 +1268,112 @@ describe("a Task a station hosts", () => {
     ).rejects.toMatchObject({ message: "disk full" });
     await t.time.pass(100);
     expect(listed()).toEqual([ID]);
+  });
+
+  it("attributes the signed-in viewer's station messages to their userId, names other people, and projects worker/router roles", async () => {
+    const t = setup();
+    t.a.threads.set(7, {
+      title: "Fix CI",
+      entries: [
+        t.a.entry(1, "person", "Check the weather", {
+          author: "user-1@example.test",
+          authorName: "Ada",
+        }),
+        t.a.entry(2, "person", "Follow up", {
+          author: "USER-1@Example.Test",
+          authorName: "Ada",
+        }),
+        t.a.entry(3, "person", "I can help", {
+          author: "lin@example.test",
+          authorName: "Lin",
+        }),
+        t.a.entry(4, "agent", "On it"),
+        t.a.entry(5, "agent", "Also check the wind", {
+          author: "salix/Router",
+          authorName: "Router",
+          request: true,
+        }),
+        t.a.entry(6, "ember", "Session restarted", {
+          author: "ember",
+          authorName: "Comma",
+        }),
+      ],
+      read: 6,
+    });
+    await t.time.pass(500);
+    const messages = t.state().serverMessages;
+    expect(
+      messages.map((m) => ({
+        seq: m.seq,
+        role: m.role,
+        actorType: m.actorType,
+        actorRole: m.actorRole,
+        actorId: m.actorId,
+        routerRequest: m.routerRequest,
+        createdBy: m.createdBy,
+        authorName: m.authorName,
+      }))
+    ).toEqual([
+      {
+        seq: 1,
+        role: "user",
+        actorType: "user",
+        actorRole: undefined,
+        actorId: undefined,
+        routerRequest: undefined,
+        createdBy: "user-1",
+        authorName: undefined,
+      },
+      {
+        seq: 2,
+        role: "user",
+        actorType: "user",
+        actorRole: undefined,
+        actorId: undefined,
+        routerRequest: undefined,
+        createdBy: "user-1",
+        authorName: undefined,
+      },
+      {
+        seq: 3,
+        role: "user",
+        actorType: "user",
+        actorRole: undefined,
+        actorId: undefined,
+        routerRequest: undefined,
+        createdBy: "lin@example.test",
+        authorName: "Lin",
+      },
+      {
+        seq: 4,
+        role: "assistant",
+        actorType: "agent",
+        actorRole: "worker",
+        actorId: "s_1",
+        routerRequest: undefined,
+        createdBy: undefined,
+        authorName: undefined,
+      },
+      {
+        seq: 5,
+        role: "assistant",
+        actorType: "agent",
+        actorRole: "router",
+        actorId: "salix/Router",
+        routerRequest: true,
+        createdBy: undefined,
+        authorName: undefined,
+      },
+      {
+        seq: 6,
+        role: "assistant",
+        actorType: "system",
+        actorRole: undefined,
+        actorId: undefined,
+        routerRequest: undefined,
+        createdBy: undefined,
+        authorName: undefined,
+      },
+    ]);
   });
 });

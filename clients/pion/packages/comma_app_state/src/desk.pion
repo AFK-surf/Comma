@@ -72,7 +72,8 @@ pub enum TransferStage {
 
 ///|
 /// A row of the Transfers panel (DriveTransferPanel): its id, way, the file's name and size, the Drive file it is
-/// ("" an upload's), and its stage.
+/// ("" an upload's), its stage, and the download of several files it is one of (`downloadDriveFiles`: one notice for
+/// all of them; 0 none).
 #derive(Eq, Debug)
 pub struct Transfer {
   id : Int
@@ -81,6 +82,17 @@ pub struct Transfer {
   size : Int64
   file : String
   stage : TransferStage
+  batch : Int
+}
+
+///|
+/// Where Drive's listing is (the core's `drive`): being read, why it could not be ("" it was), and whether the server
+/// cut it short (`tree.truncated`).
+#derive(Eq, Debug)
+pub struct DriveLoad {
+  loading : Bool
+  error : String
+  truncated : Bool
 }
 
 ///|
@@ -102,6 +114,9 @@ pub enum PickFor {
   PickCardImages(String)
   // The New task window's paperclip: the files go with the Task's first message (`new_task_thread`).
   PickNewTask
+  PickSplitNewTask
+  // Settings › Profile's avatar (one picture: AppSettingsRoute.tsx's `accept="image/jpeg,image/png,image/webp,image/gif"`).
+  PickAvatar
 }
 
 ///|
@@ -135,11 +150,13 @@ pub enum VoiceState {
 }
 
 ///|
-/// A browser tab of the Chat Sidebar: its id and the address it shows ("" a new tab's blank page).
+/// A browser tab of the Chat Sidebar: its id, the address it shows ("" a new tab's blank page) and its page's title
+/// as the host's web view says it ("" none said yet: the tab is named by its address's host).
 #derive(Eq, Debug)
 pub struct BrowserTab {
   id : Int
   url : String
+  title : String
 }
 
 ///|
@@ -173,11 +190,16 @@ pub struct Notice {
 }
 
 ///|
-/// A workspace the account works in: its id and name.
+/// A workspace the account works in: its id and name, its kind as the server lists it (`standard` a person's own,
+/// `team`, `guest`), its organization's name ("" none) and its org icon's revision (`org_icon_hash`, "" none): what
+/// its face shows (SidebarChrome.tsx `WorkspaceAvatar`, TeamWorkspaceAvatar.tsx).
 #derive(Eq, Debug)
 pub struct WorkspaceRef {
   id : String
   name : String
+  kind : String
+  org_name : String
+  icon_hash : String
 }
 
 ///|
@@ -253,9 +275,19 @@ pub enum SurfaceAct {
   AskPick(PickFor)
   Picked(PickFor, Array[PickedFile])
   DownloadFile(String)
+  // Several files downloaded as one (DriveRoute.tsx `downloadSelected`): the panel opened, one notice for all of them.
+  DownloadFiles(Array[String])
   // A transfer's stage as the host says it.
   TransferSaid(Int, TransferStage)
   ClearTransfers
+  // The panel's X (DriveRoute.tsx `dismissTransfers`): closed, its finished rows let go as it next opens.
+  DismissTransfers
+  // A failed transfer run again (`retryDriveTransfer`): under way again.
+  RetryTransfer(Int)
+  // Drive's listing as the core has it (loading, why it failed, cut short).
+  DriveStatus(DriveLoad)
+  // Drive read again (the window back in front, Try again after a failure).
+  RefreshDrive
   // A file's bytes (image, Office) came: the preview reads them again.
   FilesRead
   RemoveAttachment(Int)
@@ -294,11 +326,21 @@ pub enum SurfaceAct {
   CopyLink(String)
   CopiedCode
   TryPluginInChat(String)
+  // A running app's `chat.draft`: the words in Home's composer, the page where it is, said in a toast.
+  AppDraft(String)
+  // New app: Home with its request in the composer, focused at its end, the composer's wave played once.
+  NewAppDraft(String)
   TakeDraft
   ToggleOutline
   TogglePluginsManage
   WorkspacesLoaded(Array[WorkspaceRef], String)
   SelectWorkspace(String)
+  // The floating Router's window opened or closed (RouterChatFloatingContext.tsx `open` / `close`), or turned over
+  // (`toggle`: the launcher, ⌘J / Ctrl+J, the palette's Open Comma).
+  RouterOpen(Bool)
+  RouterToggle
+  // User clicked, focused, typed or scrolled inside the open Router (useMarkHomeRouterRead).
+  RouterInteract
 }
 
 ///|
@@ -315,6 +357,8 @@ pub enum SurfaceFx {
   UploadAttachments(Array[Int])
   // A file's bytes for its preview (an image or an Office document).
   ReadFile(String)
+  // Drive's listing read again (`drive.refresh`).
+  RefreshDrive
   // Home asked again: its tasks and the Router chat's unread replies.
   RefreshHome
   StartVoice
@@ -331,6 +375,10 @@ pub struct SurfaceState {
   drive_filter : signals::Signal[DriveFilter]
   transfers : signals::Signal[Array[Transfer]]
   transfers_open : signals::Signal[Bool]
+  // Whether the panel was closed by its X: its finished rows go as it next opens.
+  mut transfers_dismissed : Bool
+  // Drive's listing: being read, failed, cut short.
+  drive_load : signals::Signal[DriveLoad]
   // One more each time a file's bytes came (the previews follow it).
   reads : signals::Signal[Int]
   attachments : signals::Signal[Array[Attachment]]
@@ -349,12 +397,28 @@ pub struct SurfaceState {
   // The tasks opened, the newest first (at most `recent_tasks_kept`).
   recent : signals::Signal[Array[String]]
   notice : signals::Signal[Option[Notice]]
+  notice_queue : signals::Signal[Array[Notice]]
+  mut sent_backfill_suppressed : Array[String]
   // What the Router chat's composer is to hold (one more `serial` each time), taken once.
   draft : signals::Signal[(Int, String)]
+  // The draft's serial whose arrival the composer marks (New app's request): its wave played once, the caret at its end.
+  glint : signals::Signal[Int]
+  // An App's address opened (its Workspace, the app): it runs once that Workspace is the current one.
+  app_run_link : signals::Signal[Option[(String, String)]]
   outline : signals::Signal[Bool]
   plugins_manage : signals::Signal[Bool]
   workspaces : signals::Signal[Array[WorkspaceRef]]
   workspace_id : signals::Signal[String]
+  // Whether the floating Router's window is open (in memory only: closed at each start).
+  router_open : signals::Signal[Bool]
+  // Incremented each time an entry asks to focus the floating Router's composer (even when already open).
+  router_focus_req : signals::Signal[Int]
+  // Incremented on Router open, focus, click or composer input so MarkHomeRead only fires on real interaction.
+  router_interact_rev : signals::Signal[Int]
+  // Incremented on WorkspaceSwitched / SignedOut so mounted composers clear old workspace text immediately.
+  workspace_gen : signals::Signal[Int]
+  // Pre-mount / rapid sequential drafts queued for the floating Router composer so none are overwritten.
+  draft_queue : Array[String]
   mut serial : Int
 }
 
@@ -369,6 +433,8 @@ pub fn SurfaceState::new() -> SurfaceState {
     drive_filter: signals::signal(DriveFilter::FilterAll),
     transfers: signals::signal([]),
     transfers_open: signals::signal(false),
+    transfers_dismissed: false,
+    drive_load: signals::signal(DriveLoad::{ loading: false, error: "", truncated: false }),
     reads: signals::signal(0),
     attachments: signals::signal([]),
     voice: signals::signal(VoiceState::VoiceIdle),
@@ -382,11 +448,20 @@ pub fn SurfaceState::new() -> SurfaceState {
     accepting: signals::signal([]),
     recent: signals::signal([]),
     notice: signals::signal(None),
+    notice_queue: signals::signal([]),
+    sent_backfill_suppressed: [],
     draft: signals::signal((0, "")),
+    glint: signals::signal(0),
+    app_run_link: signals::signal(None),
     outline: signals::signal(false),
     plugins_manage: signals::signal(false),
     workspaces: signals::signal([]),
     workspace_id: signals::signal(""),
+    router_open: signals::signal(false),
+    router_focus_req: signals::signal(0),
+    router_interact_rev: signals::signal(0),
+    workspace_gen: signals::signal(0),
+    draft_queue: [],
     serial: 0,
   }
 }
@@ -421,15 +496,37 @@ pub fn AppModel::review_tasks(self : AppModel) -> Array[TaskItem] {
 }
 
 ///|
-/// The recent tasks the window bar's clock lists: the tasks opened, the newest first, that are still known.
+/// The recent tasks the window bar's clock lists (at most `recent_tasks_kept`): the tasks opened, the newest first,
+/// that are still known; then the Workspace's other tasks, the last updated first (AppCommandPalette.tsx's history:
+/// `workspaceTasks` by `updatedAt` desc), so it is never empty while the Workspace has tasks.
 pub fn AppModel::recent_tasks(self : AppModel) -> Array[TaskItem] {
   let out : Array[TaskItem] = []
   let ts = self.tasks.get()
   for id in self.ui.recent.get() {
     match find_task(ts, id) {
-      Some(t) => out.push(t)
+      Some(t) => if out.length() < recent_tasks_kept { out.push(t) }
       None => ()
     }
+  }
+  // (the last updated of those not listed yet, one at a time: a handful picked from the Workspace's tasks)
+  let listed : Array[String] = []
+  for t in out {
+    listed.push(t.id)
+  }
+  while out.length() < recent_tasks_kept {
+    let mut best = -1
+    let mut i = 0
+    while i < ts.length() {
+      if !listed.contains(ts[i].id) && (best < 0 || ts[i].updated_ms > ts[best].updated_ms) {
+        best = i
+      }
+      i += 1
+    }
+    if best < 0 {
+      break
+    }
+    listed.push(ts[best].id)
+    out.push(ts[best])
   }
   out
 }
@@ -438,6 +535,11 @@ pub fn AppModel::recent_tasks(self : AppModel) -> Array[TaskItem] {
 fn AppModel::note_route(self : AppModel) -> Unit {
   let id = match signals::untracked(fn() { self.route.get() }) {
     Route::Tasks(_, _, Some(i)) | Route::InboxOpen(i) => i
+    Route::Tasks(TasksView::Inbox, _, None) =>
+      match signals::untracked(fn() { self.split.selected.get() }) {
+        Some(i) => i
+        None => return
+      }
     _ => return
   }
   let now = signals::untracked(fn() { self.ui.recent.get() })
@@ -462,7 +564,21 @@ pub fn task_link(scheme : String, id : String) -> String {
 ///|
 /// A notice said now.
 pub fn AppModel::say(self : AppModel, title : String, detail~ : String = "", tone~ : NoticeTone = NoticeTone::NoticeInfo, title_zh~ : String = "", said~ : String = "", said_args~ : Array[(String, String)] = [], actions~ : Array[(String, AppAction)] = [], key~ : String = "", stays~ : Bool = false) -> Unit {
-  self.ui.notice.set(Some(Notice::{ serial: self.ui.next(), title, title_zh, detail, tone, said, said_args, actions, key, stays }))
+  let n = Notice::{ serial: self.ui.next(), title, title_zh, detail, tone, said, said_args, actions, key, stays }
+  self.ui.notice.set(Some(n))
+  let q = signals::untracked(fn() { self.ui.notice_queue.get() }).copy()
+  q.push(n)
+  if q.length() > 32 {
+    let trimmed : Array[Notice] = []
+    let mut i = q.length() - 32
+    while i < q.length() {
+      trimmed.push(q[i])
+      i += 1
+    }
+    self.ui.notice_queue.set(trimmed)
+  } else {
+    self.ui.notice_queue.set(q)
+  }
 }
 
 ///|
@@ -500,6 +616,11 @@ pub fn AppModel::thread_now(self : AppModel) -> String {
   match signals::untracked(fn() { self.route.get() }) {
     Route::Chat(id) => id
     Route::Tasks(_, _, Some(id)) => id
+    Route::Tasks(TasksView::Inbox, _, None) =>
+      match signals::untracked(fn() { self.split.selected.get() }) {
+        Some(id) => id
+        None => "home"
+      }
     Route::InboxOpen(id) => id
     _ => "home"
   }
@@ -529,6 +650,51 @@ fn AppModel::words_with_attachments(self : AppModel, thread : String, words : St
   }
   self.ui.attachments.set(keep)
   Some(compose_with_attachments(words, files))
+}
+
+///|
+/// Transfer `id` of `ts`.
+pub fn find_transfer(ts : Array[Transfer], id : Int) -> Option[Transfer] {
+  for t in ts {
+    if t.id == id {
+      return Some(t)
+    }
+  }
+  None
+}
+
+///|
+/// The transfers of the download of several files `batch` (`Transfer::batch`), as they are now.
+pub fn transfers_of_batch(ts : Array[Transfer], batch : Int) -> Array[Transfer] {
+  let out : Array[Transfer] = []
+  for t in ts {
+    if batch != 0 && t.batch == batch {
+      out.push(t)
+    }
+  }
+  out
+}
+
+// (the Transfers panel opened (DriveRoute.tsx `openTransfers`): closed by its X before, the rows that had finished then
+// are let go first, so what opens it next starts clean)
+fn AppModel::open_transfers(self : AppModel, adding~ : Array[Transfer] = []) -> Unit {
+  let ui = self.ui
+  let dismissed = ui.transfers_dismissed
+  ui.transfers_dismissed = false
+  if dismissed || adding.length() > 0 {
+    let keep : Array[Transfer] = []
+    for t in signals::untracked(fn() { ui.transfers.get() }) {
+      if !dismissed || t.stage == TransferStage::Moving {
+        keep.push(t)
+      }
+    }
+    for t in adding {
+      keep.push(t)
+    }
+    ui.transfers.set(keep)
+  }
+  // (the rows there before the panel opens: it opens on the tab under way)
+  ui.transfers_open.set(true)
 }
 
 fn AppModel::set_transfer(self : AppModel, id : Int, stage : TransferStage) -> Unit {
@@ -758,9 +924,42 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       none
     }
     SurfaceAct::ToggleTransfers => {
-      ui.transfers_open.set(!signals::untracked(fn() { ui.transfers_open.get() }))
+      if signals::untracked(fn() { ui.transfers_open.get() }) {
+        ui.transfers_open.set(false)
+      } else {
+        self.open_transfers()
+      }
       none
     }
+    SurfaceAct::DismissTransfers => {
+      ui.transfers_dismissed = true
+      ui.transfers_open.set(false)
+      none
+    }
+    SurfaceAct::RetryTransfer(id) =>
+      match find_transfer(signals::untracked(fn() { ui.transfers.get() }), id) {
+        Some(t) =>
+          match t.stage {
+            TransferStage::Refused(_) => {
+              self.set_transfer(id, TransferStage::Moving)
+              if t.way == TransferWay::Download {
+                [Effect::Surface(SurfaceFx::SaveFile(id, t.file, t.name))]
+              } else {
+                let at = signals::untracked(fn() { self.drive.get() })
+                [Effect::Surface(SurfaceFx::UploadFiles(at.space, at.path, [id]))]
+              }
+            }
+            _ => none
+          }
+        None => none
+      }
+    SurfaceAct::DriveStatus(load) => {
+      if signals::untracked(fn() { ui.drive_load.get() }) != load {
+        ui.drive_load.set(load)
+      }
+      none
+    }
+    SurfaceAct::RefreshDrive => [Effect::Surface(SurfaceFx::RefreshDrive)]
     SurfaceAct::AskPick(p) => [Effect::Surface(SurfaceFx::PickFiles(p))]
     SurfaceAct::Picked(p, files) => {
       if files.length() == 0 {
@@ -769,7 +968,7 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       match p {
         // (the bridge hands a card's images to the card itself, and the New task window's files to the window,
         // `Bridge::picked`)
-        PickFor::PickCardImages(_) | PickFor::PickNewTask => none
+        PickFor::PickCardImages(_) | PickFor::PickNewTask | PickFor::PickSplitNewTask | PickFor::PickAvatar => none
         PickFor::PickAttach => {
           let thread = self.thread_now()
           let now = signals::untracked(fn() { ui.attachments.get() }).copy()
@@ -784,15 +983,14 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
         }
         _ => {
           let at = signals::untracked(fn() { self.drive.get() })
-          let now = signals::untracked(fn() { ui.transfers.get() }).copy()
           let ids : Array[Int] = []
+          let adding : Array[Transfer] = []
           for f in files {
             let id = ui.next()
             ids.push(id)
-            now.push(Transfer::{ id, way: TransferWay::Upload, name: f.name, size: f.size, file: "", stage: TransferStage::Moving })
+            adding.push(Transfer::{ id, way: TransferWay::Upload, name: f.name, size: f.size, file: "", stage: TransferStage::Moving, batch: 0 })
           }
-          ui.transfers.set(now)
-          ui.transfers_open.set(true)
+          self.open_transfers(adding~)
           [Effect::Surface(SurfaceFx::UploadFiles(at.space, at.path, ids))]
         }
       }
@@ -805,12 +1003,39 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
           }
           let id = ui.next()
           let now = signals::untracked(fn() { ui.transfers.get() }).copy()
-          now.push(Transfer::{ id, way: TransferWay::Download, name: f.name, size: f.size, file: fid, stage: TransferStage::Moving })
+          now.push(Transfer::{ id, way: TransferWay::Download, name: f.name, size: f.size, file: fid, stage: TransferStage::Moving, batch: 0 })
           ui.transfers.set(now)
           [Effect::Surface(SurfaceFx::SaveFile(id, fid, f.name))]
         }
         None => none
       }
+    SurfaceAct::DownloadFiles(fids) => {
+      let picked : Array[DriveFile] = []
+      let all = signals::untracked(fn() { self.files.get() })
+      for fid in fids {
+        match find_file(all, fid) {
+          Some(f) => if !f.folder { picked.push(f) }
+          None => ()
+        }
+      }
+      if picked.length() == 0 {
+        return none
+      }
+      if picked.length() == 1 {
+        return self.surface(SurfaceAct::DownloadFile(picked[0].id))
+      }
+      // (downloadSelected: the panel opened for the rows, one notice for all of them)
+      let batch = ui.next()
+      let adding : Array[Transfer] = []
+      let out : Array[Effect] = []
+      for f in picked {
+        let id = ui.next()
+        adding.push(Transfer::{ id, way: TransferWay::Download, name: f.name, size: f.size, file: f.id, stage: TransferStage::Moving, batch })
+        out.push(Effect::Surface(SurfaceFx::SaveFile(id, f.id, f.name)))
+      }
+      self.open_transfers(adding~)
+      out
+    }
     SurfaceAct::TransferSaid(id, stage) => {
       self.set_transfer(id, stage)
       none
@@ -865,43 +1090,45 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       }
       none
     }
+    // (a still.fail chat or an email is read in a tab of its own: ConversationRoute.tsx `onOpenInCommaBrowser`)
+    SurfaceAct::OpenBrowserTab(url) if link_tab_kind(url) != "" => self.sidebar_acted(SidebarAct::OpenLink(url))
     SurfaceAct::OpenBrowserTab(url) => {
       let id = ui.next()
       let now = signals::untracked(fn() { ui.browser_tabs.get() }).copy()
-      now.push(BrowserTab::{ id, url: browser_address(url) })
+      now.push(BrowserTab::{ id, url: browser_address(url), title: "" })
       ui.browser_tabs.set(now)
       ui.browser_at.set(id)
+      self.sidebar_tab.set(SidebarTab::Browser)
+      self.sidebar_pages_held()
       none
     }
-    SurfaceAct::SelectBrowserTab(id) => {
-      ui.browser_at.set(id)
-      none
-    }
-    SurfaceAct::CloseBrowserTab(id) => {
-      let keep : Array[BrowserTab] = []
-      let mut before = 0
-      for i, t in signals::untracked(fn() { ui.browser_tabs.get() }) {
-        if t.id == id {
-          before = i
-        } else {
-          keep.push(t)
-        }
-      }
-      ui.browser_tabs.set(keep)
-      if signals::untracked(fn() { ui.browser_at.get() }) == id {
-        ui.browser_at.set(if keep.length() == 0 { 0 } else { keep[if before > 0 { before - 1 } else { 0 }].id })
-      }
-      none
-    }
+    SurfaceAct::SelectBrowserTab(id) => self.sidebar_select("page:\{id}")
+    SurfaceAct::CloseBrowserTab(id) => self.sidebar_close(["page:\{id}"])
     SurfaceAct::BrowseTo(id, url) => {
       let next : Array[BrowserTab] = []
       for t in signals::untracked(fn() { ui.browser_tabs.get() }) {
-        next.push(if t.id == id { BrowserTab::{ ..t, url: browser_address(url) } } else { t })
+        let to = browser_address(url)
+        next.push(if t.id == id && t.url != to { BrowserTab::{ ..t, url: to, title: "" } } else { t })
       }
       ui.browser_tabs.set(next)
       none
     }
-    SurfaceAct::OpenExternal(url) => if url == "" { none } else { [Effect::Surface(SurfaceFx::OpenUrl(url))] }
+    SurfaceAct::OpenExternal(url) =>
+    match parse_mini_app_run_link(url) {
+      // (an App's address opens the app here, in its Workspace (openMiniAppRunLink); one whose ids do not hold says so
+      // over Apps)
+      Some(MiniAppRunLink::RunLink(ws, app)) => {
+        ui.app_run_link.set(Some((ws, app)))
+        self.go(Route::Place(Nav::Apps))
+        self.surface(SurfaceAct::SelectWorkspace(ws))
+      }
+      Some(MiniAppRunLink::BadRunLink) => {
+        self.go(Route::Place(Nav::Apps))
+        self.say("", said="mini_app_unavailable_title", tone=NoticeTone::NoticeFailed)
+        none
+      }
+      None => if url == "" { none } else { [Effect::Surface(SurfaceFx::OpenUrl(url))] }
+    }
     SurfaceAct::MarkReviewDone(id) => {
       let now = signals::untracked(fn() { ui.review_done.get() }).copy()
       if !now.contains(id) {
@@ -1063,14 +1290,63 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
     SurfaceAct::CopyLink(id) => [Effect::Surface(SurfaceFx::CopyTaskLink(id))]
     SurfaceAct::CopiedCode => none
     SurfaceAct::TryPluginInChat(words) => {
+      if words != "" {
+        ui.draft_queue.push(words)
+      }
       ui.draft.set((ui.next(), words))
       self.plugin_open.set(None)
-      self.go(Route::Home)
+      let on_plugins = match signals::untracked(fn() { self.route.get() }) {
+        Route::Place(Nav::Plugins) => true
+        _ => false
+      }
+      if on_plugins || !signals::untracked(fn() { self.floating_router_on() }) {
+        self.go(Route::Home)
+      }
+      // (the Router's composer is the floating window's: it opens to take the words, FloatingRouterChat.tsx
+      // `requestedDraft`; Plugins navigates Home first, while Tasks stays in place)
+      self.set_router_open(true)
+      none
+    }
+    SurfaceAct::AppDraft(words) => {
+      if words != "" {
+        ui.draft_queue.push(words)
+      }
+      ui.draft.set((ui.next(), words))
+      self.say("", said="mini_app_draft_added", tone=NoticeTone::NoticeDone)
+      none
+    }
+    SurfaceAct::NewAppDraft(words) => {
+      let n = ui.next()
+      if words != "" {
+        ui.draft_queue.push(words)
+      }
+      ui.draft.set((n, words))
+      ui.glint.set(n)
+      if !signals::untracked(fn() { self.floating_router_on() }) {
+        self.go(Route::Home)
+      }
+      self.set_router_open(true)
+      none
+    }
+    SurfaceAct::RouterOpen(on) => {
+      self.set_router_open(on)
+      none
+    }
+    SurfaceAct::RouterToggle => {
+      self.set_router_open(!signals::untracked(fn() { ui.router_open.get() }))
+      none
+    }
+    SurfaceAct::RouterInteract => {
+      ui.router_interact_rev.set(signals::untracked(fn() { ui.router_interact_rev.get() }) + 1)
+      if signals::untracked(fn() { self.router_chat_shown() }) && signals::untracked(fn() { self.router_unread.get() }) > 0L {
+        self.router_unread.set(0L)
+      }
       none
     }
     SurfaceAct::TakeDraft => {
       let (n, _) = signals::untracked(fn() { ui.draft.get() })
       ui.draft.set((n, ""))
+      ui.draft_queue.clear()
       none
     }
     SurfaceAct::ToggleOutline => {
@@ -1132,6 +1408,16 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       }
     }
   }
+}
+
+///|
+/// Whether the composer holding draft `serial` marks its arrival (New app's request), taken once.
+pub fn AppModel::take_glint(self : AppModel, serial : Int) -> Bool {
+  if serial <= 0 || signals::untracked(fn() { self.ui.glint.get() }) != serial {
+    return false
+  }
+  self.ui.glint.set(0)
+  true
 }
 
 ///|

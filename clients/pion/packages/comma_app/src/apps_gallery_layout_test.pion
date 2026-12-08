@@ -1,0 +1,98 @@
+// The Apps page on the fixture's apps (AppsRoute, SidebarMiniApp's tab): the running app's × under the pointer
+// (P1-032), a search that names no app (P2-291), and the gallery in a narrow column beside a running app, its cards a
+// column's width, one or two to a row (P2-003).
+
+import "comma_app_state"
+import "comma_tokens"
+import "ui"
+import "view"
+
+fn apps_at(w : Double, h : Double) -> (comma_app_state::AppModel, ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Apps))
+  let t = page(m, w=w, h=h)
+  t.run_shown(300.0)
+  (m, t)
+}
+
+test "apps P1-032: the running app's tab shows its × as the pointer comes to its name; the × closes the app" {
+  let (m, t) = apps_at(1440.0, 900.0)
+  let a = m.apps.get()[0]
+  m.act(comma_app_state::AppAction::RunApp(Some(a.id)))
+  t.run_shown(400.0)
+  let close = "Close " + a.name
+  debug_assert(t.query(view::Role::Button, label=close) is None, "no × at rest")
+  let tab = t.get(view::Role::Tab, label=a.name).rect
+  t.move_to(tab.0 + comma_tokens::space_md + 24.0, tab.1 + tab.3 / 2.0)
+  t.run_shown(16.0)
+  debug_assert(t.query(view::Role::Button, label=close) is Some(_), "its × within a frame")
+  t.click(view::Role::Button, label=close)
+  t.run_shown(300.0)
+  debug_assert(m.app_running.get() == None, "closed")
+  t.dispose()
+}
+
+test "apps P2-291: a search naming no app says so at the column's start, not the empty state" {
+  let (m, t) = apps_at(1440.0, 900.0)
+  debug_assert(m.apps.get().length() == 3, "three apps")
+  m.act(comma_app_state::AppAction::AppsQuery("zzz"))
+  t.run_shown(300.0)
+  let words = msg("mini_apps_no_match", args=[("query", "zzz")])
+  debug_assert(shows(t, words), "said")
+  debug_assert(!shows(t, msg("mini_apps_empty")) && !shows(t, msg("mini_apps_empty_title")), "not the empty state")
+  let n = drawn_rect(t, words)
+  let title = drawn_rect(t, msg("mini_apps_title"))
+  debug_assert((n.0 - title.0).abs() < 1.0, "`px-md`, at the title's start: \{n.0} \{title.0}")
+  t.dispose()
+}
+
+// (the gallery's column beside the running app: its start (the title's, less `px-md`) and its end (the panel's, less
+// the page's `px-xl`))
+// (where `words` are drawn furthest right: the page's, not the sidebar's)
+fn drawn_rect(t : ui::Tester, words : String) -> (Double, Double, Double, Double) {
+  let mut out = (-1.0, 0.0, 0.0, 0.0)
+  for d in t.drawn() {
+    if d.words == words && d.alpha > 0.5 && d.x > out.0 {
+      out = (d.x, d.y, d.w, d.h)
+    }
+  }
+  out
+}
+
+fn gallery_column(t : ui::Tester, id : String) -> (Double, Double) {
+  let title = drawn_rect(t, msg("mini_apps_title"))
+  let panel = t.get(view::Role::Group, label="web-view-host:" + id).rect
+  (title.0 - comma_tokens::space_md, panel.0 - comma_tokens::space_xl)
+}
+
+test "apps P2-003: beside a running app at 960 the header stays in the column; a column of 280 has cards its width, one of 560 two a row lined up with its sides" {
+  let (m, t) = apps_at(960.0, 700.0)
+  let id = m.apps.get()[0].id
+  m.act(comma_app_state::AppAction::RunApp(Some(id)))
+  t.run_shown(500.0)
+  let (left, right) = gallery_column(t, id)
+  let title = drawn_rect(t, msg("mini_apps_title"))
+  let search = t.get(view::Role::TextField, label=msg("mini_apps_search")).rect
+  let add = t.get(view::Role::Button, label=msg("mini_apps_new")).rect
+  debug_assert(title.0 + title.2 <= right + 1.0 && search.0 + search.2 <= right + 1.0 && add.0 + add.2 <= right + 1.0, "within the column (\{left}..\{right}): title \{title.0 + title.2}, search \{search.0 + search.2}, new \{add.0 + add.2}")
+  debug_assert(search.0 >= left - 1.0 && add.0 >= left - 1.0, "not before it")
+  t.dispose()
+  // (the window as much narrower or wider as the column is to be: the panel beside it keeps its width)
+  let col = right - left
+  for want in [280.0, 560.0] {
+    let (m2, t2) = apps_at(960.0 + want - col, 700.0)
+    let apps = m2.apps.get()
+    m2.act(comma_app_state::AppAction::RunApp(Some(apps[0].id)))
+    t2.run_shown(500.0)
+    let (l2, r2) = gallery_column(t2, apps[0].id)
+    debug_assert((r2 - l2 - want).abs() <= 1.0, "a column of \{want}: \{r2 - l2}")
+    let a = t2.get(view::Role::Group, label="apps-card:" + apps[0].id).rect
+    let b = t2.get(view::Role::Group, label="apps-card:" + apps[1].id).rect
+    if want < 300.0 {
+      debug_assert((a.2 - (r2 - l2)).abs() <= 1.0 && (a.0 - l2).abs() <= 1.0 && b.1 > a.1 + a.3, "one a row, the column's width: \{a.2}")
+    } else {
+      debug_assert((a.1 - b.1).abs() < 1.0, "two a row")
+      debug_assert((a.0 - l2).abs() <= 1.0 && (b.0 + b.2 - r2).abs() <= 1.0 && (b.0 - (a.0 + a.2) - comma_tokens::space_lg).abs() <= 1.0, "lined up with both sides, gap-lg between: \{a.0} \{a.2} \{b.0} \{b.2} \{l2} \{r2}")
+    }
+    t2.dispose()
+  }
+}

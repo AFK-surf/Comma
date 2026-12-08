@@ -894,8 +894,10 @@ function OrgHealth({ org, tab }: { org: string; tab: string | undefined }) {
   const [health, retryHealth] = useResource(`health:${org}`, (signal) =>
     api.health(org, signal)
   );
-  const [audit, retryAudit] = useResource(`audit:${org}`, (signal) =>
-    api.audit(org, null, signal)
+  const [auditAction, setAuditAction] = useState<string | null>(null);
+  const [audit, retryAudit] = useResource(
+    `audit:${org}:${auditAction ?? ""}`,
+    (signal) => api.audit(org, null, signal, auditAction)
   );
 
   // The old LiveView tabs (`/operations/audit`, ...) are all this one page now.
@@ -915,7 +917,9 @@ function OrgHealth({ org, tab }: { org: string; tab: string | undefined }) {
       <HealthPage
         audit={unauthenticated ? { state: "loading" } : audit}
         health={unauthenticated ? { state: "loading" } : health}
-        loadAudit={(cursor, signal) => api.audit(org, cursor, signal)}
+        auditAction={auditAction}
+        loadAudit={(cursor, signal) => api.audit(org, cursor, signal, auditAction)}
+        onAuditAction={setAuditAction}
         onRetry={retryHealth}
         onRetryAudit={retryAudit}
         org={org}

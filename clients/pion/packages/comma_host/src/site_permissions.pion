@@ -1,11 +1,18 @@
 // A website's microphone and camera in the app's browser (the Chat Sidebar's), the Electron app's contract
 // (`modules/browser-sidebar/site-permissions.ts`, its tests `browser-site-permissions.test.ts`): each exact HTTPS
 // origin's choice per kind (Allow, Block, Ask), asked of the person before it is allowed and kept by origin; a dismissed
-// ask stays Ask; Block is kept and never asked again; the system's own denial is never bypassed. Only a page's main frame
-// asks, for its own origin, for kinds it names; a tab the browser does not manage is refused. One ask is shown at a
-// time, one waits per tab and at most `SITE_ASKS_MAX` in all (more are refused without another ask). A tab that reloads,
-// navigates or closes while its ask is shown or waits is refused, and the answer that comes after is not kept. A reset
-// of the origin's choices (Settings) outranks an answer to an ask made before it.
+// ask stays Ask; Block is kept and never asked again; the system's own denial is never bypassed. One ask is shown at a
+// time and at most `SITE_ASKS_MAX` wait in all (more are refused without another ask). An ask the web view withdraws (its
+// page reloaded or left) or whose tab closes is refused, and the answer that comes after is not kept. A reset of the
+// origin's choices (Settings) outranks an answer to an ask made before it.
+//
+// Only the page's own origin asks: a frame of another origin inside it is refused without an ask, whatever the page or
+// the frame's own site is allowed. An ask not said to be the main frame's is taken where its origin is the page's
+// (Windows' WebView2 never says which frame asks), and a tab may wait on several (it asks for the microphone and the
+// camera apart).
+//
+// The desktop's web views hand their asks here (comma_desktop browser_media.pion); the choices are read and changed from
+// the page's More actions too.
 //
 // No IO: the choices are read from and written to JSON (`SitePermissions::to_json`, `from_json`) by the host; the
 // system's access is a port.
@@ -70,7 +77,7 @@ pub fn site_media(kind : String) -> Option[String] {
 }
 
 ///|
-/// An ask waiting: its ticket, the tab, the origin, the kinds it would allow, and the origin's resets when it was made.
+/// An ask waiting: its ticket, the tab, the origin, the kinds it asks for, and the origin's resets when it was made.
 pub struct SiteAsk {
   pub ticket : Int
   pub tab : Int
@@ -89,11 +96,9 @@ pub enum SiteDecision {
 }
 
 ///|
-/// The book of choices, the tabs the browser manages, and the asks.
+/// The book of choices, and the asks.
 pub struct SitePermissions {
   choices : Map[String, SiteChoices]
-  // (tab -> the URL it shows)
-  tabs : Map[Int, String]
   asks : Array[SiteAsk]
   // (each origin's resets so far)
   resets : Map[String, Int]
@@ -108,7 +113,7 @@ pub struct SitePermissions {
 ///|
 /// An empty book; `system_access` the system's answer for kinds.
 pub fn SitePermissions::new(system_access~ : (Array[String]) -> Bool = fn(_k : Array[String]) { true }) -> SitePermissions {
-  SitePermissions::{ choices: Map::new(), tabs: Map::new(), asks: [], resets: Map::new(), system_access, next: 1, changed: fn() { () } }
+  SitePermissions::{ choices: Map::new(), asks: [], resets: Map::new(), system_access, next: 1, changed: fn() { () } }
 }
 
 ///|
@@ -187,27 +192,15 @@ pub fn SitePermissions::check(self : SitePermissions, origin : String, kind : St
 }
 
 ///|
-/// Tab `tab` is the browser's, showing `url` (again: it moved there).
-pub fn SitePermissions::register(self : SitePermissions, tab : Int, url : String) -> Unit {
-  self.tabs.set(tab, url)
-}
-
-///|
-/// A page's request for `kinds` ("audio", "video") from its frame (`main_frame`, at `requesting_url`) in tab `tab`.
-pub fn SitePermissions::request(self : SitePermissions, tab : Int, main_frame : Bool, requesting_url : String, kinds : Array[String]) -> SiteDecision {
-  let page = match self.tabs.get(tab) {
-    Some(u) => u
-    None => return SiteDecision::Denied("not a tab of the browser's")
-  }
-  let origin = match https_origin(page) {
+/// A request for `kinds` ("audio", "video") in tab `tab`, its page at `page_url`, from a frame of `requesting_url`
+/// (`main_frame`: the host says it is the page itself; false where it is not, or the host cannot say).
+pub fn SitePermissions::request(self : SitePermissions, tab : Int, page_url : String, main_frame : Bool, requesting_url : String, kinds : Array[String]) -> SiteDecision {
+  let origin = match https_origin(requesting_url) {
     Some(o) => o
     None => return SiteDecision::Denied("not an HTTPS page")
   }
-  if !main_frame {
-    return SiteDecision::Denied("a frame inside the page")
-  }
-  if https_origin(requesting_url) != Some(origin) {
-    return SiteDecision::Denied("asked for another origin")
+  if !main_frame && https_origin(page_url) != Some(origin) {
+    return SiteDecision::Denied("a frame of another origin")
   }
   let media : Array[String] = []
   for k in kinds {
@@ -219,24 +212,11 @@ pub fn SitePermissions::request(self : SitePermissions, tab : Int, main_frame : 
   if media.length() == 0 {
     return SiteDecision::Denied("no kind asked")
   }
-  for m in media {
-    if self.choice(origin, m) == SiteChoice::Block {
-      return SiteDecision::Denied("blocked")
-    }
+  if self.blocked(origin, media) {
+    return SiteDecision::Denied("blocked")
   }
-  let unasked : Array[String] = []
-  for m in media {
-    if self.choice(origin, m) == SiteChoice::Ask {
-      unasked.push(m)
-    }
-  }
-  if unasked.length() == 0 {
+  if self.undecided(origin, media).length() == 0 {
     return if (self.system_access)(media) { SiteDecision::Granted } else { SiteDecision::Denied("the system denies it") }
-  }
-  for a in self.asks {
-    if a.tab == tab {
-      return SiteDecision::Denied("this tab already waits on an ask")
-    }
   }
   if self.asks.length() >= SITE_ASKS_MAX {
     return SiteDecision::Denied("too many asks waiting")
@@ -245,6 +225,19 @@ pub fn SitePermissions::request(self : SitePermissions, tab : Int, main_frame : 
   self.next = self.next + 1
   self.asks.push(SiteAsk::{ ticket, tab, origin, media, resets: self.resets.get(origin).unwrap_or(0) })
   SiteDecision::Asking(ticket)
+}
+
+///|
+/// Which of `media` a page of `origin` has no choice kept for: what an ask is about (one allowed before is not asked
+/// again, nor changed by the answer).
+pub fn SitePermissions::undecided(self : SitePermissions, origin : String, media : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for m in media {
+    if self.choice(origin, m) == SiteChoice::Ask {
+      out.push(m)
+    }
+  }
+  out
 }
 
 ///|
@@ -260,8 +253,10 @@ pub fn SitePermissions::waiting(self : SitePermissions) -> Int {
 }
 
 ///|
-/// The person's answer to the shown ask `ticket` (Allow, Block; Ask: dismissed). The requests it decides, each with
-/// whether it was granted: the answered one, then those behind it that the choice now decides without an ask.
+/// The person's answer to the shown ask `ticket` (Allow, Block; Ask: dismissed), for the kinds it is about. The requests
+/// it decides, each with whether it was granted: the answered one, then those behind it that the choice now decides
+/// without an ask; a dismissal refuses those of the same tab and origin for a kind it dismissed, never asked again and
+/// again.
 pub fn SitePermissions::answer(self : SitePermissions, ticket : Int, choice : SiteChoice) -> Array[(Int, Bool)] {
   let out : Array[(Int, Bool)] = []
   let at = self.find(ticket)
@@ -270,66 +265,56 @@ pub fn SitePermissions::answer(self : SitePermissions, ticket : Int, choice : Si
     return out
   }
   let a = self.asks[at]
-  let rest : Array[SiteAsk] = []
-  for i, b in self.asks {
-    if i != at {
-      rest.push(b)
-    }
-  }
-  self.asks.clear()
-  self.asks.extend(rest)
+  let about = self.undecided(a.origin, a.media)
   let current = self.resets.get(a.origin).unwrap_or(0) == a.resets
-  match choice {
-    SiteChoice::Allow =>
-    if current {
-      for m in a.media {
-        if self.choice(a.origin, m) == SiteChoice::Ask {
-          self.set_choice(a.origin, m, SiteChoice::Allow)
-        }
-      }
-      (self.changed)()
-      out.push((a.ticket, (self.system_access)(a.media)))
-    } else {
-      out.push((a.ticket, false))
+  if choice != SiteChoice::Ask && current {
+    for m in about {
+      self.set_choice(a.origin, m, choice)
     }
-    SiteChoice::Block => {
-      if current {
-        for m in a.media {
-          self.set_choice(a.origin, m, SiteChoice::Block)
-        }
-        (self.changed)()
-      }
-      out.push((a.ticket, false))
-    }
-    SiteChoice::Ask => out.push((a.ticket, false))
+    (self.changed)()
   }
-  // (the asks behind it the choices now decide)
+  out.push((a.ticket, choice == SiteChoice::Allow && current && self.allowed(a)))
+  // (the asks behind it)
   let keep : Array[SiteAsk] = []
   for b in self.asks {
-    let mut blocked = false
-    let mut all = true
-    for m in b.media {
-      let c = self.choice(b.origin, m)
-      if c == SiteChoice::Block {
-        blocked = true
-      }
-      if c != SiteChoice::Allow {
-        all = false
-      }
+    if b.ticket == ticket {
+      continue
     }
-    if blocked {
+    let dismissed = choice == SiteChoice::Ask && b.tab == a.tab && b.origin == a.origin && shares(about, b.media)
+    if dismissed || self.blocked(b.origin, b.media) {
       out.push((b.ticket, false))
-    } else if all {
-      out.push((b.ticket, (self.system_access)(b.media)))
+    } else if self.undecided(b.origin, b.media).length() == 0 {
+      out.push((b.ticket, self.allowed(b)))
     } else {
       keep.push(b)
     }
   }
   self.asks.clear()
-  for b in keep {
-    self.asks.push(b)
-  }
+  self.asks.extend(keep)
   out
+}
+
+fn SitePermissions::blocked(self : SitePermissions, origin : String, media : Array[String]) -> Bool {
+  for m in media {
+    if self.choice(origin, m) == SiteChoice::Block {
+      return true
+    }
+  }
+  false
+}
+
+// (whether every kind `a` asks for is allowed, by what is kept and by the system)
+fn SitePermissions::allowed(self : SitePermissions, a : SiteAsk) -> Bool {
+  !self.blocked(a.origin, a.media) && self.undecided(a.origin, a.media).length() == 0 && (self.system_access)(a.media)
+}
+
+fn shares(a : Array[String], b : Array[String]) -> Bool {
+  for m in a {
+    if b.contains(m) {
+      return true
+    }
+  }
+  false
 }
 
 fn SitePermissions::find(self : SitePermissions, ticket : Int) -> Int {
@@ -342,36 +327,16 @@ fn SitePermissions::find(self : SitePermissions, ticket : Int) -> Int {
 }
 
 ///|
-/// Tab `tab` reloaded or moved to `url` (the same URL: a reload): its asks refused (their tickets).
-pub fn SitePermissions::navigated(self : SitePermissions, tab : Int, url : String) -> Array[Int] {
-  let gone = self.drop_tab(tab)
-  self.tabs.set(tab, url)
-  gone
-}
-
-///|
-/// Tab `tab` closed: its asks refused (their tickets), the tab forgotten.
-pub fn SitePermissions::closed(self : SitePermissions, tab : Int) -> Array[Int] {
-  let gone = self.drop_tab(tab)
-  self.tabs.remove(tab)
-  gone
-}
-
-fn SitePermissions::drop_tab(self : SitePermissions, tab : Int) -> Array[Int] {
-  let gone : Array[Int] = []
+/// The ask `ticket` withdrawn by its web view (its page reloaded or left): an answer to it decides nothing from now on.
+pub fn SitePermissions::withdraw(self : SitePermissions, ticket : Int) -> Unit {
   let keep : Array[SiteAsk] = []
   for a in self.asks {
-    if a.tab == tab {
-      gone.push(a.ticket)
-    } else {
+    if a.ticket != ticket {
       keep.push(a)
     }
   }
   self.asks.clear()
-  for a in keep {
-    self.asks.push(a)
-  }
-  gone
+  self.asks.extend(keep)
 }
 
 ///|
@@ -443,24 +408,5 @@ pub fn SitePermissions::load(self : SitePermissions, text : String) -> Unit {
       None => ()
     }
     Err(_) => ()
-  }
-}
-
-///|
-/// What the browser's frame may use for a page of `url` (its `allow` attribute: what the person allowed its origin),
-/// "" nothing.
-pub fn SitePermissions::frame_allow(self : SitePermissions, url : String) -> String {
-  match https_origin(url) {
-    None => ""
-    Some(o) => {
-      let parts : Array[String] = []
-      if self.choice(o, "microphone") == SiteChoice::Allow {
-        parts.push("microphone")
-      }
-      if self.choice(o, "camera") == SiteChoice::Allow {
-        parts.push("camera")
-      }
-      parts.join("; ")
-    }
   }
 }

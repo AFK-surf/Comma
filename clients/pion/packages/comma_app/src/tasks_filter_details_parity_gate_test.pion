@@ -1,0 +1,274 @@
+// Tasks' filter and a Task's details against the React app (TaskWorkspaceToolbarActions.tsx TaskStatusFilter,
+// TasksRoute.tsx filterSections, useTaskDateFilter.tsx, taskChips.tsx; TaskDetailsPanel.tsx, TaskLabelPicker.tsx,
+// TaskPanelFold.tsx, TaskRunDialog.tsx, TaskRunBlockedCard.tsx; TaskListGroup.tsx): what the page shows and what a
+// press asks the model for, over the fixture's Tasks.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn tfd_meta(id : String) -> comma_app_state::TaskMeta {
+  comma_app_state::TaskMeta::{ id, activity: "active", labels: [], origin: "", pull: None, repeats: None, together: [], together_count: 0, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" }
+}
+
+fn tfd_label(id : String, name : String, color : String) -> comma_app_state::LabelRow {
+  comma_app_state::LabelRow::{ id, name, color, description: "", created_ms: 0L, task_count: None }
+}
+
+// (the fixture's Tasks with the catalog's Bug (red) and Docs, the Q4 report labelled Bug and asked for in Slack from a
+// Mac on a daily Loop, the trip asked for by Alice's request)
+fn tfd_model(route : comma_app_state::Route) -> (comma_app_state::AppModel, Array[comma_app_state::Effect]) {
+  let m = comma_app_state::AppModel::new(route~)
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([tfd_label("l1", "Bug", "error"), tfd_label("l2", "Docs", "blue")]) })))
+  let daily = comma_app_state::TaskLoop::{ state: "active", reason: "", cadence: comma_app_state::LoopCadence::Cron("0 9 * * *", "Asia/Shanghai"), next_run_ms: 0L }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([
+    comma_app_state::TaskMeta::{ ..tfd_meta("t-q4"), labels: ["l1"], origin: "slack", client_platform: "macos", repeats: Some(daily) },
+    comma_app_state::TaskMeta::{ ..tfd_meta("t-trip"), origin: "task_request", requested_by: "Alice", requested_by_id: "u_alice" },
+    comma_app_state::TaskMeta::{ ..tfd_meta("t-smoke"), origin: "comma", client_platform: "web" },
+  ]))))
+  (m, fx)
+}
+
+fn tfd_open_filter(t : ui::Tester, section : String) -> Unit {
+  t.click(view::Role::Button, label=msg("tasks_filter_by_status"))
+  t.run_shown(300.0)
+  t.click(view::Role::MenuItem, label=section)
+  t.run_shown(400.0)
+}
+
+// (a box drawn `w` across in `ground`)
+fn tfd_drawn_box(t : ui::Tester, w : Double, ground : Int64) -> Bool {
+  for d in t.drawn() {
+    if d.ground == ground && (d.w - w).abs() <= 0.5 && (d.h - w).abs() <= 0.5 {
+      return true
+    }
+  }
+  false
+}
+
+test "Tasks P1-026: a date alone narrowing marks the Filter button with the brand dot and the pill says Filtered; cleared, both go" {
+  let (m, _fx) = tfd_model(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None))
+  let t = page(m)
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("tasks_all")) && !tfd_drawn_box(t, comma_tokens::space_sm, comma_ui::colors().fg_brand_primary), "at rest: All tasks, no dot")
+  m.act(comma_app_state::AppAction::SetTaskFacets(comma_app_state::task_facets_none.put_date("updated", "1d")))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("tasks_filtered")), "the pill: Filtered, not All tasks: \{joined(drawn_words(t))}")
+  debug_assert(tfd_drawn_box(t, comma_tokens::space_sm, comma_ui::colors().fg_brand_primary), "the brand dot")
+  debug_assert(tfd_drawn_box(t, comma_tokens::space_sm + comma_ui::tw(0.5) * 2.0, comma_ui::colors().bg_primary), "cut out of the toolbar by a ring of bg-primary")
+  m.act(comma_app_state::AppAction::SetTaskFacets(comma_app_state::task_facets_none))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("tasks_all")) && !tfd_drawn_box(t, comma_tokens::space_sm, comma_ui::colors().fg_brand_primary), "cleared")
+  t.dispose()
+}
+
+test "Tasks P1-070, P2-134, P2-256: Label lists the catalog's names with their dots and No label, each with its count; checks keep the menu; search narrows the choices" {
+  let (m, fx) = tfd_model(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None))
+  let t = page(m)
+  t.run_shown(300.0)
+  tfd_open_filter(t, msg("tasks_filter_label"))
+  debug_assert(shows(t, "Bug") && shows(t, "Docs") && shows(t, msg("tasks_filter_no_label")) && !shows(t, "l1"), "names, not ids: \{joined(drawn_words(t))}")
+  debug_assert(tfd_drawn_box(t, comma_tokens::space_md, comma_tokens::palette_error_400), "Bug's red dot")
+  debug_assert(shows(t, count_words("tasks_filter_task_count", 1)) && shows(t, count_words("tasks_filter_task_count", 2)), "Bug 1 task, No label 2 tasks")
+  // (two checks let go, the menu open throughout)
+  t.click(view::Role::MenuItemCheckbox, label="Docs")
+  t.run_shown(200.0)
+  t.click(view::Role::MenuItemCheckbox, label=msg("tasks_filter_no_label"))
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::Menu, label=msg("tasks_filter_label")) is Some(_), "still open")
+  let want = comma_app_state::task_facets_none.put(comma_app_state::task_by_label, Some(["l1"]))
+  debug_assert(m.task_facets.get() == want && fx.contains(comma_app_state::Effect::SetTaskFacets(want)), "Bug alone")
+  debug_assert(shows(t, "整理 Q4 季度报告") && !shows(t, "预订下周上海出差行程"), "the labelled Task alone")
+  // (the panel's search: its words leave the choices that hold them)
+  t.click(view::Role::TextField, label=msg("tasks_filter_search_placeholder"))
+  t.type_text("doc")
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::MenuItemCheckbox, label="Docs") is Some(_) && t.query(view::Role::MenuItemCheckbox, label="Bug") is None, "doc: Docs alone")
+  t.type_text("zzz")
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("tasks_filter_no_options")), "no choice holds them")
+  t.dispose()
+}
+
+test "Tasks P2-257: Loops, Trigger rule and Request filter by what the Tasks say; Request › Alice leaves her request's Task" {
+  let (m, _fx) = tfd_model(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None))
+  let t = page(m)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("tasks_filter_by_status"))
+  t.run_shown(300.0)
+  for s in [msg("tasks_loops"), msg("tasks_filter_loop_rule"), msg("tasks_filter_request"), msg("tasks_filter_platform"), msg("tasks_filter_client_platform"), msg("tasks_filter_dates")] {
+    debug_assert(t.query(view::Role::MenuItem, label=s) is Some(_), "the section \{s}")
+  }
+  t.click(view::Role::MenuItem, label=msg("tasks_filter_request"))
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("tasks_filter_from_request")) && shows(t, "Alice") && shows(t, msg("tasks_filter_not_request")), "senders under their heading, then the rest")
+  t.click(view::Role::MenuItemCheckbox, label=msg("tasks_filter_not_request"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "预订下周上海出差行程") && !shows(t, "整理 Q4 季度报告") && !shows(t, "冒烟任务"), "Alice's request's Task alone: \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+test "Tasks P2-258: Dates has Created and Updated apart, each its windows with counts, one alone chosen in each" {
+  let (m, _fx) = tfd_model(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None))
+  let t = page(m)
+  t.run_shown(300.0)
+  tfd_open_filter(t, msg("tasks_filter_dates"))
+  debug_assert(shows(t, msg("tasks_filter_created_date")) && shows(t, msg("tasks_filter_updated_date")), "the two dates' headings")
+  t.click(view::Role::MenuItemCheckbox, label=msg("tasks_filter_created_date") + " · " + msg("tasks_filter_date_1m"))
+  t.run_shown(300.0)
+  debug_assert(m.task_facets.get().date("created") == "1m" && m.task_facets.get().date("updated") == "", "created within a month")
+  // (the fixture's Tasks say nothing of when they were made: none is within it)
+  debug_assert(shows(t, msg("tasks_filter_no_matches")), "none made within a month: \{joined(drawn_words(t))}")
+  debug_assert(t.query(view::Role::Menu, label=msg("tasks_filter_dates")) is Some(_), "the panel stays")
+  t.click(view::Role::MenuItemCheckbox, label=msg("tasks_filter_created_date") + " · " + msg("tasks_all"))
+  t.run_shown(300.0)
+  debug_assert(m.task_facets.get() == comma_app_state::task_facets_none, "All tasks: no narrowing")
+  t.dispose()
+}
+
+// (the Task t-q4 open at `w`)
+fn tfd_task_page(w : Double, id~ : String = "t-q4") -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let (m, fx) = tfd_model(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(id)))
+  let t = page(m, w~)
+  t.run_shown(400.0)
+  (m, fx, t)
+}
+
+fn tfd_detail(id : String) -> comma_app_state::TaskDetail {
+  comma_app_state::TaskDetail::{ id, status: "", labels_busy: false, labels_failed: false, run: None, workers: [], switching: false, refusal: "", refusal_words: "", switched: 0, blocked: None, activity: [], files: [], files_status: "ready" }
+}
+
+fn tfd_fed(m : comma_app_state::AppModel, d : comma_app_state::TaskDetail) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskDetail(Some(d)))))
+}
+
+fn tfd_did(fx : Array[comma_app_state::Effect], c : comma_app_state::MoreCmd) -> Bool {
+  fx.contains(comma_app_state::Effect::More(c))
+}
+
+test "Task details P2-131: wide, the details dock beside the conversation; the toggle folds them away, kept on the device; narrow, a popover" {
+  let (m, _fx, t) = tfd_task_page(1920.0)
+  debug_assert(shows(t, msg("task_panel_properties")), "docked without a press: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("task_panel_hide"))
+  t.run_shown(400.0)
+  debug_assert(m.pref(comma_app_state::task_details_collapsed_pref, "") == "1" && !shows(t, msg("task_panel_properties")), "folded away, kept")
+  // (another Task: still folded)
+  m.act(comma_app_state::AppAction::SelectTask(Some("t-trip")))
+  t.run_shown(400.0)
+  debug_assert(!shows(t, msg("task_panel_properties")), "folded for the next Task too")
+  t.click(view::Role::Button, label=msg("task_panel_toggle"))
+  t.run_shown(400.0)
+  debug_assert(m.pref(comma_app_state::task_details_collapsed_pref, "") == "" && shows(t, msg("task_panel_properties")), "back")
+  t.dispose()
+  let (_m2, _fx2, n) = tfd_task_page(1200.0)
+  debug_assert(!shows(n, msg("task_panel_properties")), "narrow: not docked")
+  n.click(view::Role::Button, label=msg("task_panel_toggle"))
+  n.run_shown(400.0)
+  debug_assert(n.query(view::Role::Dialog, label=msg("task_panel_toggle")) is Some(_) && shows(n, msg("task_panel_properties")), "a popover")
+  n.dispose()
+}
+
+test "Task details P1-160: the status pill opens the status it is in, Done and Cancelled; Done asks the core; a refusal is said" {
+  let (m, fx, t) = tfd_task_page(1920.0)
+  t.click(view::Role::Button, label=msg("task_panel_status_menu"))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Menu, label=msg("task_panel_status_menu")) is Some(_), "its menu")
+  debug_assert(t.query(view::Role::MenuItem, label=msg("tasks_done")) is Some(_) || shows(t, comma_ui::TaskStatus::Done.label(locale())), "Done offered")
+  t.click(view::Role::MenuItem, label=comma_ui::TaskStatus::Done.label(locale()))
+  t.run_shown(300.0)
+  debug_assert(tfd_did(fx, comma_app_state::MoreCmd::SetTaskStatus("t-q4", "completed")), "the Task ended as completed")
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail("t-q4"), status: "failed" })
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("task_panel_status_failed")), "the refusal said")
+  t.dispose()
+  // (a Task already done: the pill opens nothing)
+  let (_m2, _fx2, d) = tfd_task_page(1920.0, id="t-smoke")
+  debug_assert(d.query(view::Role::Button, label=msg("task_panel_status_menu")) is Some(_), "in review: it opens")
+  d.dispose()
+}
+
+test "Task details P1-161: its labels as chips; + opens the catalog in place, a check writes the Task's labels; Settings never opens" {
+  let (m, fx, t) = tfd_task_page(1920.0)
+  debug_assert(shows(t, "Bug"), "its label's chip")
+  t.click(view::Role::Button, label=msg("task_panel_add_label"))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Menu, label=msg("task_panel_add_label")) is Some(_) && shows(t, "Docs"), "the catalog in a picker")
+  t.click(view::Role::MenuItemCheckbox, label="Docs")
+  t.run_shown(300.0)
+  debug_assert(tfd_did(fx, comma_app_state::MoreCmd::SetTaskLabels("t-q4", ["l1", "l2"])), "Bug and Docs written")
+  debug_assert(t.query(view::Role::Menu, label=msg("task_panel_add_label")) is Some(_), "the picker stays for the next")
+  debug_assert(m.settings.get() is None, "Settings not opened")
+  t.dispose()
+}
+
+test "Task details P1-162, P2-366: where it came from, the client, Environment with its place and model, its Loop and Activity; the pills open the Tasks narrowed" {
+  let (m, fx, t) = tfd_task_page(1920.0)
+  let run = comma_app_state::TaskRunView::{ place: "salix", device_id: "", place_name: "", sandbox_state: "", repo: "", model_kind: "catalog", model_name: "Claude Sonnet", model_provider: "", vendor: "anthropic" }
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail("t-q4"), run: Some(run), activity: [comma_app_state::TaskActivityRow::{ request: "brief", text: "", at_ms: 0L, entries: [("Read the brief", 0L)] }], files: [comma_app_state::TaskFileRow::{ key: "att:m2:0", message: "m2", index: 0, name: "plan.png", mime: "image/png", image: true, size: 0L, at_ms: 0L }] })
+  t.run_shown(400.0)
+  for w in [msg("task_panel_origin_slack"), msg("task_panel_environment"), msg("task_panel_run_place_comma"), "Claude Sonnet", msg("task_loop_scheduled"), msg("task_panel_activity"), "Read the brief", msg("task_panel_files"), "plan.png"] {
+    debug_assert(shows(t, w), "shows \{w}: \{joined(drawn_words(t))}")
+  }
+  debug_assert(tfd_did(fx, comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::ReadFiles("t-q4"))), "its files read")
+  // (the Loop's rule opens the Tasks with this rule)
+  t.click(view::Role::Button, label=msg("task_loop_daily", args=[("time", comma_app_state::wall_time(9, 0, false))]))
+  t.run_shown(300.0)
+  debug_assert(m.task_facets.get() == comma_app_state::task_facets_only(comma_app_state::task_by_loop_rule, "cron:0 9 * * *@Asia/Shanghai") && m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), "the rule's Tasks")
+  t.dispose()
+  let (m2, _fx2, s) = tfd_task_page(1920.0)
+  s.click(view::Role::Button, label=msg("task_panel_origin_slack"))
+  s.run_shown(300.0)
+  debug_assert(m2.task_facets.get() == comma_app_state::task_facets_only(comma_app_state::task_by_platform, "slack") && m2.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), "Slack's Tasks")
+  s.dispose()
+  let (m3, _fx3, c) = tfd_task_page(1920.0, id="t-smoke")
+  c.click(view::Role::Button, label=msg("task_panel_created_on_web"))
+  c.run_shown(300.0)
+  debug_assert(m3.task_facets.get() == comma_app_state::task_facets_only(comma_app_state::task_by_client_platform, "web"), "the Tasks asked from the web")
+  c.dispose()
+}
+
+test "Task details P2-247: the model opens Run on another model; a refusal is said; a task_run_blocked message stands as a card over the composer" {
+  let (m, fx, t) = tfd_task_page(1920.0)
+  let run = comma_app_state::TaskRunView::{ place: "station", device_id: "dev_1", place_name: "Mac Studio", sandbox_state: "", repo: "", model_kind: "runtime", model_name: "", model_provider: "claude", vendor: "anthropic" }
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail("t-q4"), run: Some(run) })
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Mac Studio"), "the computer by its name")
+  let model = msg("task_panel_run_model_runtime_default", args=[("runtime", "claude")])
+  t.click(view::Role::Button, label=model + " · " + msg("task_run_switch"))
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("task_run_title")) && tfd_did(fx, comma_app_state::MoreCmd::ReadTaskRunChoices), "the dialog, its choices read")
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail("t-q4"), run: Some(run), refusal: "device_offline" })
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("task_run_refused_offline")), "why it was refused")
+  // (a switch taken closes it)
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail("t-q4"), run: Some(run), switched: 1 })
+  t.run_shown(400.0)
+  debug_assert(!shows(t, msg("task_run_title")), "closed once taken")
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail("t-q4"), run: Some(run), blocked: Some(("m3", "Claude is not signed in")) })
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("task_run_blocked_title")) && shows(t, "Claude is not signed in") && shows(t, msg("task_run_confirm")), "the card: why, and Switch")
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail("t-q4"), run: Some(run) })
+  t.run_shown(300.0)
+  debug_assert(!shows(t, msg("task_run_blocked_title")), "gone once it no longer stands")
+  t.dispose()
+}
+
+test "Tasks List: a group per status with its glyph and count, folded by its header; a row says when it changed" {
+  let (m, _fx) = tfd_model(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None))
+  let t = page(m)
+  t.run_shown(300.0)
+  debug_assert(shows(t, comma_ui::TaskStatus::InProgress.label(locale())) && shows(t, comma_ui::TaskStatus::NeedsReview.label(locale())), "the groups")
+  debug_assert(shows(t, msg("tasks_updated_date", args=[("date", task_date(comma_app_state::fixture_now_ms - 60000L))])), "Updated and its date: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=comma_ui::TaskStatus::InProgress.label(locale()))
+  t.run_shown(400.0)
+  debug_assert(!shows(t, "整理 Q4 季度报告") && shows(t, "冒烟任务"), "In progress folded away, the rest shown")
+  t.dispose()
+  let _ = signals::untracked(fn() { 0 })
+  let _ = comma_i18n::Locale::En
+}

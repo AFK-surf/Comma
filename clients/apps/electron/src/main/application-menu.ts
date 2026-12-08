@@ -69,7 +69,6 @@ export function installApplicationMenu(options: Options) {
     "New Browser Tab": "新建浏览器标签页",
     "Close Tab": "关闭标签页",
     Home: "首页",
-    Inbox: "收件箱",
     Tasks: "任务",
     Stations: "工作站",
     Plugins: "插件",
@@ -79,6 +78,8 @@ export function installApplicationMenu(options: Options) {
     Forward: "前进",
     "Show Left Sidebar": "显示左侧栏",
     "Show Right Sidebar": "显示右侧栏",
+    "Open Comma": "打开 Comma",
+    Notifications: "通知",
     "Show Comma": "显示 Comma",
     "Keyboard Shortcuts…": "快捷键…",
     "Check for Updates…": "检查更新…",
@@ -138,7 +139,18 @@ export function installApplicationMenu(options: Options) {
         ...(state?.accelerator
           ? { accelerator: state.accelerator, acceleratorWorksWhenHidden: false }
           : {}),
-        click: () => options.dispatch(id),
+        click: (menuItem) => {
+          // Electron's checkbox MenuItem flips `checked` synchronously before
+          // running `click`, ahead of the renderer's async IPC round-trip. Keep
+          // the renderer's last-published value until the renderer commits the
+          // new state and publishes it back.
+          const target = menuItem ?? menu?.getMenuItemById(id);
+          if (target?.type === "checkbox") {
+            const current = items.find((item) => item.id === id);
+            target.checked = current?.checked ?? false;
+          }
+          options.dispatch(id);
+        },
       };
     };
     const separator: MenuItemConstructorOptions = { type: "separator" };
@@ -187,7 +199,7 @@ export function installApplicationMenu(options: Options) {
         label: t("View"),
         submenu: [
           command("go-comma-assistant", "Home"),
-          command("go-inbox", "Inbox"),
+          command("go-inbox", "Notifications"),
           command("go-drive", "Drive"),
           command("go-tasks", "Tasks"),
           command("go-plugins", "Plugins"),
@@ -199,6 +211,7 @@ export function installApplicationMenu(options: Options) {
           separator,
           command("toggle-left-sidebar", "Show Left Sidebar"),
           command("toggle-right-sidebar", "Show Right Sidebar"),
+          command("toggle-comma-chat", "Open Comma"),
           separator,
           { id: "toggle-devtools", role: "toggleDevTools" },
           separator,

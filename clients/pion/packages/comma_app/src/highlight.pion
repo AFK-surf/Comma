@@ -4,6 +4,8 @@
 // comments, numbers, constants, types, functions, variables, properties, punctuation, operators and command options.
 // TypeScript / JavaScript, Rust, Python, Elixir, Pion, JSON and Bash; anything else is plain text.
 
+import "signals"
+
 ///|
 /// A token's class.
 #derive(Eq, Debug)
@@ -148,9 +150,77 @@ fn has(words : Array[String], w : String) -> Bool {
 }
 
 ///|
+/// What is lexed so far of code that grows at its end (a block streaming in): its lines up to `at`, the start of a line the
+/// lexer came to outside any comment or string, where it goes on from. What it carries between lines is nothing there: a
+/// newline it reads itself ends the command and the type it was in, and a comment or string over lines is read whole, never
+/// left at one of its newlines.
+pub struct Highlighter {
+  mut code : String
+  mut lang : Lang
+  mut at : Int
+  mut lines : Array[Array[(String, Tok)]]
+  // How many bytes were lexed in all (what the tests bound).
+  pub mut read : Int
+}
+
+pub fn Highlighter::new() -> Highlighter {
+  Highlighter::{ code: "", lang: Lang::Text, at: 0, lines: [], read: 0 }
+}
+
+///|
+/// `code` lexed as `lang`, as `highlight` does: on from where it was, where it begins with the code lexed last.
+pub fn Highlighter::lines(self : Highlighter, code : String, lang : Lang) -> Array[Array[(String, Tok)]] {
+  if lang != self.lang || !code.starts_with(self.code) {
+    self.at = 0
+    self.lines = []
+  }
+  self.code = code
+  self.lang = lang
+  self.read = self.read + code.length() - self.at
+  // (the lines before `at` are never written again: a list of its own, the lines the same)
+  let lines = self.lines.copy()
+  lines.push([])
+  let (at, whole) = lex(code, lang, self.at, lines)
+  if at > self.at {
+    self.at = at
+    let kept : Array[Array[(String, Tok)]] = []
+    for k in 0..<whole {
+      kept.push(lines[k])
+    }
+    self.lines = kept
+  }
+  lines
+}
+
+let highlighter_now : signals::Ref[Option[Highlighter]] = signals::ref_new(None)
+
+///|
+/// What `make` highlights (`highlight`) lexed by `h`: a code block made again as it grows is lexed on from where it was.
+pub fn highlighting_by(h : Highlighter, make : () -> Unit) -> Unit {
+  let was = highlighter_now.v
+  highlighter_now.v = Some(h)
+  make()
+  highlighter_now.v = was
+}
+
+///|
 /// `code` lexed as `lang`, line by line (a block comment or string carries over lines).
 pub fn highlight(code : String, lang : Lang) -> Array[Array[(String, Tok)]] {
+  match highlighter_now.v {
+    Some(h) => h.lines(code, lang)
+    None => lexed(code, lang)
+  }
+}
+
+fn lexed(code : String, lang : Lang) -> Array[Array[(String, Tok)]] {
   let lines : Array[Array[(String, Tok)]] = [[]]
+  let _ = lex(code, lang, 0, lines)
+  lines
+}
+
+// `code` lexed as `lang` from `from` on, the start of a line and the last of `lines`. The last start of a line it can be
+// lexed on from should more be written after it (`from` where there is none), and how many lines are before that.
+fn lex(code : String, lang : Lang, from : Int, lines : Array[Array[(String, Tok)]]) -> (Int, Int) {
   let push = fn(s : String, t : Tok) {
     // (a run split at each newline into the lines it spans)
     let mut start = 0
@@ -169,14 +239,19 @@ pub fn highlight(code : String, lang : Lang) -> Array[Array[(String, Tok)]] {
       add(lines[lines.length() - 1], s.view(start, s.length()).to_string(), t)
     }
   }
+  let mut safe = (from, lines.length() - 1)
   if lang == Lang::Text {
-    push(code, Tok::Plain)
-    return lines
+    push(code.view(from, code.length()).to_string(), Tok::Plain)
+    let mut e = code.length()
+    while e > from && code.code_unit_at(e - 1) != 0x0A {
+      e -= 1
+    }
+    return (e, lines.length() - 1)
   }
   let (keywords, storage, constants, types) = words_of(lang)
   let n = code.length()
   let at = fn(i : Int) -> Int { if i >= 0 && i < n { code.code_unit_at(i) } else { -1 } }
-  let mut i = 0
+  let mut i = from
   // (Bash: the first word of each command is its name)
   let mut command_start = true
   // (TypeScript: after `:` an identifier names a type)
@@ -242,7 +317,7 @@ pub fn highlight(code : String, lang : Lang) -> Array[Array[(String, Tok)]] {
             if depth > 0 { k += 1 }
           }
           let inner = code.view(j + 2, k).to_string()
-          for line in highlight(inner, Lang::Ts) {
+          for line in lexed(inner, Lang::Ts) {
             for r in line {
               push(r.0, if r.1 == Tok::Plain { Tok::Variable } else { r.1 })
             }
@@ -401,6 +476,10 @@ pub fn highlight(code : String, lang : Lang) -> Array[Array[(String, Tok)]] {
       command_start = true
       after_colon = false
       i += 1
+      // (what is before a newline is told by the character after it at most: a Rust `'` at a line's end)
+      if i < n {
+        safe = (i, lines.length() - 1)
+      }
       continue
     }
     let t = if c == 0x3D || c == 0x2B || c == 0x2A || c == 0x25 || c == 0x21 || c == 0x26 || c == 0x7C || c == 0x3C || c == 0x3E || c == 0x2D || c == 0x2F || c == 0x3F {
@@ -415,7 +494,7 @@ pub fn highlight(code : String, lang : Lang) -> Array[Array[(String, Tok)]] {
     push(code.view(i, i + 1).to_string(), t)
     i += 1
   }
-  lines
+  safe
 }
 
 fn add(line : Array[(String, Tok)], s : String, t : Tok) -> Unit {

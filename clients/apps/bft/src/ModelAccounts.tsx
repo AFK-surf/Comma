@@ -19,7 +19,14 @@ import {
 import { ScrollArea } from "@comma/ui/components/scroll-area";
 import { SubscriptionCredentialInput } from "@comma/ui/components/subscription-accounts/SubscriptionCredentialInput";
 import { Toggle } from "@comma/ui/components/toggle";
-import { useEffect, useId, useRef, useState } from "react";
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type MutableRefObject,
+  type ReactNode,
+} from "react";
 import {
   BftApiError,
   subscriptionProviders,
@@ -112,18 +119,8 @@ const percent = (value: number) => `${Math.round(value * 10) / 10}%`;
 
 /** The second line of a row: what the account is and how much of it is left. */
 function accountDetail(account: BftAccount) {
-  if (isKey(account)) {
-    const runtimes = account.compatible_runtimes
-      .map((runtime) => (runtime === "pi" ? runtime : humanize(runtime)))
-      .join(", ");
-    return [
-      t.providerKey,
-      account.connection?.endpoint,
-      account.connection &&
-        (t.protocols[account.connection.protocol] ?? account.connection.protocol),
-      runtimes,
-    ];
-  }
+  // A key's endpoint, protocol and runtimes are in its connection settings.
+  if (isKey(account)) return [t.payPerUse];
   const window = primaryWindow(account);
   const plan = account.quota?.plan_type?.trim();
   return [
@@ -173,12 +170,21 @@ function newRequestId() {
  * the refreshed page, so a row change needs no second read.
  */
 /** `onChange` runs after a write changes the accounts. */
+/** A way to add an account: a subscription, or an API key. */
+export type AccountStart = "claude" | "codex" | "key";
+
 export function AccountsSection({
   org,
   onChange,
+  opener,
+  footer,
 }: {
   org: string;
   onChange?: () => void;
+  /** Set to open the dialog of a way to add an account from elsewhere on the page. */
+  opener?: MutableRefObject<((start: AccountStart) => void) | null>;
+  /** Shown under the accounts, such as a setting about how they are used. */
+  footer?: ReactNode;
 }) {
   const api = useApi();
   const [cursor, setCursor] = useState<string | null>(null);
@@ -191,6 +197,19 @@ export function AccountsSection({
   const rowWrite = useWrite();
   const confirm = useConfirm();
   const page = written ?? (resource.state === "ready" ? resource.data : null);
+  const start = (way: AccountStart) =>
+    setDialog(
+      way === "key"
+        ? { kind: "key", account: null }
+        : { kind: "connect", account: null, provider: way }
+    );
+  useEffect(() => {
+    if (!opener) return undefined;
+    opener.current = start;
+    return () => {
+      opener.current = null;
+    };
+  });
 
   const goTo = (next: string | null) => {
     setWritten(null);
@@ -314,12 +333,7 @@ export function AccountsSection({
       ) : page === null ? (
         <Skeleton height={32} />
       ) : page.accounts.length === 0 ? (
-        <AccountStarts
-          onConnect={(provider) =>
-            setDialog({ kind: "connect", account: null, provider })
-          }
-          onKey={() => setDialog({ kind: "key", account: null })}
-        />
+        <AccountStarts onStart={start} />
       ) : (
         <ul
           aria-busy={rowWrite.busy}
@@ -377,6 +391,7 @@ export function AccountsSection({
           ) : null}
         </div>
       ) : null}
+      {footer}
       {dialog?.kind === "connect" ? (
         <ConnectDialog
           account={dialog.account}
@@ -540,6 +555,7 @@ function AccountRow({
           <span className="bft-truncate" title={account.id}>
             {name}
           </span>
+          <span className="bft-tag">{key ? t.kinds.key : t.kinds.subscription}</span>
           {account.status === "reauthorization_required" ? (
             <span className="bft-tag bft-tag-warn">{t.reauthRequired}</span>
           ) : null}
@@ -602,34 +618,25 @@ const providerItems = subscriptionProviders.map((id) => ({
  * opens during the click, before the request, so the browser does not block it.
  */
 /** With no account yet, the ways to add one, each a click away. */
-function AccountStarts({
-  onConnect,
-  onKey,
-}: {
-  onConnect: (provider: BftSubscriptionProvider) => void;
-  onKey: () => void;
-}) {
+function AccountStarts({ onStart }: { onStart: (start: AccountStart) => void }) {
   const starts = [
     {
-      id: "claude",
+      id: "claude" as const,
       icon: <ModelVendorIcon vendor="anthropic" />,
       ...t.starts.claude,
       action: t.starts.connect,
-      onPress: () => onConnect("claude"),
     },
     {
-      id: "codex",
+      id: "codex" as const,
       icon: <ModelVendorIcon vendor="openai" />,
       ...t.starts.codex,
       action: t.starts.connect,
-      onPress: () => onConnect("codex"),
     },
     {
-      id: "key",
+      id: "key" as const,
       icon: <SignInKeyIcon />,
       ...t.starts.key,
       action: t.starts.add,
-      onPress: onKey,
     },
   ];
   return (
@@ -639,7 +646,7 @@ function AccountStarts({
           <button
             aria-label={`${start.action} ${start.name}`}
             className="bft-account-start"
-            onClick={start.onPress}
+            onClick={() => onStart(start.id)}
             type="button"
           >
             <span className="bft-account-start-name">
@@ -647,7 +654,7 @@ function AccountStarts({
               {start.name}
             </span>
             <span className="bft-account-start-models">{start.models}</span>
-            <span className="bft-account-start-action">{start.action}</span>
+            <span className="bft-account-start-action">{start.action} →</span>
           </button>
         </li>
       ))}

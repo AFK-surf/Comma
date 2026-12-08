@@ -3127,6 +3127,29 @@ it("lists connected connector-only computers under Your devices with an install 
               tasks_readiness: "device_needs_station",
               device_runtimes: [],
             },
+            // Below Full access its station reports no Tasks: the server says device_needs_station, yet it has a
+            // station; its user raises Access instead of installing one.
+            {
+              device_id: "dev_read_1",
+              name: "Read-only Mac",
+              status: "connected",
+              allows_operations: false,
+              access: "read",
+              station_id: "station-read-1",
+              tasks_readiness: "device_needs_station",
+              device_runtimes: [],
+            },
+            // An old connector reports no access; the server says "read" when it allows no operations. It still
+            // needs a station, not more access.
+            {
+              device_id: "dev_old_1",
+              name: "Old connector PC",
+              status: "connected",
+              allows_operations: false,
+              access: "read",
+              tasks_readiness: "device_needs_station",
+              device_runtimes: [],
+            },
             {
               device_id: "dev_offline_1",
               name: "Offline Mac",
@@ -3175,6 +3198,12 @@ it("lists connected connector-only computers under Your devices with an install 
   const devices = within(screen.getByRole("group", { name: "Your devices" }));
   const item = devices.getByRole("menuitemradio", { name: "Lin's MacBook" });
   expect(item).toHaveTextContent("Station not installed · Install");
+  const readOnly = devices.getByRole("menuitemradio", { name: "Read-only Mac" });
+  expect(readOnly).toHaveTextContent("Access not Full · Change");
+  expect(readOnly).not.toHaveTextContent("Station not installed");
+  expect(
+    devices.getByRole("menuitemradio", { name: "Old connector PC" })
+  ).toHaveTextContent("Station not installed · Install");
   expect(devices.queryByRole("menuitemradio", { name: "Offline Mac" })).toBeNull();
 
   // Choosing it closes the dialog and opens Settings > Devices.

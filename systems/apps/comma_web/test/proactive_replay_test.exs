@@ -852,6 +852,98 @@ defmodule CommaWeb.ProactiveReplayTest do
     refute Enum.any?(related, &String.starts_with?(&1["path"] || "", "/memory/episodes/"))
   end
 
+  test "life obligations with real deadlines are routed while real-estate ads and promos stay quiet" do
+    kase =
+      "fixtures/proactive_replay/life_obligations_2026_12_08.json"
+      |> Path.expand(__DIR__)
+      |> ProactiveReplay.load!()
+
+    judge = fn messages ->
+      %{"candidates" => [candidate]} = user_input(messages)
+      encoded = Jason.encode!(candidate)
+
+      answer =
+        cond do
+          encoded =~ "河昱雅颂府" and encoded =~ "补件" ->
+            %{
+              "id" => candidate["id"],
+              "role" => "act",
+              "link" => "named",
+              "cost" => "逾期未补件视为放弃本批配售资格",
+              "due" => "2026-12-10T09:00:00Z",
+              "reversible" => false,
+              "decision" => "interrupt",
+              "reason" => "Housing application supplement is due Dec 10 17:00 CST.",
+              "message" => "河昱雅颂府配售申请需在 12 月 10 日 17:00 前补交社保明细，逾期视同放弃。"
+            }
+
+          encoded =~ "JP-88412" ->
+            %{
+              "id" => candidate["id"],
+              "role" => "act",
+              "link" => "named",
+              "cost" => "Visa biometric slot and booking fee forfeited",
+              "due" => "2026-12-08T10:00:00Z",
+              "reversible" => false,
+              "decision" => "interrupt",
+              "reason" => "Visa biometric appointment was moved to tomorrow.",
+              "message" => "日本签证录指纹改到明天 10:00，需今天 18:00 前确认或改期。"
+            }
+
+          encoded =~ "INS-2026-901" ->
+            %{
+              "id" => candidate["id"],
+              "role" => "act",
+              "link" => "account",
+              "cost" => "医疗险保单宽限期截止后失效",
+              "due" => "2026-12-10T15:59:00Z",
+              "reversible" => false,
+              "decision" => "interrupt",
+              "reason" => "Medical insurance grace period ends in 2 days.",
+              "message" => "家庭百万医疗险续保扣款失败，宽限期 12 月 10 日截止。"
+            }
+
+          encoded =~ "春季入学名额确认" ->
+            %{
+              "id" => candidate["id"],
+              "role" => "act",
+              "link" => "named",
+              "cost" => "逾期未确认将顺延给候补家庭",
+              "due" => "2026-12-09T09:00:00Z",
+              "reversible" => false,
+              "decision" => "interrupt",
+              "reason" => "School enrollment seat confirmation closes Dec 9 17:00 CST.",
+              "message" => "春季入学名额需在 12 月 9 日 17:00 前确认并上传户口本。"
+            }
+
+          true ->
+            screened(candidate["id"], nil)
+        end
+
+      {:ok, Jason.encode!(answer)}
+    end
+
+    [housing, multi, promos] = ProactiveReplay.run(kase, judge)
+
+    assert Enum.all?(housing["checks"], & &1["pass"])
+    assert Enum.all?(multi["checks"], & &1["pass"])
+    assert Enum.all?(promos["checks"], & &1["pass"])
+
+    housing_outcomes = Map.new(housing["judgment"]["screened"], &{&1["url"], &1["outcome"]})
+    assert housing_outcomes["housing_supplement"] == "routed"
+    assert housing_outcomes["property_ad"] == "quiet"
+    assert housing_outcomes["city_newsletter"] == "quiet"
+
+    multi_outcomes = Map.new(multi["judgment"]["screened"], &{&1["url"], &1["outcome"]})
+    assert multi_outcomes["visa_appointment"] == "routed"
+    assert multi_outcomes["insurance_cutoff"] == "routed"
+    assert multi_outcomes["school_confirm"] == "routed"
+    assert multi_outcomes["airline_sale"] == "quiet"
+
+    assert %{"outcome" => "quiet", "decision" => "briefing"} = promos["judgment"]
+    assert Enum.all?(promos["judgment"]["screened"], &(&1["outcome"] == "quiet"))
+  end
+
   defp scenarios(kase, names),
     do: Map.update!(kase, "scenarios", fn all -> Enum.filter(all, &(&1["name"] in names)) end)
 

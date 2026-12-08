@@ -49,6 +49,8 @@ pub enum HostCall {
   Http(Int, WireRequest, Bool)
   // id, request, the file's name (`Effect::Download`)
   Download(Int, WireRequest, String)
+  // id, a picture's web address, the most bytes kept, the API origin (`Effect::WebGet`)
+  WebGet(Int, String, Int, String)
   // `Abort` and `CloseStream`: stop it now.
   Cancel(Int)
   SetTimer(Int, Int64)
@@ -56,7 +58,8 @@ pub enum HostCall {
   ReadVault(Int)
   ChangeVault(Int, comma_core::VaultChange)
   Gate(Option[comma_protocol::SessionLease])
-  GoogleSignIn(Int, String, String)
+  // window, client id, nonce, the return page's language
+  GoogleSignIn(Int, String, String, String)
   CancelGoogle(Int)
   GoogleDone(String, Bool)
   StorePut(String, String)
@@ -70,13 +73,14 @@ pub fn host_call(base : String, e : comma_core::Effect) -> HostCall {
     comma_core::Effect::OpenStream(id, r) => HostCall::Http(id, wire(base, r), true)
     comma_core::Effect::Abort(id) => HostCall::Cancel(id)
     comma_core::Effect::Download(id, r, name) => HostCall::Download(id, wire(base, r), name)
+    comma_core::Effect::WebGet(id, url, max) => HostCall::WebGet(id, url, max, base)
     comma_core::Effect::CloseStream(id) => HostCall::Cancel(id)
     comma_core::Effect::SetTimer(id, at) => HostCall::SetTimer(id, at)
     comma_core::Effect::CancelTimer(id) => HostCall::CancelTimer(id)
     comma_core::Effect::ReadVault(id) => HostCall::ReadVault(id)
     comma_core::Effect::ChangeVault(id, c) => HostCall::ChangeVault(id, c)
     comma_core::Effect::Gate(l) => HostCall::Gate(l)
-    comma_core::Effect::GoogleSignIn(id, c, n) => HostCall::GoogleSignIn(id, c, n)
+    comma_core::Effect::GoogleSignIn(id, c, n, l) => HostCall::GoogleSignIn(id, c, n, l)
     comma_core::Effect::CancelGoogle(id) => HostCall::CancelGoogle(id)
     comma_core::Effect::GoogleDone(g, ok) => HostCall::GoogleDone(g, ok)
     comma_core::Effect::StorePut(k, v) => HostCall::StorePut(k, v)
@@ -110,7 +114,7 @@ fn unwire(r : WireRequest) -> comma_core::HttpRequest {
 
 // The vault's answers as they cross back (no bearer: `BearerCredential` is the reference and who it is).
 pub enum VaultReply {
-  Readable(Option[comma_core::BearerCredential], ImmArray[comma_core::PendingRevocation])
+  Readable(Option[comma_core::BearerCredential], ImmArray[comma_core::PendingRevocation], ImmArray[comma_core::BearerCredential])
   Indeterminate(comma_protocol::ProblemCode)
   Unchanged
   Queued(Bool)
@@ -119,7 +123,7 @@ pub enum VaultReply {
 
 fn reply_of_vault(v : comma_core::BearerVault) -> VaultReply {
   match v {
-    comma_core::BearerVault::Readable(a, p) => VaultReply::Readable(a, p.to_imm())
+    comma_core::BearerVault::Readable(a, p, k) => VaultReply::Readable(a, p.to_imm(), k.to_imm())
     comma_core::BearerVault::Indeterminate(c) => VaultReply::Indeterminate(c)
   }
 }
@@ -135,7 +139,7 @@ fn reply_of_answer(a : comma_core::VaultAnswer) -> VaultReply {
 
 fn vault_of(r : VaultReply) -> comma_core::BearerVault {
   match r {
-    VaultReply::Readable(a, p) => comma_core::BearerVault::Readable(a, p.to_array())
+    VaultReply::Readable(a, p, k) => comma_core::BearerVault::Readable(a, p.to_array(), k.to_array())
     VaultReply::Indeterminate(c) => comma_core::BearerVault::Indeterminate(c)
     _ => comma_core::BearerVault::Indeterminate(comma_protocol::ProblemCode::CredentialStoreUnreadable)
   }
@@ -143,7 +147,7 @@ fn vault_of(r : VaultReply) -> comma_core::BearerVault {
 
 fn answer_of(r : VaultReply) -> comma_core::VaultAnswer {
   match r {
-    VaultReply::Readable(_, _) => comma_core::VaultAnswer::Vault(vault_of(r))
+    VaultReply::Readable(_, _, _) => comma_core::VaultAnswer::Vault(vault_of(r))
     VaultReply::Indeterminate(_) => comma_core::VaultAnswer::Vault(vault_of(r))
     VaultReply::Unchanged => comma_core::VaultAnswer::Unchanged
     VaultReply::Queued(q) => comma_core::VaultAnswer::Queued(q)
@@ -216,10 +220,12 @@ pub struct NetHost {
   store : dyn comma_store::KvStore
   events : Channel[NetEvent]
   cancels : Map[Int, comma_tls::Interrupt]
-  // Google sign-ins waiting for `GoogleDone`: grant -> held browser connection.
-  held : Map[String, Int]
+  // Google sign-ins waiting for `GoogleDone`: grant -> held browser connection and its page's language.
+  held : Map[String, (Int, String)]
   // Google sign-ins whose browser has not come back yet: window id -> (listener port, cancel flag).
   google_listeners : Map[Int, (Int, AtomicInt)]
+  // The language each Google sign-in's return page is in, by window id.
+  google_locales : Map[Int, String]
   // Requests made without a lease (auth endpoints), with their audience: their answers may carry a bearer to take out.
   auth_requests : Map[Int, String]
   timers : Timers
@@ -237,6 +243,7 @@ pub fn NetHost::new(events : Channel[NetEvent], secrets : dyn SecretStore, store
     events,
     cancels: Map::new(),
     held: Map::new(),
+    google_locales: Map::new(),
     google_listeners: Map::new(),
     auth_requests: Map::new(),
     timers: Timers::{ due: Mutex::new(empty) },
@@ -319,7 +326,7 @@ fn NetHost::shut(self : NetHost, w : World) -> Unit {
   }
   for grant in self.held.keys() {
     match self.held.get(grant) {
-      Some(conn) => loopback_reply(w, conn, LoopbackPage::Denied)
+      Some((conn, locale)) => loopback_reply(w, conn, LoopbackPage::Denied, locale)
       None => ()
     }
   }
@@ -356,7 +363,12 @@ fn NetHost::receive(self : NetHost, ev : NetEvent) -> NetEvent {
       ev
     }
     NetEvent::GoogleGrant(id, _, _, _, conn) => {
-      self.held.set("g" + id.to_string(), conn)
+      self.held.set("g" + id.to_string(), (conn, self.google_locales.get(id).unwrap_or("en")))
+      self.google_locales.remove(id)
+      ev
+    }
+    NetEvent::GoogleFailed(id, _) => {
+      self.google_locales.remove(id)
       ev
     }
     _ => ev
@@ -370,6 +382,7 @@ pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit
   match c {
     HostCall::Http(id, req, stream) => self.start_exchange(w, s, id, req, stream)
     HostCall::Download(id, req, name) => self.start_download(w, s, id, req, name)
+    HostCall::WebGet(id, url, max, base) => self.start_web_get(w, s, id, url, max, base)
     HostCall::Cancel(id) => self.cancel(id)
     HostCall::SetTimer(id, at) => {
       let item = (id, at)
@@ -391,13 +404,13 @@ pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit
     HostCall::ReadVault(id) => events.send(NetEvent::VaultRead(id, reply_of_vault(self.vault.read())))
     HostCall::ChangeVault(id, change) => events.send(NetEvent::VaultChanged(id, reply_of_answer(self.vault.change(change))))
     HostCall::Gate(lease) => self.vault.set_gate(lease)
-    HostCall::GoogleSignIn(id, client_id, nonce) => self.start_google(w, s, id, client_id, nonce)
+    HostCall::GoogleSignIn(id, client_id, nonce, locale) => self.start_google(w, s, id, client_id, nonce, locale)
     HostCall::CancelGoogle(id) => self.cancel_google(w, id)
     HostCall::GoogleDone(grant, ok) =>
     match self.held.get(grant) {
-      Some(conn) => {
+      Some((conn, locale)) => {
         self.held.remove(grant)
-        loopback_reply(w, conn, if ok { LoopbackPage::Received } else { LoopbackPage::Denied })
+        loopback_reply(w, conn, if ok { LoopbackPage::Received } else { LoopbackPage::Denied }, locale)
       }
       None => ()
     }
@@ -527,6 +540,145 @@ fn NetHost::start_exchange(self : NetHost, w : World, s : Scope, id : Int, wr : 
       }
     }
   })
+}
+
+// A picture of the web read whole (`Effect::WebGet`): a GET to its own origin with no credential and no cookie (the
+// vault is never asked), `accept: image/*`; stopped at one byte past `max` (failed `too_large`). Its host may not be
+// this machine's or a private network's (`web_host_refused`) unless it is the API's own origin (the loopback stand-in).
+// Redirects come back to the core as they are, which follows only those `web_image_redirect` allows.
+fn NetHost::start_web_get(self : NetHost, w : World, s : Scope, id : Int, url : String, max : Int, base : String) -> Unit {
+  let events = self.events
+  let (origin, path) = match web_target(url) {
+    Ok(t) => t
+    Err(why) => {
+      events.send(NetEvent::HttpFailed(id, why))
+      return
+    }
+  }
+  if web_host_refused(origin, base) {
+    events.send(NetEvent::HttpFailed(id, "refused"))
+    return
+  }
+  let encoded = match encode_request(origin, "GET", path, [("accept", "image/*")], None, None) {
+    Ok(b) => b.to_string()
+    Err(why) => {
+      events.send(NetEvent::HttpFailed(id, why))
+      return
+    }
+  }
+  let intr = comma_tls::Interrupt::new()
+  self.cancels.set(id, intr)
+  spawn(s, fn() -> Unit {
+    let mut status = 0
+    let hs_box : Array[(String, String)] = []
+    let body = StringBuilder::new()
+    let mut body_len = 0
+    let mut over = false
+    let r = exchange(w, origin, encoded, intr, fn(ev : ResponseEvent) -> Bool {
+      match ev {
+        ResponseEvent::Head(st, hs) => {
+          status = st
+          for h in hs {
+            hs_box.push(h)
+          }
+        }
+        ResponseEvent::Body(b) =>
+          if body_len + b.length() > max {
+            over = true
+            return false
+          } else {
+            body_len = body_len + b.length()
+            body.write_string(b.to_string())
+          }
+        ResponseEvent::End => ()
+      }
+      !intr.fired()
+    })
+    if intr.fired() {
+      return
+    }
+    if over {
+      events.send(NetEvent::HttpFailed(id, "too_large"))
+      return
+    }
+    match r {
+      Err(why) => events.send(NetEvent::HttpFailed(id, why))
+      Ok(_) => events.send(NetEvent::Http(id, status, hs_box.to_imm(), body.to_string()))
+    }
+  })
+}
+
+///|
+/// A web address' origin and its request target (path and query), or why it is no address to read.
+pub fn web_target(url : String) -> Result[(Origin, String), String] {
+  let after = if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else { return Err("not an http(s) address") }
+  let rest = url.slice(after, url.length())
+  let mut end = rest.length()
+  for i in 0..<rest.length() {
+    let c = rest.code_unit_at(i)
+    if c == 0x2F || c == 0x3F {
+      end = i
+      break
+    }
+  }
+  let authority = rest.slice(0, end)
+  if authority == "" || authority.contains("@") || authority.starts_with("[") {
+    return Err("not an address to read")
+  }
+  let origin = parse_origin(url.slice(0, after + end))?
+  let target = rest.slice(end, rest.length())
+  Ok((origin, if target == "" { "/" } else if target.starts_with("?") { "/" + target } else { target }))
+}
+
+///|
+/// Whether a web picture's host may not be read: this machine (`localhost`, a loopback address), a private, link-local
+/// or shared network's address, a bare number, or plain http, unless it is the API's own origin `base`.
+pub fn web_host_refused(o : Origin, base : String) -> Bool {
+  match parse_origin(base) {
+    Ok(b) => if b.scheme == o.scheme && comma_protocol::ascii_lower(b.host) == comma_protocol::ascii_lower(o.host) && b.port == o.port { return false }
+    Err(_) => ()
+  }
+  if o.scheme != "https" {
+    return true
+  }
+  let h = comma_protocol::ascii_lower(o.host)
+  if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") || h.ends_with(".internal") || h.contains(":") {
+    return true
+  }
+  // (a dotted or bare number: an IPv4 address in any of its spellings)
+  let parts = h.split(".")
+  let mut numeric = true
+  let nums : Array[Int] = []
+  for p in parts {
+    if p == "" {
+      numeric = false
+      break
+    }
+    let mut all_digits = true
+    for i in 0..<p.length() {
+      let c = p.code_unit_at(i)
+      if c < 0x30 || c > 0x39 {
+        all_digits = false
+      }
+    }
+    if !all_digits {
+      // (`0x7f.1`: a hex spelling is a number too)
+      if p.starts_with("0x") {
+        return true
+      }
+      numeric = false
+      break
+    }
+    nums.push(p.to_int().unwrap_or(-1))
+  }
+  if !numeric {
+    return false
+  }
+  if nums.length() != 4 {
+    return true
+  }
+  let (a, b) = (nums[0], nums[1])
+  a == 0 || a == 10 || a == 127 || a >= 224 || (a == 169 && b == 254) || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) || (a == 100 && b >= 64 && b <= 127)
 }
 
 // A file's name as it may be written: no directory in it, no character a system refuses, never empty or a dot name.
@@ -673,7 +825,7 @@ fn NetHost::start_download(self : NetHost, w : World, s : Scope, id : Int, wr : 
   })
 }
 
-fn NetHost::start_google(self : NetHost, w : World, s : Scope, id : Int, client_id : String, nonce : String) -> Unit {
+fn NetHost::start_google(self : NetHost, w : World, s : Scope, id : Int, client_id : String, nonce : String, locale : String) -> Unit {
   let events = self.events
   let l = match loopback_listen(w, GOOGLE_CALLBACK_PATH) {
     Ok(l) => l
@@ -687,9 +839,10 @@ fn NetHost::start_google(self : NetHost, w : World, s : Scope, id : Int, client_
   let redirect = google_redirect_uri(l.port)
   let cancelled = AtomicInt::new(0)
   self.google_listeners.set(id, (l.port, cancelled))
+  self.google_locales.set(id, locale)
   events.send(NetEvent::OpenBrowser(google_authorization_url(client_id, nonce, redirect, verifier, state)))
   spawn(s, fn() -> Unit {
-    let got = loopback_next(w, l, cancelled)
+    let got = loopback_next(w, l, cancelled, locale)
     // This thread alone closes the listener, whichever way it ended.
     loopback_close(w, l)
     match got {
@@ -699,7 +852,7 @@ fn NetHost::start_google(self : NetHost, w : World, s : Scope, id : Int, client_
         // The page stays open until the core says how the sign-in ended.
         Ok(code) => events.send(NetEvent::GoogleGrant(id, code, verifier, redirect, conn))
         Err(why) => {
-          loopback_reply(w, conn, if why == "cancelled" { LoopbackPage::Denied } else { LoopbackPage::Invalid })
+          loopback_reply(w, conn, if why == "cancelled" { LoopbackPage::Denied } else { LoopbackPage::Invalid }, locale)
           events.send(NetEvent::GoogleFailed(id, why))
         }
       }

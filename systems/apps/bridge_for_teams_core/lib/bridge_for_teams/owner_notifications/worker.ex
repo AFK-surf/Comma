@@ -77,7 +77,7 @@ defmodule BridgeForTeams.OwnerNotifications.Worker do
   defp deliver(%OwnerNotification{} = n, now) do
     with %Project{} = project <- Repo.get(Project, n.project_id),
          %Organization{} = org <- Repo.get(Organization, project.org_id),
-         [_ | _] = recipients <- OwnerNotifications.owner_emails(project) do
+         [_ | _] = recipients <- OwnerNotifications.owner_emails(project, n.kind) do
       {subject, body} = OwnerNotifications.render(n, project, org, base_url())
 
       case TeamsMail.send_email(recipients, subject, body) do

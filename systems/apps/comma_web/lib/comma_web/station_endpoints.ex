@@ -217,7 +217,13 @@ defmodule CommaWeb.StationEndpoints do
       case Stations.list(user, session, workspace_id) do
         {:ok, stations} ->
           presence = presence(stations)
-          json(conn, 200, %{stations: Enum.map(stations, &view(&1, presence))})
+
+          visible =
+            Enum.reject(stations, fn station ->
+              station.kind == "cloud_vm" and not MapSet.member?(elem(presence, 0), station.id)
+            end)
+
+          json(conn, 200, %{stations: Enum.map(visible, &view(&1, presence))})
 
         error ->
           error(conn, error)
@@ -303,6 +309,7 @@ defmodule CommaWeb.StationEndpoints do
       {:comma_station_presence, station_id} ->
         case station_event(group_id, station_id) do
           nil -> events_loop(conn, user, session, scope)
+          :roster -> send_event(conn, "stations", %{}, user, session, scope)
           data -> send_event(conn, "station", data, user, session, scope)
         end
 
@@ -340,6 +347,9 @@ defmodule CommaWeb.StationEndpoints do
 
   defp station_event(group_id, station_id) do
     case Stations.active_station(station_id) do
+      {:ok, %{group_id: ^group_id, kind: "cloud_vm"}} ->
+        :roster
+
       {:ok, %{group_id: ^group_id} = station} ->
         Map.merge(
           %{

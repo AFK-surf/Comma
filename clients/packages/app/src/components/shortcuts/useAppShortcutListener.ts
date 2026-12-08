@@ -1,8 +1,5 @@
 import { useWindowHistory } from "../WindowBar";
-import {
-  readCollapsedHomeRails,
-  toggleCollapsedHomeRail,
-} from "../home/homeRailCollapse";
+import { readHomeDeskCollapsed, setHomeDeskCollapsed } from "../home/homeDeskCollapse";
 import { useApplicationMenu } from "../application-menu/useApplicationMenu";
 import { useIsGuestSession } from "../auth-context";
 import { formatAppKeybinding } from "@comma/ui/components/settings-shortcut";
@@ -24,6 +21,8 @@ import {
 import { isOnboardingOpen } from "../onboarding/onboardingPresence";
 import { useCommaSettingsOverlay } from "../settingsOverlay";
 import { useCommaSidebar } from "../sidebar/SidebarContext";
+import { useOptionalNotificationsPopoverActions } from "../notifications/NotificationsPopoverContext";
+import { useOptionalRouterChatFloatingActions } from "../router-floating/RouterChatFloatingContext";
 import { useNewTaskDialog } from "../tasks/station/NewTaskDialogContext";
 import type { AppShortcutId } from "./appShortcutRegistry";
 import { typeSelectPopoverSelector } from "./typeSelectPopover";
@@ -50,7 +49,11 @@ type NavigationShortcutId =
   | "history-back"
   | "history-forward";
 
-type ShellShortcutId = "new-task" | "toggle-left-sidebar" | "toggle-right-sidebar";
+type ShellShortcutId =
+  | "new-task"
+  | "toggle-left-sidebar"
+  | "toggle-right-sidebar"
+  | "toggle-comma-chat";
 
 const navigationShortcutIds = [
   "go-settings",
@@ -68,6 +71,7 @@ const shellShortcutIds = [
   "new-task",
   "toggle-left-sidebar",
   "toggle-right-sidebar",
+  "toggle-comma-chat",
 ] as const satisfies readonly ShellShortcutId[];
 
 const productShortcutIds = [
@@ -75,12 +79,18 @@ const productShortcutIds = [
   ...shellShortcutIds,
 ] as const satisfies readonly AppShortcutId[];
 
-// A guest Session has no Chat Sidebar, no Task search and makes no Tasks.
+// A guest Session has no Chat Sidebar, no Task search, makes no Tasks and
+// has no floating Comma chat.
 const guestUnavailableShortcutIds: ReadonlySet<AppShortcutId> = new Set([
   "go-search",
   "new-task",
   "toggle-right-sidebar",
+  "toggle-comma-chat",
 ]);
+
+// Chords on the primary modifier (⌘ on macOS, Ctrl elsewhere) edit no text,
+// so these also run from a composer or another text field.
+const primaryChordInTextShortcutIds = ["new-task", "toggle-comma-chat"] as const;
 const guestProductShortcutIds = productShortcutIds.filter(
   (id) => !guestUnavailableShortcutIds.has(id)
 );
@@ -170,17 +180,18 @@ function useScopedAppShortcutListener(
       // A chord on the primary modifier (⌘ on macOS, Ctrl elsewhere) edits no
       // text, so New Task opens from a composer too. macOS text fields do use
       // Control chords (Ctrl+N moves down a line), so those stay theirs.
-      if (ids.includes("new-task")) {
-        const newTaskBinding = bindings["new-task"];
+      for (const id of primaryChordInTextShortcutIds) {
+        if (!ids.includes(id)) continue;
+        const binding = bindings[id];
         if (
-          newTaskBinding?.kind === "chord" &&
-          newTaskBinding.stroke.modifiers[
+          binding?.kind === "chord" &&
+          binding.stroke.modifiers[
             detectAppKeybindingPlatform() === "macos" ? "meta" : "control"
           ] &&
-          matchesAppKeyStroke(newTaskBinding.stroke, event)
+          matchesAppKeyStroke(binding.stroke, event)
         ) {
           event.preventDefault();
-          run("new-task");
+          run(id);
           return;
         }
       }
@@ -257,33 +268,47 @@ function useAppNavigationShortcutRunner() {
   const { openSettings } = useCommaSettingsOverlay();
   const { toggle: toggleCommandPalette } = useCommandPalette();
   const history = useWindowHistory();
+  // Actions only: opening the popover does not rebuild the runner.
+  const notifications = useOptionalNotificationsPopoverActions();
   return useCallback(
     (id: AppShortcutId) => {
+      // Notifications is a popover beside the rail now: the shortcut pins it
+      // open, or closes it when pinned.
+      if (id === "go-inbox" && notifications?.enabled) {
+        notifications.togglePinned();
+        return;
+      }
       if (id === "go-settings") {
+        notifications?.close();
         openSettings();
         return;
       }
       if (id === "go-search") {
+        notifications?.close();
         toggleCommandPalette();
         return;
       }
       const target = navigationTargets[id as NavigationShortcutId];
       if (target) {
+        notifications?.close();
         if (router.state.location.pathname === target) return;
         void navigate({ to: target });
         return;
       }
       if (id === "history-back") {
+        notifications?.close();
         history.goBack();
         return;
       }
       if (id === "history-forward") {
+        notifications?.close();
         history.goForward();
       }
     },
     [
       history,
       navigate,
+      notifications,
       openSettings,
       router.state.location.pathname,
       toggleCommandPalette,
@@ -295,10 +320,19 @@ function useAppShellShortcutRunner() {
   const { toggleCollapsed } = useCommaSidebar();
   const { toggleActive } = useChatSidebar();
   const newTask = useNewTaskDialog();
+  const navigate = useNavigate();
+  // Actions only: opening or closing the Router must not rebuild the runner or
+  // re-attach the key listener.
+  const routerFloating = useOptionalRouterChatFloatingActions();
   return useCallback(
     (id: AppShortcutId) => {
       if (id === "new-task") {
         newTask.open();
+        return;
+      }
+      if (id === "toggle-comma-chat") {
+        if (routerFloating?.enabled) routerFloating.toggle();
+        else void navigate({ to: "/" });
         return;
       }
       if (id === "toggle-left-sidebar") {
@@ -309,7 +343,7 @@ function useAppShellShortcutRunner() {
         toggleActive();
       }
     },
-    [newTask, toggleActive, toggleCollapsed]
+    [navigate, newTask, routerFloating, toggleActive, toggleCollapsed]
   );
 }
 
@@ -375,7 +409,7 @@ export function useAppProductShortcutListener() {
       id: "go-routines",
       enabled: true,
       run: () => {
-        if (readCollapsedHomeRails().greet) toggleCollapsedHomeRail("greet");
+        if (readHomeDeskCollapsed()) setHomeDeskCollapsed(false);
         return navigate({ to: "/" });
       },
     },

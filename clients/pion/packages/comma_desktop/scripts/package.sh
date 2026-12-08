@@ -92,6 +92,10 @@ for n in InterVariable GeistMono-Variable; do
   fi
 done
 cp "$clients/packages/ui/src/fonts/LICENSE.txt" "$fonts/LICENSE.txt"
+# The notification and request sounds (notificationSound.ts), played by src/desk.pion.
+sounds="$out/sounds"
+mkdir -p "$sounds"
+cp "$clients/packages/app/src/components/notifications/assets/notification.wav" "$clients/packages/app/src/components/notifications/assets/request.wav" "$sounds/"
 icons="${ICON_DIR:-$clients/apps/electron/build/icons/$channel}"
 
 # The build's identity (src/release.pion), JSON-escaped by Node or Python, whichever is here.
@@ -132,6 +136,7 @@ case "$(uname -s)" in
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
     cp "$out/comma_desktop" "$app/Contents/MacOS/comma_desktop"
     cp -R "$fonts" "$app/Contents/Resources/fonts"
+    cp -R "$sounds" "$app/Contents/Resources/sounds"
     cp "$build_json" "$app/Contents/Resources/build.json"
     cp "$icons/icon.icns" "$app/Contents/Resources/AppIcon.icns"
     cat > "$app/Contents/Info.plist" <<PLIST
@@ -231,6 +236,7 @@ PLIST
     mkdir -p "$pkg/resources"
     cp "$out/comma_desktop" "$pkg/comma_desktop"
     cp -R "$fonts" "$pkg/resources/fonts"
+    cp -R "$sounds" "$pkg/resources/sounds"
     cp "$build_json" "$pkg/resources/build.json"
     cp "$icons/icon.png" "$pkg/resources/comma.png"
     # (Invar's Linux host reads the build number from VERSION's last number)

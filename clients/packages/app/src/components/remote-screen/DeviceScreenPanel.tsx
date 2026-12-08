@@ -7,6 +7,7 @@ import { useOptionalChatRegistry } from "../chat/ChatProvider";
 import {
   activeSidebarChat,
   chatSidebarHostKey,
+  isPageSidebarHost,
   useOptionalChatSidebar,
   type ChatSidebarHost,
   type ChatSidebarScreenPage,
@@ -91,11 +92,7 @@ function DeviceModels({
 
 const isConversationHost = (
   host: ChatSidebarHost | undefined
-): host is ChatSidebarHost =>
-  host !== undefined &&
-  host.workspaceId !== "__global__" &&
-  host.groupId !== "__global__" &&
-  host.conversationId !== "__global_browser__";
+): host is ChatSidebarHost => host !== undefined && !isPageSidebarHost(host);
 
 /**
  * Sends a resume handoff message to the conversation that owns this screen page

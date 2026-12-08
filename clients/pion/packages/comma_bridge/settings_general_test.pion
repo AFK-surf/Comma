@@ -1,0 +1,63 @@
+// Settings › General end to end (Wave E-10z) by the bridge over `FakeHost` (the core, its requests and the server's
+// scripted answers): the language is the account's and switches this device once the account has it, the system prompt
+// refused says so (AppSettingsRoute.tsx `saveLocale`, router-identity/useRouterInstructions.ts).
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_i18n"
+import "signals"
+
+let SG_PROFILE : String = "/v1/comma/me/profile"
+
+let SG_INSTRUCTIONS : String = "/v1/comma/groups/g_m/system-files/instructions"
+
+test "P2-355: PATCH profile refused (500) keeps the language and says so; taken, this device speaks it" {
+  let r = ms_open()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  r.settle()
+  comma_app::choose_language(m, "zh-CN")
+  r.settle()
+  debug_assert(r.asked("PATCH", SG_PROFILE) == 1 && comma_app::locale() == comma_i18n::Locale::En, "asked; English till the account has it")
+  r.answer("PATCH", SG_PROFILE, 500, "{\"error\":\"internal\"}")
+  debug_assert(comma_app::locale() == comma_i18n::Locale::En && r.host.core.settings().locale == comma_core::LocalePref::SystemLocale, "refused: as it was, here and in the core")
+  debug_assert(r.says(comma_app::msg("settings_profile_save_failed")), "said in a toast")
+  r.t.run_shown(6000.0)
+  debug_assert(!r.says(comma_app::msg("settings_profile_save_failed")), "gone")
+  // (refused again: said again)
+  comma_app::choose_language(m, "zh-CN")
+  r.settle()
+  r.answer("PATCH", SG_PROFILE, 500, "{\"error\":\"internal\"}")
+  debug_assert(r.says(comma_app::msg("settings_profile_save_failed")), "said again")
+  r.t.dispose()
+  // (taken: past the Tester's fan-out bound, every word of the app re-reading the one locale signal)
+  comma_app::choose_language(m, "zh-CN")
+  let _ = r.b.ports.signals.apply(r.host.core)
+  r.b.sync()
+  debug_assert(r.host.respond("PATCH", SG_PROFILE, 200, "{\"id\":\"u_m\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"zh-CN\"}"), "asked again")
+  let _ = r.b.ports.signals.apply(r.host.core)
+  r.b.sync()
+  let spoken = comma_app::locale()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  debug_assert(spoken == comma_i18n::Locale::ZhCn && r.host.core.settings().locale == comma_core::LocalePref::Zh, "taken: Chinese, kept by the core")
+}
+
+test "P2-229: GET instructions refused (500): the row says it could not be loaded; read as General is opened again" {
+  let r = ms_open()
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  r.settle()
+  let failed = comma_app::msg("settings_system_prompt_load_failed")
+  debug_assert(!r.says(failed), "not before it is answered")
+  r.answer("GET", SG_INSTRUCTIONS, 500, "{\"error\":\"internal\"}")
+  debug_assert(r.says(failed) && !r.says(comma_app::msg("settings_system_prompt_description")), "said")
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Privacy))
+  r.settle()
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  r.settle()
+  debug_assert(!r.says(failed), "read again: not said meanwhile")
+  r.answer("GET", SG_INSTRUCTIONS, 200, "{\"content\":\"Be brief.\",\"hash\":\"h1\"}")
+  debug_assert(!r.says(failed) && r.says(comma_app::msg("settings_system_prompt_set")), "read")
+  debug_assert(signals::untracked(fn() { r.b.model.settings_feed.get() }).instructions == Some("Be brief."), "its words")
+  r.t.dispose()
+}

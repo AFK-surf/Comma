@@ -16,21 +16,22 @@ final class InboxProjectionTests: XCTestCase {
         .withStatus(id, status, updatedAt: updatedAt, extra: origin.map { ["origin": $0] } ?? [:])
     }
 
-    func testDefaultRowsAreAttentionTasksNewestFirstWithoutArchivedOrCleared() {
+    func testDefaultRowsIncludeAllNonArchivedTasksNewestFirstWithoutCleared() {
         let tasks = [task("review", at: noon - 60),
                      task("done", status: "completed", at: (noon - 30) * 1000),
                      task("failed", status: "failed", at: noon - 90),
                      task("running", status: "in_progress", at: noon),
+                     .listed("loop", title: "loop", status: "active", section: "loops", updatedAt: noon - 15),
                      task("archived", status: "archived", at: noon),
                      task("cleared", status: "completed", at: noon - 10)]
         var marks = InboxMarks()
         marks.cleared["cleared"] = noon - 10
         let rows = InboxProjection.rows(tasks, marks: marks, filter: InboxProjection.defaultFilter)
-        XCTAssertEqual(rows.map(\.id), ["done", "review", "failed"], "Milliseconds and seconds sort together")
-        let wider = InboxProjection.defaultFilter.setting(.status, values: ["needsReview", "done", "cancelled", "inProgress"],
-                                                          all: Set(TaskBucket.allCases.map(\.rawValue)))
-        XCTAssertEqual(InboxProjection.rows(tasks, marks: marks, filter: wider).map(\.id), ["running", "done", "review", "failed"])
-        XCTAssertEqual(InboxProjection.listed(tasks, marks: marks).count, 4)
+        XCTAssertEqual(rows.map(\.id), ["running", "loop", "done", "review", "failed"],
+                       "Default Inbox shows all non-archived statuses (including in progress and loops), newest first")
+        let narrowed = TaskListFilter(statuses: [.needsReview, .done, .cancelled])
+        XCTAssertEqual(InboxProjection.rows(tasks, marks: marks, filter: narrowed).map(\.id), ["done", "review", "failed"])
+        XCTAssertEqual(InboxProjection.listed(tasks, marks: marks).count, 5)
     }
 
     func testUnreadOnlyAndPlatformNarrowTheRows() {
@@ -67,10 +68,16 @@ final class InboxProjectionTests: XCTestCase {
 
     func testEmptyStatesSayWhetherNothingArrivedEverythingWasHandledOrTheFilterHidesRows() {
         let review = task("a", at: noon, origin: "slack")
+        let running = task("b", status: "in_progress", at: noon)
         var marks = InboxMarks()
         let unfiltered = InboxProjection.defaultFilter
-        XCTAssertEqual(InboxProjection.emptyState([task("b", status: "in_progress", at: noon)], marks: marks, filter: unfiltered),
+        XCTAssertEqual(InboxProjection.emptyState([task("archived", status: "archived", at: noon)], marks: marks, filter: unfiltered),
                        .nothingYet)
+        XCTAssertEqual(InboxProjection.emptyState([running], marks: marks, filter: TaskListFilter(statuses: [.done])),
+                       .filtered(hidden: 1), "Status filters hiding an in-progress row report it as filtered")
+        marks.cleared["b"] = noon
+        XCTAssertEqual(InboxProjection.emptyState([running], marks: marks, filter: unfiltered), .caughtUp,
+                       "Clearing an in-progress row counts as caught up")
         var telegram = unfiltered
         telegram.origins = ["telegram"]
         XCTAssertEqual(InboxProjection.emptyState([review], marks: marks, filter: telegram), .filtered(hidden: 1))
@@ -117,10 +124,41 @@ final class InboxProjectionTests: XCTestCase {
         XCTAssertTrue(InboxProjection.hidesRead([], people: InboxPeopleData(sent: people.sent), marks: marks,
                                                 filter: InboxProjection.defaultFilter, unreadOnly: true))
 
-        // Non-default filters hide request/invitation/joined rows, matching desktop applyInboxRequestFilters.
-        let filteredOut = InboxProjection.entries(tasks, people: people, marks: marks,
-                                                  filter: TaskListFilter(statuses: [.done]))
-        XCTAssertEqual(filteredOut.map(\.id), ["task:done-1"])
+        // Status filters match each request/invitation/joined entry's bucket, matching Web applyInboxRequestFilters.
+        let doneOnly = InboxProjection.entries(tasks, people: people, marks: marks,
+                                               filter: TaskListFilter(statuses: [.done]))
+        XCTAssertEqual(doneOnly.map(\.id), ["task-request-sent:sent-1", "task:done-1", "people-joined:grant-1"])
+
+        let reviewOnly = InboxProjection.entries(tasks, people: people, marks: marks,
+                                                 filter: TaskListFilter(statuses: [.needsReview]))
+        XCTAssertEqual(reviewOnly.map(\.id), ["collaboration:invite-1", "task-request:req-1"])
+
+        let pendingSent = InboxSentRequest(id: "sent-pending", title: "Draft memo", recipientName: "Maya Chen",
+                                           status: "pending", taskStatus: nil,
+                                           updatedAt: Date(timeIntervalSince1970: noon - 900))
+        let declinedSent = InboxSentRequest(id: "sent-declined", title: "Old ask", recipientName: "Maya Chen",
+                                            status: "declined", taskStatus: nil,
+                                            updatedAt: Date(timeIntervalSince1970: noon - 1_200))
+        var peopleWithStatuses = people
+        peopleWithStatuses.sent.append(contentsOf: [pendingSent, declinedSent])
+        XCTAssertEqual(
+            InboxProjection.entries(tasks, people: peopleWithStatuses, marks: marks,
+                                    filter: TaskListFilter(statuses: [.inProgress])).map(\.id),
+            ["task-request-sent:sent-pending"]
+        )
+        XCTAssertEqual(
+            InboxProjection.entries(tasks, people: peopleWithStatuses, marks: marks,
+                                    filter: TaskListFilter(statuses: [.cancelled])).map(\.id),
+            ["task-request-sent:sent-declined"]
+        )
+
+        // Platform and schedule filters hide request/invitation/joined rows (they have no platform or Loop).
+        let platformFiltered = InboxProjection.entries(tasks, people: people, marks: marks,
+                                                       filter: TaskListFilter(origins: ["slack"]))
+        XCTAssertEqual(platformFiltered, [])
+        let scheduleFiltered = InboxProjection.entries(tasks, people: people, marks: marks,
+                                                       filter: TaskListFilter(schedules: [TaskListFilter.scheduled]))
+        XCTAssertEqual(scheduleFiltered, [])
 
         // Clearing a sent request or joined entry hides it until its revision advances past the mark.
         marks.cleared["task-request-sent:sent-1"] = (noon - 1_800) * 1000
@@ -147,5 +185,23 @@ final class InboxProjectionTests: XCTestCase {
         ])
         XCTAssertTrue(InboxProjection.hasUnread([], people: onlyIncoming, marks: InboxMarks()))
         XCTAssertFalse(InboxProjection.hasUnread([], people: onlySent, marks: InboxMarks()))
+    }
+
+    @MainActor
+    func testInboxModelStartsUnfilteredAndCountsAppliedFilters() {
+        let model = InboxModel()
+        XCTAssertEqual(model.filter, TaskListFilter())
+        XCTAssertEqual(model.appliedCount, 0)
+
+        model.filter.statuses = [.needsReview, .done]
+        XCTAssertEqual(model.appliedCount, 1)
+
+        model.unreadOnly = true
+        XCTAssertEqual(model.appliedCount, 2)
+
+        model.clearFilters()
+        XCTAssertEqual(model.filter, TaskListFilter())
+        XCTAssertFalse(model.unreadOnly)
+        XCTAssertEqual(model.appliedCount, 0)
     }
 }

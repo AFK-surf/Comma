@@ -963,7 +963,7 @@ describe("ScrollArea", () => {
     expect(inlineMetricReads).toBe(0);
   });
 
-  it("temporarily suppresses an edge mask while the window is resizing", () => {
+  it("keeps the edge mask uninterrupted during window resizes without flashing", () => {
     const { container } = render(
       <ScrollArea edgeEffect="mask">
         <div>Scrollable content</div>
@@ -972,34 +972,39 @@ describe("ScrollArea", () => {
     const root = container.querySelector<HTMLElement>('[data-slot="scroll-area"]');
 
     act(() => window.dispatchEvent(new Event("resize")));
-    expect(root).toHaveAttribute("data-window-resizing", "true");
-
-    act(() => vi.advanceTimersByTime(119));
-    expect(root).toHaveAttribute("data-window-resizing", "true");
-
-    act(() => vi.advanceTimersByTime(1));
-    expect(root).toHaveAttribute("data-window-resizing", "false");
     expect(root).toHaveAttribute("data-edge-mask", "true");
+    expect(root).not.toHaveAttribute("data-window-resizing", "true");
+
+    act(() => vi.advanceTimersByTime(120));
+    expect(root).toHaveAttribute("data-edge-mask", "true");
+    expect(root).not.toHaveAttribute("data-window-resizing", "true");
   });
 
-  it("clears the window-resizing mask state when resize handling is resubscribed", () => {
+  it("clears frozen inline-size state when resize handling is resubscribed", () => {
     const { container, rerender } = render(
-      <ScrollArea edgeEffect="mask">
-        <div>Scrollable content</div>
-      </ScrollArea>
-    );
-    const root = container.querySelector<HTMLElement>('[data-slot="scroll-area"]');
-
-    act(() => window.dispatchEvent(new Event("resize")));
-    expect(root).toHaveAttribute("data-window-resizing", "true");
-
-    rerender(
       <ScrollArea edgeEffect="mask" freezeContentInlineSizeOnWindowResize>
         <div>Scrollable content</div>
       </ScrollArea>
     );
+    const root = container.querySelector<HTMLElement>('[data-slot="scroll-area"]');
+    const viewport = container.querySelector<HTMLElement>(
+      '[data-slot="scroll-area-viewport"]'
+    );
+    Object.defineProperty(viewport!, "clientWidth", {
+      configurable: true,
+      value: 420,
+    });
 
-    expect(root).toHaveAttribute("data-window-resizing", "false");
+    act(() => window.dispatchEvent(new Event("resize")));
+    expect(root).toHaveAttribute("data-freeze-content-inline-size", "true");
+
+    rerender(
+      <ScrollArea edgeEffect="mask">
+        <div>Scrollable content</div>
+      </ScrollArea>
+    );
+
+    expect(root).toHaveAttribute("data-freeze-content-inline-size", "false");
     expect(root).toHaveAttribute("data-edge-mask", "true");
   });
 

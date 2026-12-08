@@ -78,6 +78,10 @@ test(
       });
       await appWindow.waitForLoadState("domcontentloaded");
       await appWindow.getByRole("link", { name: "Tasks" }).click();
+      await appWindow.locator('[data-slot="task-view-action"]').click();
+      await appWindow
+        .getByRole("menuitemradio", { name: "Board", exact: true })
+        .click();
 
       const task = appWindow.getByTestId("tasks-route").getByRole("button", {
         name: chatSmokeTaskConversation.title,

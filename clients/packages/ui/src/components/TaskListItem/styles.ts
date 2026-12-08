@@ -48,7 +48,7 @@ export const taskListItemDotInner =
   "task-list-item-dot-inner inline-flex shrink-0 items-center";
 
 // Same blue as the chat task panel's attention dot (Figma 1364:12149).
-export const taskListItemDot = "size-2 shrink-0 rounded-full bg-utility-brand-400";
+export const taskListItemDot = "size-2 shrink-0 rounded-full bg-brand-solid";
 
 export const taskListItemTitleByLayout: Record<TaskListItemLayout, string> = {
   content: "min-w-0 flex-1 truncate text-left font-medium text-primary",

@@ -1,0 +1,511 @@
+// State slice for chat rich cards and quota reminders:
+// - Staged selection quotes per thread (`DraftQuote`, `compose_with_quotes`) with send-failure restoration
+// - Chat Mini App cards (`MiniAppCard`), pinned-version launch, viewport probe, gone state, and version publish dialog
+// - Chat Mac Apps item cards (`MacAppItemCard`) and native macOS open dispatch
+// - Workspace credit warnings (`CreditWarningState`), personal toast + dismissal, and Team above-composer stop notice
+
+import "signals"
+
+///|
+/// A quoted passage staged in a thread's composer (`ConversationView.tsx` `ChatDraftQuote`).
+#derive(Eq, Debug)
+pub struct DraftQuote {
+  pub id : Int
+  pub thread : String
+  pub text : String
+}
+
+///|
+/// A Mini App card rendered inside an assistant message (`MiniAppMessageCard.tsx`).
+#derive(Eq, Debug)
+pub struct MiniAppCard {
+  pub id : String
+  pub app_id : String
+  pub version : Int64
+  pub name : String
+  pub summary : String
+  pub conversation_id : String
+  pub group_id : String
+  pub review_version : Int64
+  pub collab_group : String
+  pub collab_task : String
+  pub gone : String
+}
+
+///|
+/// In-progress Publish App Version dialog state (`MiniAppMessageCard.tsx` `PublishDialog`).
+#derive(Eq, Debug)
+pub struct MiniAppPublishDraft {
+  pub app_id : String
+  pub name : String
+  pub version : Int64
+  pub group_id : String
+  pub conversation_id : String
+  pub review_version : Int64
+  pub visibility : String
+}
+
+///|
+/// A Mac app item rendered inside an assistant message (`MacAppItemCards.tsx`).
+#derive(Eq, Debug)
+pub struct MacAppItemCard {
+  pub id : String
+  pub app : String
+  pub item_id : String
+  pub title : String
+  pub start : String
+  pub end : String
+  pub all_day : Bool
+  pub calendar : String
+  pub color : String
+  pub location : String
+  pub due : String
+  pub completed : Bool
+  pub list : String
+  pub folder : String
+  pub detail : String
+  pub address : String
+  pub latitude : Option[Double]
+  pub longitude : Option[Double]
+  pub category : String
+}
+
+///|
+/// Workspace credit warning surfaced as a toast (personal) or above-composer stop bar (Team Workspace).
+#derive(Eq, Debug)
+pub struct CreditWarningState {
+  pub threshold : Int
+  pub percent : Int
+  pub exhaustion_scope : String
+}
+
+///|
+/// Actions for chat rich cards, staged selection quotes, and quota reminders.
+#derive(Eq, Debug)
+pub enum RichCardAct {
+  // Stage a selected passage into `thread`'s composer.
+  AddQuote(String, String)
+  // Remove one staged quote by id.
+  RemoveQuote(Int)
+  // Clear all staged quotes for `thread` (saving them as last-sent so a failed send can restore them).
+  ClearQuotes(String)
+  // Restore the last cleared quotes for `thread` (when a send fails).
+  RestoreLastQuotes(String)
+  // Open a Mini App card in the right panel with its pinned version:
+  // (app_id, version, conversation_id, collab_group, collab_task).
+  OpenMiniAppCard(String, Int64, String, String, String)
+  // Auto-probe a Mini App card when it enters the viewport: (app_id, version, collab_group, collab_task).
+  ProbeMiniAppCard(String, Int64, String, String)
+  // Record that a pinned Mini App version is unavailable or disabled: (app_id, version, "unavailable" | "disabled").
+  MarkMiniAppGone(String, Int64, String)
+  // Open the Publish App Version dialog for a task in review:
+  // (app_id, name, version, group_id, conversation_id, review_version > 0).
+  OpenPublishDialog(String, String, Int64, String, String, Int64)
+  // Pick visibility in the Publish dialog: "private" | "workspace" | "link".
+  SetPublishVisibility(String)
+  // Close the Publish dialog.
+  ClosePublishDialog
+  // Confirm publishing the current dialog draft (closes dialog immediately; idempotent while in flight).
+  ConfirmPublish
+  // Server settled a publish call: (app_id, ok, error_reason).
+  PublishSettled(String, Bool, String)
+  // Open a Mac app item in its native macOS app (`macApps.openItem`).
+  OpenMacAppItem(MacAppItemCard)
+  // Update the workspace's active credit warning.
+  SetCreditWarning(Option[CreditWarningState])
+  // Dismiss a personal workspace credit warning.
+  DismissCreditWarning
+  // Open Settings › Usage & billing from a credit warning toast (dismisses personal warning first).
+  OpenBillingFromCreditWarning
+  // Start (true) or stop (false) watching credit warnings for the active workspace.
+  WatchCreditWarning(Bool)
+  // Refresh billing summary on window focus.
+  RefreshCreditWarning
+}
+
+///|
+/// Signal container for chat rich cards and quota reminders, owned by `AppModel`.
+pub struct RichCardState {
+  quotes : signals::Signal[Array[DraftQuote]]
+  mut next_quote_id : Int
+  last_sent_quotes : Map[String, Array[DraftQuote]]
+  mini_app_gone : signals::Signal[Array[(String, String)]]
+  probed_cards : Map[String, Bool]
+  publish_dialog : signals::Signal[Option[MiniAppPublishDraft]]
+  publishing_apps : Array[String]
+  credit_warning : signals::Signal[Option[CreditWarningState]]
+  mut credit_toast_key : String
+}
+
+pub fn RichCardState::new() -> RichCardState {
+  RichCardState::{
+    quotes: signals::signal([]),
+    next_quote_id: 1,
+    last_sent_quotes: Map::new(),
+    mini_app_gone: signals::signal([]),
+    probed_cards: Map::new(),
+    publish_dialog: signals::signal(None),
+    publishing_apps: [],
+    credit_warning: signals::signal(None),
+    credit_toast_key: "",
+  }
+}
+
+///|
+/// Clears all workspace/account-scoped rich card and quota state on sign-out or workspace switch.
+pub fn RichCardState::forget(self : RichCardState) -> Unit {
+  self.quotes.set([])
+  self.last_sent_quotes.clear()
+  self.mini_app_gone.set([])
+  self.probed_cards.clear()
+  self.publish_dialog.set(None)
+  self.publishing_apps.clear()
+  self.credit_warning.set(None)
+  self.credit_toast_key = ""
+}
+
+///|
+/// Staged quotes belonging to `thread`.
+pub fn RichCardState::quotes_for(self : RichCardState, thread : String) -> Array[DraftQuote] {
+  let out : Array[DraftQuote] = []
+  for q in self.quotes.get() {
+    if q.thread == thread {
+      out.push(q)
+    }
+  }
+  out
+}
+
+///|
+/// Key used to track gone state for a `(app_id, version)` card.
+pub fn mini_app_gone_key(app_id : String, version : Int64) -> String {
+  app_id + "@" + version.to_string()
+}
+
+///|
+/// Gone state for `(app_id, version)`: `""` (active), `"unavailable"`, or `"disabled"`.
+pub fn RichCardState::gone_of(self : RichCardState, app_id : String, version : Int64) -> String {
+  let target = mini_app_gone_key(app_id, version)
+  for pair in self.mini_app_gone.get() {
+    if pair.0 == target {
+      return pair.1
+    }
+  }
+  ""
+}
+
+///|
+/// Active Publish App Version dialog, if any.
+pub fn RichCardState::publish_draft(self : RichCardState) -> Option[MiniAppPublishDraft] {
+  self.publish_dialog.get()
+}
+
+///|
+/// Current workspace's active credit warning, if any.
+pub fn RichCardState::warning(self : RichCardState) -> Option[CreditWarningState] {
+  self.credit_warning.get()
+}
+
+pub fn AppModel::quotes_for(self : AppModel, thread : String) -> Array[DraftQuote] {
+  self.rich.quotes_for(thread)
+}
+
+pub fn AppModel::mini_app_gone_kind(self : AppModel, app_id : String, version : Int64, initial : String) -> String {
+  let dyn_gone = self.rich.gone_of(app_id, version)
+  if dyn_gone != "" { dyn_gone } else { initial }
+}
+
+pub fn AppModel::publish_dialog_now(self : AppModel) -> Option[MiniAppPublishDraft] {
+  self.rich.publish_draft()
+}
+
+pub fn AppModel::credit_warning(self : AppModel) -> Option[CreditWarningState] {
+  self.rich.warning()
+}
+
+///|
+/// Composes `text` with staged `quotes` in `Quoted from this conversation:` blockquote format
+/// (`protocol.ts` `composeMessageWithQuotes`).
+pub fn compose_with_quotes(text : String, quotes : Array[DraftQuote]) -> String {
+  if quotes.length() == 0 {
+    return text
+  }
+  let blocks = StringBuilder::new()
+  let mut any = false
+  for q in quotes {
+    let trimmed = q.text.trim(" \t\r\n").to_string()
+    if trimmed == "" {
+      continue
+    }
+    if any {
+      blocks.write_string("\n\n")
+    }
+    any = true
+    blocks.write_string("Quoted from this conversation:\n")
+    let mut first = true
+    for part in trimmed.split("\n") {
+      if !first {
+        blocks.write_string("\n")
+      }
+      first = false
+      let line = part.to_string()
+      if line == "" {
+        blocks.write_string(">")
+      } else {
+        blocks.write_string("> " + line)
+      }
+    }
+  }
+  if !any {
+    return text
+  }
+  let body = text.trim(" \t\r\n").to_string()
+  if body == "" {
+    blocks.to_string()
+  } else {
+    blocks.to_string() + "\n\n" + body
+  }
+}
+
+fn set_pair(rows : Array[(String, String)], key : String, value : String) -> Array[(String, String)] {
+  let next : Array[(String, String)] = []
+  let mut replaced = false
+  for r in rows {
+    if r.0 == key {
+      next.push((key, value))
+      replaced = true
+    } else {
+      next.push(r)
+    }
+  }
+  if !replaced {
+    next.push((key, value))
+  }
+  next
+}
+
+fn remove_str(rows : Array[String], target : String) -> Unit {
+  let kept : Array[String] = []
+  for x in rows {
+    if x != target {
+      kept.push(x)
+    }
+  }
+  rows.clear()
+  for x in kept {
+    rows.push(x)
+  }
+}
+
+///|
+/// Applies a `RichCardAct` to `AppModel` and returns any resulting `Effect`s.
+fn AppModel::apply_rich(self : AppModel, act : RichCardAct) -> Array[Effect] {
+  let none : Array[Effect] = []
+  match act {
+    RichCardAct::AddQuote(thread, raw) => {
+      let trimmed = raw.trim(" \t\r\n").to_string()
+      if thread == "" || trimmed == "" {
+        return none
+      }
+      let id = self.rich.next_quote_id
+      self.rich.next_quote_id = id + 1
+      let next = signals::untracked(fn() { self.rich.quotes.get() }).copy()
+      next.push(DraftQuote::{ id, thread, text: trimmed })
+      self.rich.quotes.set(next)
+      none
+    }
+    RichCardAct::RemoveQuote(id) => {
+      let next : Array[DraftQuote] = []
+      for q in signals::untracked(fn() { self.rich.quotes.get() }) {
+        if q.id != id {
+          next.push(q)
+        }
+      }
+      self.rich.quotes.set(next)
+      none
+    }
+    RichCardAct::ClearQuotes(thread) => {
+      let cleared : Array[DraftQuote] = []
+      let next : Array[DraftQuote] = []
+      for q in signals::untracked(fn() { self.rich.quotes.get() }) {
+        if q.thread == thread {
+          cleared.push(q)
+        } else {
+          next.push(q)
+        }
+      }
+      if cleared.length() > 0 {
+        self.rich.last_sent_quotes.set(thread, cleared)
+      }
+      self.rich.quotes.set(next)
+      none
+    }
+    RichCardAct::RestoreLastQuotes(thread) => {
+      match self.rich.last_sent_quotes.get(thread) {
+        Some(saved) if saved.length() > 0 => {
+          self.rich.last_sent_quotes.remove(thread)
+          let cur = signals::untracked(fn() { self.rich.quotes.get() }).copy()
+          let next : Array[DraftQuote] = []
+          for q in saved {
+            next.push(q)
+          }
+          for q in cur {
+            next.push(q)
+          }
+          self.rich.quotes.set(next)
+        }
+        _ => ()
+      }
+      none
+    }
+    RichCardAct::OpenMiniAppCard(app_id, version, conversation_id, collab_group, collab_task) => {
+      if app_id == "" || version <= 0L {
+        return none
+      }
+      self.app_running.set(Some(app_id))
+      [Effect::RunMiniAppVersion(app_id, version, conversation_id, collab_group, collab_task)]
+    }
+    RichCardAct::ProbeMiniAppCard(app_id, version, collab_group, collab_task) => {
+      if app_id == "" || version <= 0L {
+        return none
+      }
+      let key = mini_app_gone_key(app_id, version)
+      if self.rich.probed_cards.get(key).is_some() {
+        return none
+      }
+      self.rich.probed_cards.set(key, true)
+      [Effect::ProbeMiniAppCard(app_id, version, collab_group, collab_task)]
+    }
+    RichCardAct::MarkMiniAppGone(app_id, version, kind) => {
+      if app_id == "" {
+        return none
+      }
+      let norm = if kind == "disabled" { "disabled" } else { "unavailable" }
+      let cur = signals::untracked(fn() { self.rich.mini_app_gone.get() })
+      self.rich.mini_app_gone.set(set_pair(cur, mini_app_gone_key(app_id, version), norm))
+      none
+    }
+    RichCardAct::OpenPublishDialog(app_id, name, version, group_id, conversation_id, review_version) => {
+      if app_id == "" || version <= 0L || review_version <= 0L {
+        return none
+      }
+      self.rich.publish_dialog.set(Some(MiniAppPublishDraft::{
+        app_id,
+        name,
+        version,
+        group_id,
+        conversation_id,
+        review_version,
+        visibility: "workspace",
+      }))
+      none
+    }
+    RichCardAct::SetPublishVisibility(vis) => {
+      let public_shares = signals::untracked(fn() { !self.workspace_team.get() && !self.settings_feed.get().team })
+      let allowed = vis == "private" || vis == "workspace" || (vis == "link" && public_shares)
+      if !allowed {
+        return none
+      }
+      match signals::untracked(fn() { self.rich.publish_dialog.get() }) {
+        Some(d) =>
+          self.rich.publish_dialog.set(Some(MiniAppPublishDraft::{ ..d, visibility: vis }))
+        None => ()
+      }
+      none
+    }
+    RichCardAct::ClosePublishDialog => {
+      self.rich.publish_dialog.set(None)
+      none
+    }
+    RichCardAct::ConfirmPublish =>
+      match signals::untracked(fn() { self.rich.publish_dialog.get() }) {
+        Some(d) => {
+          self.rich.publish_dialog.set(None)
+          if d.review_version <= 0L || self.rich.publishing_apps.contains(d.app_id) {
+            return none
+          }
+          self.rich.publishing_apps.push(d.app_id)
+          [Effect::PublishMiniAppVersion(d.app_id, d.group_id, d.conversation_id, d.review_version, d.version, d.visibility)]
+        }
+        None => none
+      }
+    RichCardAct::PublishSettled(app_id, ok, reason) => {
+      remove_str(self.rich.publishing_apps, app_id)
+      if ok {
+        self.say("", said="mini_app_published", tone=NoticeTone::NoticeDone)
+      } else {
+        self.say("", said="mini_app_publish_failed", said_args=[("reason", reason)], tone=NoticeTone::NoticeFailed)
+      }
+      none
+    }
+    RichCardAct::OpenMacAppItem(item) => {
+      if self.platform != Platform::MacOS {
+        return none
+      }
+      [Effect::OpenMacAppItem(item)]
+    }
+    RichCardAct::SetCreditWarning(next) => {
+      self.rich.credit_warning.set(next)
+      match next {
+        None => self.rich.credit_toast_key = ""
+        Some(w) if w.exhaustion_scope == "" => {
+          let key = w.threshold.to_string() + ":" + w.percent.to_string()
+          if key != self.rich.credit_toast_key {
+            self.rich.credit_toast_key = key
+            if w.threshold == 0 {
+              self.say(
+                "",
+                said="billing_out_of_credits_title",
+                tone=NoticeTone::NoticeFailed,
+                actions=[("chat_add_credits", AppAction::Rich(RichCardAct::OpenBillingFromCreditWarning))],
+                key="out-of-credits",
+                stays=true,
+              )
+            } else {
+              let action_key = if w.threshold == 50 { "settings_usage_billing" } else { "chat_add_credits" }
+              let tone = if w.threshold == 50 { NoticeTone::NoticeInfo } else { NoticeTone::NoticeFailed }
+              self.say(
+                "",
+                said="billing_low_credits_title",
+                said_args=[("percent", w.percent.to_string())],
+                tone~,
+                actions=[(action_key, AppAction::Rich(RichCardAct::OpenBillingFromCreditWarning))],
+                key="out-of-credits",
+                stays=true,
+              )
+            }
+          }
+        }
+        Some(_) => ()
+      }
+      none
+    }
+    RichCardAct::DismissCreditWarning => {
+      match signals::untracked(fn() { self.rich.credit_warning.get() }) {
+        Some(w) if w.exhaustion_scope == "" => {
+          self.rich.credit_warning.set(None)
+          self.rich.credit_toast_key = ""
+          [Effect::DismissCreditWarning]
+        }
+        _ => none
+      }
+    }
+    RichCardAct::OpenBillingFromCreditWarning => {
+      let fx : Array[Effect] = []
+      match signals::untracked(fn() { self.rich.credit_warning.get() }) {
+        Some(w) if w.exhaustion_scope == "" => {
+          self.rich.credit_warning.set(None)
+          self.rich.credit_toast_key = ""
+          fx.push(Effect::DismissCreditWarning)
+        }
+        _ => ()
+      }
+      for e in self.apply(AppAction::OpenSettings(SettingsTab::UsageBilling)) {
+        fx.push(e)
+      }
+      fx
+    }
+    RichCardAct::WatchCreditWarning(active) => [Effect::WatchCreditWarning(active)]
+    RichCardAct::RefreshCreditWarning => [Effect::Settings(SettingsCmd::RefreshBilling)]
+  }
+}

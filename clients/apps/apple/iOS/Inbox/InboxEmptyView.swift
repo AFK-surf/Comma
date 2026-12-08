@@ -40,7 +40,7 @@ struct InboxEmptyView: View {
 
     private var description: Text? {
         switch state {
-        case .nothingYet: Text("When Comma finishes a task or needs your review, it shows up here.")
+        case .nothingYet: Text("Your tasks and notifications show up here.")
         case .caughtUp where hidesRead: Text("Read notifications are hidden by Unread only.")
         case .caughtUp: Text("Cleared notifications come back when their tasks update.")
         case .filtered: nil

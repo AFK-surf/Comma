@@ -1,7 +1,8 @@
 // Comma's Avatar (components/avatar/Avatar.tsx): a circle (or a rounded square) on `bg-avatar-bg` ringed
-// `ring-1 ring-avatar-profile-photo-border`, the person's initials on it (`font-semibold text-tertiary`) or one CJK
-// character, a person's glyph for an email seat, a placeholder with no name; a `ring-2 ring-primary` dot at its
-// bottom-right while `online` says (green online, grey not).
+// `ring-1 ring-avatar-profile-photo-border`, the person's picture covering it (`object-cover`) where one is given,
+// else their initials on it (`font-semibold text-tertiary`) or one CJK character, a person's glyph for an email seat,
+// a placeholder with no name; a `ring-2 ring-primary` dot at its bottom-right while `online` says (green online, grey
+// not). A team workspace's face without an icon (`tint`) has a colour of its own behind white initials, no ring.
 
 import "comma_icons"
 import "utf16"
@@ -10,9 +11,14 @@ import "view"
 
 ///|
 /// An avatar's size (AvatarSize): `size-6 text-xs`, `size-8 text-sm`, `size-10 text-md`, `size-12 text-lg`,
-/// `size-14 text-xl`, `size-16 text-xl`.
+/// `size-14 text-xl`, `size-16 text-xl`; `AvatarCompact` is AvatarStack's `compact` face (`size-5`, its initials
+/// `text-[9px]`) beside a line of small text; `AvatarMenu` a face in a menu or dropdown row (TeamWorkspaceAvatar.tsx
+/// `menuFaceClasses`: `xs` drawn `size-5`, its initials `text-xs`).
 #derive(Eq, Debug)
 pub enum AvatarSize {
+  Avatar2xs
+  AvatarCompact
+  AvatarMenu
   AvatarXs
   AvatarSm
   AvatarMd
@@ -23,6 +29,12 @@ pub enum AvatarSize {
 
 fn AvatarSize::looks(self : AvatarSize) -> (Double, comma_tokens::TypeRole) {
   match self {
+    // (AvatarStack.tsx `2xs`: `size-4`, `[&_span]:text-[8px]`)
+    AvatarSize::Avatar2xs => (tw(4.0), comma_tokens::TypeRole::{ size: 8.0, line: 8.0, tracking: 0.0 })
+    // (AvatarStack.tsx `compact`: `size-5`, `[&_span]:text-[9px]`)
+    AvatarSize::AvatarCompact => (tw(5.0), comma_tokens::TypeRole::{ size: 9.0, line: 9.0, tracking: 0.0 })
+    // (TeamWorkspaceAvatar.tsx `menuFaceClasses`: `[&>img]:size-5 [&>span]:size-5` over `size-6 text-xs`)
+    AvatarSize::AvatarMenu => (tw(5.0), comma_tokens::type_mini)
     AvatarSize::AvatarXs => (tw(6.0), comma_tokens::type_mini)
     AvatarSize::AvatarSm => (tw(8.0), comma_tokens::type_small)
     AvatarSize::AvatarMd => (tw(10.0), comma_tokens::type_regular)
@@ -33,7 +45,35 @@ fn AvatarSize::looks(self : AvatarSize) -> (Double, comma_tokens::TypeRole) {
 }
 
 fn small(size : AvatarSize) -> Bool {
-  size == AvatarSize::AvatarXs || size == AvatarSize::AvatarSm
+  size == AvatarSize::Avatar2xs || size == AvatarSize::AvatarCompact || size == AvatarSize::AvatarMenu || size == AvatarSize::AvatarXs || size == AvatarSize::AvatarSm
+}
+
+// (TeamWorkspaceAvatar.tsx `workspaceTints`: saturated, under white initials, as Linear's are)
+let workspace_tints : Array[Int64] = [
+  comma_tokens::palette_blue_500,
+  comma_tokens::palette_indigo_500,
+  comma_tokens::palette_violet_500,
+  comma_tokens::palette_purple_500,
+  comma_tokens::palette_fuchsia_500,
+  comma_tokens::palette_pink_500,
+  comma_tokens::palette_rose_500,
+  comma_tokens::palette_orange_dark_500,
+  comma_tokens::palette_green_600,
+  comma_tokens::palette_teal_600,
+  comma_tokens::palette_cyan_600,
+  comma_tokens::palette_blue_light_600,
+]
+
+///|
+/// The colour a team workspace without an icon takes by its name (TeamWorkspaceAvatar.tsx `workspaceTint`): the same
+/// for the same name on every device (`hash = imul(hash, 31) + codePoint >>> 0` over its Unicode scalars).
+pub fn workspace_tint(name : String) -> Int64 {
+  let mut hash = 0L
+  for c in scalars(name) {
+    let (cp, _, _) = c
+    hash = (hash * 31L + cp.to_int64()) & 0xFFFFFFFFL
+  }
+  workspace_tints[(hash % workspace_tints.length().to_int64()).to_int()]
 }
 
 ///|
@@ -110,7 +150,9 @@ pub fn initials(name : String) -> String {
 }
 
 ///|
-/// Comma's avatar in `parent` for `name`, of `size` (`square`: rounded-sm xs/sm, rounded-md larger); `online` its dot.
+/// Comma's avatar in `parent` for `name`, of `size` (`square`: rounded-sm xs/sm, rounded-md larger); `online` its dot;
+/// `src` their picture (the key its bytes were given to the host by, `ui::add_image`; None: their initials); `tint` a
+/// colour of the tile's own behind white initials (Avatar.tsx `tint`: a team workspace without an icon), no ring.
 /// Read out as an image named `name`. The node.
 pub fn avatar_node(
   parent : view::View,
@@ -118,7 +160,22 @@ pub fn avatar_node(
   size~ : AvatarSize = AvatarSize::AvatarMd,
   square~ : Bool = false,
   online? : () -> Option[Bool],
+  src? : () -> Option[String],
+  tint? : () -> Option[Int64],
 ) -> view::View {
+  let picture = fn() -> Option[String] {
+    match src {
+      Some(f) => f()
+      None => None
+    }
+  }
+  // (its own colour, where it has no picture)
+  let tinted = fn() -> Option[Int64] {
+    match tint {
+      Some(f) if picture() == None => f()
+      _ => None
+    }
+  }
   let (side, role) = size.looks()
   let corner = if !square { side / 2.0 } else if small(size) { comma_tokens::radius_sm } else { comma_tokens::radius_md }
   let dot = if small(size) { tw(1.5) } else { tw(2.5) }
@@ -134,22 +191,39 @@ pub fn avatar_node(
       .radius(view::Live::Is(corner))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .lies_along(view::Live::Is(view::Lies::Middle))
-      .ground(view::Live::By(fn() { colors().avatar_bg }))
-      .ring(view::Live::By(fn() { (comma_tokens::border_width_default, 0.0, colors().avatar_profile_photo_border) }))
+      .ground(view::Live::By(fn() { match tinted() { Some(t) => t; None => colors().avatar_bg } }))
+      .ring(view::Live::By(fn() { if tinted() != None { (0.0, 0.0, 0L) } else { (comma_tokens::border_width_default, 0.0, colors().avatar_profile_photo_border) } }))
       let _ = c.pick(fn() {
         let n = name()
-        if n == email_seat_name { 0 } else if initials(n) == "" { 1 } else { 2 }
+        if picture() != None { 3 } else if n == email_seat_name { 0 } else if initials(n) == "" { 1 } else { 2 }
       }, fn(slot : view::View, mode : Int) -> Unit {
         let _ = slot.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-        if mode == 0 {
-          let _ = icon_node(slot, comma_icons::filled_user, side * 0.62, fn() { colors().text_tertiary })
+        if mode == 3 {
+          // (`<img className="object-cover">` of the avatar's own size and corners)
+          let _ = slot.box(fn(img : view::View) -> Unit {
+            let _ = img
+            .width(view::Live::Is(Some(side)))
+            .height(view::Live::Is(Some(side)))
+            .radius(view::Live::Is(corner))
+            .clips(view::Live::Is(true))
+            .image(view::Live::By(fn() {
+              match picture() {
+                Some(key) => Some((key, "", 0))
+                None => None
+              }
+            }))
+            .image_covers(view::Live::Is(true))
+            .image_fades(view::Live::Is(false))
+          })
+        } else if mode == 0 {
+          let _ = icon_node(slot, comma_icons::filled_user, side * 0.62, fn() { if tinted() != None { comma_tokens::palette_base_white } else { colors().text_tertiary } })
         } else if mode == 1 {
-          let _ = icon_node(slot, comma_icons::outlined_placeholder, if small(size) { tw(4.0) } else { tw(5.0) }, fn() { colors().text_tertiary })
+          let _ = icon_node(slot, comma_icons::outlined_placeholder, if small(size) { tw(4.0) } else { tw(5.0) }, fn() { if tinted() != None { comma_tokens::palette_base_white } else { colors().text_tertiary } })
         } else {
           let _ = slot.box(fn(w : view::View) -> Unit {
             let _ = w
             .words(view::Live::By(fn() { initials(name()) }), look=words_in(role, weight=comma_tokens::weight_semibold))
-            .ink(view::Live::By(fn() { colors().text_tertiary }))
+            .ink(view::Live::By(fn() { if tinted() != None { comma_tokens::palette_base_white } else { colors().text_tertiary } }))
           })
         }
       })

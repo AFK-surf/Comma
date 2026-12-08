@@ -1,0 +1,79 @@
+// Home's Router chat resolved over the fake host, as RouteScreens.tsx's feedback says it: the workspace still being
+// made said with Retry; the chat not read said with Retry, the words sent while it was not known given back to the
+// composer and never sent by themselves; Retry resolving it again.
+
+import "comma_app_state"
+import "comma_core"
+
+test "home bridge: provisioning and a failed resolution are said with Retry; the words sent meanwhile come back, unsent; Retry resolves again" {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_h\",\"expires_in\":600}")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_h\",\"token\":\"t-h\",\"user\":{\"id\":\"u_h\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_h\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"ws_p\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  settle()
+  let m = b.model
+  let chat_path = "/v1/comma/groups/g_p/assistant-chat"
+  let notice = fn() { match m.ui.notice.get() { Some(n) => n.said; None => "" } }
+  let retries = fn() {
+    match m.ui.notice.get() {
+      Some(n) => n.actions.contains(("common_retry", comma_app_state::AppAction::RetryHomeChat))
+      None => false
+    }
+  }
+  debug_assert(m.home_chat.get() == "loading", "resolving: " + m.home_chat.get())
+  // (words sent before the chat is known: the core holds them)
+  b.act(comma_app_state::AppAction::SendTo("home", "plan my week"))
+  settle()
+  debug_assert(host.core.home_chat().queued == 1, "held")
+  debug_assert(host.respond("POST", chat_path, 202, "{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":2}"), "202")
+  settle()
+  debug_assert(m.home_chat.get() == "provisioning" && notice() == "home_workspace_preparing" && retries(), "preparing, with Retry: " + notice())
+  host.advance(2000L)
+  settle()
+  debug_assert(host.respond("POST", chat_path, 500, "{\"error\":{\"code\":\"internal\"}}"), "asked again, refused")
+  settle()
+  debug_assert(m.home_chat.get() == "failed" && notice() == "chat_unavailable" && retries(), "unavailable, with Retry: " + notice())
+  debug_assert(m.home_returned.get() == (1, "plan my week"), "the words back for the composer")
+  debug_assert(host.core.home_chat().queued == 0, "and the core holds none of them")
+  // (Retry: resolved again; ready, nothing sent of the words given back)
+  let before = host.sent.length()
+  b.act(comma_app_state::AppAction::RetryHomeChat)
+  settle()
+  let mut asked_again = false
+  for i, r in host.sent {
+    if i >= before && r.req.method == "POST" && r.req.path == chat_path {
+      asked_again = true
+    }
+  }
+  debug_assert(asked_again, "Retry asks for the chat again")
+  debug_assert(host.respond("POST", chat_path, 200, "{\"group_id\":\"g_p\",\"id\":\"r_home\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "ready")
+  settle()
+  debug_assert(m.home_chat.get() == "ready", "ready")
+  for r in host.sent {
+    debug_assert(!(r.req.method == "POST" && r.req.path.starts_with("/v1/comma/groups/g_p/conversations/r_home/messages")), "the words given back are not sent by themselves")
+  }
+}

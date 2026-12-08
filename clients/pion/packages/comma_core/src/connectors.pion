@@ -3,24 +3,29 @@
 //   write answers the Group's servers (and the organization's), and a server that waits for the person's sign-in
 //   gives the page the host opens, then is read every 2 s for at most ten minutes (`plugins.ts` :1748-:1830);
 // - Settings › Channels: iMessage and LINE (a code the person sends; read every 3 s while it waits and has not
-//   expired), Telegram and Linear (a sign-in page the host opens; read every 1.5 s until it links, at most 200 reads,
+//   expired), WeChat (a QR code, sometimes a pairing code; the attempt checked every 3 s until it connects, stops or
+//   expires), Signal (a code sent from a Signal chat, many chats; read every 3 s while a code is unused), Telegram and Linear (a sign-in page the host opens; read every 1.5 s until it links, at most 200 reads,
 //   Linear failing after 3 failed reads in a row), Tailscale (read every 3 s while the node waits, its peers once it
 //   runs) and the Inbound API's Router keys (a new key's secret shown once).
 //
-// Bounds: one read in flight per channel; one change at a time per channel; a poll only while its page is shown (`Open`
-// until `Close`). All of it belongs to the signed-in account and the current workspace: another account or workspace
+// Bounds: one read in flight per channel; one change at a time per channel, a read it overtook never applied; one poll
+// timer per channel, only while its page is shown (`Open` until `Close`) and at most `CHANNEL_MAX_CHECKS` times
+// (`TAILNET_MAX_CHECKS`) without the person acting, then said as a failure Refresh answers. A QR address and a
+// connection code are kept in memory only. All of it belongs to the signed-in account and the current workspace: another account or workspace
 // starts from nothing (`forget_connectors`), a closed lease drops what was under way (`close_connectors`).
 
 import "comma_protocol"
 import "json"
 
 ///|
-/// What the Channels and MCP pages ask of the core. A channel is `imessage`, `line`, `telegram`, `linear`, `tailnet` or
-/// `inbound` (the Router keys).
+/// What the Channels and MCP pages ask of the core. A channel is `imessage`, `line`, `telegram`, `linear`, `wechat`,
+/// `signal`, `tailnet` or `inbound` (the Router keys).
 pub enum ConnectorCmd {
   // A channel's page shown (read now, and polled while it waits); no longer shown.
   Open(String)
   Close(String)
+  // Read again by the person: its failure goes, and a WeChat attempt the server holds as prepared is checked once more.
+  Refresh(String)
   // MCP servers: (url, name "" none); a server by id; an organization definition (id, name, url, transport).
   AddMcp(String, String)
   ConnectMcp(String)
@@ -35,6 +40,16 @@ pub enum ConnectorCmd {
   StartLine
   CancelLine
   DisconnectLine
+  // WeChat: an attempt (another QR code), its pairing code as typed, its cancel, the connection ended.
+  StartWeChat
+  VerifyWeChat(String)
+  CancelWeChat
+  DisconnectWeChat
+  // Signal: a connection code made, one let go by its id, the new code's message no longer shown, a chat's binding ended.
+  NewSignalCode
+  CancelSignalCode(String)
+  ForgetSignalCode
+  DisconnectSignal(String)
   // Telegram and Linear: the app's environment the sign-in returns to; a cancel (its window closed: a failure).
   ConnectTelegram(String)
   CancelTelegram(Bool)
@@ -57,29 +72,48 @@ pub enum ConnectorCmd {
 
 #derive(Eq)
 enum ConnReq {
-  // (channel, epoch)
-  Read(String, Int)
+  // (what is read, epoch, the read's number): one a change or a close overtook is dropped
+  Read(String, Int, Int)
   Peers(Int)
-  // (channel, epoch): a change whose answer is then read again
-  Change(String, Int)
+  // (channel, what its refusal is kept under, epoch): a change whose answer is then read again
+  Change(String, String, Int)
   // (channel, epoch): a sign-in asked (its page answered)
   Login(String, Int)
-  // (channel, epoch): a read while a sign-in is followed
-  Follow(String, Int)
+  // (channel, epoch, the sign-in's number): a read while a sign-in is followed
+  Follow(String, Int, Int)
+  // (the window was closed, epoch): Telegram's sign-in cancelled with the server
+  CancelLogin(Bool, Int)
   // (channel, epoch): a change that answers the new state
   Set(String, Int)
+  // (start | verify | cancel | disconnect, epoch); a check nobody asked for (epoch, the read's number)
+  WeChat(String, Int)
+  WeChatCheck(Int, Int)
+  // (what its refusal is kept under, epoch): a Signal change, which answers the whole state
+  Signal(String, Int)
   // (epoch): an MCP write, or a read of the servers while one waits for sign-in
   Mcp(Int)
   McpRead(Int)
-  Keys(Int)
+  Keys(Int, Int)
   KeyCreate(Int)
 }
 
 enum ConnTimer {
   // (channel, epoch)
   Poll(String, Int)
-  Follow(String, Int)
+  // (channel, epoch, the sign-in's number)
+  Follow(String, Int, Int)
   McpPoll(Int)
+}
+
+// Telegram's or Linear's sign-in under way: its state with the server, reads made, failed reads in a row. One given up
+// is no longer followed and stays until the person cancels it or comes back.
+struct ConnLogin {
+  channel : String
+  state : String
+  seq : Int
+  mut checks : Int
+  mut failed_reads : Int
+  mut following : Bool
 }
 
 pub struct ConnectorsView {
@@ -88,6 +122,11 @@ pub struct ConnectorsView {
   pub line : Option[comma_protocol::LineIntegration]
   pub telegram : Option[comma_protocol::TelegramIntegration]
   pub linear : Option[comma_protocol::LinearIntegration]
+  pub wechat : Option[comma_protocol::WeChatIntegration]
+  pub signal : Option[comma_protocol::SignalIntegration]
+  pub signal_number : Option[comma_protocol::SignalNumber]
+  // A Signal code just made: its message, until it is used, cancelled, let go or the page closes.
+  pub signal_code : Option[comma_protocol::SignalCode]
   pub tailnet : Option[comma_protocol::TailnetStatus]
   pub peers : Option[Array[comma_protocol::TailnetPeer]]
   pub router_keys : Option[Array[comma_protocol::RouterKey]]
@@ -96,9 +135,14 @@ pub struct ConnectorsView {
   pub org_mcp : Option[Array[comma_protocol::OrgMcpServer]]
   // A sign-in page the host opens: (telegram | linear | mcp, URL).
   pub authorization : Option[(String, String)]
-  // Channels whose change is under way, and whose read failed.
+  // Channels whose sign-in waits (Telegram, Linear), whose change is under way, and whose read failed
+  // (`signal_number`: the workspace's Signal number).
+  pub attempts : Array[String]
   pub busy : Array[String]
   pub errors : Array[String]
+  // Each channel's change refused (what it was, the server's code) until its next change or read by the person:
+  // under the channel, `imessage_start` for a start and `signal_binding` for a chat's disconnect.
+  pub refused : Array[(String, String)]
   // The last change refused: (channel, the server's code).
   pub failed : Option[(String, String)]
   // Reads made while a sign-in is followed.
@@ -112,6 +156,10 @@ struct ConnState {
   mut line : Option[comma_protocol::LineIntegration]
   mut telegram : Option[comma_protocol::TelegramIntegration]
   mut linear : Option[comma_protocol::LinearIntegration]
+  mut wechat : Option[comma_protocol::WeChatIntegration]
+  mut signal : Option[comma_protocol::SignalIntegration]
+  mut signal_number : Option[comma_protocol::SignalNumber]
+  mut signal_code : Option[comma_protocol::SignalCode]
   mut tailnet : Option[comma_protocol::TailnetStatus]
   mut peers : Option[Array[comma_protocol::TailnetPeer]]
   mut keys : Option[Array[comma_protocol::RouterKey]]
@@ -123,12 +171,19 @@ struct ConnState {
   busy : Array[String]
   errors : Array[String]
   mut failed : Option[(String, String)]
-  // A followed sign-in: its channel and state, the link before it, reads made, failed reads in a row.
-  mut login : Option[(String, String)]
+  mut refused : Array[(String, String)]
+  // Each channel's newest read, its poll timer, and the reads made since the person last acted.
+  seqs : Map[String, Int]
+  polls : Map[String, Int]
+  counts : Map[String, Int]
+  // The person asked WeChat's read: a prepared attempt is checked once after it.
+  mut wechat_repair : Bool
+  // The sign-ins under way (one per channel), the link before each, and the reads the newest one made.
+  mut logins : Array[ConnLogin]
+  mut login_seq : Int
   mut tg_before : Option[comma_protocol::TelegramLink]
   mut ln_before : Option[comma_protocol::LinearMember]
   mut checks : Int
-  mut failed_reads : Int
   // While an MCP server waits for sign-in: until when it is read.
   mut mcp_until : Int64
   mut ver : Int
@@ -142,6 +197,10 @@ fn new_conn_state() -> ConnState {
     line: None,
     telegram: None,
     linear: None,
+    wechat: None,
+    signal: None,
+    signal_number: None,
+    signal_code: None,
     tailnet: None,
     peers: None,
     keys: None,
@@ -153,11 +212,16 @@ fn new_conn_state() -> ConnState {
     busy: [],
     errors: [],
     failed: None,
-    login: None,
+    refused: [],
+    seqs: Map::new(),
+    polls: Map::new(),
+    counts: Map::new(),
+    wechat_repair: false,
+    logins: [],
+    login_seq: 0,
     tg_before: None,
     ln_before: None,
     checks: 0,
-    failed_reads: 0,
     mcp_until: 0L,
     ver: 0,
   }
@@ -165,20 +229,30 @@ fn new_conn_state() -> ConnState {
 
 pub fn Core::connectors(self : Core) -> ConnectorsView {
   let s = self.conn
+  let attempts : Array[String] = []
+  for l in s.logins {
+    attempts.push(l.channel)
+  }
   ConnectorsView::{
     workspace: s.workspace,
     imessage: s.imessage,
     line: s.line,
     telegram: s.telegram,
     linear: s.linear,
+    wechat: s.wechat,
+    signal: s.signal,
+    signal_number: s.signal_number,
+    signal_code: s.signal_code,
     tailnet: s.tailnet,
     peers: s.peers,
     router_keys: s.keys,
     created_key: s.created,
     org_mcp: s.org_mcp,
     authorization: s.authorization,
+    attempts,
     busy: s.busy.copy(),
     errors: s.errors.copy(),
+    refused: s.refused.copy(),
     failed: s.failed,
     checks: s.checks,
   }
@@ -211,8 +285,105 @@ fn add_to(xs : Array[String], x : String) -> Unit {
   }
 }
 
+fn ConnState::login_of(self : ConnState, ch : String) -> Option[ConnLogin] {
+  for l in self.logins {
+    if l.channel == ch {
+      return Some(l)
+    }
+  }
+  None
+}
+
+// A sign-in over: no longer followed, and its page no longer the one to open.
+fn ConnState::drop_login(self : ConnState, ch : String) -> Unit {
+  let keep : Array[ConnLogin] = []
+  for l in self.logins {
+    if l.channel != ch {
+      keep.push(l)
+    }
+  }
+  self.logins = keep
+  self.drop_page(ch)
+}
+
+fn ConnState::drop_page(self : ConnState, ch : String) -> Unit {
+  match self.authorization {
+    Some((c, _)) => if c == ch { self.authorization = None }
+    None => ()
+  }
+}
+
+fn ConnState::refuse(self : ConnState, key : String, code : String) -> Unit {
+  let next : Array[(String, String)] = []
+  for x in self.refused {
+    if x.0 != key {
+      next.push(x)
+    }
+  }
+  next.push((key, code))
+  self.refused = next
+}
+
+// What was refused of `ch` (a start's and a binding's under their own keys) is no longer said.
+fn ConnState::unrefuse(self : ConnState, ch : String) -> Unit {
+  let next : Array[(String, String)] = []
+  for x in self.refused {
+    if x.0 != ch && x.0 != ch + "_start" && x.0 != ch + "_binding" {
+      next.push(x)
+    }
+  }
+  self.refused = next
+}
+
+fn ConnState::seq(self : ConnState, what : String) -> Int {
+  self.seqs.get(what).unwrap_or(0)
+}
+
+// The read of `what` under way, if any, overtaken: its answer is dropped, and another may go.
+fn ConnState::overtake(self : ConnState, what : String) -> Unit {
+  self.seqs.set(what, self.seq(what) + 1)
+  drop_from(self.reading, what)
+}
+
+fn Core::stop_poll(self : Core, ch : String) -> Unit {
+  match self.conn.polls.get(ch) {
+    Some(id) => {
+      self.cancel_timer(id)
+      self.conn.polls.remove(ch)
+    }
+    None => ()
+  }
+}
+
+fn Core::stop_polls(self : Core) -> Unit {
+  for ch in self.conn.polls.keys() {
+    self.stop_poll(ch)
+  }
+}
+
+// `ch` read again in 3 s, its one timer.
+fn Core::poll_later(self : Core, ch : String) -> Unit {
+  self.stop_poll(ch)
+  let id = self.set_timer(Timer::Conn(ConnTimer::Poll(ch, self.conn.epoch)), comma_protocol::CHANNEL_CHECK_MS)
+  self.conn.polls.set(ch, id)
+}
+
+// Another read nobody asked for: false once there were as many as a channel may make, which is said as a failure.
+fn Core::may_check(self : Core, ch : String) -> Bool {
+  let s = self.conn
+  let n = s.counts.get(ch).unwrap_or(0)
+  if n >= (if ch == "tailnet" { comma_protocol::TAILNET_MAX_CHECKS } else { comma_protocol::CHANNEL_MAX_CHECKS }) {
+    add_to(s.errors, ch)
+    self.bump_conn()
+    return false
+  }
+  s.counts.set(ch, n + 1)
+  true
+}
+
 // Another account (or none): nothing of the one before is kept, and its timers' answers are dropped.
 fn Core::forget_connectors(self : Core) -> Unit {
+  self.stop_polls()
   let epoch = self.conn.epoch
   let ver = self.conn.ver
   self.conn = new_conn_state()
@@ -222,14 +393,23 @@ fn Core::forget_connectors(self : Core) -> Unit {
 
 // The lease closed: nothing under way goes on (its answers are dropped); what was read stays shown.
 fn Core::close_connectors(self : Core) -> Unit {
+  self.stop_polls()
   let s = self.conn
   s.epoch = s.epoch + 1
   s.reading.clear()
   s.busy.clear()
-  s.login = None
+  s.logins = []
   s.authorization = None
   s.mcp_until = 0L
   self.bump_conn()
+}
+
+// A lease opened again: the channels' pages shown are read (and polled while they wait).
+fn Core::reopen_connectors(self : Core) -> Unit {
+  let shown = self.conn.shown.copy()
+  for ch in shown {
+    self.conn_read(ch)
+  }
 }
 
 // The current workspace; another than the one shown starts from nothing (its pages stay shown).
@@ -263,26 +443,38 @@ fn channel_path(ws : String, ch : String) -> String {
   comma_protocol::integration_path(ws, ch)
 }
 
+// What a page of `ch` shows, read unless a change is under way (it reads it itself): Signal's number too.
 fn Core::conn_read(self : Core, ch : String) -> Unit {
+  self.conn_get(ch)
+  if ch == "signal" {
+    self.conn_get("signal_number")
+  }
+}
+
+fn Core::conn_get(self : Core, what : String) -> Unit {
   let ws = match self.conn_ws() {
     Some(ws) => ws
     None => return
   }
   let s = self.conn
-  if s.reading.contains(ch) {
+  if s.reading.contains(what) || s.busy.contains(what) {
     return
   }
-  let ok = if ch == "inbound" {
-    self.conn_request("GET", comma_protocol::router_keys_path(ws), None, ConnReq::Keys(s.epoch))
+  let seq = s.seq(what) + 1
+  let ok = if what == "inbound" {
+    self.conn_request("GET", comma_protocol::router_keys_path(ws), None, ConnReq::Keys(s.epoch, seq))
   } else {
-    self.conn_request("GET", channel_path(ws, ch), None, ConnReq::Read(ch, s.epoch))
+    let path = if what == "signal_number" { comma_protocol::signal_number_path(ws) } else { channel_path(ws, what) }
+    self.conn_request("GET", path, None, ConnReq::Read(what, s.epoch, seq))
   }
   if ok {
-    add_to(s.reading, ch)
+    s.seqs.set(what, seq)
+    add_to(s.reading, what)
   }
 }
 
-// A change of `ch` unless one is under way: `method path body`, its answer handled as `req`.
+// A change of `ch` unless one is under way: `method path body`, its answer handled as `req`. What was being read is from
+// before it, and the polls start again after it.
 fn Core::conn_change(self : Core, ch : String, method : String, path : String, body : Option[json::Json], req : ConnReq) -> Unit {
   let s = self.conn
   if s.busy.contains(ch) {
@@ -291,8 +483,12 @@ fn Core::conn_change(self : Core, ch : String, method : String, path : String, b
     return
   }
   if self.conn_request(method, path, body, req) {
+    self.stop_poll(ch)
+    s.overtake(ch)
+    s.counts.remove(ch)
     add_to(s.busy, ch)
     drop_from(s.errors, ch)
+    s.unrefuse(ch)
     s.failed = None
     self.bump_conn()
   }
@@ -300,19 +496,54 @@ fn Core::conn_change(self : Core, ch : String, method : String, path : String, b
 
 fn Core::conn_refused(self : Core, ch : String, why : String) -> Unit {
   self.conn.failed = Some((ch, why))
+  self.conn.refuse(ch, why)
+  self.bump_conn()
+}
+
+// Read by the person (a page shown, or Refresh): what failed is no longer said, and the polls count anew.
+fn Core::conn_fresh(self : Core, ch : String) -> Unit {
+  let _ = self.conn_ws()
+  let s = self.conn
+  drop_from(s.errors, ch)
+  if ch == "signal" {
+    drop_from(s.errors, "signal_number")
+  }
+  s.unrefuse(ch)
+  s.counts.remove(ch)
+  // (a sign-in given up is let go: the server lets its state expire)
+  match s.login_of(ch) {
+    Some(l) => if !l.following && !s.busy.contains(ch) { s.drop_login(ch) }
+    None => ()
+  }
+  self.conn_read(ch)
   self.bump_conn()
 }
 
 fn Core::on_conn_cmd(self : Core, cmd : ConnectorCmd) -> Unit {
   match cmd {
     ConnectorCmd::Open(ch) => {
+      // (the workspace first: another one's start forgets what is not shown)
       let _ = self.conn_ws()
       add_to(self.conn.shown, ch)
-      self.conn_read(ch)
-      self.bump_conn()
+      self.conn_fresh(ch)
+    }
+    ConnectorCmd::Refresh(ch) => {
+      self.conn.wechat_repair = ch == "wechat"
+      self.conn_fresh(ch)
     }
     ConnectorCmd::Close(ch) => {
-      drop_from(self.conn.shown, ch)
+      let s = self.conn
+      drop_from(s.shown, ch)
+      self.stop_poll(ch)
+      s.overtake(ch)
+      if ch == "signal" {
+        s.overtake("signal_number")
+        s.signal_code = None
+      }
+      self.bump_conn()
+    }
+    ConnectorCmd::ForgetSignalCode => {
+      self.conn.signal_code = None
       self.bump_conn()
     }
     ConnectorCmd::ForgetCreatedKey => {
@@ -321,7 +552,11 @@ fn Core::on_conn_cmd(self : Core, cmd : ConnectorCmd) -> Unit {
     }
     _ =>
       match self.conn_ws() {
-        Some(ws) => self.on_conn_ws_cmd(ws, cmd)
+        Some(ws) => {
+          self.on_conn_ws_cmd(ws, cmd)
+          // (one that had nothing to do is told too: who asked does not wait on)
+          self.bump_conn()
+        }
         None => self.conn_refused("workspace", "no_workspace")
       }
   }
@@ -369,66 +604,97 @@ fn Core::on_conn_ws_cmd(self : Core, ws : String, cmd : ConnectorCmd) -> Unit {
     ConnectorCmd::StartIMessage(handle) => {
       let h = handle.trim()
       if handle.length() > 254 {
-        return self.conn_refused("imessage", "invalid")
+        self.conn.refuse("imessage_start", "invalid_imessage_handle")
+        self.conn.failed = Some(("imessage", "invalid"))
+        return self.bump_conn()
       }
-      self.conn_change("imessage", "POST", comma_protocol::integration_connect_path(ws, "imessage"), Some(comma_protocol::imessage_start_body(if h == "" { None } else { Some(h) })), ConnReq::Change("imessage", e))
+      self.conn_change("imessage", "POST", comma_protocol::integration_connect_path(ws, "imessage"), Some(comma_protocol::imessage_start_body(if h == "" { None } else { Some(h) })), ConnReq::Change("imessage", "imessage_start", e))
     }
     ConnectorCmd::CancelIMessage =>
       match self.conn.imessage {
         Some(i) =>
           match i.pending {
-            Some(a) => self.conn_change("imessage", "DELETE", comma_protocol::integration_connect_path(ws, "imessage"), Some(comma_protocol::cancel_code_body(a.code)), ConnReq::Change("imessage", e))
+            Some(a) => self.conn_change("imessage", "DELETE", comma_protocol::integration_connect_path(ws, "imessage"), Some(comma_protocol::cancel_code_body(a.code)), ConnReq::Change("imessage", "imessage", e))
             None => ()
           }
         None => ()
       }
-    ConnectorCmd::DisconnectIMessage => self.conn_change("imessage", "DELETE", channel_path(ws, "imessage"), None, ConnReq::Change("imessage", e))
-    ConnectorCmd::StartLine => self.conn_change("line", "POST", comma_protocol::integration_connect_path(ws, "line"), None, ConnReq::Change("line", e))
+    ConnectorCmd::DisconnectIMessage => self.conn_change("imessage", "DELETE", channel_path(ws, "imessage"), None, ConnReq::Change("imessage", "imessage", e))
+    ConnectorCmd::StartLine => self.conn_change("line", "POST", comma_protocol::integration_connect_path(ws, "line"), None, ConnReq::Change("line", "line", e))
     ConnectorCmd::CancelLine =>
       match self.conn.line {
         Some(l) =>
           match l.pending {
-            Some(a) => self.conn_change("line", "DELETE", comma_protocol::integration_connect_path(ws, "line"), Some(comma_protocol::cancel_code_body(a.code)), ConnReq::Change("line", e))
+            Some(_) => self.conn_change("line", "DELETE", comma_protocol::integration_connect_path(ws, "line"), None, ConnReq::Change("line", "line", e))
             None => ()
           }
         None => ()
       }
-    ConnectorCmd::DisconnectLine => self.conn_change("line", "DELETE", channel_path(ws, "line"), None, ConnReq::Change("line", e))
+    ConnectorCmd::DisconnectLine => self.conn_change("line", "DELETE", channel_path(ws, "line"), None, ConnReq::Change("line", "line", e))
     ConnectorCmd::ConnectTelegram(env) => self.start_login("telegram", ws, env)
     ConnectorCmd::ConnectLinear(env) => self.start_login("linear", ws, env)
     ConnectorCmd::CancelTelegram(closed) =>
-      match self.conn.login {
-        Some(("telegram", state)) => {
-          self.conn.login = None
-          self.conn.authorization = None
-          drop_from(self.conn.busy, "telegram")
-          if closed {
-            add_to(self.conn.errors, "telegram")
+      match self.conn.login_of("telegram") {
+        Some(l) => {
+          // (kept until the server lets it go: a cancel that failed can be asked again)
+          if !l.following && self.conn.busy.contains("telegram") {
+            return
           }
-          let req = if closed { ConnReq::Set("telegram-closed", e) } else { ConnReq::Change("telegram", e) }
-          self.conn_change("telegram", "DELETE", comma_protocol::integration_connect_path(ws, "telegram"), Some(comma_protocol::cancel_state_body(state)), req)
+          l.following = false
+          self.conn.drop_page("telegram")
+          drop_from(self.conn.busy, "telegram")
+          self.conn_change("telegram", "DELETE", comma_protocol::integration_connect_path(ws, "telegram"), Some(comma_protocol::cancel_state_body(l.state)), ConnReq::CancelLogin(closed, e))
         }
-        _ => ()
+        None => ()
       }
     ConnectorCmd::CancelLinear(closed) =>
-      match self.conn.login {
-        Some(("linear", _)) => {
-          // (the server lets its state expire)
-          self.conn.login = None
-          self.conn.authorization = None
-          drop_from(self.conn.busy, "linear")
-          if closed {
-            add_to(self.conn.errors, "linear")
-          } else {
-            self.conn_read("linear")
-          }
-          self.bump_conn()
+      if self.conn.login_of("linear").is_some() {
+        // (the server lets its state expire)
+        self.conn.drop_login("linear")
+        drop_from(self.conn.busy, "linear")
+        drop_from(self.conn.errors, "linear")
+        if closed {
+          add_to(self.conn.errors, "linear")
+        } else {
+          self.conn_read("linear")
         }
-        _ => ()
+        self.bump_conn()
       }
-    ConnectorCmd::DisconnectTelegram => self.conn_change("telegram", "DELETE", channel_path(ws, "telegram"), None, ConnReq::Change("telegram", e))
+    ConnectorCmd::StartWeChat =>
+      self.conn_change("wechat", "POST", comma_protocol::wechat_connect_path(ws), Some(comma_protocol::jobj([])), ConnReq::WeChat("start", e))
+    ConnectorCmd::VerifyWeChat(typed) => {
+      let code = comma_protocol::wechat_code(typed)
+      match self.conn.wechat_attempt() {
+        Some(a) =>
+          if code != "" {
+            self.conn_change("wechat", "POST", comma_protocol::wechat_poll_path(ws), Some(comma_protocol::wechat_attempt_body(a.connect_id, code~)), ConnReq::WeChat("verify", e))
+          }
+        None => ()
+      }
+    }
+    ConnectorCmd::CancelWeChat =>
+      match self.conn.wechat {
+        Some(w) =>
+          match w.pending {
+            Some(a) => self.conn_change("wechat", "DELETE", comma_protocol::wechat_connect_path(ws), Some(comma_protocol::wechat_attempt_body(a.connect_id)), ConnReq::WeChat("cancel", e))
+            None => ()
+          }
+        None => ()
+      }
+    ConnectorCmd::DisconnectWeChat => self.conn_change("wechat", "DELETE", comma_protocol::wechat_path(ws), None, ConnReq::WeChat("disconnect", e))
+    ConnectorCmd::NewSignalCode =>
+      self.conn_change("signal", "POST", comma_protocol::signal_claims_path(ws), Some(comma_protocol::jobj([])), ConnReq::Signal("signal", e))
+    ConnectorCmd::CancelSignalCode(claim) =>
+      if claim != "" {
+        self.conn_change("signal", "DELETE", comma_protocol::signal_claim_path(ws, claim), None, ConnReq::Signal("signal", e))
+      }
+    ConnectorCmd::DisconnectSignal(binding) =>
+      if binding != "" {
+        self.conn_change("signal", "DELETE", comma_protocol::signal_binding_path(ws, binding), None, ConnReq::Signal("signal_binding", e))
+      }
+    ConnectorCmd::DisconnectTelegram => self.conn_change("telegram", "DELETE", channel_path(ws, "telegram"), None, ConnReq::Change("telegram", "telegram", e))
     ConnectorCmd::DisconnectLinear(org) =>
-      self.conn_change("linear", "DELETE", comma_protocol::linear_disconnect_path(ws, org), Some(comma_protocol::jobj([])), ConnReq::Change("linear", e))
+      self.conn_change("linear", "DELETE", comma_protocol::linear_disconnect_path(ws, org), Some(comma_protocol::jobj([])), ConnReq::Change("linear", "linear", e))
     ConnectorCmd::SetLinearPolicy(policy) => {
       if !comma_protocol::LINEAR_POLICIES.contains(policy) {
         return self.conn_refused("linear", "invalid")
@@ -448,12 +714,12 @@ fn Core::on_conn_ws_cmd(self : Core, ws : String, cmd : ConnectorCmd) -> Unit {
       }
     ConnectorCmd::RenameRouterKey(key, name) =>
       match comma_protocol::router_key_name(name) {
-        Some(n) => self.conn_change("inbound", "PATCH", comma_protocol::router_key_path(ws, key), Some(comma_protocol::jobj([("name", comma_protocol::jstr(n))])), ConnReq::Change("inbound", e))
+        Some(n) => self.conn_change("inbound", "PATCH", comma_protocol::router_key_path(ws, key), Some(comma_protocol::jobj([("name", comma_protocol::jstr(n))])), ConnReq::Change("inbound", "inbound", e))
         None => self.conn_refused("inbound", "invalid")
       }
     ConnectorCmd::SetRouterKeyActive(key, on) =>
-      self.conn_change("inbound", "PATCH", comma_protocol::router_key_path(ws, key), Some(comma_protocol::jobj([("status", comma_protocol::jstr(if on { "active" } else { "disabled" }))])), ConnReq::Change("inbound", e))
-    ConnectorCmd::DeleteRouterKey(key) => self.conn_change("inbound", "DELETE", comma_protocol::router_key_path(ws, key), None, ConnReq::Change("inbound", e))
+      self.conn_change("inbound", "PATCH", comma_protocol::router_key_path(ws, key), Some(comma_protocol::jobj([("status", comma_protocol::jstr(if on { "active" } else { "disabled" }))])), ConnReq::Change("inbound", "inbound", e))
+    ConnectorCmd::DeleteRouterKey(key) => self.conn_change("inbound", "DELETE", comma_protocol::router_key_path(ws, key), None, ConnReq::Change("inbound", "inbound", e))
     _ => ()
   }
 }
@@ -469,6 +735,11 @@ fn Core::start_login(self : Core, ch : String, ws : String, env : String) -> Uni
     return self.conn_refused(ch, "invalid")
   }
   let s = self.conn
+  if s.busy.contains(ch) {
+    s.failed = Some((ch, "busy"))
+    return self.bump_conn()
+  }
+  s.drop_login(ch)
   if ch == "telegram" {
     s.tg_before = match s.telegram { Some(t) => t.link; None => None }
   } else {
@@ -478,23 +749,114 @@ fn Core::start_login(self : Core, ch : String, ws : String, env : String) -> Uni
 }
 
 fn Core::on_conn_timer(self : Core, t : ConnTimer) -> Unit {
+  let s = self.conn
   match t {
-    ConnTimer::Poll(ch, e) => if e == self.conn.epoch && self.conn.shown.contains(ch) && !self.conn.busy.contains(ch) { self.conn_read(ch) }
-    ConnTimer::Follow(ch, e) =>
-      if e == self.conn.epoch {
-        match self.conn.workspace {
-          "" => ()
-          ws =>
-            match self.conn.login {
-              Some((c, _)) => if c == ch { let _ = self.conn_request("GET", channel_path(ws, ch), None, ConnReq::Follow(ch, e)) }
-              None => ()
-            }
+    ConnTimer::Poll(ch, e) =>
+      if e == s.epoch {
+        s.polls.remove(ch)
+        if s.shown.contains(ch) && !s.busy.contains(ch) {
+          if ch == "wechat" {
+            self.keep_wechat(true)
+          } else if self.may_check(ch) {
+            self.conn_get(ch)
+          }
+        }
+      }
+    ConnTimer::Follow(ch, e, seq) =>
+      if e == s.epoch && s.workspace != "" {
+        match s.login_of(ch) {
+          Some(l) => if l.following && l.seq == seq { let _ = self.conn_request("GET", channel_path(s.workspace, ch), None, ConnReq::Follow(ch, e, seq)) }
+          None => ()
         }
       }
     ConnTimer::McpPoll(e) =>
-      if e == self.conn.epoch && self.now < self.conn.mcp_until && self.conn.workspace != "" {
-        let _ = self.conn_request("GET", comma_protocol::mcp_servers_path(self.conn.workspace), None, ConnReq::McpRead(e))
+      if e == s.epoch && self.now < s.mcp_until && s.workspace != "" {
+        let _ = self.conn_request("GET", comma_protocol::mcp_servers_path(s.workspace), None, ConnReq::McpRead(e))
       }
+  }
+}
+
+// The WeChat attempt the page shows: the one pending, else a connection still only prepared.
+fn ConnState::wechat_attempt(self : ConnState) -> Option[comma_protocol::WeChatConnection] {
+  match self.wechat {
+    Some(w) =>
+      match (w.pending, w.connection) {
+        (Some(p), _) => Some(p)
+        (None, Some(c)) => if c.status == "prepared" { Some(c) } else { None }
+        _ => None
+      }
+    None => None
+  }
+}
+
+// An attempt's record: connected, it is the connection; otherwise the attempt under way (`#acceptWeChat`).
+fn ConnState::accept_wechat(self : ConnState, rec : comma_protocol::WeChatConnection) -> Unit {
+  let before = match self.wechat { Some(w) => w.connection; None => None }
+  self.wechat = Some(if rec.connection_active {
+    comma_protocol::WeChatIntegration::{ connection: Some(rec), pending: None }
+  } else {
+    comma_protocol::WeChatIntegration::{ connection: before, pending: Some(rec) }
+  })
+}
+
+// The attempt checked now or in 3 s while it waits for the phone and the page shows it; past its expiry its QR code is
+// no use, said without asking (`#keepWeChat`).
+fn Core::keep_wechat(self : Core, now : Bool) -> Unit {
+  let s = self.conn
+  if !s.shown.contains("wechat") || s.busy.contains("wechat") || s.errors.contains("wechat") {
+    return
+  }
+  match s.wechat_attempt() {
+    None => ()
+    Some(a) =>
+      if comma_protocol::wechat_waits(a) {
+        if self.now >= a.expires_at * 1000L {
+          s.wechat = match s.wechat {
+            Some(w) => Some(comma_protocol::WeChatIntegration::{ ..w, pending: Some(comma_protocol::WeChatConnection::{ ..a, login_status: "expired" }) })
+            None => None
+          }
+          self.bump_conn()
+        } else if now {
+          self.check_wechat(a.connect_id)
+        } else {
+          self.poll_later("wechat")
+        }
+      }
+  }
+}
+
+fn Core::check_wechat(self : Core, attempt : String) -> Unit {
+  let s = self.conn
+  if s.reading.contains("wechat") || s.workspace == "" || !self.may_check("wechat") {
+    return
+  }
+  let seq = s.seq("wechat") + 1
+  if self.conn_request("POST", comma_protocol::wechat_poll_path(s.workspace), Some(comma_protocol::wechat_attempt_body(attempt)), ConnReq::WeChatCheck(s.epoch, seq)) {
+    s.seqs.set("wechat", seq)
+    add_to(s.reading, "wechat")
+  }
+}
+
+// Signal's state; a new code used, cancelled or expired leaves the list, and its message goes with it.
+fn ConnState::set_signal(self : ConnState, x : comma_protocol::SignalIntegration) -> Unit {
+  match x.claim {
+    Some(c) => self.signal_code = Some(c)
+    None => ()
+  }
+  self.signal = Some(comma_protocol::SignalIntegration::{ ..x, claim: None })
+  match self.signal_code {
+    Some(c) => {
+      let mut held = false
+      for p in x.pending_claims {
+        if p.claim_id == c.claim_id {
+          held = true
+        }
+      }
+      if !held {
+        self.signal_code = None
+      }
+    }
+    None => ()
   }
 }
 
@@ -517,6 +879,9 @@ fn decoded[T](r : Result[json::Json, String], f : (json::Json, String) -> Result
 
 // After a read of `ch`: poll again while it waits on the person (and its page is shown).
 fn Core::conn_poll_after(self : Core, ch : String) -> Unit {
+  if ch == "wechat" {
+    return self.keep_wechat(true)
+  }
   let s = self.conn
   if !s.shown.contains(ch) || s.busy.contains(ch) || s.errors.contains(ch) {
     return
@@ -531,6 +896,9 @@ fn Core::conn_poll_after(self : Core, ch : String) -> Unit {
       Some(l) => match l.pending { Some(a) => self.now < a.expires_at * 1000L; None => false }
       None => false
     }
+  } else if ch == "signal" {
+    // (the server drops a code past its ten minutes)
+    match s.signal { Some(x) => x.pending_claims.length() > 0; None => false }
   } else if ch == "tailnet" {
     match s.tailnet {
       Some(t) => comma_protocol::tailnet_waiting(t.state)
@@ -540,7 +908,7 @@ fn Core::conn_poll_after(self : Core, ch : String) -> Unit {
     false
   }
   if waiting {
-    let _ = self.set_timer(Timer::Conn(ConnTimer::Poll(ch, s.epoch)), comma_protocol::CHANNEL_CHECK_MS)
+    self.poll_later(ch)
   }
 }
 
@@ -555,6 +923,12 @@ fn Core::conn_apply(self : Core, ch : String, v : json::Json) -> Bool {
     match comma_protocol::decode_telegram(v, "$") { Ok(x) => { s.telegram = Some(x); true }; Err(_) => false }
   } else if ch == "linear" {
     match comma_protocol::decode_linear(v, "$") { Ok(x) => { s.linear = Some(x); true }; Err(_) => false }
+  } else if ch == "wechat" {
+    match comma_protocol::decode_wechat(v, "$") { Ok(x) => { s.wechat = Some(x); true }; Err(_) => false }
+  } else if ch == "signal" {
+    match comma_protocol::decode_signal(v, "$") { Ok(x) => { s.set_signal(x); true }; Err(_) => false }
+  } else if ch == "signal_number" {
+    match comma_protocol::decode_signal_number(v, "$") { Ok(x) => { s.signal_number = Some(x); true }; Err(_) => false }
   } else if ch == "tailnet" {
     match comma_protocol::decode_tailnet_status(v, "$") {
       Ok(x) => {
@@ -576,14 +950,18 @@ fn Core::conn_apply(self : Core, ch : String, v : json::Json) -> Bool {
 fn Core::on_conn_answer(self : Core, req : ConnReq, r : Result[json::Json, String]) -> Unit {
   let s = self.conn
   let epoch = match req {
-    ConnReq::Read(_, e) | ConnReq::Peers(e) | ConnReq::Change(_, e) | ConnReq::Login(_, e) | ConnReq::Follow(_, e) |
-    ConnReq::Set(_, e) | ConnReq::Mcp(e) | ConnReq::McpRead(e) | ConnReq::Keys(e) | ConnReq::KeyCreate(e) => e
+    ConnReq::Read(_, e, _) | ConnReq::Peers(e) | ConnReq::Change(_, _, e) | ConnReq::Login(_, e) | ConnReq::Follow(_, e, _) |
+    ConnReq::CancelLogin(_, e) | ConnReq::Set(_, e) | ConnReq::WeChat(_, e) | ConnReq::WeChatCheck(e, _) | ConnReq::Signal(_, e) |
+    ConnReq::Mcp(e) | ConnReq::McpRead(e) | ConnReq::Keys(e, _) | ConnReq::KeyCreate(e) => e
   }
   if epoch != s.epoch {
     return
   }
   match req {
-    ConnReq::Read(ch, _) => {
+    ConnReq::Read(ch, _, seq) => {
+      if seq != s.seq(ch) {
+        return
+      }
       drop_from(s.reading, ch)
       let ok = match r {
         Ok(v) => self.conn_apply(ch, v)
@@ -591,17 +969,85 @@ fn Core::on_conn_answer(self : Core, req : ConnReq, r : Result[json::Json, Strin
       }
       if ok {
         drop_from(s.errors, ch)
-        self.conn_poll_after(ch)
+        let repair = ch == "wechat" && s.wechat_repair
+        if repair {
+          s.wechat_repair = false
+        }
+        match s.wechat_attempt() {
+          Some(a) if repair && a.status == "prepared" => self.check_wechat(a.connect_id)
+          _ => self.conn_poll_after(ch)
+        }
       } else {
         add_to(s.errors, ch)
       }
+    }
+    ConnReq::WeChatCheck(_, seq) => {
+      if seq != s.seq("wechat") {
+        return
+      }
+      drop_from(s.reading, "wechat")
+      match decoded(r, comma_protocol::decode_wechat_record) {
+        Ok(rec) => {
+          s.accept_wechat(rec)
+          self.keep_wechat(false)
+        }
+        Err(_) => add_to(s.errors, "wechat")
+      }
+    }
+    ConnReq::WeChat(what, _) => {
+      drop_from(s.busy, "wechat")
+      let refused = match r {
+        Err(_) => true
+        Ok(v) =>
+          if what == "cancel" {
+            self.conn_read("wechat")
+            false
+          } else if what == "disconnect" {
+            s.wechat = Some(comma_protocol::WeChatIntegration::{ connection: None, pending: None })
+            false
+          } else {
+            match comma_protocol::decode_wechat_record(v, "$") {
+              Ok(rec) => {
+                s.accept_wechat(rec)
+                self.keep_wechat(true)
+                false
+              }
+              Err(_) => true
+            }
+          }
+      }
+      // (it shows until a refresh or another attempt)
+      if refused {
+        add_to(s.errors, "wechat")
+      }
+    }
+    ConnReq::Signal(key, _) => {
+      drop_from(s.busy, "signal")
+      match decoded(r, comma_protocol::decode_signal) {
+        Ok(x) => {
+          s.set_signal(x)
+          drop_from(s.errors, "signal")
+        }
+        Err(code) => {
+          s.failed = Some(("signal", code))
+          s.refuse(key, code)
+        }
+      }
+      // (a code made after the page left is nobody's to see)
+      if !s.shown.contains("signal") {
+        s.signal_code = None
+      }
+      self.conn_poll_after("signal")
     }
     ConnReq::Peers(_) =>
       match decoded(r, comma_protocol::decode_tailnet_peers) {
         Ok(p) => s.peers = Some(p)
         Err(_) => ()
       }
-    ConnReq::Keys(_) => {
+    ConnReq::Keys(_, seq) => {
+      if seq != s.seq("inbound") {
+        return
+      }
       drop_from(s.reading, "inbound")
       match decoded(r, comma_protocol::decode_router_keys) {
         Ok(k) => {
@@ -620,25 +1066,39 @@ fn Core::on_conn_answer(self : Core, req : ConnReq, r : Result[json::Json, Strin
       }
       self.conn_read("inbound")
     }
-    ConnReq::Change(ch, _) => {
+    ConnReq::Change(ch, key, _) => {
       drop_from(s.busy, ch)
       match r {
         Ok(_) => ()
-        Err(code) => s.failed = Some((ch, code))
+        Err(code) => {
+          s.failed = Some((ch, code))
+          s.refuse(key, code)
+        }
       }
       // (a failed change is the caller's to say; what it did is read all the same)
       self.conn_read(ch)
     }
-    // (a login whose window closed: cancelled with the server, and a failure whatever it answered)
-    ConnReq::Set("telegram-closed", _) => {
+    // (a login whose window closed is a failure whatever the server answers; a cancel it refused can be asked again)
+    ConnReq::CancelLogin(closed, _) => {
       drop_from(s.busy, "telegram")
-      add_to(s.errors, "telegram")
+      let ok = match r { Ok(_) => true; Err(_) => false }
+      if ok {
+        s.drop_login("telegram")
+      }
+      if closed || !ok {
+        add_to(s.errors, "telegram")
+      } else {
+        self.conn_read("telegram")
+      }
     }
     ConnReq::Set(what, _) => {
       let ch = if what == "linear-member" { "linear" } else { "tailnet" }
       drop_from(s.busy, ch)
       match r {
-        Err(code) => s.failed = Some((ch, code))
+        Err(code) => {
+          s.failed = Some((ch, code))
+          s.refuse(ch, code)
+        }
         Ok(v) =>
           if what == "linear-member" {
             match comma_protocol::decode_linear_member(v, "$") {
@@ -661,12 +1121,13 @@ fn Core::on_conn_answer(self : Core, req : ConnReq, r : Result[json::Json, Strin
         Ok(u) =>
           match comma_protocol::url_param(u, "state") {
             Some(state) => {
-              s.login = Some((ch, state))
+              s.login_seq = s.login_seq + 1
+              let seq = s.login_seq
+              s.logins.push(ConnLogin::{ channel: ch, state, seq, checks: 0, failed_reads: 0, following: true })
               s.authorization = Some((ch, u))
               s.checks = 0
-              s.failed_reads = 0
               // (it stays busy until the link lands, fails or is cancelled)
-              let _ = self.conn_request("GET", channel_path(s.workspace, ch), None, ConnReq::Follow(ch, e))
+              let _ = self.conn_request("GET", channel_path(s.workspace, ch), None, ConnReq::Follow(ch, e, seq))
             }
             None => {
               drop_from(s.busy, ch)
@@ -680,19 +1141,26 @@ fn Core::on_conn_answer(self : Core, req : ConnReq, r : Result[json::Json, Strin
           s.failed = Some((ch, code))
         }
       }
-    ConnReq::Follow(ch, e) => {
-      match s.login {
-        Some((c, _)) => if c != ch { return }
+    ConnReq::Follow(ch, e, seq) => {
+      let l = match s.login_of(ch) {
+        Some(l) => l
         None => return
       }
-      s.checks = s.checks + 1
+      if !l.following || l.seq != seq {
+        return
+      }
+      l.checks = l.checks + 1
+      s.checks = l.checks
+      // (linked, it is over; given up, it stays for the person to cancel, no longer followed)
       let stop = fn(failed : Bool) {
-        s.login = None
-        s.authorization = None
-        drop_from(s.busy, ch)
         if failed {
+          l.following = false
+          s.drop_page(ch)
           add_to(s.errors, ch)
+        } else {
+          s.drop_login(ch)
         }
+        drop_from(s.busy, ch)
       }
       let linked = match r {
         Err(_) => None
@@ -721,19 +1189,19 @@ fn Core::on_conn_answer(self : Core, req : ConnReq, r : Result[json::Json, Strin
           if ch == "telegram" {
             stop(true)
           } else {
-            s.failed_reads = s.failed_reads + 1
-            if s.failed_reads >= comma_protocol::LINEAR_MAX_FAILED_CHECKS || s.checks >= comma_protocol::LOGIN_MAX_CHECKS {
+            l.failed_reads = l.failed_reads + 1
+            if l.failed_reads >= comma_protocol::LINEAR_MAX_FAILED_CHECKS || l.checks >= comma_protocol::LOGIN_MAX_CHECKS {
               stop(true)
             } else {
-              let _ = self.set_timer(Timer::Conn(ConnTimer::Follow(ch, e)), comma_protocol::LOGIN_CHECK_MS)
+              let _ = self.set_timer(Timer::Conn(ConnTimer::Follow(ch, e, seq)), comma_protocol::LOGIN_CHECK_MS)
             }
           }
         Some(false) => {
-          s.failed_reads = 0
-          if s.checks >= comma_protocol::LOGIN_MAX_CHECKS {
+          l.failed_reads = 0
+          if l.checks >= comma_protocol::LOGIN_MAX_CHECKS {
             stop(true)
           } else {
-            let _ = self.set_timer(Timer::Conn(ConnTimer::Follow(ch, e)), comma_protocol::LOGIN_CHECK_MS)
+            let _ = self.set_timer(Timer::Conn(ConnTimer::Follow(ch, e, seq)), comma_protocol::LOGIN_CHECK_MS)
           }
         }
       }

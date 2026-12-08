@@ -263,6 +263,7 @@ export class Chat {
   readonly #workspaceChats: WorkspaceChats;
   readonly #store: ChatStore;
   #locale: CommaLocale = baseLocale;
+  readonly #localeListeners = new Set<() => void>();
   readonly #deviceIds = new Map<string, string>();
   /** Each client's retained subscribers (by subscriber id), let go when it disconnects. */
   readonly #leases = new Map<
@@ -291,6 +292,13 @@ export class Chat {
   /** The language messages the core words are in (`chat.locale`). */
   get locale(): CommaLocale {
     return this.#locale;
+  }
+
+  onLocaleChange(listener: () => void): () => void {
+    this.#localeListeners.add(listener);
+    return () => {
+      this.#localeListeners.delete(listener);
+    };
   }
 
   constructor(ctx: Ctx, workspaces?: Workspaces) {
@@ -1133,8 +1141,13 @@ export class Chat {
       ),
       /** The language messages the core words are in (the UI's, or Electron's Main's). */
       "chat.locale": sync(z.object({ locale: z.string() }), ({ locale }) => {
-        if ((supportedLocales as readonly string[]).includes(locale))
-          this.#locale = locale as CommaLocale;
+        if ((supportedLocales as readonly string[]).includes(locale)) {
+          const next = locale as CommaLocale;
+          if (next !== this.#locale) {
+            this.#locale = next;
+            for (const listener of this.#localeListeners) listener();
+          }
+        }
         return null;
       }),
       /** This device's id in each workspace (Electron's connector), sent with each message. */

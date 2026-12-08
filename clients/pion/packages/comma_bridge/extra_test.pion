@@ -44,8 +44,8 @@ test "bridge settings: Privacy, Usage & billing, Briefing, Voice and Model & API
   settle_do(r, comma_app_state::SettingsCmd::RevokeOtherSessions)
   debug_assert(m.settings_feed.get().sessions.unwrap_or([]).length() == 1, "the others signed out")
   r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::UsageBilling))
-  let bill = m.settings_feed.get().billing.unwrap_or(comma_app_state::BillingView::{ plan: "", status: "", subscribed: false, credits: -1L, non_llm: -1L, org: "" })
-  debug_assert(bill.plan == "Pro" && bill.credits == 12840L && bill.non_llm == 500L && m.settings_feed.get().plans.length() == 2, "billing")
+  let bill = m.settings_feed.get().billing.unwrap_or(comma_app_state::BillingView::{ ..comma_app_state::billing_view_none, credits: -1L, non_llm: -1L })
+  debug_assert(bill.plan == "Pro" && bill.credits == 12840L && bill.non_llm == 500L && m.settings_feed.get().plans.length() == 3, "billing")
   settle_do(r, comma_app_state::SettingsCmd::OpenBillingPortal)
   r.b.sync()
   debug_assert(r.opened == ["https://billing.example.com/portal"], "opened once")
@@ -157,12 +157,13 @@ test "bridge settings: Labels task counts recompute when tasks arrive or change 
   debug_assert(bug_count2 == Some(0), "label count drops back to 0 when label removed: \{bug_count2.unwrap_or(-1)}")
 }
 
-test "bridge task requests: opening Inbox loads incoming requests without extra People GETs and wires Accept/Decline" {
+test "bridge task requests: opening Inbox loads incoming requests and invite grants without Settings-only GETs, and wires Accept/Decline" {
   let r = signed_in()
   let m = r.b.model
   r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
   debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_demo/task-requests?status=all") >= 1, "Inbox opens incoming_requests area")
-  debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_demo/task-request-grants") == 0, "Inbox does not fetch People grants")
+  debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_demo/task-request-grants") >= 1, "Inbox fetches grants for invite-join arrival toasts")
+  debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_demo/task-request-targets") == 0, "Inbox does not fetch Settings-only targets")
   let reqs = m.settings_feed.get().incoming_requests.unwrap_or([])
   debug_assert(reqs.length() == 1 && reqs[0].id == "rq-demo-1" && reqs[0].sender == "Kai", "incoming request fed to model")
   settle_do(r, comma_app_state::SettingsCmd::AcceptTaskRequest("rq-demo-1"))

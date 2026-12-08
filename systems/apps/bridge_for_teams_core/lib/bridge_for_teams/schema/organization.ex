@@ -44,6 +44,10 @@ defmodule BridgeForTeams.Schema.Organization do
     field :allowed_models, {:array, :map}, default: []
     field :default_router_model, :map
     field :default_task_model, :map, source: :default_worker_model
+    # Whether a used-up subscription hands over to pay-per-use keys for a
+    # model that both serve: the Swarm picker then offers the model's
+    # pay-per-use choice, which runs on the subscription first.
+    field :pay_per_use_fallback, :boolean, default: false
     # The Org <-> Salix link: the canonical Salix tenant id.
     field :salix_tenant_id, :string
     # Monotonic counter of the Org -> Team Comma Workspace projection
@@ -92,7 +96,8 @@ defmodule BridgeForTeams.Schema.Organization do
       :default_locale,
       :allowed_models,
       :default_router_model,
-      :default_task_model
+      :default_task_model,
+      :pay_per_use_fallback
     ])
     |> update_change(:icon, &blank_to_nil/1)
     |> update_change(:billing_account_id, &blank_to_nil/1)

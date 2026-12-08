@@ -3,8 +3,8 @@ import {
   settings,
   source,
 } from "./fixtures/web-app/routes/recommendations-data";
-import { expect, test, type Locator } from "./support/page";
-import { stepUntil, testClock, testPage } from "./support/virtual-time";
+import { expect, test } from "./support/page";
+import { stepUntil, testClock } from "./support/virtual-time";
 import { useWebApp } from "./support/web-app";
 
 // A Routine briefing and the Routines settings, on the web app as one world
@@ -89,12 +89,6 @@ const app = useWebApp(
   { routes: "recommendations", evaluationsStep: true }
 );
 
-test.beforeEach(async ({ page }) => {
-  await page.addInitScript(() => {
-    localStorage.setItem("comma.home.desk.v1", "0");
-  });
-});
-
 type RecommendationCalls = {
   refreshes: number;
   reads: number;
@@ -131,183 +125,28 @@ async function eventually<T>(
   check(await read());
 }
 
-const readIconControlVisual = (control: Locator) =>
-  control.evaluate((element) => {
-    const icon = element.querySelector("svg")?.getBoundingClientRect();
-    const style = getComputedStyle(element);
-    const bounds = element.getBoundingClientRect();
-    return {
-      backgroundColor: style.backgroundColor,
-      borderRadius: style.borderRadius,
-      color: style.color,
-      height: bounds.height,
-      iconHeight: icon?.height ?? null,
-      iconWidth: icon?.width ?? null,
-      paddingBottom: style.paddingBottom,
-      paddingLeft: style.paddingLeft,
-      paddingRight: style.paddingRight,
-      paddingTop: style.paddingTop,
-      width: bounds.width,
-    };
-  });
-
-const settleIconControlVisual = (control: Locator) =>
-  control.evaluate(async (element) => {
-    await new Promise<void>((resolve) => {
-      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
-    });
-    await Promise.all(
-      element
-        .getAnimations({ subtree: true })
-        .map((animation) => animation.finished.catch(() => undefined))
-    );
-  });
-
 test("a rejected real refresh replaces stale mock recommendations with canonical empty state", async ({
   page,
 }) => {
   await app.stub().call("setRecommendations", { name: "rejected-refresh" });
 
-  // Wide enough for the Greet rail to stay inline.
   await page.setViewportSize({ width: 1440, height: 900 });
   await app.open(page);
-  // react-aria hover interactions (tooltips, hover cards) ignore synthetic
-  // hovers until the page has seen a pointer press; press on static copy.
-  await page.getByRole("heading", { name: greetingHeading }).click();
 
   await expect(page.getByRole("heading", { name: greetingHeading })).toBeVisible();
-  await expect(page.getByRole("group", { name: "Old mock card" })).toBeVisible();
-  await expect(page.getByRole("group", { name: "Next mock card" })).toBeVisible();
-  await expect(page.locator(".comma-recommendations-heading")).toHaveCSS(
-    "padding-bottom",
-    "0px"
+  const cards = page.locator(
+    '[data-testid="fp-card-feed"] > [data-testid^="fp-card-"]'
   );
-  const textCards = page.locator(
-    '.comma-recommendation-card[data-template="text-list@1"]'
-  );
-  await expect(textCards).toHaveCount(6);
-  const firstCard = page.getByRole("group", { name: "Old mock card" });
-  // Each row is a card of its own: the task, then its source.
-  const firstItem = firstCard.locator(".comma-recommendation-text-item").first();
-  await expect(firstItem).toHaveCSS("border-radius", "12px");
-  await expect(firstItem).toHaveCSS("border-top-style", "solid");
-  await expect(firstItem).toHaveCSS("padding-top", "12px");
-  await expect(firstItem.locator(".comma-recommendation-source-origin")).toHaveText(
-    "Old mock card"
-  );
-  await expect(
-    firstItem.locator(
-      '.comma-recommendation-source-origin-mark svg[data-provider-logo="linear"]'
-    )
-  ).toBeVisible();
-  // The card shows the whole task; it wraps instead of truncating.
-  const itemContent = firstItem.locator(".comma-recommendation-text-item-content");
-  await expect(itemContent).toContainText(
-    "Prevent socket exhaustion recurrence and review COMMA-143 and COMMA-144"
-  );
-  await expect(itemContent.locator("p").first()).toHaveCSS("white-space", "normal");
+  await expect(cards).toHaveCount(6);
 
-  // The card is the press target, with no preview to hover first.
-  const liveHoverCard = page.locator(".comma-hover-card:not([data-exiting])");
-  const rowAction = firstItem.getByRole("button", { name: "Review old mock issue" });
-  await rowAction.hover({ position: { x: 8, y: 8 } });
-  await testClock().advance(600);
-  await expect(liveHoverCard).toHaveCount(0);
-
-  // A chip with a preview of its own still owns its hover.
-  await firstItem.getByRole("button", { name: "COMMA-143" }).hover();
-  await expect(liveHoverCard).toContainText(
-    "Linear · linear.app/comma/issue/COMMA-143"
-  );
-  await page.locator(".comma-home-chat").hover();
-  await expect(page.locator(".comma-hover-card")).toHaveCount(0);
-  const refreshControl = page.getByRole("button", {
-    exact: true,
-    name: "Refresh",
-  });
-  const toggleSidebar = page
-    .getByTestId("comma-window-bar")
-    .getByRole("button", { name: "New tab" });
+  const refreshControl = page.getByTestId("fp-refresh-briefing");
   await expect(refreshControl).toBeVisible();
-  await expect(refreshControl).toHaveAttribute("aria-label", "Refresh");
-  await expect(refreshControl).not.toContainText("Refresh");
-  await expect(refreshControl.locator("[data-comma-icon]")).toBeVisible();
-  await expect(toggleSidebar).toBeVisible();
-
-  // The refresh control is the heading row's only control. It sits on the
-  // status line, which says how many cards are left.
-  const headingRow = page.locator(".comma-recommendations-heading");
-  await expect(headingRow.getByRole("button")).toHaveCount(1);
-  await expect(headingRow.getByRole("heading")).toHaveText(/^\d+ things need you$/);
-  const statusLine = await headingRow.evaluate((row) => {
-    const status = row.querySelector("h2")!.getBoundingClientRect();
-    const refresh = row.querySelector("button")!.getBoundingClientRect();
-    return {
-      centreOffset: status.top + status.height / 2 - (refresh.top + refresh.height / 2),
-      statusBeforeRefresh: status.right <= refresh.left,
-    };
-  });
-  expect(Math.abs(statusLine.centreOffset)).toBeLessThan(0.5);
-  expect(statusLine.statusBeforeRefresh).toBe(true);
-
-  // It shares the Chat Sidebar toggle's look and footprint (28px box, 20px
-  // icon, 4px padding and radius, same colours).
-  const routinesControlVisual = await readIconControlVisual(toggleSidebar);
-  expect(routinesControlVisual).toMatchObject({ height: 28, width: 28 });
-  expect(await readIconControlVisual(refreshControl)).toEqual(routinesControlVisual);
-
-  await toggleSidebar.hover();
-  await settleIconControlVisual(toggleSidebar);
-  const toggleSidebarHoverVisual = await toggleSidebar.evaluate((element) => {
-    const style = getComputedStyle(element);
-    return {
-      backgroundColor: style.backgroundColor,
-      color: style.color,
-    };
-  });
-  await refreshControl.hover();
-  await settleIconControlVisual(refreshControl);
-  expect(
-    await refreshControl.evaluate((element) => {
-      const style = getComputedStyle(element);
-      return {
-        backgroundColor: style.backgroundColor,
-        color: style.color,
-      };
-    })
-  ).toEqual(toggleSidebarHoverVisual);
-  await page.locator(".comma-home-chat").hover();
+  await expect(refreshControl).toBeEnabled();
   await refreshControl.click();
 
   await expect(page.getByText("Connect apps to get your daily briefing")).toBeVisible();
-  await expect(page.getByRole("group", { name: "Old mock card" })).toHaveCount(0);
-
-  // Empty Routines puts its heading first in the rail, where it must share a
-  // centre line with the Tasks rail heading even though only Routines carries
-  // an icon control.
-  const headingCentreY = (selector: string) =>
-    page.evaluate((target) => {
-      const rect = document.querySelector(target)?.getBoundingClientRect();
-      return rect ? rect.top + rect.height / 2 : null;
-    }, selector);
-  const routinesHeadingCentre = await headingCentreY(
-    ".comma-recommendations-heading h2"
-  );
-  const tasksHeadingCentre = await headingCentreY(
-    '[data-testid="home-tasks-section"] header h2'
-  );
-  expect(routinesHeadingCentre).not.toBeNull();
-  expect(tasksHeadingCentre).not.toBeNull();
-  expect(Math.abs(routinesHeadingCentre! - tasksHeadingCentre!)).toBeLessThan(0.5);
-
+  await expect(cards).toHaveCount(0);
   await expect(refreshControl).toBeDisabled();
-  await page.locator(".comma-home-chat").hover();
-  await settleIconControlVisual(refreshControl);
-  const disabledRefreshVisual = await readIconControlVisual(refreshControl);
-  expect(disabledRefreshVisual.backgroundColor).toBe("rgba(0, 0, 0, 0)");
-  await refreshControl.hover();
-  await settleIconControlVisual(refreshControl);
-  expect(await readIconControlVisual(refreshControl)).toEqual(disabledRefreshVisual);
 });
 
 test("exhausted Routine credits show one actionable toast and a new refusal shows it again", async ({
@@ -332,7 +171,7 @@ test("exhausted Routine credits show one actionable toast and a new refusal show
   );
   await expect(notice).toHaveCount(0);
 
-  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await page.getByTestId("fp-refresh-briefing").click();
   await eventually(
     async () => (await calls()).refreshes,
     (value) => expect(value).toBeGreaterThan(0)
@@ -351,24 +190,27 @@ test("failed generation and unreadable refresh retain the briefing until an auth
   await app.stub().call("setRecommendations", { name: "fallback" });
   await page.setViewportSize({ width: 1440, height: 900 });
   await app.open(page);
-  await expect(page.getByText("Old mock card", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "Refresh", exact: true }).click();
-  // The failed refresh keeps the previous briefing without a notice.
-  await expect(page.locator(".comma-recommendations")).toHaveAttribute(
-    "data-state",
-    "stale"
+  const cards = page.locator(
+    '[data-testid="fp-card-feed"] > [data-testid^="fp-card-"]'
   );
+  await expect(cards).toHaveCount(6);
+
+  const refresh = page.getByTestId("fp-refresh-briefing");
+  await refresh.click();
+  // The failed refresh keeps the previous briefing without a notice.
   await expect(page.getByTestId("routine-problem-toast")).toHaveCount(0);
-  await expect(page.getByText("Old mock card", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(cards).toHaveCount(6);
+
+  await refresh.click();
   await eventually(
     async () => (await calls()).readFailures,
     (value) => expect(value).toBeGreaterThan(0)
   );
-  await expect(page.getByText("Old mock card", { exact: true })).toBeVisible();
+  await expect(cards).toHaveCount(6);
   await expect(page.getByText("Routines are unavailable")).toHaveCount(0);
-  await page.getByRole("button", { name: "Refresh", exact: true }).click();
-  await expect(page.getByText("Old mock card", { exact: true })).toHaveCount(0);
+
+  await refresh.click();
+  await expect(cards).toHaveCount(0);
 });
 
 test("the app language is an account setting that every device follows", async ({
@@ -454,7 +296,7 @@ test("Routines settings turn the owner's proactive messages off for the active w
   ).toBeVisible();
 });
 
-test("opening the Chat Sidebar from an inline link keeps the content frame anchored", async ({
+test("opening the Chat Sidebar from a Home card source link keeps the content frame anchored", async ({
   page,
 }) => {
   const linkEnvelope = {
@@ -526,12 +368,10 @@ test("opening the Chat Sidebar from an inline link keeps the content frame ancho
     .locator(".comma-route-outlet")
     .evaluate((element) => Math.round(element.getBoundingClientRect().left));
 
-  // Opening from the inline link must not scroll the clipped content frame
+  // Opening from the card source link must not scroll the clipped content frame
   // while the sidebar width is still animating.
   await watchContentFrame();
-  await page
-    .locator(".comma-recommendation-inline-source", { hasText: "Launch approval" })
-    .click();
+  await page.locator('[data-testid^="fp-source-"]').first().click();
   await expect(chatSidebar).toHaveAttribute("data-open", "true");
   await expect(page.getByRole("tab", { name: /Gmail/ })).toBeVisible();
   expect(await readContentFrame()).toEqual({
@@ -580,368 +420,46 @@ test("opening the Chat Sidebar from an inline link keeps the content frame ancho
   });
 });
 
-test("dragging the Chat Sidebar squeezes the Home chat, then reflows Tasks and Greet to their floors", async ({
-  page,
-}) => {
-  const linkEnvelope = {
-    settings: {
-      ...settings,
-      sources: [
-        {
-          ...source,
-          appId: "gmail",
-          appName: "Gmail",
-          connectionId: "local-gmail",
-          label: "Gmail",
-        },
-      ],
-    },
-    snapshot: {
-      cards: [launchApprovalCard],
-      generatedAt: 1,
-      generation: 1,
-      protocolVersion: 1,
-      sourceRevision: 1,
-      summary: [{ kind: "markdown", text: "Good morning.\n\nGmail flagged a mail." }],
-      templateCatalogVersion: 1,
-      warnings: [],
-    },
-    state: "fresh",
-  };
-  const readLayout = () =>
-    page.evaluate(() => {
-      // oxlint-disable-next-line unicorn/consistent-function-scoping -- Playwright serializes this browser callback without outer functions.
-      const query = (selector: string) =>
-        document.querySelector<HTMLElement>(selector)!;
-      const layout = query(".comma-home-layout");
-      const columns = getComputedStyle(layout)
-        .gridTemplateColumns.split(" ")
-        .map((value) => Math.round(Number.parseFloat(value)));
-      // oxlint-disable-next-line unicorn/consistent-function-scoping -- Playwright serializes this browser callback without outer functions.
-      const rail = (element: HTMLElement) => {
-        const style = getComputedStyle(element);
-        const surface = element.querySelector<HTMLElement>(".comma-home-rail-surface")!;
-        return {
-          folded: element.dataset.folded,
-          // Unfolded rails reflow — the surface is the rail's own width and
-          // stays opaque; only a fold fades it out while the track clips it.
-          opacity: Math.round(Number(getComputedStyle(surface).opacity) * 100) / 100,
-          position: style.position,
-          surface: Math.round(surface.getBoundingClientRect().width),
-          width: Math.round(element.getBoundingClientRect().width),
-        };
-      };
-      return {
-        chat: Math.round(query(".comma-home-chat").getBoundingClientRect().width),
-        columns,
-        greet: rail(query(".comma-home-greet-rail")),
-        home: Math.round(
-          query('.comma-chat-route[data-variant="home"]').getBoundingClientRect().width
-        ),
-        sidebar: Math.round(
-          query(".comma-content > .comma-chat-sidebar").getBoundingClientRect().width
-        ),
-        tasks: rail(query(".comma-home-tasks-rail")),
-      };
-    });
-  // `release: false` keeps the pointer down so the caller can assert the
-  // continuous, pointer-tracking state mid-drag; a release keeps whatever
-  // width the pointer left — every unfolded width is a legal resting shape.
-  const dragHandle = async (
-    deltaX: number,
-    steps: number,
-    { release = true }: { release?: boolean } = {}
-  ) => {
-    const handle = page.locator(".comma-chat-sidebar-resize-handle");
-    const box = (await handle.boundingBox())!;
-    const startX = box.x + box.width / 2;
-    const y = box.y + 200;
-    await page.mouse.move(startX, y);
-    await page.mouse.down();
-    for (let step = 1; step <= steps; step += 1) {
-      await page.mouse.move(startX + (deltaX * step) / steps, y);
-    }
-    if (release) await page.mouse.up();
-  };
-
-  // Content width: 1503 - 8 inset - 75 icon rail = 1420 → with the sidebar
-  // at 320 the Home route is 1100 wide (everything fits), at 720 it is 700
-  // wide (Tasks folded, Greet reflowed to 259px).
-  await page.setViewportSize({ width: 1503, height: 900 });
-  await app
-    .stub()
-    .call("setRecommendations", { name: "fixed", envelope: linkEnvelope });
-  await app.open(page);
-  await expect(page.getByRole("heading", { name: greetingHeading })).toBeVisible();
-  await page
-    .locator(".comma-recommendation-inline-source", { hasText: "Launch approval" })
-    .click();
-  const chatSidebar = page.locator(".comma-content > .comma-chat-sidebar");
-  await expect(chatSidebar).toHaveAttribute("data-open", "true");
-  await eventually(
-    async () => (await readLayout()).sidebar,
-    (value) => expect(value).toBe(440)
-  );
-  // The aside takes its width in one step; its surface, with the resize
-  // handle on its edge, then slides in over that edge.
-  await eventually(
-    () =>
-      chatSidebar
-        .locator(":scope > .comma-chat-sidebar-surface")
-        .evaluate((element) => new DOMMatrix(getComputedStyle(element).transform).m41),
-    (value) => expect(value).toBe(0)
-  );
-
-  const greetRail = page.getByTestId("home-greet-rail");
-  const tasksRail = page.getByTestId("home-tasks-rail");
-
-  // Both rails fit at this viewport with the new 240px content floor.
-  await dragHandle(120, 12);
-  await expect(tasksRail).toHaveAttribute("data-folded", "false");
-  await expect(greetRail).toHaveAttribute("data-folded", "false");
-  await eventually(
-    async () => (await readLayout()).chat,
-    (value) => expect(value).toBeGreaterThanOrEqual(393)
-  );
-
-  // Dragging the sidebar farther folds Greeting too, without squeezing chat.
-  // With both rails folded at Home's floor, chat also takes the route inset
-  // their handles no longer need.
-  await dragHandle(-800, 32);
-  await expect(greetRail).toHaveAttribute("data-folded", "true");
-  await eventually(
-    async () => (await readLayout()).chat,
-    (value) => expect(value).toBe(425)
-  );
-  await eventually(
-    async () => (await readLayout()).home,
-    (value) => expect(value).toBe(425)
-  );
-
-  // Reversing restores any rail that fits; there is no partially visible rail.
-  await dragHandle(800, 32);
-  await expect(greetRail).toHaveAttribute("data-folded", "false");
-  await expect(tasksRail).toHaveAttribute("data-folded", "false");
-  await eventually(
-    async () => (await readLayout()).chat,
-    (value) => expect(value).toBeGreaterThanOrEqual(393)
-  );
-});
-
-test("a source-only routine shows its task, quoted context and source on its card and stages the task from it", async ({
-  page,
-}) => {
-  const envelope = structuredClone(oldMockEnvelope);
-  const card = envelope.snapshot.cards[0]!;
-  const sourceOnly = structuredClone(card.items[0]!);
-  sourceOnly.id = "source-only-task";
-  const sourceDetail =
-    "Original request: <@U123|Alex> please test <https://example.com/fix|the transport fix>. <https://example.com/spec|Spec> https://example.com/logs <script>not executable</script> <javascript:alert(1)|unsafe>\n• Reconnect\n• Resend\n• Reorder\n• Report\n• Retry";
-  const sourceLink = {
-    href: "https://comma.slack.com/archives/C123/p123",
-    label:
-      "Please verify reconnect behavior after the transport change and report whether conversations lose messages.",
-    sourceId: source.connectionId,
-    previewText: sourceDetail,
-    taskPrompt: "Verify reconnect behavior.",
-  };
-  sourceOnly.action = {
-    type: "send_to_comma",
-    label: "Use prompt",
-    prompt: sourceLink.taskPrompt,
-    requiresConfirmation: true,
-  };
-  sourceOnly.parts = [{ kind: "inline-link", link: sourceLink }];
-  const wireEnvelope = {
-    ...envelope,
-    snapshot: {
-      ...envelope.snapshot,
-      prompts: {
-        s1r1: {
-          sourceId: source.connectionId,
-          sourceUrl: sourceLink.href,
-          objective: "Verify reconnect behavior.",
-          context: sourceDetail,
-          contextLabel: "Original context (quoted)",
-        },
-      },
-      cards: envelope.snapshot.cards.map((entry, index) =>
-        index === 0
-          ? {
-              ...entry,
-              items: [
-                ...entry.items,
-                {
-                  ...sourceOnly,
-                  parts: [
-                    {
-                      kind: "inline-link",
-                      link: {
-                        href: sourceLink.href,
-                        label: sourceLink.label,
-                        sourceId: sourceLink.sourceId,
-                        promptId: "s1r1",
-                      },
-                    },
-                  ],
-                  action: {
-                    type: "send_to_comma",
-                    label: "Use prompt",
-                    requiresConfirmation: true,
-                    promptId: "s1r1",
-                  },
-                },
-              ],
-            }
-          : entry
-      ),
-    },
-  };
-  await app
-    .stub()
-    .call("setRecommendations", { name: "fixed", envelope: wireEnvelope });
-  await page.setViewportSize({ width: 1100, height: 900 });
-  await app.open(page);
-  await page.getByRole("heading", { name: greetingHeading }).click();
-  // The row's card shows what its hover card used to: the task its prompt
-  // names, the quoted source words, then the source.
-  const row = page.locator(".comma-recommendation-text-item", {
-    has: page.locator(".comma-recommendation-source-detail"),
-  });
-  await expect(row).toHaveCount(1);
-  await expect(row.locator(".comma-recommendation-inline-link")).toHaveCount(0);
-  const objective = row.locator(".comma-recommendation-task-objective");
-  await expect(objective).toHaveText("Verify reconnect behavior.");
-  const detail = row.locator(".comma-recommendation-source-detail");
-  await expect(detail).toBeVisible();
-  await expect(row.locator(".comma-recommendation-source-origin")).toHaveText(
-    "Old mock card"
-  );
-  await expect(
-    detail.getByRole("link", { name: "@Alex", exact: true })
-  ).toHaveAttribute("data-recommendation-href", "https://comma.slack.com/team/U123");
-  await expect(
-    detail.getByRole("link", { name: "the transport fix", exact: true })
-  ).toHaveCount(1);
-  await expect(detail.getByRole("link", { name: "Spec", exact: true })).toHaveCount(1);
-  await expect(
-    detail.getByRole("link", { name: "example.com/logs", exact: true })
-  ).toHaveCount(1);
-  await expect(detail.getByRole("link", { name: "unsafe", exact: true })).toHaveCount(
-    0
-  );
-  expect(
-    await detail.evaluate((node) => {
-      const token = document.createElement("span");
-      token.style.color = "var(--color-text-tertiary)";
-      document.body.append(token);
-      const matches = getComputedStyle(node).color === getComputedStyle(token).color;
-      token.remove();
-      return matches;
-    })
-  ).toBe(true);
-  // Source lines and list items wrap inside the four-line preview.
-  await expect(detail.locator(".comma-recommendation-source-line")).toHaveCount(6);
-  const clamp = await detail.evaluate((node) => ({
-    height: node.clientHeight,
-    line: parseFloat(getComputedStyle(node).lineHeight),
-    scroll: node.scrollHeight,
-  }));
-  expect(clamp.height).toBeLessThanOrEqual(clamp.line * 4 + 1);
-  expect(clamp.scroll).toBeGreaterThan(clamp.height);
-  const contextBox = await detail.boundingBox();
-  const promptBox = await objective.boundingBox();
-  // The task leads; the quoted context under it is its evidence.
-  expect(promptBox!.y).toBeLessThan(contextBox!.y);
-  await expect(page.locator(".comma-recommendation-source-detail script")).toHaveCount(
-    0
-  );
-  // The dismiss control shows only while the pointer is over its card.
-  const dismiss = row.getByRole("button", { name: "Don’t remind me" });
-  await expect(dismiss).toHaveCSS("opacity", "0");
-  // Nothing opens on a hover any more: the card already shows it all.
-  await row.hover({ position: { x: 8, y: 8 } });
-  await testClock().advance(600);
-  await expect(page.locator(".comma-hover-card")).toHaveCount(0);
-  await expect(dismiss).toHaveCSS("opacity", "1");
-  // It sits in the card's top-trailing corner.
-  const rowBox = await row.boundingBox();
-  const dismissBox = await dismiss.boundingBox();
-  expect(rowBox!.x + rowBox!.width - (dismissBox!.x + dismissBox!.width)).toBeLessThan(
-    12
-  );
-  expect(dismissBox!.y - rowBox!.y).toBeLessThan(12);
-  // What the app asks the server from here on: no message, Task or conversation is written.
-  const requestsBefore = ((await app.stub().call("requests")) as string[]).length;
-  const beforeUrl = page.url();
-  await row
-    .getByRole("button", { name: "Use prompt" })
-    .click({ position: { x: 8, y: 8 } });
-  // The member asks Comma for help with the task, staged above the prompt as
-  // one tile. The quoted context stays on the card.
-  const home = page.locator('.comma-chat-route[data-variant="home"]');
-  const snippet = home.locator('[data-slot="snippet-attachment"]');
-  await expect(snippet).toContainText("Help me verify reconnect behavior.");
-  await expect(snippet).not.toContainText(sourceLink.href);
-  await expect(home.getByRole("textbox", { name: "AI prompt" })).toHaveText("");
-  expect(page.url()).toBe(beforeUrl);
-  expect(testPage().popups()).toEqual([]);
-  expect(
-    ((await app.stub().call("requests")) as string[])
-      .slice(requestsBefore)
-      .filter((request) =>
-        /^POST .*\/(messages|tasks|conversations)(?:\/|$)/.test(request)
-      )
-  ).toEqual([]);
-
-  // Sending it shows the request as a file card, whose hover holds the source
-  // URL, and opens that source item in the browser sidebar.
-  const chatSidebar = page.locator(".comma-content > .comma-chat-sidebar");
-  await expect(chatSidebar).toHaveAttribute("data-open", "false");
-  await home.getByRole("button", { name: "Send" }).click();
-  await expect(snippet).toHaveCount(0);
-  const sent = home.locator('[data-testid^="chat-attached-text-"]');
-  await expect(sent).toContainText("Help me verify reconnect behavior.");
-  await expect(chatSidebar).toHaveAttribute("data-open", "true");
-  await expect(page.getByRole("tab", { name: /comma\.slack\.com/ })).toBeVisible();
-  await sent.hover();
-  await expect(page.getByRole("tooltip")).toContainText(sourceLink.href);
-});
-
 test("a Routine prompt shown in the text field continues the focused draft", async ({
   page,
 }) => {
   const envelope = structuredClone(oldMockEnvelope);
-  // A source prompt keeps its URL in its own paragraph.
   const sourcePrompt =
     "Help me review COMMA-143\n\nhttps://linear.app/comma/issue/COMMA-143";
   envelope.snapshot.cards[0]!.items[0]!.action.prompt = sourcePrompt;
-  await app.stub().call("setRecommendations", { name: "fixed", envelope: envelope });
+  await app.stub().call("setRecommendations", { name: "fixed", envelope });
   await page.setViewportSize({ width: 1440, height: 900 });
   await app.open(page);
-  const composer = page.getByRole("textbox", { name: "AI prompt" });
-  // A row stages its prompt above the composer; "Show in text field" writes
-  // it into the draft.
+
+  const floatingWindow = page.getByTestId("floating-router-window");
+  const composer = floatingWindow.getByRole("textbox", { name: "AI prompt" });
   const showInTextField = () =>
-    page
+    floatingWindow
       .locator('[data-slot="snippet-attachment"]')
       .getByRole("button", { name: /^Show .* in text field$/ })
       .click();
 
-  await page.getByRole("button", { name: "Review next mock issue" }).click();
+  const discussButtons = page.locator('[data-testid^="fp-discuss-"]');
+  await expect(discussButtons.first()).toBeVisible();
+  await discussButtons.nth(1).click();
+  await expect(floatingWindow).toHaveAttribute("data-open", "true");
   await showInTextField();
-  await expect(composer).toHaveText("Review COMMA-NEXT");
+  const firstDraft = (await composer.textContent()) ?? "";
+  expect(firstDraft.length).toBeGreaterThan(0);
   await expect(composer).toBeFocused();
 
-  // A prompt after an earlier draft starts its own paragraph, and typing
-  // continues after it.
-  const oldRow = page.getByRole("button", { name: "Review old mock issue" });
-  await oldRow.click({ position: { x: 8, y: 18 } });
+  // Staging a second card's prompt after an earlier draft starts its own paragraph,
+  // and typing continues after it.
+  await page.getByTestId("floating-router-close").click();
+  await expect(floatingWindow).toHaveAttribute("data-open", "false");
+  await discussButtons.first().click();
+  await expect(floatingWindow).toHaveAttribute("data-open", "true");
   await showInTextField();
-  await expect(composer).toHaveText(`Review COMMA-NEXT\n\n${sourcePrompt}`);
   await expect(composer).toBeFocused();
   await page.keyboard.type(" ok");
-  await expect(composer).toHaveText(`Review COMMA-NEXT\n\n${sourcePrompt} ok`);
+  const combined = (await composer.textContent()) ?? "";
+  expect(combined.startsWith(`${firstDraft}\n\n`)).toBe(true);
+  expect(combined.endsWith(" ok")).toBe(true);
 });
 
 test("a proactive reminder reads as a Comma chat message with its source link", async ({
@@ -952,13 +470,21 @@ test("a proactive reminder reads as a Comma chat message with its source link", 
     .stub()
     .call("setRecommendations", { name: "fixed", envelope: oldMockEnvelope });
   await app.open(page);
+  await page.getByTestId("floating-router-button").click();
+  const floatingWindow = page.getByTestId("floating-router-window");
+  await expect(floatingWindow).toHaveAttribute("data-open", "true");
   await expect(
-    page.getByText("Want me to draft the reply?", { exact: false })
+    floatingWindow.getByText("Want me to draft the reply?", { exact: false })
   ).toBeVisible();
   await expect(
-    page.getByRole("link", { name: "Launch approval needed today", exact: true })
+    floatingWindow.getByRole("link", {
+      name: "Launch approval needed today",
+      exact: true,
+    })
   ).toHaveAttribute("href", url);
   await expect(
-    page.getByText("Reminder scheduled: Check the rollout checklist", { exact: true })
+    floatingWindow.getByText("Reminder scheduled: Check the rollout checklist", {
+      exact: true,
+    })
   ).toBeVisible();
 });

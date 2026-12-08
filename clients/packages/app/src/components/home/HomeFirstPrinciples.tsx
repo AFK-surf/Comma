@@ -43,7 +43,10 @@ import { normalizeProviderBrandName } from "@comma/ui/components/provider-brand-
 import { useChatSidebarOpen } from "../chat-sidebar/ChatSidebarContext";
 import { LinkProviderIcon } from "../links/linkPreviewCards";
 import { useAvatarUrl } from "../useProfileAvatarUrl";
-import { RecommendationsNoBriefing } from "../recommendations/RecommendationRail";
+import {
+  briefingGreeting,
+  RecommendationsNoBriefing,
+} from "../recommendations/briefingShared";
 import { RoutinesCleared } from "../recommendations/RoutinesCleared";
 import {
   commaHomeGreetPreferredMinWidth,
@@ -51,8 +54,10 @@ import {
   type CommaHomeRailName,
 } from "../shellGeometry";
 import { useCommaSidebar } from "../sidebar/SidebarContext";
+import { useOnboardingOpen } from "../onboarding/onboardingPresence";
 import type { TaskViewModel } from "../tasks/useWorkspaceTasks";
 import { toggleHomeDeskCollapsed, useHomeDeskCollapsed } from "./homeDeskCollapse";
+import { HomeDailyReminders } from "./HomeDailyReminders";
 import {
   HomeLayout,
   HomeRail,
@@ -106,6 +111,8 @@ export interface HomeFirstPrinciplesProps {
    * an empty deck is cleared.
    */
   briefing?: HomeDeskBriefing | undefined;
+  /** Signed-in member's name for the left greeting column on Home. */
+  greetingName?: string | undefined;
   items: readonly HomeReviewItem[];
   /** Opens where the member connects the apps a briefing is made from. */
   onConnectApps?: (() => void) | undefined;
@@ -125,17 +132,27 @@ export interface HomeFirstPrinciplesProps {
   /** Opens a card's Task on its own page (Cmd/Ctrl-click on its Details). */
   onOpenTaskPage?: ((task: TaskViewModel) => void) | undefined;
   onOpenSource?: ((item: HomeReviewItem) => void) | undefined;
-  onOpenUrl?: ((url: string) => void) | undefined;
-  /** Renders the live, always-on Router Chat beside the deck (Proactive-First). */
-  renderRouterChat: (opts: {
-    activeItemId?: string | undefined;
-    deckCollapsed: boolean;
-    focusItem: (id: string) => void;
-    isEmptyWorkspace: boolean;
-    onClearStagedContext: () => void;
-    onToggleDeck: () => void;
-    stagedContext?: StagedRouterContext | undefined;
-  }) => ReactNode;
+  onOpenUrl?:
+    | ((url: string, options?: { sourceId?: string | undefined }) => void)
+    | undefined;
+  /** Active workspace Tasks shown in Home's left daily reminders panel. */
+  tasks?: readonly TaskViewModel[] | undefined;
+  /**
+   * Optional embedded Router Chat renderer (legacy two-hemisphere mode).
+   * When omitted, Home renders the left greeting column beside the Decision Desk
+   * while Router Chat lives in the persistent bottom-right floating launcher.
+   */
+  renderRouterChat?:
+    | ((opts: {
+        activeItemId?: string | undefined;
+        deckCollapsed: boolean;
+        focusItem: (id: string) => void;
+        isEmptyWorkspace: boolean;
+        onClearStagedContext: () => void;
+        onToggleDeck: () => void;
+        stagedContext?: StagedRouterContext | undefined;
+      }) => ReactNode)
+    | undefined;
   /**
    * The result a Task waiting for review is decided on, drawn in its card when
    * the card has no summary of its own (the Task list carries no message text).
@@ -528,6 +545,7 @@ function useDeskNarrow(
  */
 export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
   briefing,
+  greetingName,
   items,
   onConnectApps,
   onDiscuss,
@@ -543,10 +561,12 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
   renderRouterChat,
   renderTaskPreview,
   surfaceActive = true,
+  tasks,
   workspaceId,
 }: HomeFirstPrinciplesProps) {
   const messages = useCommaMessages();
   const locale = useCommaLocale();
+  const onboardingOpen = useOnboardingOpen();
   const isZh =
     locale.toLowerCase().startsWith("zh") ||
     /[\u4e00-\u9fff]/.test(messages.tasks_all());
@@ -642,15 +662,18 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
   );
 
   // The reader cleared the last card just now (not a deck that opened
-  // empty): the cleared note celebrates once.
+  // empty, nor a briefing whose snapshot was revoked to null): the cleared
+  // note celebrates once.
   const [justCleared, setJustCleared] = useState(false);
   const shownCountRef = useRef(deckItems.length);
+  const revokedToNoBriefing =
+    items.length === 0 && Boolean(briefing && !briefing.envelope?.snapshot);
   useLayoutEffect(() => {
     const before = shownCountRef.current;
     shownCountRef.current = deckItems.length;
-    if (deckItems.length > 0) setJustCleared(false);
+    if (deckItems.length > 0 || revokedToNoBriefing) setJustCleared(false);
     else if (before > 0) setJustCleared(true);
-  }, [deckItems.length]);
+  }, [deckItems.length, revokedToNoBriefing]);
 
   const activeItem = useMemo(() => {
     if (deckItems.length === 0) return undefined;
@@ -1914,6 +1937,254 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
   };
 
   const deckLabel = isZh ? "待拍板" : "Decisions";
+  const greetingDateLabel = useMemo(() => {
+    try {
+      return new Intl.DateTimeFormat(locale, {
+        weekday: "short",
+        month: "short",
+        day: "numeric",
+      }).format(new Date(uiClock.now()));
+    } catch {
+      return "";
+    }
+  }, [locale]);
+  const greetingTitle = greetingName
+    ? briefingGreeting(messages, greetingName)
+    : messages.recommendations_fallback_title();
+  const greetingSubtitle =
+    deckItems.length > 0
+      ? messages.home_greeting_pending({ count: deckItems.length })
+      : !briefing || justCleared || briefing.envelope?.snapshot
+        ? messages.recommendations_status_cleared()
+        : undefined;
+
+  const decisionDeckView = (
+    <div className="comma-fp-deck-hemisphere" data-testid="fp-deck-hemisphere">
+      <div className="comma-fp-deck-view">
+        <header className="comma-fp-deck-header">
+          <div className="comma-fp-deck-header-left">
+            <h2 className="comma-fp-deck-title">{isZh ? "待拍板" : "To decide"}</h2>
+            {/* Cleared, the feed itself says so: the header stays bare. */}
+            {deckItems.length > 0 ? (
+              <span className="comma-fp-deck-count" data-testid="fp-deck-counter">
+                {deckItems.length}
+              </span>
+            ) : null}
+          </div>
+
+          {snoozedEntries.length > 0 ? (
+            <button
+              aria-expanded={snoozedOpen}
+              className="comma-fp-later-link"
+              data-active={snoozedOpen ? "true" : undefined}
+              data-testid="fp-later-toggle"
+              onClick={() => {
+                if (snoozedOpen) {
+                  captureCardTops();
+                  setSnoozedOpen(false);
+                  return;
+                }
+                // The tray opens at the top of the feed: go there, where
+                // it fades in, instead of opening out of sight.
+                const viewport = deckScrollRef.current;
+                if (viewport) viewport.scrollTop = 0;
+                captureCardTops();
+                setSnoozedOpen(true);
+              }}
+              type="button"
+            >
+              <ClockIcon aria-hidden className="size-3.5" />
+              <span>
+                {messages.home_review_snoozed_count({
+                  count: snoozedEntries.length,
+                })}
+              </span>
+            </button>
+          ) : null}
+          {onRefreshBriefing ? (
+            <Tooltip
+              content={messages.home_review_refresh_briefing()}
+              placement="bottom"
+            >
+              <AriaButton
+                aria-label={messages.home_review_refresh_briefing()}
+                className="comma-fp-refresh-btn"
+                data-refreshing={isRefreshingBriefing ? "true" : undefined}
+                data-testid="fp-refresh-briefing"
+                isDisabled={isRefreshingBriefing || refreshBriefingDisabled}
+                onPress={onRefreshBriefing}
+              >
+                {isRefreshingBriefing ? (
+                  <LoadingCircleIcon aria-hidden className="motion-safe:animate-spin" />
+                ) : (
+                  <ReloadIcon aria-hidden />
+                )}
+              </AriaButton>
+            </Tooltip>
+          ) : null}
+        </header>
+
+        <ScrollArea
+          className="comma-fp-deck-scroll"
+          contentClassName="comma-fp-deck-scroll-content"
+          edgeEffect="mask"
+          edgeMask={{ startSize: 12 }}
+          orientation="vertical"
+          ref={deckScrollRef}
+          scrollbarVisibility="scroll"
+        >
+          {lastCompleted ? (
+            <div
+              className="comma-fp-settled-banner"
+              data-testid="fp-settled-banner"
+              key={lastCompleted.id}
+            >
+              <CircleCheckIcon aria-hidden className="comma-review-settled-icon" />
+              <span className="comma-review-settled-text">{lastCompleted.summary}</span>
+              {lastCompleted.kind === "completed" ? null : (
+                <button
+                  className="comma-review-undo-button"
+                  data-testid="fp-settled-undo"
+                  onClick={() => handleUndoSettled(lastCompleted)}
+                  type="button"
+                >
+                  {messages.home_review_undo()}
+                </button>
+              )}
+            </div>
+          ) : null}
+
+          {snoozedOpen && snoozedEntries.length > 0 ? (
+            <div className="comma-fp-snoozed-tray" data-testid="fp-snoozed-tray">
+              <div className="comma-fp-snoozed-tray-head">
+                <span>{isZh ? "稍后处理清单" : "Snoozed for later"}</span>
+                <button
+                  aria-label={isZh ? "关闭" : "Close"}
+                  className="comma-review-icon-btn"
+                  onClick={() => {
+                    captureCardTops();
+                    setSnoozedOpen(false);
+                  }}
+                  type="button"
+                >
+                  <XIcon aria-hidden className="size-3.5" />
+                </button>
+              </div>
+              <ul className="comma-review-snoozed-list">
+                {snoozedEntries.map((entry) => (
+                  <li
+                    className="comma-review-snoozed-row"
+                    key={`${entry.kind}:${entry.key}`}
+                  >
+                    <div className="comma-review-snoozed-copy">
+                      <span className="comma-review-snoozed-title">{entry.title}</span>
+                      <span className="comma-review-snoozed-time">{entry.label}</span>
+                    </div>
+                    <button
+                      className="comma-review-restore-button"
+                      onClick={() => {
+                        unsnoozeReviewItem(workspaceId, entry.kind, entry.key);
+                        captureCardTops();
+                        setSnoozedOpen(false);
+                      }}
+                      type="button"
+                    >
+                      {messages.home_review_restore()}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
+          {deckItems.length > 0 ? (
+            <div className="comma-fp-feed" data-testid="fp-card-feed" ref={setFeedNode}>
+              <div aria-hidden className="comma-fp-feed-ghosts" />
+              {deckItems.map(renderFeedCard)}
+            </div>
+          ) : briefing && !justCleared && !briefing.envelope?.snapshot ? (
+            // No briefing made yet: the feed's place says what it
+            // waits for (an app to read, a run), centred as the
+            // cleared note is.
+            <div className="comma-fp-deck-empty" data-testid="fp-briefing-empty">
+              <RecommendationsNoBriefing
+                discovering={briefing.discovering}
+                envelope={briefing.envelope}
+                isRefreshing={isRefreshingBriefing}
+                onConnectApps={onConnectApps}
+              />
+            </div>
+          ) : (
+            // Cleared: the feed's own place says so, centred in
+            // the rail.
+            // Cleared by the reader's own hand, it celebrates as the
+            // briefing does (RoutinesCleared): once, then it rests.
+            <div className="comma-fp-deck-empty" data-testid="fp-cleared-state">
+              <RoutinesCleared
+                celebrate={justCleared}
+                detail={messages.home_deck_cleared_detail()}
+                title={messages.home_deck_cleared_title()}
+              />
+            </div>
+          )}
+        </ScrollArea>
+      </div>
+    </div>
+  );
+
+  if (!renderRouterChat) {
+    return (
+      <div
+        className="comma-fp-desk"
+        ref={setDeskNode}
+        data-deck-collapsed="false"
+        data-deck-mode={deckMode}
+        data-layout="greeting-desk"
+        data-onboarding-hold={onboardingOpen ? "true" : undefined}
+        data-testid="home-first-principles"
+      >
+        <div className="comma-fp-greeting-shell" data-testid="home-desk-layout">
+          <aside
+            aria-label={messages.home_greet_panel()}
+            className="comma-fp-greeting-col"
+            data-testid="fp-greeting-column"
+          >
+            {greetingDateLabel ? (
+              <p className="comma-fp-greeting-date" data-testid="fp-greeting-date">
+                {greetingDateLabel}
+              </p>
+            ) : null}
+            <h1 className="comma-fp-greeting-title" data-testid="fp-greeting-title">
+              {greetingTitle}
+            </h1>
+            {greetingSubtitle ? (
+              <p
+                className="comma-fp-greeting-subtitle"
+                data-testid="fp-greeting-subtitle"
+              >
+                {greetingSubtitle}
+              </p>
+            ) : null}
+            <HomeDailyReminders
+              discovering={briefing?.discovering}
+              envelope={briefing?.envelope}
+              items={deckItems}
+              onConnectApps={onConnectApps}
+              onFocusItem={focusItem}
+              onOpenTask={onOpenTaskPage}
+              onOpenUrl={onOpenUrl}
+              tasks={tasks}
+            />
+          </aside>
+
+          <section aria-label={deckLabel} className="comma-fp-greeting-deck">
+            {decisionDeckView}
+          </section>
+        </div>
+      </div>
+    );
+  }
+
   const routerChat = (
     <HomeRailFoldProvider state={routerChatRailState}>
       {renderRouterChat({
@@ -1935,6 +2206,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
         ref={setDeskNode}
         data-deck-collapsed={deckCollapsed ? "true" : "false"}
         data-deck-mode={deckMode}
+        data-onboarding-hold={onboardingOpen ? "true" : undefined}
         data-testid="home-first-principles"
       >
         <HomeLayout testId="home-desk-layout">
@@ -1954,204 +2226,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
           />
           {/* Trailing rail: Scrollable Editorial Card Feed */}
           <HomeRail id={DECK_PANEL_ID} label={deckLabel} name={DECK_RAIL}>
-            <div className="comma-fp-deck-hemisphere" data-testid="fp-deck-hemisphere">
-              <div className="comma-fp-deck-view">
-                <header className="comma-fp-deck-header">
-                  <div className="comma-fp-deck-header-left">
-                    <h2 className="comma-fp-deck-title">
-                      {isZh ? "待拍板" : "To decide"}
-                    </h2>
-                    {/* Cleared, the feed itself says so: the header stays bare. */}
-                    {deckItems.length > 0 ? (
-                      <span
-                        className="comma-fp-deck-count"
-                        data-testid="fp-deck-counter"
-                      >
-                        {deckItems.length}
-                      </span>
-                    ) : null}
-                  </div>
-
-                  {snoozedEntries.length > 0 ? (
-                    <button
-                      aria-expanded={snoozedOpen}
-                      className="comma-fp-later-link"
-                      data-active={snoozedOpen ? "true" : undefined}
-                      data-testid="fp-later-toggle"
-                      onClick={() => {
-                        if (snoozedOpen) {
-                          captureCardTops();
-                          setSnoozedOpen(false);
-                          return;
-                        }
-                        // The tray opens at the top of the feed: go there, where
-                        // it fades in, instead of opening out of sight.
-                        const viewport = deckScrollRef.current;
-                        if (viewport) viewport.scrollTop = 0;
-                        captureCardTops();
-                        setSnoozedOpen(true);
-                      }}
-                      type="button"
-                    >
-                      <ClockIcon aria-hidden className="size-3.5" />
-                      <span>
-                        {messages.home_review_snoozed_count({
-                          count: snoozedEntries.length,
-                        })}
-                      </span>
-                    </button>
-                  ) : null}
-                  {onRefreshBriefing ? (
-                    <Tooltip
-                      content={messages.home_review_refresh_briefing()}
-                      placement="bottom"
-                    >
-                      <AriaButton
-                        aria-label={messages.home_review_refresh_briefing()}
-                        className="comma-fp-refresh-btn"
-                        data-refreshing={isRefreshingBriefing ? "true" : undefined}
-                        data-testid="fp-refresh-briefing"
-                        isDisabled={isRefreshingBriefing || refreshBriefingDisabled}
-                        onPress={onRefreshBriefing}
-                      >
-                        {isRefreshingBriefing ? (
-                          <LoadingCircleIcon
-                            aria-hidden
-                            className="motion-safe:animate-spin"
-                          />
-                        ) : (
-                          <ReloadIcon aria-hidden />
-                        )}
-                      </AriaButton>
-                    </Tooltip>
-                  ) : null}
-                </header>
-
-                <ScrollArea
-                  className="comma-fp-deck-scroll"
-                  contentClassName="comma-fp-deck-scroll-content"
-                  edgeEffect="mask"
-                  edgeMask={{ startSize: 12 }}
-                  orientation="vertical"
-                  ref={deckScrollRef}
-                  scrollbarVisibility="scroll"
-                >
-                  {lastCompleted ? (
-                    <div
-                      className="comma-fp-settled-banner"
-                      data-testid="fp-settled-banner"
-                      key={lastCompleted.id}
-                    >
-                      <CircleCheckIcon
-                        aria-hidden
-                        className="comma-review-settled-icon"
-                      />
-                      <span className="comma-review-settled-text">
-                        {lastCompleted.summary}
-                      </span>
-                      {lastCompleted.kind === "completed" ? null : (
-                        <button
-                          className="comma-review-undo-button"
-                          data-testid="fp-settled-undo"
-                          onClick={() => handleUndoSettled(lastCompleted)}
-                          type="button"
-                        >
-                          {messages.home_review_undo()}
-                        </button>
-                      )}
-                    </div>
-                  ) : null}
-
-                  {snoozedOpen && snoozedEntries.length > 0 ? (
-                    <div
-                      className="comma-fp-snoozed-tray"
-                      data-testid="fp-snoozed-tray"
-                    >
-                      <div className="comma-fp-snoozed-tray-head">
-                        <span>{isZh ? "稍后处理清单" : "Snoozed for later"}</span>
-                        <button
-                          aria-label={isZh ? "关闭" : "Close"}
-                          className="comma-review-icon-btn"
-                          onClick={() => {
-                            captureCardTops();
-                            setSnoozedOpen(false);
-                          }}
-                          type="button"
-                        >
-                          <XIcon aria-hidden className="size-3.5" />
-                        </button>
-                      </div>
-                      <ul className="comma-review-snoozed-list">
-                        {snoozedEntries.map((entry) => (
-                          <li
-                            className="comma-review-snoozed-row"
-                            key={`${entry.kind}:${entry.key}`}
-                          >
-                            <div className="comma-review-snoozed-copy">
-                              <span className="comma-review-snoozed-title">
-                                {entry.title}
-                              </span>
-                              <span className="comma-review-snoozed-time">
-                                {entry.label}
-                              </span>
-                            </div>
-                            <button
-                              className="comma-review-restore-button"
-                              onClick={() => {
-                                unsnoozeReviewItem(workspaceId, entry.kind, entry.key);
-                                captureCardTops();
-                                setSnoozedOpen(false);
-                              }}
-                              type="button"
-                            >
-                              {messages.home_review_restore()}
-                            </button>
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  ) : null}
-
-                  {deckItems.length > 0 ? (
-                    <div
-                      className="comma-fp-feed"
-                      data-testid="fp-card-feed"
-                      ref={setFeedNode}
-                    >
-                      <div aria-hidden className="comma-fp-feed-ghosts" />
-                      {deckItems.map(renderFeedCard)}
-                    </div>
-                  ) : briefing && !justCleared && !briefing.envelope?.snapshot ? (
-                    // No briefing made yet: the feed's place says what it
-                    // waits for (an app to read, a run), centred as the
-                    // cleared note is.
-                    <div
-                      className="comma-fp-deck-empty"
-                      data-testid="fp-briefing-empty"
-                    >
-                      <RecommendationsNoBriefing
-                        discovering={briefing.discovering}
-                        envelope={briefing.envelope}
-                        isRefreshing={isRefreshingBriefing}
-                        onConnectApps={onConnectApps}
-                      />
-                    </div>
-                  ) : (
-                    // Cleared: the feed's own place says so, centred in
-                    // the rail.
-                    // Cleared by the reader's own hand, it celebrates as the
-                    // briefing does (RoutinesCleared): once, then it rests.
-                    <div className="comma-fp-deck-empty" data-testid="fp-cleared-state">
-                      <RoutinesCleared
-                        celebrate={justCleared}
-                        detail={messages.home_deck_cleared_detail()}
-                        title={messages.home_deck_cleared_title()}
-                      />
-                    </div>
-                  )}
-                </ScrollArea>
-              </div>
-            </div>
+            {decisionDeckView}
           </HomeRail>
         </HomeLayout>
       </div>

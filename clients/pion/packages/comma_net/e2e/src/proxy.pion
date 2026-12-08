@@ -1,0 +1,290 @@
+// The transport through an HTTP proxy, over loopback sockets: a scripted proxy (CONNECT tunnels, absolute-form HTTP,
+// Basic credentials it checks) in front of a scripted origin. Checks that a tunnel reaches the origin and a request
+// goes there and back through it, that an HTTPS exchange asks for its tunnel with the proxy's credentials, that HTTP
+// goes in absolute form, that wrong credentials get the proxy's 407, and that NO_PROXY, no proxy and a proxy that does
+// not answer all leave the request direct.
+
+import "comma_net"
+import "comma_protocol"
+import "comma_tls"
+
+let PROXY_AUTH : String = "Basic YWxpY2U6czNjcmV0"
+
+struct MockProxy {
+  fd : Int
+  port : Int
+  // One line per request the proxy took: its request line, "|", its proxy-authorization ("-" none).
+  log : Mutex[Array[String]]
+  stop : AtomicInt
+  // The CONNECT port answered 200 and then closed at once (an HTTPS handshake that cannot complete).
+  close_port : AtomicInt
+}
+
+struct MockOrigin {
+  fd : Int
+  port : Int
+  log : Mutex[Array[String]]
+  stop : AtomicInt
+}
+
+// A request's head (to its blank line), read a byte at a time so nothing after it is taken; "" at the end of the
+// stream.
+fn read_head(w : World, fd : Int) -> String {
+  let sb = StringBuilder::new()
+  while true {
+    let got = tcp_read(w, fd, 1)
+    if got.length() == 0 {
+      return ""
+    }
+    sb.write_string(got)
+    let s = sb.to_string()
+    if s.ends_with("\r\n\r\n") || s.length() > 65536 {
+      return s
+    }
+  }
+  ""
+}
+
+fn read_all(w : World, fd : Int) -> String {
+  let sb = StringBuilder::new()
+  while true {
+    let got = tcp_read(w, fd, 65536)
+    if got.length() == 0 {
+      break
+    }
+    sb.write_string(got)
+  }
+  sb.to_string()
+}
+
+fn log_line(l : Mutex[Array[String]], line : String) -> Unit {
+  l.with_lock(fn(a : Array[String]) -> Unit { a.push(line) })
+}
+
+fn logged(l : Mutex[Array[String]]) -> Array[String] {
+  let out : Array[String] = []
+  l.with_lock(fn(a : Array[String]) -> Unit {
+    for x in a {
+      out.push(x)
+    }
+  })
+  out
+}
+
+// `host:port` (an IPv6 host in brackets).
+fn split_target(t : String) -> (String, Int) {
+  let mut c = t.length() - 1
+  while c >= 0 && t.slice(c, c + 1) != ":" {
+    c = c - 1
+  }
+  if c < 0 {
+    return (t, 80)
+  }
+  let host = t.slice(0, c)
+  let h = if host.starts_with("[") && host.ends_with("]") { host.slice(1, host.length() - 1) } else { host }
+  (h, t.slice(c + 1, t.length()).to_int().unwrap_or(0))
+}
+
+// `head` sent to host:port, its whole answer handed back to `client`.
+fn relay_once(w : World, client : Int, host : String, port : Int, head : String) -> Unit {
+  let t = tcp_connect(w, host, port)
+  if t < 0 {
+    let _ = tcp_write(w, client, "HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+    return
+  }
+  let _ = tcp_write(w, t, head)
+  let _ = tcp_write(w, client, read_all(w, t))
+  tcp_close(w, t)
+}
+
+fn serve_proxy(w : World, px : MockProxy, c : Int) -> Unit {
+  let head = read_head(w, c)
+  if head == "" {
+    tcp_close(w, c)
+    return
+  }
+  let first = head.split("\r\n")[0]
+  let auth = header_of(head, "proxy-authorization")
+  log_line(px.log, first + "|" + (if auth == "" { "-" } else { auth }))
+  if auth != PROXY_AUTH {
+    let _ = tcp_write(w, c, "HTTP/1.1 407 Proxy Authentication Required\r\nproxy-authenticate: Basic realm=\"e2e\"\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+    tcp_close(w, c)
+    return
+  }
+  let parts = first.split(" ")
+  if parts.length() != 3 {
+    tcp_close(w, c)
+    return
+  }
+  if parts[0] == "CONNECT" {
+    let (host, port) = split_target(parts[1])
+    let _ = tcp_write(w, c, "HTTP/1.1 200 Connection established\r\n\r\n")
+    if port != px.close_port.load() {
+      let inner = read_head(w, c)
+      if inner != "" {
+        relay_once(w, c, host, port, inner)
+      }
+    }
+  } else if parts[1].starts_with("http://") {
+    // (absolute form: sent on in origin form, without the proxy's own header)
+    let rest = parts[1].slice(7, parts[1].length())
+    let slash = rest.index_of("/")
+    let target = if slash < 0 { rest } else { rest.slice(0, slash) }
+    let path = if slash < 0 { "/" } else { rest.slice(slash, rest.length()) }
+    let (host, port) = split_target(target)
+    let lines : Array[String] = []
+    for i, line in head.split("\r\n") {
+      if i == 0 {
+        lines.push(parts[0] + " " + path + " " + parts[2])
+      } else if !comma_protocol::ascii_lower(line).starts_with("proxy-authorization:") {
+        lines.push(line)
+      }
+    }
+    relay_once(w, c, host, port, lines.join("\r\n"))
+  }
+  tcp_close(w, c)
+}
+
+fn serve_origin(w : World, o : MockOrigin, c : Int) -> Unit {
+  let head = read_head(w, c)
+  let first = head.split("\r\n")[0]
+  log_line(o.log, first)
+  let body = "origin saw " + first
+  let _ = tcp_write(w, c, "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: " + body.length().to_string() + "\r\nconnection: close\r\n\r\n" + body)
+  tcp_close(w, c)
+}
+
+// (status, body, error) of one exchange.
+fn run_exchange(w : World, o : comma_net::Origin, proxy : Option[comma_net::ProxyServer], path : String) -> (Int, String, String) {
+  let req = match comma_net::encode_request(o, "GET", path, [("accept", "text/plain")], None, None) {
+    Ok(b) => b.to_string()
+    Err(e) => return (0, "", e)
+  }
+  let mut status = 0
+  let body = StringBuilder::new()
+  let r = comma_net::exchange_via(w, o, proxy, req, comma_tls::Interrupt::new(), fn(ev : comma_net::ResponseEvent) -> Bool {
+    match ev {
+      comma_net::ResponseEvent::Head(st, _) => status = st
+      comma_net::ResponseEvent::Body(b) => body.write_string(b.to_string())
+      comma_net::ResponseEvent::End => ()
+    }
+    true
+  })
+  match r {
+    Ok(_) => (status, body.to_string(), "")
+    Err(e) => (status, body.to_string(), e)
+  }
+}
+
+fn free_port(w : World) -> Int {
+  let l = tcp_listen(w, "127.0.0.1", 0)
+  let p = tcp_local_port(w, l)
+  tcp_close(w, l)
+  p
+}
+
+pub fn proxy_checks(world : World, failures : Array[String]) -> Unit {
+  io_println("proxy: a scripted HTTP proxy in front of a scripted origin")
+  let none : Array[String] = []
+  let none2 : Array[String] = []
+  let pfd = tcp_listen(world, "127.0.0.1", 0)
+  let ofd = tcp_listen(world, "127.0.0.1", 0)
+  let px = MockProxy::{ fd: pfd, port: tcp_local_port(world, pfd), log: Mutex::new(none), stop: AtomicInt::new(0), close_port: AtomicInt::new(0) }
+  let og = MockOrigin::{ fd: ofd, port: tcp_local_port(world, ofd), log: Mutex::new(none2), stop: AtomicInt::new(0) }
+  let tls_port = free_port(world)
+  px.close_port.store(tls_port)
+  let good = comma_net::ProxyServer::{ host: "127.0.0.1", port: px.port, authorization: Some(PROXY_AUTH) }
+  let anonymous = comma_net::ProxyServer::{ host: "127.0.0.1", port: px.port, authorization: None }
+  let o = comma_net::Origin::{ scheme: "http", host: "127.0.0.1", port: og.port }
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while px.stop.load() == 0 {
+        let c = tcp_accept(world, px.fd)
+        if c < 0 || px.stop.load() != 0 {
+          if c >= 0 {
+            tcp_close(world, c)
+          }
+          break
+        }
+        spawn(s, fn() -> Unit { serve_proxy(world, px, c) })
+      }
+    })
+    spawn(s, fn() -> Unit {
+      while og.stop.load() == 0 {
+        let c = tcp_accept(world, og.fd)
+        if c < 0 || og.stop.load() != 0 {
+          if c >= 0 {
+            tcp_close(world, c)
+          }
+          break
+        }
+        spawn(s, fn() -> Unit { serve_origin(world, og, c) })
+      }
+    })
+
+    // 1. A CONNECT tunnel to the origin, and one request there and back through it.
+    let intr = comma_tls::Interrupt::new()
+    match comma_tls::plain_connect(world, "127.0.0.1", px.port, intr) {
+      Ok(fd) => {
+        let t = comma_net::tunnel_through(world, fd, good, o)
+        let mut answer = ""
+        if t.is_ok() {
+          let _ = tcp_write(world, fd, "GET /through-the-tunnel HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n\r\n")
+          answer = read_all(world, fd)
+        }
+        comma_tls::plain_close(world, fd, intr)
+        check(world, t.is_ok(), "the proxy opened a CONNECT tunnel to the origin", failures)
+        check(world, answer.starts_with("HTTP/1.1 200") && answer.contains("origin saw GET /through-the-tunnel HTTP/1.1"), "a request went to the origin and back through the tunnel", failures)
+      }
+      Err(e) => check(world, false, "connect to the proxy: " + e, failures)
+    }
+    let seen = logged(px.log)
+    let target = "127.0.0.1:" + og.port.to_string()
+    check(world, seen.contains("CONNECT " + target + " HTTP/1.1|" + PROXY_AUTH), "CONNECT named the origin and carried the proxy's Basic credentials", failures)
+
+    // 2. HTTPS through the proxy: the exchange asks for its tunnel (the server behind it hangs up: no TLS there).
+    let secure = comma_net::Origin::{ scheme: "https", host: "127.0.0.1", port: tls_port }
+    let (_, _, tls_err) = run_exchange(world, secure, Some(good), "/v1/comma/health")
+    check(world, tls_err != "" && logged(px.log).contains("CONNECT 127.0.0.1:" + tls_port.to_string() + " HTTP/1.1|" + PROXY_AUTH), "an HTTPS exchange asked the proxy for a tunnel with its credentials (then TLS: " + tls_err + ")", failures)
+
+    // 3. HTTP through the proxy: absolute form, there and back.
+    let (st, body, err) = run_exchange(world, o, Some(good), "/v1/absolute?x=1")
+    check(world, st == 200 && body == "origin saw GET /v1/absolute?x=1 HTTP/1.1" && err == "", "an HTTP request went through the proxy in absolute form (" + st.to_string() + " " + body + err + ")", failures)
+    check(world, logged(px.log).contains("GET http://" + target + "/v1/absolute?x=1 HTTP/1.1|" + PROXY_AUTH), "the proxy saw the absolute URL and the credentials", failures)
+
+    // 4. Wrong credentials: the proxy's 407.
+    let (_, _, refused) = run_exchange(world, secure, Some(anonymous), "/v1/comma/health")
+    check(world, refused.contains("407"), "a tunnel without the proxy's credentials is refused with its 407 (" + refused + ")", failures)
+    let (st407, _, _) = run_exchange(world, o, Some(anonymous), "/v1/plain")
+    check(world, st407 == 407, "an HTTP request without them gets the proxy's 407", failures)
+
+    // 5. Direct: NO_PROXY, no proxy at all, and a proxy that does not answer.
+    let before = logged(px.log).length()
+    let settings = comma_net::ProxySettings::{ https: Some(good), http: Some(good), bypass: ["127.0.0.1", "internal.example"] }
+    let routed = settings.for_origin(o)
+    let (st_np, body_np, _) = run_exchange(world, o, routed, "/v1/no-proxy")
+    check(world, routed is None && st_np == 200 && body_np.contains("/v1/no-proxy"), "a NO_PROXY host went direct", failures)
+    check(world, settings.for_origin(comma_net::Origin::{ scheme: "https", host: "api.internal.example", port: 443 }) is None && settings.for_origin(comma_net::Origin::{ scheme: "https", host: "salix.comma.surf", port: 443 }) == Some(good), "NO_PROXY's domain is direct, any other host goes through the proxy", failures)
+    let (st_d, body_d, _) = run_exchange(world, o, None, "/v1/direct")
+    check(world, st_d == 200 && body_d.contains("/v1/direct"), "with no proxy the request went direct", failures)
+    let gone = comma_net::ProxyServer::{ host: "127.0.0.1", port: free_port(world), authorization: Some(PROXY_AUTH) }
+    let (st_g, body_g, _) = run_exchange(world, o, Some(gone), "/v1/proxy-gone")
+    check(world, st_g == 200 && body_g.contains("/v1/proxy-gone"), "a proxy that does not answer left the request direct", failures)
+    check(world, logged(px.log).length() == before, "none of the direct requests reached the proxy", failures)
+    check(world, logged(og.log).contains("GET /v1/no-proxy HTTP/1.1") && logged(og.log).contains("GET /v1/direct HTTP/1.1"), "the origin saw the direct requests in origin form", failures)
+
+    px.stop.store(1)
+    og.stop.store(1)
+    for port in [px.port, og.port] {
+      let wake = tcp_connect(world, "127.0.0.1", port)
+      if wake >= 0 {
+        tcp_close(world, wake)
+      }
+    }
+  })
+  tcp_close(world, pfd)
+  tcp_close(world, ofd)
+  for x in logged(px.log) {
+    io_println("  [proxy] " + x)
+  }
+}

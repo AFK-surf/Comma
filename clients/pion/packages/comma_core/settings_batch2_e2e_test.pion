@@ -1,0 +1,66 @@
+// End-to-end runs of Settings › Task requests' own-request mode, chat account links, invites and Comma for Teams links,
+// and Settings › Labels' proposals, through `FakeHost` (router.ex's routes, task-requests.ts and labels.ts bodies).
+
+test "settings e2e: the own requests' mode is the server's; a refused change goes back and is the failed change (P1-269)" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::Open("task_requests")))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/task-request-own", 200, "{\"mode\":\"auto_accept\"}"), "own mode read")
+  debug_assert(h.core.extra().own_auto == Some(true), "shown as the server keeps it")
+  h.cmd(wx(ExtraCmd::SetOwnAuto(false)))
+  debug_assert(h.core.extra().own_auto == Some(false) && h.core.extra().busy.contains("own"), "off at once, under way")
+  debug_assert(wx_body(h, "PATCH", "/v1/comma/workspaces/ws_1/task-request-own") == "{\"mode\":\"review\"}", "the body")
+  debug_assert(h.respond("PATCH", "/v1/comma/workspaces/ws_1/task-request-own", 500, "{\"error\":{\"code\":\"internal\",\"message\":\"no\"}}"), "refused")
+  debug_assert(h.core.extra().own_auto == Some(true) && h.core.extra().failed == Some(("own", "internal")), "back, and said")
+}
+
+test "settings e2e: a linked chat account unlinked, an organization's link removed; each list read again (P1-268, P2-239)" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::Open("task_requests")))
+  debug_assert(h.respond("GET", "/v1/comma/provider-links", 200, "{\"data\":[{\"id\":\"l1\",\"provider\":\"slack\",\"name\":null,\"email\":\"lin@example.com\",\"workspace\":\"Acme\",\"bot\":null}]}"), "links read")
+  debug_assert(h.respond("GET", "/v1/comma/me/cft-personal-links", 200, "{\"links\":[{\"org_id\":\"o1\",\"org_name\":\"Acme Teams\"}]}"), "organizations read")
+  debug_assert(h.core.extra().provider_links.unwrap_or([]).length() == 1 && h.core.extra().cft_links.unwrap_or([]).length() == 1, "shown")
+  h.cmd(wx(ExtraCmd::Unlink("l1")))
+  debug_assert(h.respond("DELETE", "/v1/comma/provider-links/l1", 200, "{}"), "unlinked")
+  debug_assert(h.respond("GET", "/v1/comma/provider-links", 200, "{\"data\":[]}"), "read again")
+  debug_assert(h.core.extra().provider_links == Some([]), "gone")
+  h.cmd(wx(ExtraCmd::UnlinkCft("o1")))
+  debug_assert(h.respond("DELETE", "/v1/comma/me/cft-personal-links/o1", 200, "{}"), "organization unlinked")
+  debug_assert(h.respond("GET", "/v1/comma/me/cft-personal-links", 200, "{\"links\":[]}"), "read again")
+  debug_assert(h.core.extra().cft_links == Some([]), "none left")
+}
+
+test "settings e2e: an invite made shows its link; a pasted invite previews its inviter and is accepted (P2-238)" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::CreateInvite))
+  debug_assert(wx_body(h, "POST", "/v1/comma/workspaces/ws_1/task-request-grants") == "{\"mode\":\"review\"}", "invite body")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/task-request-grants", 200, "{\"id\":\"g9\",\"status\":\"invited\",\"mode\":\"review\",\"daily_limit\":20,\"pending_limit\":5,\"grantee\":null,\"invite_url\":\"https://app.comma.surf/?invite=x\",\"invite_expires_at\":1800000000}"), "made")
+  match h.core.extra().invite {
+    Some(i) => debug_assert(i.url == "https://app.comma.surf/?invite=x", "its link")
+    None => debug_assert(false, "no invite")
+  }
+  let tok = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO_-"
+  h.cmd(wx(ExtraCmd::EnterInvite("https://app.comma.surf/?invite=" + tok)))
+  debug_assert(h.respond("GET", "/v1/comma/task-request-invites/" + tok + "?workspace_id=ws_1", 200, "{\"workspace\":{\"id\":\"w2\",\"name\":\"Alice's\",\"owner\":{\"id\":\"u2\",\"name\":\"Alice\",\"email\":null}},\"own\":false,\"back\":null,\"expires_at\":1800000000}"), "previewed")
+  match h.core.extra().invite_preview {
+    Some(p) => debug_assert(p.owner_name == "Alice" && !p.own, "whose")
+    None => debug_assert(false, "no preview")
+  }
+  h.cmd(wx(ExtraCmd::AcceptEntered))
+  debug_assert(wx_body(h, "POST", "/v1/comma/task-request-invites/" + tok + "/accept") == "{\"workspace_id\":\"ws_1\"}", "accept body")
+  debug_assert(h.respond("POST", "/v1/comma/task-request-invites/" + tok + "/accept", 200, "{\"reciprocal\":false}"), "accepted")
+  debug_assert(h.core.extra().entered == Some(("invite", tok, true)), "taken")
+  h.cmd(wx(ExtraCmd::EnterInvite("not a link")))
+  debug_assert(h.core.extra().failed == Some(("invite:enter", "invalid_link")), "a link that is none is said")
+}
+
+test "settings e2e: a label proposal approved posts the decision; its answer is the catalog (P2-232)" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::Open("labels")))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-labels", 200, "{\"labels\":[],\"proposals\":[{\"id\":\"p1\",\"op\":\"create\",\"status\":\"pending\",\"payload\":{\"labels\":[{\"name\":\"Bug\"}]}}]}"), "read")
+  debug_assert(h.core.extra().labels.unwrap_or(WX_NO_CATALOG).proposals.length() == 1, "the proposal")
+  h.cmd(wx(ExtraCmd::ResolveLabelProposal("p1", true)))
+  debug_assert(wx_body(h, "POST", "/v1/comma/groups/g_1/task-labels/proposals/p1/resolve") == "{\"decision\":\"approve\"}", "the decision")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/task-labels/proposals/p1/resolve", 200, "{\"labels\":[{\"id\":\"lb1\",\"name\":\"Bug\",\"color\":\"#EF4444\"}],\"proposals\":[{\"id\":\"p1\",\"op\":\"create\",\"status\":\"approved\",\"application_status\":\"applied\",\"payload\":{}}]}"), "approved")
+  let c = h.core.extra().labels.unwrap_or(WX_NO_CATALOG)
+  debug_assert(c.labels.length() == 1 && c.proposals.length() == 0, "in the table, no longer waiting")
+}

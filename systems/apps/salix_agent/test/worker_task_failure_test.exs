@@ -42,12 +42,20 @@ defmodule SalixAgent.WorkerTaskFailureTest do
       Mock.complete_stream(messages, tools, on_delta, opts)
     end
 
-    defp record(messages),
-      do:
-        SystemsRuntime.Proc.send(
-          SystemsRuntime.PersistentTerm.get({SalixAgent.WorkerTaskFailureTest, :owner}),
-          {:llm, messages}
-        )
+    defp record(messages) do
+      SystemsRuntime.Proc.send(
+        SystemsRuntime.PersistentTerm.get({SalixAgent.WorkerTaskFailureTest, :owner}),
+        {:llm, messages}
+      )
+
+      case SystemsRuntime.PersistentTerm.get({SalixAgent.WorkerTaskFailureTest, :lost}, nil) do
+        # The model accepts the request and never answers.
+        :silent -> SystemsClock.sleep(3_600_000)
+        # The job that makes the request dies.
+        :dies -> SystemsRuntime.Proc.exit(self(), :kill)
+        nil -> :ok
+      end
+    end
   end
 
   defmodule RecordingIMProvider do
@@ -84,7 +92,10 @@ defmodule SalixAgent.WorkerTaskFailureTest do
     def call_api(agent_id, provider, api, args) do
       owner = SystemsRuntime.PersistentTerm.get({SalixAgent.WorkerTaskFailureTest, :owner})
       SystemsRuntime.Proc.send(owner, {:im_provider_call, agent_id, provider, api, args})
-      {:ok, %{"ok" => true, "inserted" => true}}
+
+      if SystemsRuntime.PersistentTerm.get({SalixAgent.WorkerTaskFailureTest, :refuses}, false),
+        do: {:error, :unavailable},
+        else: {:ok, %{"ok" => true, "inserted" => true}}
     end
   end
 
@@ -103,7 +114,8 @@ defmodule SalixAgent.WorkerTaskFailureTest do
       s3: SystemsRuntime.get_env(:salix_store, :s3_backend),
       llm: SystemsRuntime.get_env(:salix_agent, :llm),
       im: SystemsRuntime.get_env(:salix_agent, :im_provider_mod),
-      visible_reply: SystemsRuntime.get_env(:salix_agent, :visible_reply_mod)
+      visible_reply: SystemsRuntime.get_env(:salix_agent, :visible_reply_mod),
+      job_timeout: SystemsRuntime.get_env(:salix_agent, :dependency_job_timeout_ms)
     }
 
     SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
@@ -117,10 +129,13 @@ defmodule SalixAgent.WorkerTaskFailureTest do
     on_exit(fn ->
       SalixAgent.TestSupport.stop_all_agents()
       SystemsRuntime.PersistentTerm.erase(@owner_key)
+      SystemsRuntime.PersistentTerm.erase({__MODULE__, :refuses})
+      SystemsRuntime.PersistentTerm.erase({__MODULE__, :lost})
       restore(:salix_store, :s3_backend, previous.s3)
       restore(:salix_agent, :llm, previous.llm)
       restore(:salix_agent, :im_provider_mod, previous.im)
       restore(:salix_agent, :visible_reply_mod, previous.visible_reply)
+      restore(:salix_agent, :dependency_job_timeout_ms, previous.job_timeout)
     end)
 
     agent = SalixAgent.TestSupport.new_agent_id()
@@ -132,6 +147,7 @@ defmodule SalixAgent.WorkerTaskFailureTest do
        %{agent: agent} do
     empty = {:assistant, "", [], %{"chat_message_extra" => %{"reasoning" => "thinking only"}}}
     Mock.script(List.duplicate(empty, 6))
+    count_interruptions()
 
     deliver_task_message(agent)
     run(agent)
@@ -149,6 +165,40 @@ defmodule SalixAgent.WorkerTaskFailureTest do
     assert params["conversation_id"] == @task
     assert [%{"type" => "text", "text" => text}] = params["content"]
     assert text =~ "I stopped without a result"
+    # The stop is counted as the Worker's, by why the runtime ended it.
+    assert_received {:interrupted, %{kind: :worker, reason: :guard_parked}}
+  end
+
+  # A model call that the request time limit kills has no round that reports
+  # a model failure. With a model that accepted each request and never
+  # answered, such a Worker stopped without a message to its Task.
+  test "a Worker whose model never answers reports to its Task", %{agent: agent} do
+    SystemsRuntime.PersistentTerm.put({__MODULE__, :lost}, :silent)
+    SystemsRuntime.put_env(:salix_agent, :dependency_job_timeout_ms, %{llm: 1})
+    count_interruptions()
+
+    deliver_task_message(agent)
+    run(agent)
+
+    assert [{"internal", "internal.send_message", %{"params" => params}}] = im_calls(agent)
+    assert params["conversation_id"] == @task
+    assert [%{"type" => "text", "text" => text}] = params["content"]
+    assert text =~ "I stopped without a result: the model service could not continue this request"
+    assert text =~ "(the model did not answer in time)"
+    assert_received {:interrupted, %{kind: :worker, reason: :model_failed}}
+  end
+
+  # A call whose job died is lost for a cause of the runtime's own. The Task
+  # gets the report, and the report names no cause.
+  test "a Worker whose model call dies reports to its Task without a cause", %{agent: agent} do
+    SystemsRuntime.PersistentTerm.put({__MODULE__, :lost}, :dies)
+
+    deliver_task_message(agent)
+    run(agent)
+
+    assert [{"internal", "internal.send_message", %{"params" => params}}] = im_calls(agent)
+    assert [%{"type" => "text", "text" => text}] = params["content"]
+    assert text =~ "the model service could not continue this request. Nothing more"
   end
 
   # Prod 2026-11-18 (HyperShell): the report said only "LLM provider returned
@@ -214,6 +264,8 @@ defmodule SalixAgent.WorkerTaskFailureTest do
 
   test "a Worker stopped by Comma credits says neither another model nor a wait helps",
        %{agent: agent} do
+    count_interruptions()
+
     text =
       report_for(agent, %{
         "error_class" => "billing_unavailable",
@@ -227,6 +279,22 @@ defmodule SalixAgent.WorkerTaskFailureTest do
     assert text =~ "Mark this Task failed"
     refute text =~ "resets"
     refute text =~ "refill"
+    # Counted apart from a model service that failed: the Workspace cannot pay.
+    assert_received {:interrupted, %{kind: :worker, reason: :billing}}
+  end
+
+  test "a report the Task did not take is not counted as an interruption the Task was told",
+       %{agent: agent} do
+    SystemsRuntime.PersistentTerm.put({__MODULE__, :refuses}, true)
+    count_interruptions()
+    error = %{"error_class" => "billing_unavailable", "reason" => "insufficient_credits"}
+    Mock.script(List.duplicate({:error, Map.put(error, "retryable", false)}, 6))
+
+    deliver_task_message(agent)
+    run(agent)
+
+    assert [{"internal", "internal.send_message", _}] = im_calls(agent)
+    refute_received {:interrupted, _}
   end
 
   test "an active Loop Task Worker stopped by Comma credits tells the Router to keep the Loop scheduled",
@@ -355,6 +423,24 @@ defmodule SalixAgent.WorkerTaskFailureTest do
     do: %{"error_class" => "billing_unavailable", "reason" => reason, "retryable" => false}
 
   # The one report a Worker sends its Task after the model fails with `error`.
+  # Sends this test each `salix.tasks.interrupted.total` event.
+  defp count_interruptions do
+    handler = "interrupted-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    pid = SystemsRuntime.Proc.self()
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:salix, :task, :interrupted],
+        fn _event, _measurements, metadata, pid ->
+          SystemsRuntime.Proc.send(pid, {:interrupted, metadata})
+        end,
+        pid
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+  end
+
   defp report_for(agent, error) do
     Mock.script(List.duplicate({:error, error}, 6))
 

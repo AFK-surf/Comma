@@ -9,8 +9,9 @@
 //   handed to the host to save (`Bridge::on_keep` where the host tells where the file landed once the system has it,
 //   the desktop's Downloads; else `Bridge::on_save`); its transfer row says where it went (the file's path where the
 //   host tells it) or why not.
-// - An image's or an Office document's bytes for the preview: read through the core as it is previewed; the previews
-//   read them through comma_app's `set_file_reader` (`Bridge::document`) and again as the core's Drive moves.
+// - An image's or an Office document's bytes for the preview: read through the core as it is previewed, or as its
+//   thumbnail shows in Drive's list (`set_file_asker`); the previews read them through comma_app's `set_file_reader`
+//   (`Bridge::document`) and again as the core's Drive moves.
 // - Home's Refresh (the tasks and the Router chat's unread replies), a workspace chosen in the account menu, a task's
 //   link copied (`comma://task?workspace=…&group=…&task=…`), an address opened in the system's browser.
 // - The picker, voice and saving are the host's (`Bridge::on_shell`); a host that has none of them answers with what
@@ -118,6 +119,13 @@ pub fn Bridge::picked(self : Bridge, p : comma_app_state::PickFor, files : Array
       }
       return
     }
+    // (Settings › Profile's avatar: the first picture, cropped before it is sent)
+    comma_app_state::PickFor::PickAvatar => {
+      if files.length() > 0 {
+        self.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::AvatarPicked(files[0].0, files[0].1)))
+      }
+      return
+    }
     // (the New task window's paperclip: its files go with the Task's first message, the window's own)
     comma_app_state::PickFor::PickNewTask => {
       let held : Array[(String, String, Bytes)] = []
@@ -127,6 +135,18 @@ pub fn Bridge::picked(self : Bridge, p : comma_app_state::PickFor, files : Array
       }
       if held.length() > 0 {
         self.attach(comma_app_state::new_task_thread, held, false)
+      }
+      return
+    }
+    // (the Tasks Split inline composer's paperclip: isolated from the modal New task window's draft)
+    comma_app_state::PickFor::PickSplitNewTask => {
+      let held : Array[(String, String, Bytes)] = []
+      for f in files {
+        card_pick_serial.v = card_pick_serial.v + 1
+        held.push(("split-new-task-pick-" + card_pick_serial.v.to_string(), f.0, f.1))
+      }
+      if held.length() > 0 {
+        self.attach(comma_app_state::split_new_task_thread, held, false)
       }
       return
     }
@@ -181,6 +201,7 @@ pub fn Bridge::surface_effect(self : Bridge, fx : comma_app_state::SurfaceFx) ->
       }
     }
     comma_app_state::SurfaceFx::SaveFile(tid, fid, name) => {
+      self.download_begun(tid, fid, name)
       self.surf.saves.push((tid, fid, name))
       // (read again where the read before failed or was let go: a save never ends on a past failure)
       if !self.document_here(fid) {
@@ -189,6 +210,14 @@ pub fn Bridge::surface_effect(self : Bridge, fx : comma_app_state::SurfaceFx) ->
       self.saves_from_core()
     }
     comma_app_state::SurfaceFx::ReadFile(fid) => if !self.document_here(fid) { send(comma_core::CoreCmd::ReadDriveFile(fid)) }
+    // (Drive read again: once it was opened, else opened now)
+    comma_app_state::SurfaceFx::RefreshDrive =>
+      if self.drive_opened {
+        send(comma_core::CoreCmd::RefreshDrive)
+      } else if self.workspace_seen != "" {
+        self.drive_opened = true
+        send(comma_core::CoreCmd::OpenDrive)
+      }
     comma_app_state::SurfaceFx::RefreshHome => {
       send(comma_core::CoreCmd::RefreshTasks)
       send(comma_core::CoreCmd::RefreshRouterUnread)
@@ -236,12 +265,16 @@ fn Bridge::saves_from_core(self : Bridge) -> Unit {
   let keep : Array[(Int, String, String)] = []
   for s in self.surf.saves {
     let (tid, fid, name) = s
+    let mut code_said = ""
     let stage = match self.document(fid) {
       None => {
         keep.push(s)
         continue
       }
-      Some(Err(code)) => comma_app_state::TransferStage::Refused(if code == "too_large" { comma_app::msg("file_preview_too_large") } else { comma_app::msg("file_preview_failed") + " (" + code + ")" })
+      Some(Err(code)) => {
+        code_said = code
+        comma_app_state::TransferStage::Refused(if code == "too_large" { comma_app::msg("file_preview_too_large") } else { comma_app::msg("file_preview_failed") + " (" + code + ")" })
+      }
       Some(Ok((bytes, _))) =>
         match self.surf.keep {
           // (the host tells where it landed once the system has it: the row stays under way till then)
@@ -252,6 +285,7 @@ fn Bridge::saves_from_core(self : Bridge) -> Unit {
                 Err(why) => comma_app_state::TransferStage::Refused(why)
               }
               self.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(tid, stage)))
+              self.download_said(tid, name, stage, "")
             })
             continue
           }
@@ -263,6 +297,7 @@ fn Bridge::saves_from_core(self : Bridge) -> Unit {
         }
     }
     self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(tid, stage)))
+    self.download_said(tid, name, stage, code_said)
   }
   self.surf.saves.clear()
   for s in keep {
@@ -298,10 +333,16 @@ pub fn Bridge::surfaces_from_core(self : Bridge) -> Unit {
     }
     self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FilesRead))
   }
-  // (the workspaces for the account menu)
+  // (the workspaces for the account menu, each with what its face shows: its kind, organization and org icon)
   let ws : Array[comma_app_state::WorkspaceRef] = []
   for w in core.workspaces() {
-    ws.push(comma_app_state::WorkspaceRef::{ id: w.id, name: w.name })
+    ws.push(comma_app_state::WorkspaceRef::{
+      id: w.id,
+      name: w.name,
+      kind: core.workspace_kind(w.id),
+      org_name: core.workspace_org_name(w.id),
+      icon_hash: core.workspace_org_icon_hash(w.id),
+    })
   }
   let now = core.current_workspace().unwrap_or("")
   if ws != self.surf.workspaces_seen || now != self.surf.workspace_seen {
@@ -309,11 +350,25 @@ pub fn Bridge::surfaces_from_core(self : Bridge) -> Unit {
     self.surf.workspace_seen = now
     self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(ws, now)))
   }
+  // (whether the workspace worked in is a Team Workspace, from the account's workspaces: known at start and on every
+  // switch, before a page reads its settings, so a Task's share dialog never offers a team's Task a public link)
+  let team = now != "" && core.workspace_kind(now) == "team"
+  if signals::untracked(fn() { self.model.workspace_team.get() }) != team {
+    self.model_do(comma_app_state::AppAction::WorkspaceKind(team))
+  }
 }
 
 ///|
-/// The previews' bytes read through this bridge (comma_app's `set_file_reader`).
+/// The previews' bytes read through this bridge (comma_app's `set_file_reader`), and asked for before a preview opens
+/// (`set_file_asker`: a picture's thumbnail in Drive's list, read through the core unless it holds it). No Drive writer
+/// or Open with is given: the core's Drive takes no change from a client, and listing the system's apps is a native
+/// shell's.
 pub fn Bridge::read_files(self : Bridge) -> Unit {
+  comma_app::set_file_asker(Some(fn(id : String) {
+    if !self.document_here(id) {
+      (self.ports.dispatch)(comma_core::CoreCmd::ReadDriveFile(id))
+    }
+  }))
   comma_app::set_file_reader(Some(fn(id : String) -> Option[Result[Bytes, String]] {
     match self.document(id) {
       Some(Ok((b, _))) => Some(Ok(b))
@@ -323,3 +378,88 @@ pub fn Bridge::read_files(self : Bridge) -> Unit {
   }))
 }
 
+
+// --- Drive downloads' notices (driveTransfers.ts) ----------------------------------------------------------------------
+
+// (a file's path as a `file:` address: the characters an address cannot hold as they are, escaped)
+fn file_address(path : String) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("file://")
+  for i in 0..<path.length() {
+    let c = path.code_unit_at(i)
+    if c == 0x20 {
+      sb.write_string("%20")
+    } else if c == 0x23 {
+      sb.write_string("%23")
+    } else if c == 0x25 {
+      sb.write_string("%25")
+    } else if c == 0x3F {
+      sb.write_string("%3F")
+    } else {
+      sb.write_string(path.slice(i, i + 1))
+    }
+  }
+  sb.to_string()
+}
+
+// (a download begun: "Downloading…" under the file's key (`showDownloadInProgress`), or once for a download of several
+// files (`downloadDriveFiles`' one notice), each kept until its outcome takes its place)
+fn Bridge::download_begun(self : Bridge, tid : Int, fid : String, name : String) -> Unit {
+  let ts = signals::untracked(fn() { self.model.ui.transfers.get() })
+  match comma_app_state::find_transfer(ts, tid) {
+    Some(t) if t.batch != 0 => {
+      let all = comma_app_state::transfers_of_batch(ts, t.batch)
+      // (said once: as its first file begins)
+      if all.length() > 0 && all[0].id == tid {
+        self.model.say("", said="ui_file_downloading", detail=comma_app::msg("drive_download_all_progress", args=[("count", "\{all.length()}")]), key="comma-drive-download-all", stays=true)
+      }
+    }
+    _ => self.model.say("", said="ui_file_downloading", detail=name, key="comma-drive-download-" + fid, stays=true)
+  }
+}
+
+// (a download's outcome said in its notice's place: saved (where, with Reveal and Open) or why not; a download of
+// several files said once all of them have their outcome, how many saved)
+fn Bridge::download_said(self : Bridge, tid : Int, name : String, stage : comma_app_state::TransferStage, code : String) -> Unit {
+  let ts = signals::untracked(fn() { self.model.ui.transfers.get() })
+  let t = match comma_app_state::find_transfer(ts, tid) {
+    Some(t) => t
+    None => return
+  }
+  if t.batch != 0 {
+    let all = comma_app_state::transfers_of_batch(ts, t.batch)
+    let mut saved = 0
+    let mut failed = 0
+    for x in all {
+      match x.stage {
+        comma_app_state::TransferStage::Moving => return
+        comma_app_state::TransferStage::Moved(_) => saved += 1
+        comma_app_state::TransferStage::Refused(_) => failed += 1
+      }
+    }
+    if saved == 0 {
+      self.model.say("", said="file_download_failed_title", detail=comma_app::msg("drive_download_all_failed", args=[("count", "\{failed}")]), tone=comma_app_state::NoticeTone::NoticeFailed, key="comma-drive-download-all")
+    } else {
+      let detail = if failed == 0 { comma_app::msg("drive_download_all_complete", args=[("count", "\{saved}")]) } else { comma_app::msg("drive_download_all_partial", args=[("saved", "\{saved}"), ("failed", "\{failed}")]) }
+      self.model.say("", said="file_download_complete_title", detail~, tone=comma_app_state::NoticeTone::NoticeDone, key="comma-drive-download-all")
+    }
+    return
+  }
+  let key = "comma-drive-download-" + t.file
+  match stage {
+    comma_app_state::TransferStage::Moving => ()
+    comma_app_state::TransferStage::Moved(at) =>
+      if at == "" {
+        self.model.say("", said="file_download_complete_title", detail=comma_app::msg("file_download_complete_browser_description", args=[("fileName", name)]), tone=comma_app_state::NoticeTone::NoticeDone, key~)
+      } else {
+        self.model.say("", said="file_download_complete_title", detail=comma_app::msg("file_download_complete_description", args=[("fileName", name)]), tone=comma_app_state::NoticeTone::NoticeDone, key~, actions=[
+          ("file_download_reveal_in_finder", comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RevealPath(at)))),
+          ("file_download_open", comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(file_address(at)))),
+        ])
+      }
+    comma_app_state::TransferStage::Refused(_) => {
+      let detail = if code == "too_large" { comma_app::msg("file_download_too_large_description", args=[("fileName", name)]) } else { comma_app::msg("file_download_failed_description", args=[("fileName", name)]) }
+      self.model.say("", said="file_download_failed_title", detail~, tone=comma_app_state::NoticeTone::NoticeFailed, key~)
+    }
+  }
+}

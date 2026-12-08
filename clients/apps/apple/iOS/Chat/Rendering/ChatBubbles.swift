@@ -2,6 +2,50 @@ import SwiftUI
 import UIKit
 import CommaCore
 
+// MARK: - Bubble Context Menu
+
+/// Comparable wrapper around a row's context menu builder so `@Entry` does not invalidate SwiftUI dependents on
+/// unrelated updates while still refreshing whenever reply eligibility, selection state, or copyable text changes.
+struct MessageContextMenuProvider: Equatable {
+    let rowID: String
+    let isSelecting: Bool
+    let canReply: Bool
+    let text: String
+    let build: @MainActor () -> AnyView
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.rowID == rhs.rowID && lhs.isSelecting == rhs.isSelecting
+            && lhs.canReply == rhs.canReply && lhs.text == rhs.text
+    }
+}
+
+extension EnvironmentValues {
+    /// Message-level context menu passed down from `ChatTranscriptView` so each bubble attaches `.contextMenu`
+    /// directly to its own tight surface before any outer leading/trailing inset padding is applied.
+    @Entry var messageContextMenu: MessageContextMenuProvider? = nil
+}
+
+extension View {
+    func messageBubbleContextMenu(radius: CGFloat = CommaTheme.bubbleRadius) -> some View {
+        modifier(MessageBubbleContextMenuModifier(radius: radius))
+    }
+}
+
+private struct MessageBubbleContextMenuModifier: ViewModifier {
+    let radius: CGFloat
+    @Environment(\.messageContextMenu) private var menu
+
+    func body(content: Content) -> some View {
+        if let menu {
+            content
+                .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: radius, style: .continuous))
+                .contextMenu { menu.build() }
+        } else {
+            content
+        }
+    }
+}
+
 // MARK: - Bubble
 
 enum BubbleTail { case none, leading, trailing }

@@ -48,6 +48,31 @@ defmodule BridgeForTeamsWeb.DashboardAPIControllerTest do
       assert data["projects"] == [%{"id" => project.id, "name" => "Support Desk"}]
     end
 
+    test "carries the What's new entries in the reader's language", %{conn: conn, org: org} do
+      now = ~U[2026-12-08 10:00:00.000000Z]
+
+      BridgeForTeams.Repo.insert!(%BridgeForTeams.Schema.DashboardVersion{
+        source_digest: "0123456789abcdef",
+        claimed_at: now,
+        finished_at: now,
+        created_at: now,
+        entry: %{
+          "title" => %{"en" => "Export usage", "zh_Hans" => "导出用量"},
+          "items" => [%{"en" => "You can export usage.", "zh_Hans" => "现在可以导出用量。"}]
+        }
+      })
+
+      for {locale, title} <- [{"en", "Export usage"}, {"zh_Hans", "导出用量"}] do
+        data =
+          conn
+          |> get(~p"/dashboard/api/v1/orgs/#{org.slug}/context?locale=#{locale}")
+          |> json_response(200)
+          |> Map.fetch!("data")
+
+        assert [%{"id" => "2026-12-08-01234567", "title" => ^title}] = data["whats_new"]
+      end
+    end
+
     test "a member gets no admin capabilities and only granted Agent Swarms", %{org: org} do
       _hidden = bare_project_fixture(org, %{name: "Hidden"})
       member = user_fixture()

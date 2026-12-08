@@ -506,3 +506,46 @@ test "e2e: a 409 session_changed asks the server again and keeps a confirmed ses
   let _ = h.respond("GET", "/v1/comma/auth/session", 200, probe_json("s_1"))
   debug_assert(phase(h) == "signed_in" && h.core.session().generation == gen, "same session: same lease")
 }
+
+test "e2e: a send refused for credits says why (its reason and scope kept); Discard takes the failed send out, one still sending stays" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  h.cmd(CoreCmd::SetComposer(CONV, "ping"))
+  h.cmd(CoreCmd::Send(CONV))
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/conversations/cnv_1/messages", 402, "{\"error\":\"billing_unavailable\",\"reason\":\"insufficient_credits\",\"exhaustion_scope\":\"team_member_cap\"}"), "refused")
+  let failed = fn() -> (String, String) {
+    match h.core.chat_view(CONV) {
+      Some(v) => {
+        for row in v.rows {
+          match row {
+            ChatRow::Outgoing(s) => match s.status { SendStatus::Failed(why) => return (s.client_request_id, why); _ => () }
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+    ("", "")
+  }
+  let (crid, why) = failed()
+  debug_assert(why == "billing_unavailable:insufficient_credits:team_member_cap", "why: \{why}")
+  h.cmd(CoreCmd::SetComposer(CONV, "pong"))
+  h.cmd(CoreCmd::Send(CONV))
+  h.cmd(CoreCmd::DiscardSend(CONV, crid))
+  match h.core.chat_view(CONV) {
+    Some(v) => {
+      let mut left = 0
+      for row in v.rows {
+        match row {
+          ChatRow::Outgoing(s) => {
+            left += 1
+            debug_assert(s.client_request_id != crid, "the failed one gone")
+          }
+          _ => ()
+        }
+      }
+      debug_assert(left == 1, "the one sending stays: \{left}")
+    }
+    None => debug_assert(false, "open")
+  }
+}

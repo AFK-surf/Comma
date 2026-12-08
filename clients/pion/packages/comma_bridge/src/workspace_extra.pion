@@ -3,6 +3,8 @@
 //   `SettingsCmd` the pages ask for becomes its `CoreCmd::Extra` (the language also the core's own setting);
 // - core → model: the core's `ExtraView` as the model's `SettingsFeed` (each change of `version_extra`), this device's
 //   preferences once at start, and a page the core asks to open (Stripe) opened once;
+// - what an account change or a name's save came to, said once in a notice (AuthGate.tsx's `auth_account_switched_to`,
+//   AppSettingsRoute.tsx's `settings_profile_save_failed` and the other accounts' failures);
 // - a Task archived from the pages is said in a notice once the core is done with it (useTaskArchive.ts): Task
 //   archived once it left the Tasks, Could not update task where the server refused it (a 409 included).
 
@@ -15,28 +17,48 @@ import "signals"
 /// What the bridge last saw of Settings and People.
 pub struct ExtraBridge {
   mut tab_seen : Option[comma_app_state::SettingsTab]
+  // The channels whose page shows, and the workspace they were opened in.
+  mut channels_shown : Array[String]
+  mut channels_ws : String
   mut people_seen : Bool
   mut inbox_seen : Bool
   mut ver : Int
   mut tasks_ver : Int
   mut page_seen : Int
+  // How many accepted requests' Tasks were opened (the core counts them).
+  mut accepted_seen : Int
+  // The waiting request open in the Inbox ("" none): its card's models are read as it opens.
+  mut request_seen : String
   mut prefs_given : Bool
   // The Tasks asked to be archived, not yet told how it went.
   archiving : Array[String]
+  // The account changes and the refused names already told (the core counts them).
+  mut account_note_seen : Int
+  mut name_failures_seen : Int
+  // Settings › Tailscale's and Apps' read (settings_wire.pion).
+  net : NetBridge
+  // Settings › Team Workspace's read & writes (team_settings_wire.pion).
+  team_admin : TeamSettingsBridge
 }
 
 pub fn ExtraBridge::new() -> ExtraBridge {
-  ExtraBridge::{ tab_seen: None, people_seen: false, inbox_seen: false, ver: -1, tasks_ver: -1, page_seen: 0, prefs_given: false, archiving: [] }
+  ExtraBridge::{ tab_seen: None, channels_shown: [], channels_ws: "", people_seen: false, inbox_seen: false, ver: -1, tasks_ver: -1, page_seen: 0, accepted_seen: 0, request_seen: "", prefs_given: false, archiving: [], account_note_seen: 0, name_failures_seen: 0, net: NetBridge::new(), team_admin: TeamSettingsBridge::new() }
 }
 
 // The account changed or signed out: what is shown is read again for the next one.
 fn ExtraBridge::forget(self : ExtraBridge) -> Unit {
   self.tab_seen = None
+  self.channels_shown = []
+  self.channels_ws = ""
   self.people_seen = false
   self.inbox_seen = false
+  self.request_seen = ""
+  self.accepted_seen = 0
   self.ver = -1
   self.tasks_ver = -1
   self.archiving.clear()
+  self.net.forget()
+  self.team_admin.forget()
 }
 
 fn extra(c : comma_core::ExtraCmd) -> comma_core::CoreCmd {
@@ -54,13 +76,22 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     comma_app_state::SettingsCmd::DeleteAccount(code) => send(extra(comma_core::ExtraCmd::DeleteAccount(code)))
     comma_app_state::SettingsCmd::SaveName(n) => send(extra(comma_core::ExtraCmd::SaveName(n)))
     comma_app_state::SettingsCmd::RequestEmailCode => send(extra(comma_core::ExtraCmd::RequestEmailCode))
-    comma_app_state::SettingsCmd::SendNewEmailCode(e, c) => send(extra(comma_core::ExtraCmd::SendNewEmailCode(e, c)))
+    comma_app_state::SettingsCmd::EmailHeldCode(c) => send(extra(comma_core::ExtraCmd::EmailHeldCode(c)))
+    comma_app_state::SettingsCmd::SendNewEmailCode(e) => send(extra(comma_core::ExtraCmd::SendNewEmailCode(e)))
+    comma_app_state::SettingsCmd::ResetFlow(f) => send(extra(comma_core::ExtraCmd::ResetFlow(f)))
+    comma_app_state::SettingsCmd::UploadAvatar(b, k, n) => send(extra(comma_core::ExtraCmd::UploadAvatar(to_imm(b), k, n)))
+    comma_app_state::SettingsCmd::AddAccount => send(extra(comma_core::ExtraCmd::AddAccount))
+    comma_app_state::SettingsCmd::SwitchAccount(u) => send(extra(comma_core::ExtraCmd::SwitchAccount(u)))
+    comma_app_state::SettingsCmd::SignOutAccount(u) => send(extra(comma_core::ExtraCmd::SignOutAccount(u)))
+    comma_app_state::SettingsCmd::RefreshBilling => send(extra(comma_core::ExtraCmd::RefreshBilling))
+    comma_app_state::SettingsCmd::PreviewChange(p) => send(extra(comma_core::ExtraCmd::PreviewChange(p)))
+    comma_app_state::SettingsCmd::DropPreview => send(extra(comma_core::ExtraCmd::DropPreview))
+    comma_app_state::SettingsCmd::ConfirmChange => send(extra(comma_core::ExtraCmd::ConfirmChange))
+    comma_app_state::SettingsCmd::CancelRenewal => send(extra(comma_core::ExtraCmd::CancelRenewal))
+    comma_app_state::SettingsCmd::ClearBillingNotice => send(extra(comma_core::ExtraCmd::ClearBillingNotice))
     comma_app_state::SettingsCmd::ConfirmEmail(c) => send(extra(comma_core::ExtraCmd::ConfirmEmail(c)))
-    comma_app_state::SettingsCmd::SetLanguage(l) => {
-      // (the core keeps it for this device; the profile is told, as `saveLocale` does)
-      send(comma_core::CoreCmd::SetLocale(if l == "zh-CN" { comma_core::LocalePref::Zh } else { comma_core::LocalePref::En }))
-      send(extra(comma_core::ExtraCmd::SaveProfileLocale(l)))
-    }
+    // (the profile is told; the core keeps it for this device once the profile has it, as `saveLocale` does)
+    comma_app_state::SettingsCmd::SetLanguage(l) => send(extra(comma_core::ExtraCmd::SaveProfileLocale(l)))
     comma_app_state::SettingsCmd::OpenBillingPortal => send(extra(comma_core::ExtraCmd::OpenBillingPortal))
     comma_app_state::SettingsCmd::Checkout(p) => send(extra(comma_core::ExtraCmd::Checkout(p)))
     comma_app_state::SettingsCmd::Redeem(code) => send(extra(comma_core::ExtraCmd::Redeem(code)))
@@ -99,6 +130,9 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     comma_app_state::SettingsCmd::ChangeProfile(id, f, v) => send(extra(comma_core::ExtraCmd::ChangeProfile(id, f, v)))
     comma_app_state::SettingsCmd::DeleteProfile(id) => send(extra(comma_core::ExtraCmd::DeleteProfile(id)))
     comma_app_state::SettingsCmd::CheckProfile(id) => send(extra(comma_core::ExtraCmd::CheckProfile(id)))
+    comma_app_state::SettingsCmd::SignInBegin(p, acc, ver) => send(extra(comma_core::ExtraCmd::SignInBegin(p, acc, ver)))
+    comma_app_state::SettingsCmd::SignInComplete(id, code) => send(extra(comma_core::ExtraCmd::SignInComplete(id, code)))
+    comma_app_state::SettingsCmd::SignInClear => send(extra(comma_core::ExtraCmd::SignInClear))
     comma_app_state::SettingsCmd::SaveInstructions(t) => send(extra(comma_core::ExtraCmd::SaveInstructions(t)))
     comma_app_state::SettingsCmd::SetRequestMode(g, a) => send(extra(comma_core::ExtraCmd::SetRequestMode(g, a)))
     comma_app_state::SettingsCmd::RevokeGrant(g) => send(extra(comma_core::ExtraCmd::RevokeGrant(g)))
@@ -107,6 +141,30 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     comma_app_state::SettingsCmd::SendRequest(g, k, w) => send(extra(comma_core::ExtraCmd::SendRequest(g, k, w)))
     comma_app_state::SettingsCmd::AcceptTaskRequest(id) => send(extra(comma_core::ExtraCmd::AcceptTaskRequest(id)))
     comma_app_state::SettingsCmd::DeclineTaskRequest(id, reason) => send(extra(comma_core::ExtraCmd::DeclineTaskRequest(id, reason)))
+    comma_app_state::SettingsCmd::AcceptTaskRequestOn(id, place) =>
+    send(extra(comma_core::ExtraCmd::AcceptTaskRequestOn(id, match place {
+      comma_app_state::RequestPlace::RequestDefault => comma_protocol::AcceptPlace::PlaceDefault
+      comma_app_state::RequestPlace::RequestCloud(model) => comma_protocol::AcceptPlace::PlaceCloud(model)
+    })))
+    comma_app_state::SettingsCmd::MoreTaskRequests => send(extra(comma_core::ExtraCmd::MoreTaskRequests))
+    comma_app_state::SettingsCmd::ReplyCftRequest(id, answer) =>
+    send(extra(comma_core::ExtraCmd::ReplyCftRequest(id, match answer {
+      comma_app_state::CftAnswer::CftPublish(content) => comma_protocol::CftReplyAction::Publish(content)
+      comma_app_state::CftAnswer::CftKeep => comma_protocol::CftReplyAction::Suppress
+      comma_app_state::CftAnswer::CftConfirm => comma_protocol::CftReplyAction::Confirm
+    })))
+    comma_app_state::SettingsCmd::WithdrawSentRequest(id) => send(extra(comma_core::ExtraCmd::WithdrawSentRequest(id)))
+    comma_app_state::SettingsCmd::HideSentRequest(id) => send(extra(comma_core::ExtraCmd::HideSentRequest(id)))
+    // (the host's own: a sound, the system's notification settings)
+    comma_app_state::SettingsCmd::PlaySound(_) | comma_app_state::SettingsCmd::OpenNotificationSettings => (self.shell)(comma_app_state::Effect::Settings(c))
+    comma_app_state::SettingsCmd::ResolveLabelProposal(id, ok) => send(extra(comma_core::ExtraCmd::ResolveLabelProposal(id, ok)))
+    comma_app_state::SettingsCmd::CreateInvite => send(extra(comma_core::ExtraCmd::CreateInvite))
+    comma_app_state::SettingsCmd::EnterInvite(t) => send(extra(comma_core::ExtraCmd::EnterInvite(t)))
+    comma_app_state::SettingsCmd::AcceptEntered => send(extra(comma_core::ExtraCmd::AcceptEntered))
+    comma_app_state::SettingsCmd::ClearInvite => send(extra(comma_core::ExtraCmd::ClearInvite))
+    comma_app_state::SettingsCmd::Unlink(id) => send(extra(comma_core::ExtraCmd::Unlink(id)))
+    comma_app_state::SettingsCmd::SetOwnAuto(on) => send(extra(comma_core::ExtraCmd::SetOwnAuto(on)))
+    comma_app_state::SettingsCmd::UnlinkCft(org) => send(extra(comma_core::ExtraCmd::UnlinkCft(org)))
     comma_app_state::SettingsCmd::SetPref(k, v) => send(extra(comma_core::ExtraCmd::SetPref(k, v)))
     comma_app_state::SettingsCmd::SetCondensedEnabled(on) => send(extra(comma_core::ExtraCmd::SetCondensedEnabled(on)))
     comma_app_state::SettingsCmd::AddCondensed(t) => send(extra(comma_core::ExtraCmd::AddCondensed(t)))
@@ -114,6 +172,64 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     comma_app_state::SettingsCmd::RemoveCondensed(id) => send(extra(comma_core::ExtraCmd::RemoveCondensed(id)))
     comma_app_state::SettingsCmd::EnrollDevice => send(extra(comma_core::ExtraCmd::EnrollDevice))
     comma_app_state::SettingsCmd::ClearEnrollment => send(extra(comma_core::ExtraCmd::ClearEnrollment))
+    comma_app_state::SettingsCmd::RevokeAppGrants(_) | comma_app_state::SettingsCmd::RemoveApp(_) => self.net_effect(c)
+    comma_app_state::SettingsCmd::SaveTeamName(_)
+    | comma_app_state::SettingsCmd::SaveTeamSlug(_)
+    | comma_app_state::SettingsCmd::SaveTeamLocale(_)
+    | comma_app_state::SettingsCmd::SaveTeamIcon(_)
+    | comma_app_state::SettingsCmd::SaveTeamModels(_, _, _)
+    | comma_app_state::SettingsCmd::InviteTeamMember(_, _, _, _)
+    | comma_app_state::SettingsCmd::ReadTeamMcp
+    | comma_app_state::SettingsCmd::RefreshTeam
+    | comma_app_state::SettingsCmd::RefreshTeamPlugins => self.team_admin_effect(c)
+  }
+}
+
+// The model's clock at this moment.
+fn Bridge::clock_now(self : Bridge) -> Unit {
+  let now = self.ports.core.now_ms()
+  if now > 0L && now != signals::untracked(fn() { self.model.clock.get() }) {
+    self.model_do(comma_app_state::AppAction::Clock(now))
+  }
+}
+
+// The channels a Settings page shows are read as it opens, and as the workspace changes under it; left, they are closed
+// (no poll goes on for a page not shown). A Team Workspace has Linear alone: the server refuses the personal ones there.
+fn Bridge::channels_from_model(self : Bridge, tab : Option[comma_app_state::SettingsTab]) -> Unit {
+  let x = self.extra
+  let ws = self.ports.core.current_workspace().unwrap_or("")
+  let team = ws != "" && !["standard", "guest"].contains(self.ports.core.workspace_kind(ws))
+  let want : Array[String] = if ws == "" {
+    []
+  } else {
+    match tab {
+      Some(comma_app_state::SettingsTab::Channels) => if team { ["linear"] } else { ["telegram", "wechat", "signal", "imessage", "line", "linear"] }
+      Some(comma_app_state::SettingsTab::Tailscale) => ["tailnet"]
+      Some(comma_app_state::SettingsTab::InboundApi) => ["inbound"]
+      _ => []
+    }
+  }
+  if want == x.channels_shown && ws == x.channels_ws {
+    return
+  }
+  let before = x.channels_shown
+  let moved = ws != x.channels_ws
+  x.channels_shown = want
+  x.channels_ws = ws
+  let conn = fn(c : comma_core::ConnectorCmd) { (self.ports.dispatch)(comma_core::CoreCmd::Connector(c)) }
+  for ch in before {
+    if !want.contains(ch) {
+      conn(comma_core::ConnectorCmd::Close(ch))
+    }
+  }
+  for ch in want {
+    if moved || !before.contains(ch) {
+      conn(comma_core::ConnectorCmd::Open(ch))
+    }
+  }
+  // (a code already under way counts down from now)
+  if want.length() > 0 {
+    self.clock_now()
   }
 }
 
@@ -125,15 +241,13 @@ fn Bridge::extra_from_model(self : Bridge) -> Unit {
   if tab != x.tab_seen {
     x.tab_seen = tab
     match tab {
-      // (Channels shows the channels' bindings: Plugins' reads)
-      Some(comma_app_state::SettingsTab::Channels) => {
-        self.plugins_opened = true
-        (self.ports.dispatch)(comma_core::CoreCmd::OpenPlugins)
-      }
       Some(t) => if t.area() != "" { (self.ports.dispatch)(extra(comma_core::ExtraCmd::Open(t.area()))) }
       None => ()
     }
   }
+  self.channels_from_model(tab)
+  self.net_from_model(tab)
+  self.team_admin_from_model(tab)
   let people = m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::People)
   if people != x.people_seen {
     x.people_seen = people
@@ -151,6 +265,21 @@ fn Bridge::extra_from_model(self : Bridge) -> Unit {
       (self.ports.dispatch)(extra(comma_core::ExtraCmd::Open("incoming_requests")))
     }
   }
+  // (a request opened in the Inbox: the models its Task can run on are read, as the New task window reads them)
+  let request = match m.route.get() {
+    comma_app_state::Route::InboxOpen(id) =>
+      match comma_app_state::inbox_request_of(id) {
+        Some((false, r)) => r
+        _ => ""
+      }
+    _ => ""
+  }
+  if request != x.request_seen {
+    x.request_seen = request
+    if request != "" {
+      (self.ports.dispatch)(comma_core::CoreCmd::ReadTaskModels)
+    }
+  }
 }
 
 // Seconds or milliseconds since the epoch as milliseconds (the wire carries seconds; a larger number is already ms).
@@ -158,10 +287,77 @@ fn ms_of_time(t : Double) -> Int64 {
   if t <= 0.0 { 0L } else if t < 100000000000.0 { (t * 1000.0).to_int64() } else { t.to_int64() }
 }
 
-fn price_of(p : comma_protocol::BillingPlan) -> String {
-  let whole = p.amount_minor / 100L
-  let cents = p.amount_minor % 100L
-  upper_ascii(p.currency) + " " + whole.to_string() + "." + (if cents < 10L { "0" } else { "" }) + cents.to_string()
+fn plan_row(p : comma_protocol::BillingPlan) -> comma_app_state::BillingPlanRow {
+  comma_app_state::BillingPlanRow::{
+    key: p.plan_key,
+    name: p.name,
+    mode: p.mode,
+    currency: p.currency,
+    amount_minor: p.amount_minor,
+    credits: p.grant_credits,
+    period: p.billing_period.unwrap_or(""),
+    package_code: p.package_code,
+    package_version: p.package_version,
+  }
+}
+
+// The balance and subscription as Usage & billing shows them (useUsageBillingCategory.tsx): the active plan, its
+// scheduled downgrade named by the catalog's plan, what is left of the active grants (billing.ts `creditAllowance`),
+// the subscription credits' earliest end (`subscription_cycle` and `redeem_subscription_cycle` grants with credits
+// left), the bought packs' ends (`stripe_checkout`).
+fn billing_view_of(s : comma_protocol::BillingSummary, plans : Array[comma_protocol::BillingPlan], workspace : String) -> comma_app_state::BillingView {
+  let sub = s.subscription
+  let active = match sub { Some(x) => match x.plan { Some(p) => Some(plan_row(p)); None => None }; None => None }
+  let scheduled = match sub {
+    Some(x) =>
+      match x.scheduled {
+        Some((code, ver, at)) => {
+          let mut name = code
+          for p in plans {
+            if p.package_code == code && p.package_version == ver {
+              name = p.name
+            }
+          }
+          Some((name, ms_of_time(at)))
+        }
+        None => None
+      }
+    None => None
+  }
+  let mut sub_expires = 0L
+  let packs : Array[String] = []
+  for g in s.grants {
+    if (g.source_type == "subscription_cycle" || g.source_type == "redeem_subscription_cycle") && g.remaining_credits > 0L && g.expires_at != "" {
+      let at = comma_app_state::iso_ms(g.expires_at)
+      if at != 0L && (sub_expires == 0L || at < sub_expires) {
+        sub_expires = at
+      }
+    }
+    if g.source_type == "stripe_checkout" && g.expires_at.length() >= 10 {
+      let day = g.expires_at.slice(0, 10) + " 00:00 UTC"
+      if !packs.contains(day) {
+        packs.push(day)
+      }
+    }
+  }
+  comma_app_state::BillingView::{
+    plan: match sub { Some(x) => match x.plan { Some(p) => p.name; None => x.package_code }; None => "" },
+    status: match sub { Some(x) => x.status; None => "" },
+    subscribed: sub.is_some(),
+    active,
+    package_code: match sub { Some(x) => x.package_code; None => "" },
+    package_version: match sub { Some(x) => x.package_version; None => "" },
+    cancelled: match sub { Some(x) => x.cancel_at_period_end; None => false },
+    period_end_ms: match sub { Some(x) => match x.current_period_end { Some(t) => ms_of_time(t); None => 0L }; None => 0L },
+    scheduled,
+    credits: s.current_credits,
+    non_llm: s.non_llm_credits,
+    non_llm_expires_ms: comma_app_state::iso_ms(s.non_llm_expires_at),
+    allowance: comma_protocol::credit_allowance(s, plans),
+    sub_expires_ms: sub_expires,
+    pack_expiries: packs,
+    org: workspace,
+  }
 }
 
 // (model, profile, effort, allow_paid); a runtime's model reads as Comma's own, as useModelsCategory.tsx `choice`
@@ -217,6 +413,78 @@ fn models_view_of(mm : comma_protocol::AgentModels, v : comma_core::ExtraView) -
 
 ///|
 /// The core's Settings and People as the model's feed (`tasks`: loaded tasks for computing per-label task counts).
+// (a person as People names them: name, else address)
+fn person_name_of(p : Option[comma_protocol::RequestPerson]) -> String {
+  match p {
+    Some(o) => {
+      let n = o.name.unwrap_or("")
+      if n != "" { n } else { o.email.unwrap_or("") }
+    }
+    None => ""
+  }
+}
+
+// (the targets as the New task window's recipients list them: owner, else the workspace's name, `targetLabel`)
+fn targets_of(ts : Array[comma_protocol::RequestTarget]) -> Array[comma_app_state::TargetRow] {
+  let out : Array[comma_app_state::TargetRow] = []
+  for t in ts {
+    let owner = person_name_of(t.owner)
+    out.push(comma_app_state::TargetRow::{
+      grant: t.grant_id,
+      owner_id: match t.owner { Some(o) => o.id; None => "" },
+      owner: if owner != "" { owner } else { t.workspace_name.unwrap_or("") },
+      workspace: t.workspace_name.unwrap_or(""),
+      sent_today: t.sent_today,
+      daily_limit: t.daily_limit,
+      full: comma_protocol::target_full(t),
+    })
+  }
+  out
+}
+
+// (the Tasks together others host, their active people's User ids and active/invited member names)
+fn collabs_of(cs : Array[comma_protocol::PersonCollab]) -> Array[comma_app_state::CollabRow] {
+  let person_label = fn(p : comma_protocol::RequestPerson) -> String {
+    match p.name {
+      Some(n) if n != "" => n
+      _ => p.email.unwrap_or("")
+    }
+  }
+  let out : Array[comma_app_state::CollabRow] = []
+  for c in cs {
+    let members : Array[String] = []
+    let member_people : Array[(String, String, String)] = []
+    for mm in c.members {
+      let (who, st) = mm
+      if st == "active" {
+        members.push(who.id)
+      }
+      if st == "active" || st == "invited" {
+        member_people.push((who.id, person_label(who), who.avatar_id.unwrap_or("")))
+      }
+    }
+    let (host, host_name, host_avatar) = match c.host {
+      Some(h) => (h.id, person_label(h), h.avatar_id.unwrap_or(""))
+      None => ("", "", "")
+    }
+    out.push(comma_app_state::CollabRow::{
+      id: c.id,
+      invited: c.status == "invited",
+      title: c.title,
+      task: c.task_id,
+      group: c.group_id,
+      workspace: c.workspace_id,
+      host,
+      host_name,
+      host_avatar,
+      members,
+      member_people,
+      at_ms: ms_of_time(c.invited_at.unwrap_or(0.0)),
+    })
+  }
+  out
+}
+
 pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol::TaskConversation] = [], tasks_loaded~ : Bool = true) -> comma_app_state::SettingsFeed {
   let label_counts : Map[String, Int] = Map::new()
   for t in tasks {
@@ -244,36 +512,44 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
     },
     sessions_failed: v.sessions_error,
     deletion_sent: v.deletion.is_some(),
+    deletion_block: match v.deletion_block { Some((k, _)) => k; None => "" },
+    deletion_orgs: match v.deletion_block { Some((_, orgs)) => orgs; None => [] },
     email_step: v.email_step,
+    email_pending_ms: comma_app_state::iso_ms(v.email_pending_at),
+    profile_name: v.profile_name,
+    avatar_id: v.avatar_id,
+    avatar_pending: v.avatar_pending,
+    other_accounts: v.accounts,
     billing: match v.summary {
-      Some(s) =>
-        Some(comma_app_state::BillingView::{
-          plan: match s.subscription { Some(sub) => match sub.plan { Some(p) => p.name; None => sub.package_code }; None => "" },
-          status: match s.subscription { Some(sub) => sub.status; None => "" },
-          subscribed: s.subscription.is_some(),
-          credits: s.current_credits,
-          non_llm: s.non_llm_credits,
-          org: s.org_name.unwrap_or(""),
-        })
+      Some(s) => Some(billing_view_of(s, v.plans, v.workspace_name))
       None => None
     },
     plans: {
       let out : Array[comma_app_state::BillingPlanRow] = []
       for p in v.plans {
-        if p.mode == "subscription" {
-          out.push(comma_app_state::BillingPlanRow::{ key: p.plan_key, name: p.name, price: price_of(p), credits: p.grant_credits, period: p.billing_period.unwrap_or("") })
-        }
+        out.push(plan_row(p))
       }
       out
     },
     billing_failed: v.billing_error.unwrap_or(""),
     redeemed: v.redeemed == "ok",
+    quote: match v.preview {
+      Some((plan, p)) => Some(comma_app_state::PlanQuote::{ plan, effect: p.effect, amount_minor: p.amount_minor, currency: p.currency, period_end_ms: p.period_end * 1000L })
+      None => None
+    },
+    channel: v.channel,
     models: match v.models {
       Some(mm) => Some(models_view_of(mm, v))
       None => None
     },
     models_failed: v.models_error.unwrap_or(""),
+    sign_in: match v.sign_in {
+      Some(si) => Some(comma_app_state::SubscriptionSignInView::{ id: si.id, url: si.url, mode: si.mode, user_code: si.user_code, provider: v.sign_in_provider })
+      None => None
+    },
+    sign_in_error: v.sign_in_error,
     instructions: v.instructions,
+    instructions_failed: v.instructions_error,
     labels: match v.labels {
       Some(c) => {
         let out : Array[comma_app_state::LabelRow] = []
@@ -393,6 +669,12 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
       None => None
     },
     people_failed: v.people_error.unwrap_or(""),
+    targets: targets_of(v.targets),
+    collabs: match v.collabs {
+      Some(cs) => Some(collabs_of(cs))
+      None => None
+    },
+    joined_grants: v.joined_grants,
     condensed: match v.condensed {
       Some(cw) => {
         let stmts : Array[comma_app_state::CondensedStatementRow] = []
@@ -415,12 +697,33 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
         for r in rs {
           out.push(comma_app_state::IncomingRequestRow::{
             id: r.id,
+            sender_id: r.sender_id,
+            task: r.task_id.unwrap_or(""),
             sender: if r.sender_name != "" { r.sender_name } else { r.sender_email },
             email: r.sender_email,
             title: r.title,
             content: r.content,
             status: r.status,
             created_ms: ms_of_time(r.created_at.unwrap_or(0.0)),
+            decline_reason: r.decline_reason.unwrap_or(""),
+            cft: match r.cft {
+              Some(c) =>
+              Some(comma_app_state::CftView::{
+                org: c.org_name.unwrap_or(""),
+                swarm: c.swarm_name.unwrap_or(""),
+                destination: match c.destination {
+                  // (the chat is named only when both its chat and thread are known, CftSourceHeading)
+                  Some((provider, Some(chat), Some(thread))) => if chat != "" && thread != "" { Some((provider, chat, thread)) } else { None }
+                  _ => None
+                },
+                reply: match c.reply {
+                  Some(p) =>
+                  Some(comma_app_state::CftReplyView::{ status: p.status, draft: p.draft.unwrap_or(""), published: p.published_content, published_ms: ms_of_time(p.published_at.unwrap_or(0.0)) })
+                  None => None
+                },
+              })
+              None => None
+            },
           })
         }
         Some(out)
@@ -428,6 +731,91 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
       None => None
     },
     incoming_requests_failed: v.incoming_requests_error,
+    incoming_requests_more: v.incoming_requests_more,
+    incoming_page_gen: v.incoming_page_gen,
+    sent_requests: match v.sent_requests {
+      Some(rs) => {
+        let out : Array[comma_app_state::SentRequestRow] = []
+        for r in rs {
+          // (`recipientName`, TaskRequestInbox.tsx:102; its row sits by when it last changed :761)
+          let to = if r.owner_name != "" { r.owner_name } else if r.owner_email != "" { r.owner_email } else { r.workspace_name }
+          let at = match r.task_updated_at {
+            Some(t) => t
+            None =>
+            match r.decided_at {
+              Some(t) => t
+              None => r.created_at.unwrap_or(0.0)
+            }
+          }
+          out.push(comma_app_state::SentRequestRow::{
+            id: r.id,
+            to_id: r.owner_id,
+            to,
+            email: r.owner_email,
+            title: r.title,
+            content: r.content,
+            status: r.status,
+            decline_reason: r.decline_reason.unwrap_or(""),
+            task_status: r.task_status.unwrap_or(""),
+            reply: r.reply.unwrap_or(""),
+            updated_ms: ms_of_time(at),
+          })
+        }
+        Some(out)
+      }
+      None => None
+    },
+    label_proposals: {
+      let out : Array[comma_app_state::LabelProposalRow] = []
+      for p in match v.labels { Some(c) => c.proposals; None => [] } {
+        let names : Array[String] = []
+        for l in p.labels {
+          names.push(l.0)
+        }
+        out.push(comma_app_state::LabelProposalRow::{ id: p.id, op: p.op, names, task_title: p.conversation_title, summary: p.summary })
+      }
+      out
+    },
+    invite: match v.invite {
+      Some(i) => Some((i.url, match i.expires_at { Some(t) => ms_of_time(t); None => 0L }))
+      None => None
+    },
+    entered: match v.entered {
+      Some((kind, _, accepted)) =>
+        Some(comma_app_state::EnteredLink::{
+          kind,
+          ready: if kind == "invite" { v.invite_preview.is_some() } else { v.link_preview.is_some() },
+          accepted,
+          // (useTaskRequestsCategory.tsx: the inviter is the owner's name, else the workspace's)
+          inviter: match v.invite_preview { Some(p) => if p.owner_name != "" { p.owner_name } else { p.workspace_name }; None => "" },
+          workspace: match v.invite_preview { Some(p) => p.workspace_name; None => "" },
+          own: match v.invite_preview { Some(p) => p.own; None => false },
+          provider: match v.link_preview { Some((pr, _)) => pr; None => "" },
+          account: match v.link_preview { Some((_, n)) => n; None => "" },
+        })
+      None => None
+    },
+    linked_accounts: match v.provider_links {
+      Some(ls) => {
+        let out : Array[comma_app_state::LinkedAccountRow] = []
+        for l in ls {
+          out.push(comma_app_state::LinkedAccountRow::{ id: l.id, provider: l.provider, title: if l.name != "" { l.name } else { l.email } })
+        }
+        Some(out)
+      }
+      None => None
+    },
+    own_auto: v.own_auto,
+    cft_links: match v.cft_links {
+      Some(ls) => {
+        let out : Array[(String, String)] = []
+        for l in ls {
+          out.push((l.org_id, l.org_name))
+        }
+        Some(out)
+      }
+      None => None
+    },
     team: v.team,
     busy: v.busy,
     failed: v.failed,
@@ -436,6 +824,8 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
 
 // The core's Settings and People into the model, as they change.
 fn Bridge::extra_from_core(self : Bridge) -> Unit {
+  self.net_from_core()
+  self.team_admin_from_core()
   let core = self.ports.core
   let x = self.extra
   let ver_changed = core.version_extra() != x.ver
@@ -451,9 +841,24 @@ fn Bridge::extra_from_core(self : Bridge) -> Unit {
     x.prefs_given = true
     self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::PrefsLoaded(v.prefs)))
   }
+  self.account_told(v)
   let feed = settings_feed_of(v, tasks=self.tasks_seen, tasks_loaded=true)
   if feed != signals::untracked(fn() { self.model.settings_feed.get() }) {
     self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
+  }
+  let cw : Option[comma_app_state::CreditWarningState] = match v.credit_warning {
+    Some(w) => Some(comma_app_state::CreditWarningState::{ threshold: w.threshold, percent: w.percent, exhaustion_scope: w.exhaustion_scope })
+    None => None
+  }
+  if cw != signals::untracked(fn() { self.model.credit_warning() }) {
+    self.model_do(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::SetCreditWarning(cw)))
+  }
+  let grant_times : Array[(String, Int64)] = []
+  for gt in v.joined_grant_times {
+    grant_times.push((gt.0, ms_of_time(gt.1)))
+  }
+  if grant_times != signals::untracked(fn() { self.model.joined_grant_times.get() }) {
+    self.model_do(comma_app_state::AppAction::SetJoinedGrantTimes(grant_times))
   }
   match v.page {
     Some((n, url)) =>
@@ -463,6 +868,46 @@ fn Bridge::extra_from_core(self : Bridge) -> Unit {
       }
     None => ()
   }
+  // (a request accepted here became a Task: the Tasks are read again and the Task opens where the request was shown,
+  // TaskRequestInbox.tsx `accepted`)
+  if v.accepted_count != x.accepted_seen {
+    let newer = v.accepted_count > x.accepted_seen
+    x.accepted_seen = v.accepted_count
+    match v.accepted_task {
+      Some((request, _group, task)) =>
+        if newer {
+          (self.ports.dispatch)(comma_core::CoreCmd::RefreshTasks)
+          self.model_do(comma_app_state::AppAction::InboxRequestAccepted(request, task))
+        }
+      None => ()
+    }
+  }
+}
+
+// What an account change came to (AuthGate.tsx:200 `auth_account_switched_to`; AppSettingsRoute.tsx's failures of the
+// other accounts' rows) and a name the server refused (AppSettingsRoute.tsx:921 `settings_profile_save_failed`, the
+// saved name back on the row), each said once in a notice.
+fn Bridge::account_told(self : Bridge, v : comma_core::ExtraView) -> Unit {
+  let x = self.extra
+  let (turn, what, email) = v.account_note
+  if turn > x.account_note_seen {
+    let words = match what {
+      "switched" => comma_app::msg("auth_account_switched_to", args=[("email", email)])
+      "add_failed" => comma_app::msg("settings_add_account_failed")
+      "switch_failed" => comma_app::msg("settings_switch_account_failed")
+      "sign_out_failed" => comma_app::msg("settings_sign_out_account_failed")
+      _ => ""
+    }
+    if words != "" {
+      let tone = if what == "switched" { comma_app_state::NoticeTone::NoticeDone } else { comma_app_state::NoticeTone::NoticeFailed }
+      self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(words, "", tone)))
+    }
+  }
+  x.account_note_seen = turn
+  if v.name_failures > x.name_failures_seen {
+    self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("settings_profile_save_failed"), "", comma_app_state::NoticeTone::NoticeFailed)))
+  }
+  x.name_failures_seen = v.name_failures
 }
 
 // Each Task asked to be archived, once the core is done with it, said in a notice: refused (the core's failed change is
@@ -493,6 +938,7 @@ fn Bridge::archives_told(self : Bridge, v : comma_core::ExtraView) -> Unit {
       self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("tasks_archive_failed"), "", comma_app_state::NoticeTone::NoticeFailed)))
     } else if !known {
       self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("tasks_archive_success"), "", comma_app_state::NoticeTone::NoticeDone)))
+      self.model_do(comma_app_state::AppAction::TaskArchived(id))
     } else {
       left.push(id)
     }
@@ -527,6 +973,9 @@ pub struct DemoExtra {
   mut grant_on : Bool
   keys_gone : Array[String]
   mut next : Int
+  // The subscription's renewal cancelled; the avatar's revision ("" none).
+  mut renewal_off : Bool
+  mut avatar : String
 }
 
 pub fn DemoExtra::new() -> DemoExtra {
@@ -549,6 +998,8 @@ pub fn DemoExtra::new() -> DemoExtra {
     grant_on: true,
     keys_gone: [],
     next: 0,
+    renewal_off: false,
+    avatar: "",
   }
 }
 
@@ -641,23 +1092,44 @@ pub fn DemoExtra::settle(self : DemoExtra, h : comma_core::FakeHost, g : String,
   answer("POST", "/v1/comma/me/email-change/new-email-code", "{\"challenge_id\":\"em_demo2\"}")
   answer("POST", "/v1/comma/me/email-change", "{\"user\":{\"id\":\"u_demo\",\"email\":\"lin.new@example.com\"}}")
   answer("POST", "/v1/comma/me/account-deletion", "{\"deleted\":true}")
-  // Profile: the name saved.
+  // Profile: the name saved; a picture sent becomes the avatar.
+  let profile = fn() { "{\"id\":\"u_demo\",\"email\":\"lin@example.com\",\"name\":" + js(self.name) + (if self.avatar == "" { "" } else { ",\"avatar_id\":" + js(self.avatar) }) + ",\"locale\":\"en\"}" }
   match h.find("PATCH", "/v1/comma/me/profile") {
     Some(r) => {
       let n = body_str(r.req.body.unwrap_or(""), "name")
       if n != "" {
         self.name = n
       }
-      answer("PATCH", "/v1/comma/me/profile", "{\"id\":\"u_demo\",\"email\":\"lin@example.com\",\"name\":" + js(self.name) + ",\"locale\":\"en\"}")
+      answer("PATCH", "/v1/comma/me/profile", profile())
     }
     None => ()
   }
-  // Usage & billing: a Pro subscription, its balance and two plans; Stripe's page is made up.
-  answer("GET", ws + "/billing/summary", "{\"billing_account_id\":\"ba_demo\",\"current_credits\":12840,\"non_llm_credits\":\"500\",\"workspace_kind\":\"standard\",\"active_subscription\":{\"package_code\":\"pro\",\"package_version\":\"1\",\"status\":\"active\",\"source_id\":\"sub_demo\",\"plan\":{\"plan_key\":\"pro-monthly\",\"package_code\":\"pro\",\"package_version\":\"1\",\"mode\":\"subscription\",\"name\":\"Pro\",\"currency\":\"usd\",\"amount_minor\":2000,\"grant_credits\":20000,\"billing_period\":\"month\"}},\"active_grants\":[]}")
-  answer("GET", "/v1/comma/billing/plans", "{\"data\":[{\"plan_key\":\"pro-monthly\",\"package_code\":\"pro\",\"package_version\":\"1\",\"mode\":\"subscription\",\"name\":\"Pro\",\"currency\":\"usd\",\"amount_minor\":2000,\"grant_credits\":20000,\"billing_period\":\"month\"},{\"plan_key\":\"max-monthly\",\"package_code\":\"max\",\"package_version\":\"1\",\"mode\":\"subscription\",\"name\":\"Max\",\"currency\":\"usd\",\"amount_minor\":10000,\"grant_credits\":120000,\"billing_period\":\"month\"}]}")
+  if h.find("PUT", "/v1/comma/me/avatar").is_some() {
+    self.next = self.next + 1
+    self.avatar = "av_demo" + self.next.to_string()
+    answer("PUT", "/v1/comma/me/avatar", profile())
+  }
+  // Usage & billing: a Pro subscription, its balance and this cycle's grant, two plans and a credit pack; Stripe's
+  // pages are made up; a plan change is quoted (an upgrade to Max, a downgrade otherwise) and asks for payment.
+  // (a change or a cancellation answered first: the balance it reads again is answered below, never by the
+  // workspaces' list that answers any path under it)
+  match h.find("POST", ws + "/billing/subscription/preview") {
+    Some(r) => {
+      let up = r.req.body.unwrap_or("").contains("max-monthly")
+      answer("POST", r.req.path, "{\"amount_minor\":" + (if up { "8000" } else { "0" }) + ",\"currency\":\"usd\",\"proration_date\":1720000000,\"current_price_id\":\"price_demo\",\"period_end\":1722600000,\"effect\":\"" + (if up { "upgrade" } else { "downgrade" }) + "\"}")
+    }
+    None => ()
+  }
+  answer("POST", ws + "/billing/subscription/change", "{\"id\":\"chg_demo\",\"provider\":\"stripe\",\"effect\":\"payment_required\",\"url\":\"https://billing.example.com/pay\"}")
+  if h.find("POST", ws + "/billing/subscription/cancel").is_some() {
+    self.renewal_off = true
+    answer("POST", ws + "/billing/subscription/cancel", "{\"id\":\"cn_demo\",\"provider\":\"stripe\",\"effect\":\"cancellation_scheduled\",\"effective_at\":1722600000}")
+  }
   answer("POST", ws + "/billing/portal", "{\"id\":\"bps_demo\",\"provider\":\"stripe\",\"url\":\"https://billing.example.com/portal\"}")
   answer("POST", ws + "/billing/checkout", "{\"id\":\"cs_demo\",\"provider\":\"stripe\",\"url\":\"https://billing.example.com/checkout\"}")
   answer("POST", ws + "/billing/redeem", "{\"credits\":1000}")
+  answer("GET", ws + "/billing/summary", "{\"billing_account_id\":\"ba_demo\",\"current_credits\":12840,\"non_llm_credits\":\"500\",\"non_llm_credits_expires_at\":\"2024-12-31T00:00:00Z\",\"workspace_kind\":\"standard\",\"active_subscription\":{\"package_code\":\"pro\",\"package_version\":\"1\",\"status\":\"active\",\"source_id\":\"sub_demo\",\"plan\":{\"plan_key\":\"pro-monthly\",\"package_code\":\"pro\",\"package_version\":\"1\",\"mode\":\"subscription\",\"name\":\"Pro\",\"currency\":\"usd\",\"amount_minor\":2000,\"grant_credits\":20000,\"billing_period\":\"month\"},\"source_metadata\":{\"cancel_at_period_end\":" + (if self.renewal_off { "true" } else { "false" }) + ",\"current_period_end\":1722600000}},\"active_grants\":[{\"id\":\"gr_demo\",\"package_code\":\"pro\",\"package_version\":\"1\",\"original_credits\":20000,\"remaining_credits\":12840,\"valid_from\":\"2024-07-01T00:00:00Z\",\"expires_at\":\"2024-08-02T00:00:00Z\",\"source_type\":\"subscription_cycle\",\"source_id\":\"sub_demo\"}]}")
+  answer("GET", "/v1/comma/billing/plans", "{\"data\":[{\"plan_key\":\"pro-monthly\",\"package_code\":\"pro\",\"package_version\":\"1\",\"mode\":\"subscription\",\"name\":\"Pro\",\"currency\":\"usd\",\"amount_minor\":2000,\"grant_credits\":20000,\"billing_period\":\"month\"},{\"plan_key\":\"max-monthly\",\"package_code\":\"max\",\"package_version\":\"1\",\"mode\":\"subscription\",\"name\":\"Max\",\"currency\":\"usd\",\"amount_minor\":10000,\"grant_credits\":120000,\"billing_period\":\"month\"},{\"plan_key\":\"credits-10\",\"package_code\":\"credits10\",\"package_version\":\"1\",\"mode\":\"payment\",\"name\":\"10,000 credits\",\"currency\":\"usd\",\"amount_minor\":1000,\"grant_credits\":10000}]}")
   // Model & API.
   match h.find("PUT", ws + "/reply-style") {
     Some(r) => {
@@ -821,6 +1293,16 @@ pub fn DemoExtra::settle(self : DemoExtra, h : comma_core::FakeHost, g : String,
   answer("GET", ws + "/task-requests?status=all", "{\"data\":[{\"id\":\"rq-demo-1\",\"sender\":{\"id\":\"u_kai\",\"name\":\"Kai\",\"email\":\"kai@example.com\"},\"title\":\"Review deck\",\"content\":\"Please review the slides\",\"status\":\"pending\",\"task\":null,\"created_at\":1719900000}]}")
   match h.find("POST", ws + "/task-requests/") {
     Some(r) => answer("POST", r.req.path, "{\"id\":\"rq-demo-1\",\"sender\":{\"id\":\"u_kai\",\"name\":\"Kai\",\"email\":\"kai@example.com\"},\"title\":\"Review deck\",\"content\":\"Please review the slides\",\"status\":\"accepted\",\"task\":{\"id\":\"t-demo\",\"group_id\":\"g_demo\"},\"created_at\":1719900000}")
+    None => ()
+  }
+  // (the requests the person sent: one that became a Task with a reply, one that still waits)
+  answer("GET", "/v1/comma/sent-task-requests", "{\"data\":[{\"id\":\"sr-demo-1\",\"workspace\":{\"id\":\"ws_mia\",\"name\":\"Mia's Workspace\",\"owner\":{\"id\":\"u_mia\",\"name\":\"Mia\",\"email\":\"mia@example.com\"}},\"title\":\"Book a room\",\"content\":\"Please book a room for Friday\",\"status\":\"accepted\",\"decline_reason\":null,\"task_status\":\"done\",\"reply\":\"**Booked** room 4 for Friday.\",\"created_at\":1719900000,\"decided_at\":1719900100,\"task_updated_at\":1719900200}]}")
+  match h.find("POST", "/v1/comma/sent-task-requests/") {
+    Some(r) => answer("POST", r.req.path, "{\"id\":\"sr-demo-1\",\"workspace\":null,\"title\":\"Book a room\",\"content\":\"Please book a room for Friday\",\"status\":\"withdrawn\",\"decline_reason\":null,\"task_status\":null,\"reply\":null,\"created_at\":1719900000}")
+    None => ()
+  }
+  match h.find("DELETE", "/v1/comma/sent-task-requests/") {
+    Some(r) => answer("DELETE", r.req.path, "{\"hidden\":true}")
     None => ()
   }
   answer("GET", "/v1/comma/task-request-targets?", "{\"data\":[{\"grant_id\":\"gt-mia\",\"workspace\":{\"id\":\"ws_mia\",\"name\":\"Mia's Workspace\",\"owner\":{\"id\":\"u_mia\",\"name\":\"Mia\",\"email\":\"mia@example.com\"}},\"mode\":\"review\",\"daily_limit\":20,\"pending_limit\":5,\"sent_today\":0,\"pending\":0}]}")

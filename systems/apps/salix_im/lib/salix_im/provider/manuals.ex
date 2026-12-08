@@ -480,6 +480,11 @@ defmodule SalixIM.Provider.Manuals do
                 "description" =>
                   "Router only, for multi-session Tasks. Which worker sessions wake on Task creation: primary (default, waking only primary and sessions with wake_on_create: true) or all (wake every session immediately)."
               },
+              "requester_timezone" => %{
+                "type" => "string",
+                "description" =>
+                  "Router only. The requester's IANA timezone, such as Asia/Shanghai, only when the requester said it or the conversation states it; never guess it from their language. The Task card shows the Task's times, such as its Loop's next run, in it, and a cron loop.cadence without a timezone runs in it."
+              },
               "loop" => task_loop_schema(),
               "schedule" =>
                 task_recurrence_schema(

@@ -330,6 +330,32 @@ defmodule BridgeForTeamsWeb.DashboardAPIModelAccountsTest do
       assert %{"served_by" => nil} = option.(data, "catalog:claude-opus-4-8")
       refute option.(data, "catalog:claude-opus-4-8+paid")
 
+      # A subscription serves a pay-per-use choice of its model with no key:
+      # it runs there first, so the page does not call it unserved.
+      sol = %{"kind" => "catalog", "model" => "gpt-5.6-sol", "allow_paid" => true}
+
+      refute data["pay_per_use_fallback"]
+
+      data =
+        ctx.conn
+        |> put(path, %{
+          "allowed_models" => [sol],
+          "default_task_model" => sol,
+          "pay_per_use_fallback" => true
+        })
+        |> json_response(200)
+        |> data()
+
+      assert [%{"served_by" => "subscription", "plans" => ["codex"]}] = data["allowed_models"]
+      assert %{"served_by" => "subscription"} = data["default_task_model"]
+      # The fallback switch is a setting of its own; an absent field keeps it.
+      assert data["pay_per_use_fallback"] == true
+      assert get_data(ctx.conn, path)["pay_per_use_fallback"] == true
+
+      assert ctx.conn
+             |> put(path, %{"pay_per_use_fallback" => "yes"})
+             |> json_response(422)
+
       {:ok, _key} =
         AccountPool.create(ctx.org.salix_tenant_id, %{
           "credential_kind" => "provider_api_key",

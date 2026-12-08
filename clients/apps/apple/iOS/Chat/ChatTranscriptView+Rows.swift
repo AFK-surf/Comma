@@ -27,10 +27,10 @@ extension ChatTranscriptView {
                                 MessageBubbles(text: text, isUser: true, tail: row.bubbleTail, platform: row.message?.platformSource)
                             }
                         }
-                        .padding(.leading, 42)
-                        .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: CommaTheme.bubbleRadius, style: .continuous))
                         .environment(\.messageSelection, selection(in: row))
                         .contextMenu { messageMenu(row) }
+                        .padding(.leading, 42)
                         // The anchor is outside the swipe, so a reply line stays where the bubble rests.
                         .modifier(swipeToReply(row))
                         .anchorPreference(key: ChatAnchorKey.self, value: .bounds) { [ChatAnchorID(row: row.id, part: .content): $0] }
@@ -108,14 +108,22 @@ extension ChatTranscriptView {
                                         .padding(.leading, 13)
                                 }
                                 if row.otherWriter != nil {
-                                    ForEach(Array(row.attachedTexts.enumerated()), id: \.offset) { _, attached in AttachedTextChip(attached: attached) }
-                                    ForEach(Array(row.files.enumerated()), id: \.offset) { _, name in FileChip(name: name) }
+                                    ForEach(Array(row.attachedTexts.enumerated()), id: \.offset) { _, attached in
+                                        AttachedTextChip(attached: attached)
+                                            .messageBubbleContextMenu(radius: 14)
+                                    }
+                                    ForEach(Array(row.files.enumerated()), id: \.offset) { _, name in
+                                        FileChip(name: name)
+                                            .messageBubbleContextMenu(radius: 14)
+                                    }
                                 }
                                 if row.isDraft && text.isEmpty {
                                     ThinkingBubble(label: row.activityLabel ?? String(localized: "Thinking…"))
+                                        .messageBubbleContextMenu()
                                         .padding(.trailing, 42)
                                 } else if !text.isEmpty, row.otherWriter != nil {
                                     MessageBubbles(text: text, isUser: true, tail: false, incoming: true)
+                                        .messageBubbleContextMenu()
                                         .padding(.trailing, 42)
                                 } else if !text.isEmpty {
                                     // The tail marks the end of the message, so a following card or attachment takes it over.
@@ -142,11 +150,19 @@ extension ChatTranscriptView {
                                                        trailingBubbleInset: 42)
                                     }
                                 }
-                                if let message = row.message { extras(message, taskPresentation: row.taskPresentation, availableWidth: agentAvailableWidth) }
+                                if let message = row.message {
+                                    extras(message, taskPresentation: row.taskPresentation, availableWidth: agentAvailableWidth)
+                                        .messageBubbleContextMenu()
+                                }
                             }
-                            .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .environment(\.messageContextMenu, MessageContextMenuProvider(
+                                rowID: row.id,
+                                isSelecting: selection(in: row) != nil,
+                                canReply: canReply(row),
+                                text: text,
+                                build: { AnyView(messageMenu(row)) }
+                            ))
                             .environment(\.messageSelection, selection(in: row))
-                            .contextMenu { messageMenu(row) }
                             // The anchor is outside the swipe, so a reply line stays where the bubble rests.
                             .modifier(swipeToReply(row))
                         }

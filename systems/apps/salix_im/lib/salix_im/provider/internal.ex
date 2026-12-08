@@ -1174,10 +1174,17 @@ defmodule SalixIM.Provider.Internal do
              else: :ok
            ),
          :ok <- validate_task_create_params(content, schedule),
+         {:ok, stated_timezone} <- task_stated_timezone(params["requester_timezone"]),
          :ok <- validate_task_request(scope, params["task_request_id"]),
          :ok <- validate_own_work(params),
          {:ok, parent_refs} <- task_create_parent_refs(scope, params),
-         {:ok, loop} <- task_create_loop(params, schedule, tool_context, origin_metadata),
+         {:ok, loop} <-
+           task_create_loop(
+             params,
+             schedule,
+             tool_context,
+             put_stated_timezone(origin_metadata, stated_timezone)
+           ),
          {:ok, target_agent_id} <- task_create_worker(scope, params),
          {:ok, labels} <-
            SalixIM.TaskLabels.validate_initial_labels(scope.group_id, params["label_ids"] || []),
@@ -1315,7 +1322,7 @@ defmodule SalixIM.Provider.Internal do
             ),
           "origin_session_id" => session_id,
           "source_refs" => source_refs,
-          "conversation_metadata" => origin_metadata,
+          "conversation_metadata" => put_stated_timezone(origin_metadata, stated_timezone),
           "labels" => labels
         }
         |> put_present("loop", loop)
@@ -1588,7 +1595,8 @@ defmodule SalixIM.Provider.Internal do
 
   # A Loop Task (`SalixIM.TaskLoop`): work that repeats or keeps watching
   # something, run by one Background Loop in the Task. A cron cadence without
-  # a timezone takes the requester's device or source timezone.
+  # a timezone takes the requester's device or source timezone, else the one
+  # the Router stated for them (`requester_timezone`).
   defp task_create_loop(params, schedule, tool_context, origin_metadata) do
     cond do
       is_nil(params["loop"]) ->
@@ -1605,16 +1613,44 @@ defmodule SalixIM.Provider.Internal do
     end
   end
 
+  # The requester's timezone as the Router states it: a Feishu, Lark or Slack
+  # requester has no device timezone. The Task card shows its times in it, and
+  # a cron Loop that names no timezone runs in it; Agent messages never take
+  # it as the requester's local time.
+  defp task_stated_timezone(nil), do: {:ok, nil}
+  defp task_stated_timezone(""), do: {:ok, nil}
+
+  defp task_stated_timezone(zone) when is_binary(zone) do
+    if match?({:ok, _}, DateTime.now(zone)),
+      do: {:ok, zone},
+      else: {:error, "requester_timezone must be an IANA timezone name such as Asia/Shanghai"}
+  end
+
+  defp task_stated_timezone(_zone),
+    do: {:error, "requester_timezone must be an IANA timezone name such as Asia/Shanghai"}
+
+  defp put_stated_timezone(metadata, nil), do: metadata
+
+  defp put_stated_timezone(metadata, zone) do
+    origin = Map.get(metadata, "origin", %{})
+    Map.put(metadata, "origin", Map.put(origin, "stated_timezone", zone))
+  end
+
   defp task_create_timezone(tool_context, origin_metadata) do
     case get_in(origin_metadata, ["origin", "client_timezone"]) do
       zone when is_binary(zone) and zone != "" ->
         zone
 
       _none ->
-        case SalixStore.ActingPerson.origin(tool_context) do
-          origin when is_map(origin) -> str(stringify_value(origin)["source_timezone"])
-          _other -> ""
-        end
+        source =
+          case SalixStore.ActingPerson.origin(tool_context) do
+            origin when is_map(origin) -> str(stringify_value(origin)["source_timezone"])
+            _other -> ""
+          end
+
+        if source == "",
+          do: str(get_in(origin_metadata, ["origin", "stated_timezone"])),
+          else: source
     end
   end
 

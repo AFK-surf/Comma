@@ -1,0 +1,93 @@
+// Workspace-level Always-On sandbox keepalive (`SandboxKeepaliveNotice.tsx`, `coding.ts:864-874`):
+// - `GET /v1/comma/workspaces/:ws/coding/sandbox/keepalive`
+// - `POST /v1/comma/workspaces/:ws/coding/sandbox/keepalive/release`
+
+import "comma_protocol"
+import "json"
+
+pub fn Core::workspace_keepalive(self : Core, ws : String) -> Option[comma_protocol::WorkspaceKeepalive] {
+  self.live.ws_keepalives.get(ws)
+}
+
+pub fn Core::workspace_keepalive_change(self : Core, ws : String) -> Option[SendState] {
+  self.live.ws_keepalive_changes.get(ws)
+}
+
+pub fn Core::version_workspace_keepalive(self : Core) -> Int {
+  self.live.ver_ws_keepalive
+}
+
+fn Core::ws_ka_gen(self : Core, ws : String) -> Int {
+  self.live.keepalive_gen.get(ws).unwrap_or(0)
+}
+
+fn Core::bump_ws_ka_gen(self : Core, ws : String) -> Unit {
+  self.live.keepalive_gen.set(ws, self.ws_ka_gen(ws) + 1)
+}
+
+fn Core::read_workspace_keepalive(self : Core, ws : String) -> Unit {
+  if ws == "" {
+    return
+  }
+  let ka_gen = self.ws_ka_gen(ws)
+  let _ = self.live_request("GET", comma_protocol::sandbox_keepalive_path(ws), None, LiveReq::WorkspaceKeepaliveRead(ws, ka_gen))
+}
+
+fn Core::release_workspace_keepalive(self : Core, ws : String) -> Unit {
+  if ws == "" {
+    return
+  }
+  self.bump_ws_ka_gen(ws)
+  if self.live_request("POST", comma_protocol::sandbox_keepalive_release_path(ws), Some(comma_protocol::jobj([])), LiveReq::WorkspaceKeepaliveRelease(ws)) {
+    self.live.ws_keepalive_changes.set(ws, SendState::Sending)
+    self.live.ver_ws_keepalive = self.live.ver_ws_keepalive + 1
+  } else {
+    self.live.ws_keepalive_changes.set(ws, SendState::SendFailed("signed_out"))
+    self.live.ver_ws_keepalive = self.live.ver_ws_keepalive + 1
+  }
+}
+
+fn Core::on_workspace_keepalive_read(self : Core, gen : Int, ws : String, ka_gen : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  if ka_gen < self.ws_ka_gen(ws) {
+    return
+  }
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    match comma_protocol::decode_workspace_keepalive(v, "$") {
+      Ok(wk) => {
+        self.live.ws_keepalives.set(ws, wk)
+        self.live.ver_ws_keepalive = self.live.ver_ws_keepalive + 1
+      }
+      Err(_) => ()
+    }
+  }, fn(_e : comma_protocol::ApiError) { () })
+}
+
+fn Core::on_workspace_keepalive_release(self : Core, gen : Int, ws : String, r : HttpResult, timed_out : Bool) -> Unit {
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    match comma_protocol::decode_workspace_keepalive(v, "$") {
+      Ok(wk) => {
+        self.live.ws_keepalives.set(ws, wk)
+        if !wk.active {
+          self.bump_ws_ka_gen(ws)
+          let prefix = ws + "/"
+          let stale : Array[String] = []
+          for k in self.team.keepalives.keys() {
+            if k.starts_with(prefix) {
+              stale.push(k)
+            }
+          }
+          for k in stale {
+            self.team.keepalives.remove(k)
+          }
+          self.team.ver = self.team.ver + 1
+        }
+        self.live.ws_keepalive_changes.set(ws, SendState::Sent)
+      }
+      Err(_) => self.live.ws_keepalive_changes.set(ws, SendState::SendFailed("bad_response"))
+    }
+    self.live.ver_ws_keepalive = self.live.ver_ws_keepalive + 1
+  }, fn(e : comma_protocol::ApiError) {
+    self.live.ws_keepalive_changes.set(ws, SendState::SendFailed(e.code))
+    self.live.ver_ws_keepalive = self.live.ver_ws_keepalive + 1
+  })
+}

@@ -164,3 +164,68 @@ test "markdown: stable root blocks are parsed once while a reply streams" {
   let html = md_blocks_html(md.update("# Title\n\nFirst paragraph grows\n\n- a\n- b\n", true))
   debug_assert(html.contains("<h1>Title</h1>") && html.contains("<li>b</li>"), html)
 }
+
+test "guest_pow: SHA-256 vectors, leading zero bits, solver, and guest wire codecs" {
+  // FIPS 180-4 SHA-256 standard vectors.
+  debug_assert(bytes_hex(sha256("".to_bytes())) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "empty sha256")
+  debug_assert(bytes_hex(sha256("abc".to_bytes())) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "abc sha256")
+  let two_blocks = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+  debug_assert(bytes_hex(sha256(two_blocks.to_bytes())) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1", "56-byte multi-block sha256")
+
+  // Leading zero bits check across byte boundaries.
+  let d = Bytes::new(4)
+  d[0] = 0x00.to_byte()
+  d[1] = 0x0F.to_byte()
+  debug_assert(has_leading_zero_bits(d, 0), "0 bits")
+  debug_assert(has_leading_zero_bits(d, 8), "8 bits")
+  debug_assert(has_leading_zero_bits(d, 12), "12 bits")
+  debug_assert(!has_leading_zero_bits(d, 13), "13 bits fails")
+  debug_assert(!has_leading_zero_bits(d, -1), "negative bits fails")
+
+  // Solve a real 10-bit challenge and verify the digest satisfies the difficulty.
+  match solve_guest_pow("chal_demo_1", 10, max_attempts=50000) {
+    Some(sol) => {
+      debug_assert(sol.challenge == "chal_demo_1", "challenge preserved")
+      let check = sha256((sol.challenge + ":" + sol.nonce).to_bytes())
+      debug_assert(has_leading_zero_bits(check, 10), "solved digest meets difficulty")
+    }
+    None => debug_assert(false, "expected solution within 50000 attempts")
+  }
+  debug_assert(solve_guest_pow("", 8).is_none(), "empty challenge rejected")
+  debug_assert(solve_guest_pow("c", 0).is_none(), "zero difficulty rejected")
+
+  // Wire codecs: availability, handoff (rejecting claim), import, and marker round-trip.
+  let avail_raw = "{\"enabled\":true,\"pow\":{\"challenge\":\"ch_9\",\"difficulty\":12,\"expires_at\":2000000000}}"
+  match decode_guest_availability(json::parse(avail_raw).unwrap_or(json::Json::Null), "$") {
+    Ok(a) =>
+      match a.pow {
+        Some(p) => debug_assert(a.enabled && p.challenge == "ch_9" && p.difficulty == 12 && p.expires_at == 2000000000L, "availability decoded")
+        None => debug_assert(false, "expected pow")
+      }
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  let body_str = encode(guest_start_body(GuestPowSolution::{ challenge: "ch_9", nonce: "42" }, ClientKind::Web, "linux"))
+  debug_assert(body_str.contains("\"client_kind\":\"web\"") && body_str.contains("\"nonce\":\"42\""), body_str)
+  let ok_handoff = json::parse("{\"expires_at\":2000000100}").unwrap_or(json::Json::Null)
+  debug_assert(decode_guest_handoff(ok_handoff, "$").is_ok(), "cookie handoff accepted")
+  let bad_handoff = json::parse("{\"expires_at\":2000000100,\"claim\":\"secret\"}").unwrap_or(json::Json::Null)
+  debug_assert(decode_guest_handoff(bad_handoff, "$").is_err(), "cookie handoff rejects claim field")
+  let imp = json::parse("{\"import_id\":\"imp_1\"}").unwrap_or(json::Json::Null)
+  match decode_guest_import(imp, "$") {
+    Ok(x) => debug_assert(x.import_id == "imp_1", "import_id decoded")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(is_guest_pow_rejection(400, Some(json::parse("{\"error\":\"guest_pow_invalid\"}").unwrap_or(json::Json::Null))), "pow rejection detected")
+  debug_assert(guest_start_refusal(404, Some(json::parse("{\"error\":\"guest_mode_disabled\"}").unwrap_or(json::Json::Null))).code() == "unsupported", "disabled maps to unsupported")
+  let mkey = guest_import_marker_key("https://salix.comma.surf")
+  debug_assert(mkey == "comma.guestImportPending.v1:https://salix.comma.surf", mkey)
+  let mraw = encode_guest_import_marker(2000000500L)
+  debug_assert(decode_guest_import_marker(mraw) == Some(2000000500L), "marker round-trip")
+  let ico = Bytes::new(6)
+  ico[2] = 1.to_byte()
+  ico[4] = 1.to_byte()
+  debug_assert(web_image_type(ico) == "image/x-icon", "ICO header accepted by web_image_type")
+  let bad_ico = Bytes::new(6)
+  bad_ico[2] = 1.to_byte()
+  debug_assert(web_image_type(bad_ico) == "", "zero-entry ICO rejected")
+}

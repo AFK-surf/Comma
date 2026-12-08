@@ -16,9 +16,13 @@ import {
   CommaSettingsOverlayProvider,
   useCommaSettingsOverlay,
 } from "../../settingsOverlay";
+import {
+  RouterChatFloatingProvider,
+  useOptionalRouterChatFloatingState,
+} from "../../router-floating/RouterChatFloatingContext";
 import { MessageNotificationSync } from "../MessageNotificationSync";
 
-function setup(initialPath = "/tasks") {
+function setup(initialPath = "/tasks", options: { floatingRouter?: boolean } = {}) {
   let emitNotificationEvent: ((event: MessageNotificationEvent) => void) | undefined;
   const bridge = installNativeBridgeMock({ platform: "electron", os: "macos" });
   bridge.messageNotifications.onEvent = (listener) => {
@@ -44,13 +48,21 @@ function setup(initialPath = "/tasks") {
     overlayState = useCommaSettingsOverlay();
     return null;
   }
+  let floatingState: ReturnType<typeof useOptionalRouterChatFloatingState> = null;
+  function FloatingProbe() {
+    floatingState = useOptionalRouterChatFloatingState();
+    return null;
+  }
 
   const rootRoute = createRootRoute({
     component: () => (
       <CommaSettingsOverlayProvider>
-        <MessageNotificationSync />
-        <OverlayProbe />
-        <Outlet />
+        <RouterChatFloatingProvider enabled={options.floatingRouter === true}>
+          <MessageNotificationSync />
+          <OverlayProbe />
+          <FloatingProbe />
+          <Outlet />
+        </RouterChatFloatingProvider>
       </CommaSettingsOverlayProvider>
     ),
   });
@@ -95,6 +107,7 @@ function setup(initialPath = "/tasks") {
         emitNotificationEvent?.(event);
       });
     },
+    getFloating: () => floatingState!,
     getOverlay: () => overlayState!,
     ready: () =>
       waitFor(() => {
@@ -182,5 +195,32 @@ describe("MessageNotificationSync", () => {
       expect(router.state.location.pathname).toBe("/inbox/request/trq_42")
     );
     expect(selectedWorkspaces).toEqual([]);
+  });
+
+  it("leaves routed /settings and opens the floating Router when floating layout is enabled", async () => {
+    const { emit, getFloating, ready, router, selectedWorkspaces } = setup("/tasks", {
+      floatingRouter: true,
+    });
+    await ready();
+    await act(async () => {
+      await router.navigate({ to: "/settings" });
+    });
+    expect(router.state.location.pathname).toBe("/settings");
+    expect(getFloating().isOpen).toBe(false);
+
+    emit({
+      target: {
+        conversationId: "conv_1",
+        groupId: "grp_1",
+        workspaceId: "ws_personal",
+      },
+      type: "clicked",
+    });
+
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/");
+      expect(getFloating().isOpen).toBe(true);
+    });
+    expect(selectedWorkspaces).toEqual(["ws_personal"]);
   });
 });

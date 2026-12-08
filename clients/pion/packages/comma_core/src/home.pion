@@ -6,7 +6,7 @@
 // Router's unread replies come from `router-notifications` (`notifications.ts:329`, `:345`).
 //
 // Bounds: one resolution at a time, one request per wait while the workspace is made, nothing after an answer that
-// settles it (a failure waits for the next `OpenHomeChat`); at most 20 words held.
+// settles it (a failure waits for the next `OpenHomeChat` and lets go of the words held); at most 20 words held.
 
 import "comma_protocol"
 import "json"
@@ -26,10 +26,29 @@ pub struct HomeChatView {
   pub queued : Int
   pub unread_count : Int64
   pub latest_message_id : Option[String]
+  pub read_error : Option[String]
 }
 
 pub fn Core::home_chat(self : Core) -> HomeChatView {
   let h = self.live.home
+  let ws_match = match self.current_workspace {
+    Some(cur) => cur == h.workspace
+    None => h.workspace == ""
+  }
+  if !ws_match {
+    return HomeChatView::{
+      workspace_id: self.current_workspace,
+      status: "idle",
+      conversation_id: None,
+      chat: None,
+      kept: false,
+      error: None,
+      queued: 0,
+      unread_count: 0L,
+      latest_message_id: None,
+      read_error: None,
+    }
+  }
   let (status, conv, error) = match h.status {
     HomeStatus::Idle => ("idle", None, None)
     HomeStatus::Resolving => ("loading", None, None)
@@ -55,6 +74,7 @@ pub fn Core::home_chat(self : Core) -> HomeChatView {
     queued: h.queued.length(),
     unread_count: count,
     latest_message_id: latest,
+    read_error: h.read_error,
   }
 }
 
@@ -63,6 +83,13 @@ pub fn Core::version_home(self : Core) -> Int {
 }
 
 fn Core::home_conversation(self : Core) -> Option[String] {
+  let ws_match = match self.current_workspace {
+    Some(cur) => cur == self.live.home.workspace
+    None => self.live.home.workspace == ""
+  }
+  if !ws_match {
+    return None
+  }
   match self.live.home.status {
     HomeStatus::Ready(c) => Some(c)
     _ => None
@@ -76,10 +103,20 @@ fn Core::bump_home(self : Core) -> Unit {
 fn Core::open_home_chat(self : Core) -> Unit {
   let w = match self.current_ws() {
     Some(w) => w
-    None => return
+    None => {
+      if self.live.home.workspace != "" {
+        match self.live.home.status {
+          HomeStatus::Ready(c) => self.close_chat(c)
+          _ => ()
+        }
+        self.live.home = new_home()
+        self.bump_home()
+      }
+      return
+    }
   }
   let h = self.live.home
-  if h.workspace != w.id {
+  if h.workspace != w.id || h.group != w.group_id {
     // Another workspace: its own chat (the one before stays as any chat does).
     match self.home_conversation() {
       Some(c) => self.close_chat(c)
@@ -183,10 +220,14 @@ fn Core::on_home_chat_error(self : Core, ws : String, e : comma_protocol::ApiErr
     return
   }
   h.resolving = false
-  // A chat shown from the device stays; otherwise the failure shows until the next `OpenHomeChat`.
+  // A chat shown from the device stays; otherwise the failure shows until the next `OpenHomeChat`, and the words held
+  // for it are sent with none (the app gives them back to the person: RouteScreens.tsx `setPendingDraft`).
   match h.status {
     HomeStatus::Ready(_) => ()
-    _ => h.status = HomeStatus::Failed(e.code)
+    _ => {
+      h.status = HomeStatus::Failed(e.code)
+      h.queued.clear()
+    }
   }
   self.bump_home()
 }

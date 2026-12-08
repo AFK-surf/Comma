@@ -1,0 +1,111 @@
+// Settings › Inbound API, Tailscale and Apps from the model to the server and back (`FakeHost`): the requests each act
+// makes (paths, methods, bodies as the Elixir router takes them) and what the answers become in the model.
+
+import "comma_app_state"
+import "comma_core"
+
+let SN_WS : String = "/v1/comma/workspaces/ws_1"
+
+fn sn_app(id : String, name : String, grants : String, installed : Bool) -> String {
+  "{\"id\":\"" + id + "\",\"slug\":\"" + id + "\",\"workspace_id\":\"ws_9\",\"name\":\"" + name + "\",\"description\":\"\",\"visibility\":\"workspace\",\"status\":\"active\",\"live_version\":1,\"latest_version\":1,\"icon_url\":null,\"cover_url\":null,\"screenshot_urls\":[],\"author\":{\"name\":\"Mia\"},\"capabilities\":[\"ai.chat\",\"identity.basic\"],\"grants\":" + grants + ",\"installed\":" + (if installed { "true" } else { "false" }) + ",\"secrets\":[],\"storage\":[],\"has_backend\":false}"
+}
+
+fn sn_body(r : PcbRun, method : String, path : String) -> String {
+  let mut out = ""
+  for s in r.h.sent {
+    if s.req.method == method && s.req.path == path {
+      out = match s.req.body { Some(b) => b; None => "" }
+    }
+  }
+  out
+}
+
+fn sn_more(r : PcbRun, c : comma_app_state::MoreCmd) -> Unit {
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c)))
+  (r.settle)()
+}
+
+test "Apps P1-253, P1-254: opened at once, the apps are read; grants and installs reach the model; a revoke sends no grants" {
+  let r = pcb_run()
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::MiniApps))
+  (r.settle)()
+  debug_assert(r.asks("GET", SN_WS + "/apps") == 1, "the apps read as the page opens")
+  debug_assert(r.b.model.settings_net.get().apps == None, "not read yet")
+  r.answer("GET", SN_WS + "/apps", 200, "{\"data\":[" + sn_app("a1", "Chat Helper", "[\"ai.chat\",\"identity.basic\"]", true) + "," + sn_app("a2", "Own Board", "[]", false) + "]}")
+  match r.b.model.settings_net.get().apps {
+    Some(rows) => debug_assert(rows.length() == 2 && rows[0].grants == ["ai.chat", "identity.basic"] && rows[0].installed && rows[0].author == "Mia" && !rows[1].installed, "the rows")
+    None => debug_assert(false, "read")
+  }
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::RevokeAppGrants("a1"))))
+  (r.settle)()
+  debug_assert(r.asks("PUT", SN_WS + "/apps/a1/grants") == 1 && sn_body(r, "PUT", SN_WS + "/apps/a1/grants") == "{\"grants\":[]}", "PUT grants: " + sn_body(r, "PUT", SN_WS + "/apps/a1/grants"))
+  r.answer("PUT", SN_WS + "/apps/a1/grants", 200, sn_app("a1", "Chat Helper", "[]", true))
+  match r.b.model.settings_net.get().apps {
+    Some(rows) => debug_assert(rows[0].grants.length() == 0, "taken back")
+    None => debug_assert(false, "kept")
+  }
+  // (an app's removal the server refused: counted once, the model says it)
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::RemoveApp("a1"))))
+  (r.settle)()
+  r.answer("DELETE", SN_WS + "/apps/a1/install", 500, "{}")
+  debug_assert(r.b.model.settings_net.get().apps_refusals == 1, "refused once")
+  match r.b.model.ui.notice.get() {
+    Some(n) => debug_assert(n.said == "settings_apps_failed", "said: " + n.said)
+    None => debug_assert(false, "said")
+  }
+  // (left and opened again: read again)
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  (r.settle)()
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::MiniApps))
+  (r.settle)()
+  debug_assert(r.asks("GET", SN_WS + "/apps") == 2, "read each time it opens")
+}
+
+test "Tailscale P1-272, P2-245, P2-246: an error stays an error with its code and tailnets; the node's addresses, key and devices; Connect's body" {
+  let r = pcb_run()
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Tailscale))
+  (r.settle)()
+  r.answer("GET", SN_WS + "/integrations/tailnet", 200, "{\"enabled\":true,\"state\":\"error\",\"approved\":true,\"login_url\":null,\"tailnet\":\"other.ts.net\",\"node_name\":\"comma-ws\",\"addresses\":[],\"key_expiry\":null,\"error\":{\"code\":\"tailnet_mismatch\",\"message\":\"m\"},\"settings\":{\"tags\":[\"tag:comma-agent\"],\"accept_routes\":false,\"expected_tailnet\":\"example.com\"}}")
+  match r.b.model.settings_net.get().tailnet {
+    Some(t) => debug_assert(t.state == "error" && t.error_code == "tailnet_mismatch" && t.tailnet == "other.ts.net" && t.expected == "example.com", "the error as said")
+    None => debug_assert(false, "read")
+  }
+  sn_more(r, comma_app_state::MoreCmd::ConnectTailnet(["tag:comma-agent"], true, "example.com"))
+  let body = sn_body(r, "PUT", SN_WS + "/integrations/tailnet")
+  debug_assert(body.contains("\"tags\":[\"tag:comma-agent\"]") && body.contains("\"accept_routes\":true") && body.contains("\"expected_tailnet\":\"example.com\""), "PUT body: " + body)
+  r.answer("PUT", SN_WS + "/integrations/tailnet", 200, "{\"enabled\":true,\"state\":\"running\",\"approved\":true,\"login_url\":null,\"tailnet\":\"example.com\",\"node_name\":\"comma-ws\",\"addresses\":[\"100.64.0.7\",\"fd7a::7\"],\"key_expiry\":\"2027-03-01T00:00:00Z\",\"error\":null,\"settings\":{\"tags\":[\"tag:comma-agent\"],\"accept_routes\":true,\"expected_tailnet\":\"example.com\"}}")
+  r.answer("GET", SN_WS + "/integrations/tailnet/peers", 200, "{\"peers\":[{\"name\":\"nas\",\"dns_name\":\"nas.example.com\",\"ips\":[\"100.64.0.10\"],\"os\":\"linux\",\"online\":false,\"tags\":[],\"routes\":[\"10.0.0.0/24\"]}]}")
+  let n = r.b.model.settings_net.get()
+  match n.tailnet {
+    Some(t) => debug_assert(t.state == "running" && t.addresses == ["100.64.0.7", "fd7a::7"] && t.key_expiry == "2027-03-01T00:00:00Z" && t.error_code == "", "running, all its addresses, its key")
+    None => debug_assert(false, "read")
+  }
+  debug_assert(n.peers.length() == 1 && n.peers[0].dns_name == "nas.example.com" && n.peers[0].os == "linux" && !n.peers[0].online && n.peers[0].routes == ["10.0.0.0/24"], "its device")
+  sn_more(r, comma_app_state::MoreCmd::DisconnectTailnet)
+  debug_assert(r.b.model.settings_net.get().tailnet_busy && r.asks("DELETE", SN_WS + "/integrations/tailnet") == 1, "busy, one DELETE")
+  r.answer("DELETE", SN_WS + "/integrations/tailnet", 500, "{}")
+  debug_assert(r.b.model.settings_net.get().tailnet_refused && !r.b.model.settings_net.get().tailnet_busy, "a refusal said")
+}
+
+test "Inbound API P2-201, P2-321: rename and status PATCH the key; a refused change is said and the keys stay" {
+  let r = pcb_run()
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::InboundApi))
+  (r.settle)()
+  let key = "{\"key_id\":\"k1\",\"name\":\"Production webhook\",\"prefix\":\"crk_live_abcd\",\"status\":\"active\",\"created_at\":1719900000,\"last_used_at\":null,\"expires_at\":null,\"post_message_url\":\"https://salix.example.com/v1/router/g_1/messages\"}"
+  r.answer("GET", SN_WS + "/router-api-keys", 200, "[" + key + "]")
+  sn_more(r, comma_app_state::MoreCmd::RenameKey("k1", "Prod hook"))
+  debug_assert(sn_body(r, "PATCH", SN_WS + "/router-api-keys/k1") == "{\"name\":\"Prod hook\"}", "PATCH name")
+  r.answer("PATCH", SN_WS + "/router-api-keys/k1", 200, key)
+  r.answer("GET", SN_WS + "/router-api-keys", 200, "[" + key + "]")
+  sn_more(r, comma_app_state::MoreCmd::SetKeyActive("k1", false))
+  debug_assert(sn_body(r, "PATCH", SN_WS + "/router-api-keys/k1") == "{\"status\":\"disabled\"}", "PATCH status")
+  r.answer("PATCH", SN_WS + "/router-api-keys/k1", 500, "{}")
+  let feed = r.b.model.more.channels.get()
+  debug_assert((match feed.failed { Some((ch, _)) => ch == "inbound"; None => false }), "refused: said")
+  match feed.keys {
+    Some(ks) => debug_assert(ks.length() == 1 && ks[0].active, "the key as it was")
+    None => debug_assert(false, "kept")
+  }
+  sn_more(r, comma_app_state::MoreCmd::DeleteKey("k1"))
+  debug_assert(r.asks("DELETE", SN_WS + "/router-api-keys/k1") == 1, "one DELETE")
+}

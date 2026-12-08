@@ -212,9 +212,10 @@ pub fn conversation_events_path(group : String, conversation : String, after_seq
   }
 }
 
-// `streamConversationListEvents` (chat/http.ts:517).
+// `streamConversationListEvents` (chat/http.ts:517, router.ex:6382): `?with=station_tasks` subscribes to
+// `station_tasks_invalidated` alongside the conversation list stream.
 pub fn conversation_list_events_path(group : String) -> String {
-  "/v1/comma/groups/" + enc(group) + "/conversations/events"
+  "/v1/comma/groups/" + enc(group) + "/conversations/events?with=station_tasks"
 }
 
 // The Task list (tasks.ts:569), `LIMIT` 50, archived included.
@@ -226,6 +227,11 @@ pub fn task_list_path(group : String, cursor : Option[String]) -> String {
     Some(c) => base + "&cursor=" + enc(c)
     None => base
   }
+}
+
+// Station-hosted Tasks (`station-tasks.ts:321`, router.ex:6458): Tasks running on the user's own computer Stations.
+pub fn station_tasks_path(group : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/station-tasks"
 }
 
 // `ensureGroupChat` (chat/http.ts:254): the workspace's assistant chat.

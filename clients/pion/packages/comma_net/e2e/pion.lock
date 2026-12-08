@@ -44,10 +44,17 @@ rev = "d6aae63cdf1ee91d45f5317c37218eab21bd0076"
 subdir = "packages/markdown"
 
 [[package]]
+name = "ordered_collections"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:ordered_collections-v0.1.0"
+rev = "1810d97be2f8ab2a61c05554fd83060c594729b6"
+subdir = "packages/ordered_collections"
+
+[[package]]
 name = "signals"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:8a822481a83f2553734f4e469e84865e162cff33"
-rev = "8a822481a83f2553734f4e469e84865e162cff33"
+ref = "rev:154b1b2faa48b4377bdf7dfcb8e207ec39a3d854"
+rev = "154b1b2faa48b4377bdf7dfcb8e207ec39a3d854"
 subdir = "packages/signals"
 
 [[package]]

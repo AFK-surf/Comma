@@ -230,6 +230,36 @@ fn Core::drive_file(self : Core, id : String) -> Option[DriveFile] {
   None
 }
 
+///|
+/// Where a locate request (`/drive?space=&path=`) lands: the one file at `path` in space `space` (its id, which the
+/// listing and the model share), as `drive.reveal` finds it (drive/index.ts `#reveal`): a path is relative, its parts
+/// neither empty nor a dot step; a space the core does not serve or a path no file is at fails, said, never waited on.
+pub fn Core::drive_reveal(self : Core, space : String, path : String) -> Result[String, String] {
+  if path == "" || path.starts_with("/") {
+    return Err("invalid")
+  }
+  for part in path.split("/") {
+    let p = part.to_string()
+    if p == "" || p == "." || p == ".." {
+      return Err("invalid")
+    }
+  }
+  if space != comma_protocol::DRIVE_HOSTED_SPACE && space != comma_protocol::DRIVE_TASK_FILES_SPACE {
+    return Err("not_found")
+  }
+  let at = match folder_of(path) {
+    Some(f) => (Some(f), path.slice(f.length() + 1, path.length()))
+    None => (None, path)
+  }
+  let listed = if space == comma_protocol::DRIVE_HOSTED_SPACE { self.live.drive.hosted } else { self.live.drive.tasks }
+  for f in listed {
+    if f.space_id == space && f.folder_path == at.0 && f.name == at.1 {
+      return Ok(f.id)
+    }
+  }
+  Err("not_found")
+}
+
 fn Core::read_drive_file(self : Core, id : String) -> Unit {
   let d = self.live.drive
   match d.reads.get(id) {

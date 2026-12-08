@@ -97,9 +97,9 @@ def runtimeEpoch (value : Term) : Term :=
 def archiveChunks (value : Term) : KernelM Term := do
   let kept ← enumFold value [] (fun acc item =>
     match item with
-    | .list xs => return if xs.length == 5 && xs.all Term.isInteger then acc ++ [item] else acc
+    | .list xs => return if xs.length == 5 && xs.all Term.isInteger then item :: acc else acc
     | _ => pure acc)
-  return list kept
+  return list kept.reverse
 
 /-- `SalixStore.SealedSegments.parse_entry/1`. -/
 def parseEntry (entry : Term) : Bool :=
@@ -116,8 +116,8 @@ def parseEntry (entry : Term) : Bool :=
 /-- The `segment_catalog` filter. -/
 def segmentCatalog (value : Term) : KernelM Term := do
   let kept ← enumFold value [] (fun acc entry =>
-    return if parseEntry entry then acc ++ [entry] else acc)
-  return list kept
+    return if parseEntry entry then entry :: acc else acc)
+  return list kept.reverse
 
 private def stampedMax (records key : Term) (highest : Option Term) : KernelM (Option Term) :=
   enumFold records highest (fun current record => do

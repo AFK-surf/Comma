@@ -1,9 +1,9 @@
 import SwiftUI
 import CommaCore
 
-/// The Inbox tab: Tasks that finished or need the member's review, pending invitations, incoming and sent Task
-/// Requests, and People joined notices, merged chronologically by day as on the desktop. Read, unread and cleared
-/// are this device's marks. Tapping the tab again pops back to the list or scrolls to the top.
+/// The Inbox tab: non-archived Tasks, pending invitations, incoming and sent Task Requests, and People joined
+/// notices, merged chronologically by day as on the desktop. Read, unread and cleared are this device's marks.
+/// Tapping the tab again pops back to the list or scrolls to the top.
 struct InboxView: View {
     let store: CommaStore
     @Environment(InboxModel.self) private var inbox

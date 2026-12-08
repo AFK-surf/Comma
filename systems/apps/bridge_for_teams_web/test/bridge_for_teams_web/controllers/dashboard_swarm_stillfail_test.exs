@@ -1,7 +1,7 @@
 defmodule BridgeForTeamsWeb.DashboardSwarmStillfailTest do
   use BridgeForTeamsWeb.DashboardCase, async: false
 
-  alias BridgeForTeams.Projects
+  alias BridgeForTeams.{Cmft, Memberships, Observability, Projects}
   alias BridgeForTeams.Salix.Reconciler
 
   @now ~U[2026-11-25 03:00:00.000000Z]
@@ -10,24 +10,24 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfailTest do
     use BridgeForTeams.TestSupport.CanonicalAgentClient
     @moduledoc false
 
+    # Two stations, as a swarm connected before it took one Monoid workspace.
     def stillfail_stations(_group_id) do
-      {:ok,
-       [
-         %{
-           "id" => "dev_1",
-           "name" => "Hypershell · Tokyo",
-           "workspace_id" => "ws_1",
-           "connected" => true,
-           "connected_at" => DateTime.to_unix(~U[2026-11-24 10:00:00Z], :millisecond)
-         },
-         %{
-           "id" => "dev_2",
-           "name" => "Design · Office Mac",
-           "workspace_id" => "ws_2",
-           "connected" => false,
-           "connected_at" => DateTime.to_unix(~U[2026-11-23 10:00:00Z], :millisecond)
-         }
-       ]}
+      SystemsRuntime.get_env(
+        :bridge_for_teams_core,
+        :stillfail_page_test_stations,
+        {:ok,
+         [station("dev_1", "Hypershell · Tokyo", true), station("dev_2", "Office Mac", false)]}
+      )
+    end
+
+    def station(id, name, connected) do
+      %{
+        "id" => id,
+        "name" => name,
+        "workspace_id" => "ws_" <> id,
+        "connected" => connected,
+        "connected_at" => DateTime.to_unix(~U[2026-11-24 10:00:00Z], :millisecond)
+      }
     end
 
     def station_usage(_group_id, _from, _to, _by, _source, _device) do
@@ -37,6 +37,31 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfailTest do
     def daily_brief_station_tasks(_group_id) do
       SystemsRuntime.get_env(:bridge_for_teams_core, :stillfail_page_test_tasks, {:ok, []})
     end
+
+    def remove_stillfail_station(_group_id, _device_id), do: {:ok, :removed}
+  end
+
+  # The Salix Device record `BridgeForTeams.Cmft.workspace_status/3` reads:
+  # dev_1 is connected and runs CMFT v2 unless a test makes it an old Monoid.
+  defmodule FakeDeviceRegistry do
+    @moduledoc false
+
+    def get_device(_tenant_id, _group_id, "dev_1") do
+      cmft_v2 = SystemsRuntime.get_env(:bridge_for_teams_core, :stillfail_test_cmft_v2, 1)
+
+      {:ok,
+       %{
+         "status" => "connected",
+         "connector_run_id" => "run_1",
+         "display_name" => "Monoid",
+         "meta" => %{
+           "device_kind" => "stillfail",
+           "capabilities" => %{"cmft_v2" => cmft_v2, "session_scoped_mcp" => cmft_v2}
+         }
+       }}
+    end
+
+    def get_device(_tenant_id, _group_id, _device_id), do: {:error, :not_found}
   end
 
   setup %{conn: conn} do
@@ -48,9 +73,13 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfailTest do
     drain_all()
 
     with_client(FakeStillfailClient)
+    SystemsRuntime.put_env(:bridge_for_teams_core, :cmft_device_registry, FakeDeviceRegistry)
 
     on_exit(fn ->
       SystemsRuntime.delete_env(:bridge_for_teams_core, :stillfail_page_test_tasks)
+      SystemsRuntime.delete_env(:bridge_for_teams_core, :cmft_device_registry)
+      SystemsRuntime.delete_env(:bridge_for_teams_core, :stillfail_test_cmft_v2)
+      SystemsRuntime.delete_env(:bridge_for_teams_core, :stillfail_page_test_stations)
     end)
 
     %{conn: conn, user: user, org: org, project: project}
@@ -254,6 +283,122 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfailTest do
       assert length(data["stations"]) == 2
     end
   end
+
+  describe "Monoid takeover" do
+    # A swarm connects one Monoid workspace: its station dev_1.
+    setup do
+      stations(connected: true)
+    end
+
+    test "an admin hands the Router to the swarm's Monoid station and takes it back",
+         %{conn: conn, org: org, project: project} do
+      assert %{"enabled" => false, "device_id" => nil, "station_ready" => true} =
+               page(conn, org, project)["takeover"]
+
+      on = conn |> set_takeover(org, project, true, "dev_1") |> json_response(200) |> data()
+      assert on["takeover"] == %{"enabled" => true, "device_id" => "dev_1", "ready" => true}
+
+      assert {:ok, %{"execution_mode" => "cmft", "cmft_workspace" => %{"mode" => "full"}}} =
+               Cmft.get_project_status(project.id)
+
+      assert %{"enabled" => true, "device_id" => "dev_1"} = page(conn, org, project)["takeover"]
+
+      off = conn |> set_takeover(org, project, false) |> json_response(200) |> data()
+      assert off["takeover"] == %{"enabled" => false, "device_id" => nil, "ready" => false}
+
+      assert {:ok, %{"execution_mode" => "cloud", "cmft_workspace" => nil}} =
+               Cmft.get_project_status(project.id)
+
+      assert [_off, _on] =
+               Observability.list_audit_logs(org.id,
+                 action: "project.monoid_takeover_changed",
+                 result: "ok"
+               )
+    end
+
+    test "a station that cannot answer never takes over",
+         %{conn: conn, org: org, project: project} do
+      # Connected on a Monoid without CMFT v2.
+      SystemsRuntime.put_env(:bridge_for_teams_core, :stillfail_test_cmft_v2, 0)
+      assert %{"station_ready" => false} = page(conn, org, project)["takeover"]
+      refused(conn, org, project, "dev_1", 409, "monoid_not_ready")
+
+      SystemsRuntime.delete_env(:bridge_for_teams_core, :stillfail_test_cmft_v2)
+      stations(connected: false)
+      refused(conn, org, project, "dev_1", 409, "monoid_not_ready")
+      refused(conn, org, project, "dev_9", 404, "not_found")
+
+      assert {:ok, %{"execution_mode" => "cloud", "cmft_workspace" => nil}} =
+               Cmft.get_project_status(project.id)
+    end
+
+    test "a swarm still holding several stations from before takes over once one is left",
+         %{conn: conn, org: org, project: project} do
+      SystemsRuntime.delete_env(:bridge_for_teams_core, :stillfail_page_test_stations)
+      assert length(page(conn, org, project)["stations"]) == 2
+      refused(conn, org, project, "dev_1", 409, "too_many_stillfail_stations")
+
+      assert {:ok, %{"execution_mode" => "cloud", "cmft_workspace" => nil}} =
+               Cmft.get_project_status(project.id)
+
+      conn |> delete(swarm_path(org, project, "/stillfail/stations/dev_2")) |> json_response(200)
+      stations(connected: true)
+      conn |> set_takeover(org, project, true, "dev_1") |> json_response(200)
+    end
+
+    test "a swarm member cannot change the takeover", %{org: org, project: project} do
+      member = user_fixture()
+      {:ok, _} = Memberships.put_org_member(org.id, member.id, "member")
+      {:ok, _} = Memberships.put_project_member(project.id, member.id, "user")
+      member_conn = log_in_user(build_conn(), member)
+
+      assert %{"error" => %{"code" => "forbidden"}} =
+               member_conn |> set_takeover(org, project, true, "dev_1") |> json_response(403)
+
+      assert [audit] =
+               Observability.list_audit_logs(org.id,
+                 action: "project.monoid_takeover_changed",
+                 result: "denied"
+               )
+
+      assert audit.actor_user_id == member.id
+      assert {:ok, %{"execution_mode" => "cloud"}} = Cmft.get_project_status(project.id)
+    end
+
+    test "disconnecting the station that took over returns the Router to the cloud",
+         %{conn: conn, org: org, project: project} do
+      conn |> set_takeover(org, project, true, "dev_1") |> json_response(200)
+      assert {:ok, %{"execution_mode" => "cmft"}} = Cmft.get_project_status(project.id)
+
+      conn |> delete(swarm_path(org, project, "/stillfail/stations/dev_1")) |> json_response(200)
+
+      assert {:ok, %{"execution_mode" => "cloud", "cmft_workspace" => nil}} =
+               Cmft.get_project_status(project.id)
+    end
+  end
+
+  defp stations(connected: connected) do
+    SystemsRuntime.put_env(
+      :bridge_for_teams_core,
+      :stillfail_page_test_stations,
+      {:ok, [FakeStillfailClient.station("dev_1", "Hypershell · Tokyo", connected)]}
+    )
+  end
+
+  defp set_takeover(conn, org, project, enabled, device \\ nil) do
+    body =
+      if device, do: %{"enabled" => enabled, "device_id" => device}, else: %{"enabled" => enabled}
+
+    put(conn, swarm_path(org, project, "/stillfail/takeover"), body)
+  end
+
+  defp refused(conn, org, project, device, status, code) do
+    assert %{"error" => %{"code" => ^code}} =
+             conn |> set_takeover(org, project, true, device) |> json_response(status)
+  end
+
+  defp page(conn, org, project),
+    do: conn |> get(swarm_path(org, project, "/stillfail")) |> json_response(200) |> data()
 
   defp swarm_path(org, project, suffix),
     do: "/dashboard/api/v1/orgs/#{org.slug}/projects/#{project.id}#{suffix}"

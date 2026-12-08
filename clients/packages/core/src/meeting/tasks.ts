@@ -41,7 +41,11 @@ import { z } from "zod";
 import type { Account } from "../account.ts";
 import { REQUEST_TIMEOUT_MS, route } from "../api.ts";
 import { workspaceBootstrapSchema } from "../comma/schemas.ts";
-import type { MeetingPendingSyncItem, MeetingTaskReference } from "../contract.ts";
+import type {
+  MeetingPendingSyncItem,
+  MeetingTaskReference,
+  WorkspaceSummary,
+} from "../contract.ts";
 import type { Ctx } from "../ctx.ts";
 import type {
   MeetingLocalFile,
@@ -52,6 +56,8 @@ import type {
 } from "../host.ts";
 import {
   canRetryMeetingSubmission,
+  meetingArchiveError,
+  type MeetingArchiveFailure,
   meetingSubmissionError,
   type MeetingSubmissionStage,
 } from "./errors.ts";
@@ -64,7 +70,14 @@ import {
 } from "./outputs.ts";
 import { meetingCommand } from "./ports.ts";
 import { getWorkspaceCapabilities } from "../workspace-capabilities.ts";
-import { workspaceUsable, type Workspaces } from "../workspaces.ts";
+import {
+  ACTIVE_WORKSPACE_KIND_META,
+  ACTIVE_WORKSPACE_META,
+  LOST_WORKSPACE_META,
+  workspaceUsable,
+  type Workspaces,
+} from "../workspaces.ts";
+import type { Workspace } from "../comma/schemas.ts";
 
 /** Where the journal is kept on the device. */
 export const MEETING_JOURNAL_KEY = "meeting-tasks";
@@ -80,16 +93,27 @@ export function isManualMeetingKey(key: string): boolean {
  * Returns the workspace ID to isolate recordings under in Electron Main's local non-synced folder
  * when the meeting's workspace lacks `localDrive` (e.g. Team / Guest / lost Team Workspace).
  */
+export interface MeetingStartTarget {
+  archiveAtMs?: number;
+  localStorageWorkspaceId?: string;
+}
+
+export interface RetryPendingOptions {
+  person?: boolean;
+  occurrenceId?: string | undefined;
+  rebindToActive?: boolean | undefined;
+}
+
 export function localStorageWorkspaceIdFor(
   workspaces: Workspaces,
   account: Account | null | undefined,
   entryWorkspaceId?: string
 ): string | undefined {
   if (!account) return undefined;
-  const lost = workspaces.lost(account);
+  const list = workspaces.list(account);
+  const lost = workspaces.lostTarget(account);
   if (entryWorkspaceId) {
     if (lost?.id === entryWorkspaceId) return lost.id;
-    const list = workspaces.list(account);
     if (list && list.length > 0) {
       const matched = list.find((workspace) => workspace.id === entryWorkspaceId);
       if (matched) {
@@ -97,14 +121,31 @@ export function localStorageWorkspaceIdFor(
           ? undefined
           : matched.id;
       }
-      // Fail closed when the bound workspace is absent from the loaded list so recordings
-      // never silently spill into personal Drive.
-      return entryWorkspaceId;
     }
+    // Fail closed when the workspace list is not loaded yet or the bound workspace is absent
+    // so recordings never silently spill into personal Drive.
+    return entryWorkspaceId;
   }
   if (lost) return lost.id;
-  const active = workspaces.resolveForAccount(account, "");
-  if (active && !getWorkspaceCapabilities(active).has("localDrive")) return active.id;
+  const active = workspaces.targetForAccount(account);
+  if (active) {
+    return getWorkspaceCapabilities(active).has("localDrive") ? undefined : active.id;
+  }
+  // Workspace list has not loaded yet (cold start / offline): fail closed for a lost or
+  // non-standard persisted selection while keeping confirmed personal ("standard") or
+  // default unselected accounts on personal Synchronicity Drive.
+  if (list === null) {
+    const persistedLost = account.meta<WorkspaceSummary>(LOST_WORKSPACE_META);
+    if (persistedLost?.id) return persistedLost.id;
+    const persistedActive = account.meta<string>(ACTIVE_WORKSPACE_META);
+    if (persistedActive) {
+      const persistedKind = account.meta<WorkspaceSummary["kind"]>(
+        ACTIVE_WORKSPACE_KIND_META
+      );
+      return persistedKind === "standard" ? undefined : persistedActive;
+    }
+    return undefined;
+  }
   return undefined;
 }
 
@@ -311,7 +352,7 @@ type Command =
       kind: "enter";
       meeting: MeetingPresenceMeeting;
       rebindActive?: boolean;
-      reply: Reply<void>;
+      reply: Reply<MeetingStartTarget>;
     }
   | {
       kind: "change";
@@ -334,7 +375,13 @@ type Command =
       reply: Reply<{ archiveAtMs?: number; localStorageWorkspaceId?: string }>;
     }
   /** `person`: a person's Retry, which shows how archiving ends again, a failure shown before included. */
-  | { kind: "retry"; person: boolean; reply: Reply<void> }
+  | {
+      kind: "retry";
+      person: boolean;
+      occurrenceId?: string | undefined;
+      rebindToActive?: boolean | undefined;
+      reply: Reply<void>;
+    }
   /** Removes a finalized entry from the pending recovery queue without deleting files on disk. */
   | { kind: "discardPending"; id: string; reply: Reply<void> }
   /** A scheduled retry of a failed finalize, for the session it failed in. */
@@ -444,6 +491,7 @@ export class MeetingTasks {
   readonly #current = new Map<string, string>();
   readonly #retries = new Map<string, Fiber.Fiber<unknown, unknown>>();
   readonly #pendingErrors = new Map<string, string>();
+  readonly #archiveFailures = new Map<string, MeetingArchiveFailure>();
   readonly #lastPendingById = new Map<
     string,
     { json: string; item: MeetingPendingSyncItem }
@@ -469,6 +517,9 @@ export class MeetingTasks {
     this.#onPendingChanged = onPendingChanged;
     this.#locale = locale;
     this.#scope = ctx.runner.child();
+    workspaces.onChange(() => {
+      this.refreshPending();
+    });
     ctx.runner.fork(
       this.#load().pipe(
         Effect.andThen(
@@ -493,7 +544,7 @@ export class MeetingTasks {
   enter(
     meeting: MeetingPresenceMeeting,
     options?: { rebindActive?: boolean }
-  ): Effect.Effect<void, MeetingTaskError> {
+  ): Effect.Effect<MeetingStartTarget, MeetingTaskError> {
     return this.#ask((reply) => ({
       kind: "enter",
       meeting,
@@ -546,13 +597,29 @@ export class MeetingTasks {
    * Sends the account's saved commands that wait again, and archives outputs that wait. `person`: a person's Retry,
    * which shows how archiving ends again, a failure shown before included.
    */
-  retryPending(person = false): Effect.Effect<void, MeetingTaskError> {
-    return this.#ask((reply) => ({ kind: "retry", person, reply }));
+  retryPending(
+    personOrOptions: boolean | RetryPendingOptions = false
+  ): Effect.Effect<void, MeetingTaskError> {
+    const opts: RetryPendingOptions =
+      typeof personOrOptions === "boolean"
+        ? { person: personOrOptions }
+        : personOrOptions;
+    return this.#ask((reply) => ({
+      kind: "retry",
+      person: opts.person ?? false,
+      ...(opts.occurrenceId ? { occurrenceId: opts.occurrenceId } : {}),
+      ...(opts.rebindToActive ? { rebindToActive: true } : {}),
+      reply,
+    }));
   }
 
   /** Drops one finalized recording from the pending sync queue; files in Drive/local disk stay intact. */
   discardPending(occurrenceId: string): Effect.Effect<void, MeetingTaskError> {
     return this.#ask((reply) => ({ kind: "discardPending", id: occurrenceId, reply }));
+  }
+
+  refreshPending(): void {
+    if (!this.#closed) this.#notifyPending();
   }
 
   /** Snapshot of finalized local recordings still uploading, queued, or failed for the signed-in account. */
@@ -566,9 +633,10 @@ export class MeetingTasks {
       const versionPending =
         entry.action === "finalize" &&
         (entry.receipt?.meeting.version ?? -1) < entry.version;
-      const archiveError = this.#pendingErrors.get(id);
+      const uploadError = this.#pendingErrors.get(id);
+      const archiveFailure = this.#archiveFailures.get(id);
       const isUploading = this.#uploadingId === id;
-      if (!versionPending && !isUploading && !archiveError) continue;
+      if (!versionPending && !isUploading && !uploadError && !archiveFailure) continue;
       const totalParts =
         entry.upload && entry.file && entry.file.size > 0
           ? Math.max(1, Math.ceil(entry.file.size / entry.upload.partSize))
@@ -582,20 +650,39 @@ export class MeetingTasks {
           : undefined;
       const status: MeetingPendingSyncItem["status"] = isUploading
         ? "uploading"
-        : archiveError
+        : uploadError || archiveFailure
           ? "error"
           : "pending";
+      const archive = !uploadError ? archiveFailure : undefined;
+      const error =
+        uploadError ??
+        (archive
+          ? meetingArchiveError(archive, this.#locale(), {
+              localOnly: this.#isLocalArchiveTarget(entry),
+            })
+          : undefined);
       const task = taskReference(entry);
+      const workspaceInfo = this.#workspaceInfoFor(entry);
       const candidate: MeetingPendingSyncItem = {
         occurrenceId: id,
         title: entry.entry.name,
         archiveDate: entry.entry.archive_date,
         startedAt: entry.entry.started_at,
         status,
-        ...(archiveError ? { error: archiveError } : {}),
+        ...(archive ? { archive } : {}),
+        ...(error ? { error } : {}),
         ...(uploadProgress ? { uploadProgress } : {}),
         recording: entry.final.recording,
         ...(task ? { task } : {}),
+        ...(workspaceInfo.workspaceId
+          ? { workspaceId: workspaceInfo.workspaceId }
+          : {}),
+        ...(workspaceInfo.workspaceName
+          ? { workspaceName: workspaceInfo.workspaceName }
+          : {}),
+        ...(workspaceInfo.workspaceKind
+          ? { workspaceKind: workspaceInfo.workspaceKind }
+          : {}),
       };
       const json = JSON.stringify(candidate);
       const cached = this.#lastPendingById.get(id);
@@ -700,25 +787,34 @@ export class MeetingTasks {
           if (ready) return answer(command.reply, ready);
           const key = `${this.account()}:${command.meeting.key}`;
           if (this.#current.has(key)) {
-            if (!command.rebindActive) return answer(command.reply, Effect.void);
             const existing = this.#get(command.meeting.key);
-            if (!existing) return answer(command.reply, Effect.void);
+            if (!command.rebindActive || !existing) {
+              return answer(
+                command.reply,
+                Effect.sync(() => this.#startTargetFor(existing))
+              );
+            }
             return this.#rebindIfNeeded(command.meeting, existing, command.reply);
           }
           return this.#enter(command.meeting).pipe(
             Effect.exit,
-            Effect.flatMap((exit) =>
-              Deferred.done(
-                command.reply,
-                Exit.isSuccess(exit)
-                  ? Exit.void
-                  : Exit.fail(asTaskError(Cause.squash(exit.cause)))
-              ).pipe(
-                Effect.andThen(
-                  Exit.isSuccess(exit) ? this.#syncQuietly(exit.value) : Effect.void
-                )
-              )
-            ),
+            Effect.flatMap((exit) => {
+              if (!Exit.isSuccess(exit)) {
+                return Deferred.done(
+                  command.reply,
+                  Exit.fail(asTaskError(Cause.squash(exit.cause)))
+                );
+              }
+              const target = this.#startTargetFor(exit.value);
+              if (this.#isSyncLocallyBlocked(exit.value)) {
+                return this.#syncQuietly(exit.value).pipe(
+                  Effect.andThen(Deferred.done(command.reply, Exit.succeed(target)))
+                );
+              }
+              return Deferred.done(command.reply, Exit.succeed(target)).pipe(
+                Effect.andThen(this.#syncQuietly(exit.value))
+              );
+            }),
             Effect.ignoreCause
           );
         });
@@ -734,22 +830,17 @@ export class MeetingTasks {
       case "startTarget":
         return answer(
           command.reply,
-          Effect.sync(() => {
-            const entry = this.#get(command.key);
-            const archiveAtMs = entry?.entry.started_at;
-            const localStorageWorkspaceId = localStorageWorkspaceIdFor(
-              this.#workspaces,
-              this.#ctx.session.current(),
-              entry?.workspace?.id
-            );
-            return {
-              ...(archiveAtMs !== undefined ? { archiveAtMs } : {}),
-              ...(localStorageWorkspaceId ? { localStorageWorkspaceId } : {}),
-            };
-          })
+          Effect.sync(() => this.#startTargetFor(this.#get(command.key)))
         );
       case "retry":
-        return answer(command.reply, this.#retryPending(command.person));
+        return answer(
+          command.reply,
+          this.#retryPending({
+            person: command.person,
+            occurrenceId: command.occurrenceId,
+            rebindToActive: command.rebindToActive,
+          })
+        );
       case "discardPending":
         return answer(command.reply, this.#discardPending(command.id));
       case "resend":
@@ -791,25 +882,32 @@ export class MeetingTasks {
           if (this.#closed || job.account !== this.account()) return;
           const entry = this.#entries.find((e) => e.entry.occurrence_id === job.id);
           if (!entry) return;
-          // A failure shown once is tried again quietly (a launch, a new session) until the outputs are saved. Shown
-          // before the journal is saved, in the same turn the account was checked in, so no other account sees it.
+          // A failure shown once is tried again quietly (a launch, a new session) until the outputs are saved.
+          // Keep it visible in `pendingSyncs` so Settings always offers Retry/Discard and never ghosts the 32-entry cap.
           const shown = entry.archiveFailureShown === true;
-          if (shown && end !== "done") return;
-          this.#publish(entry.key, {
-            status: "synced",
-            task: {
-              groupId: job.groupId,
-              taskId: job.taskId,
-              workspaceId: job.workspaceId,
-            },
-            archive: end === "settled" ? "missing" : end,
-            recording: job.recording,
-          });
-          if (shown) delete entry.archiveFailureShown;
-          else if (end !== "done") entry.archiveFailureShown = true;
-          if (end === "done") this.#pendingErrors.delete(job.id);
-          else this.#pendingErrors.set(job.id, `Archive ${end}`);
-          if (shown || end !== "done") yield* Effect.ignore(this.#persist());
+          if (!shown || end === "done") {
+            this.#publish(entry.key, {
+              status: "synced",
+              task: {
+                groupId: job.groupId,
+                taskId: job.taskId,
+                workspaceId: job.workspaceId,
+              },
+              archive: end === "settled" ? "missing" : end,
+              recording: job.recording,
+            });
+          }
+          if (end === "done") {
+            this.#pendingErrors.delete(job.id);
+            this.#archiveFailures.delete(job.id);
+            if (shown) delete entry.archiveFailureShown;
+          } else {
+            this.#pendingErrors.delete(job.id);
+            this.#archiveFailures.set(job.id, end === "settled" ? "missing" : end);
+            if (!shown) entry.archiveFailureShown = true;
+          }
+          if (shown ? end === "done" : end !== "done")
+            yield* Effect.ignore(this.#persist());
           this.#notifyPending();
         });
     }
@@ -824,24 +922,123 @@ export class MeetingTasks {
     this.#onPendingChanged(items);
   }
 
+  #isSyncLocallyBlocked(entry: Entry): boolean {
+    if (!entry.workspace) return false;
+    const account = this.#ctx.session.current();
+    if (!account || `${account.lease.audience}:${account.userId}` !== entry.account) {
+      return false;
+    }
+    if (this.#workspaces.lost(account)?.id === entry.workspace.id) return true;
+    const list = this.#workspaces.list(account);
+    if (!list || list.length === 0) return false;
+    const bound = list.find((w) => w.id === entry.workspace!.id);
+    return !bound || !workspaceUsable(bound);
+  }
+
+  #startTargetFor(entry: Entry | undefined): MeetingStartTarget {
+    const archiveAtMs = entry?.entry.started_at;
+    const localStorageWorkspaceId = localStorageWorkspaceIdFor(
+      this.#workspaces,
+      this.#ctx.session.current(),
+      entry?.workspace?.id
+    );
+    return {
+      ...(archiveAtMs !== undefined ? { archiveAtMs } : {}),
+      ...(localStorageWorkspaceId ? { localStorageWorkspaceId } : {}),
+    };
+  }
+
+  #isLocalArchiveTarget(entry: Entry): boolean {
+    if (entry.final?.recording.driveFile.space.startsWith("local:")) return true;
+    const workspaceId = entry.workspace?.id;
+    if (!workspaceId) return false;
+    const currentAccount = this.#ctx.session.current();
+    const wsList =
+      currentAccount &&
+      `${currentAccount.lease.audience}:${currentAccount.userId}` === entry.account
+        ? this.#workspaces.list(currentAccount)
+        : null;
+    const matchedWs = wsList?.find((w) => w.id === workspaceId);
+    return matchedWs ? !getWorkspaceCapabilities(matchedWs).has("localDrive") : false;
+  }
+
+  #workspaceInfoFor(entry: Entry): {
+    workspaceId?: string;
+    workspaceName?: string;
+    workspaceKind?: WorkspaceSummary["kind"];
+  } {
+    const account = this.#ctx.session.current();
+    const sameAccount = Boolean(
+      account && `${account.lease.audience}:${account.userId}` === entry.account
+    );
+    const workspaceId = entry.workspace?.id;
+    if (!workspaceId) {
+      if (sameAccount && account && entry.receipt?.group_id) {
+        const byGroup = this.#workspaces
+          .list(account)
+          ?.find((workspace) => workspace.group_id === entry.receipt!.group_id);
+        if (byGroup) {
+          return {
+            workspaceId: byGroup.id,
+            workspaceName: byGroup.org_name ?? byGroup.name,
+            ...(byGroup.kind ? { workspaceKind: byGroup.kind } : {}),
+          };
+        }
+      }
+      return {};
+    }
+    if (!sameAccount || !account) {
+      return { workspaceId };
+    }
+    const lost = this.#workspaces.lost(account);
+    if (lost?.id === workspaceId) {
+      return {
+        workspaceId,
+        workspaceName: lost.orgName ?? lost.name,
+        ...(lost.kind ? { workspaceKind: lost.kind } : {}),
+      };
+    }
+    const matched = this.#workspaces
+      .list(account)
+      ?.find((workspace) => workspace.id === workspaceId);
+    if (!matched) return { workspaceId };
+    return {
+      workspaceId,
+      workspaceName: matched.org_name ?? matched.name,
+      ...(matched.kind ? { workspaceKind: matched.kind } : {}),
+    };
+  }
+
   #discardPending(occurrenceId: string): Effect.Effect<void, unknown> {
     return Effect.gen({ self: this }, function* () {
+      const account = this.account();
+      if (!account) return;
+      const target = this.#entries.find(
+        (e) => e.account === account && e.entry.occurrence_id === occurrenceId
+      );
+      if (!target) return;
+      const previousEntries = this.#entries;
+      const removedCurrent: [string, string][] = [];
+      this.#entries = this.#entries.filter((e) => e !== target);
+      for (const [k, id] of this.#current) {
+        if (id === occurrenceId) {
+          removedCurrent.push([k, id]);
+          this.#current.delete(k);
+        }
+      }
+      const persisted = yield* Effect.exit(this.#persist());
+      if (Exit.isFailure(persisted)) {
+        this.#entries = previousEntries;
+        for (const [k, id] of removedCurrent) this.#current.set(k, id);
+        return yield* Effect.failCause(persisted.cause);
+      }
       const retry = this.#retries.get(occurrenceId);
       if (retry) {
         this.#ctx.runner.interrupt(retry);
         this.#retries.delete(occurrenceId);
       }
       this.#pendingErrors.delete(occurrenceId);
-      const before = this.#entries.length;
-      this.#entries = this.#entries.filter(
-        (e) => e.entry.occurrence_id !== occurrenceId
-      );
-      if (this.#entries.length !== before) {
-        for (const [k, id] of this.#current) {
-          if (id === occurrenceId) this.#current.delete(k);
-        }
-        yield* this.#persist();
-      }
+      this.#archiveFailures.delete(occurrenceId);
       this.#notifyPending();
     });
   }
@@ -863,16 +1060,24 @@ export class MeetingTasks {
   #rebindIfNeeded(
     meeting: MeetingPresenceMeeting,
     existing: Entry,
-    reply: Reply<void>
+    reply: Reply<MeetingStartTarget>
   ): Effect.Effect<void> {
     const account = this.#ctx.session.current();
-    if (!account || `${account.lease.audience}:${account.userId}` !== existing.account)
-      return Deferred.done(reply, Exit.void).pipe(Effect.asVoid);
-    const lost = this.#workspaces.lost(account);
-    const active = lost ? null : this.#workspaces.resolveForAccount(account, "");
+    const accountKey = this.account();
+    if (
+      !account ||
+      !accountKey ||
+      `${account.lease.audience}:${account.userId}` !== existing.account
+    )
+      return Deferred.done(reply, Exit.succeed(this.#startTargetFor(existing))).pipe(
+        Effect.asVoid
+      );
+    const lost = this.#workspaces.lostTarget(account);
+    const active = lost ? null : this.#workspaces.targetForAccount(account);
     const workspaceKnown = lost !== null || active !== undefined;
-    const targetWorkspace =
-      !lost && active && workspaceUsable(active)
+    const targetWorkspace = lost
+      ? { id: lost.id, group_id: lost.groupId }
+      : active
         ? { id: active.id, group_id: active.group_id }
         : undefined;
     const targetWorkspaceId = targetWorkspace?.id ?? null;
@@ -884,10 +1089,24 @@ export class MeetingTasks {
       !existing.action &&
       (!existing.receipt || existing.receipt.meeting.phase === "awaiting_recording") &&
       currentWorkspaceId !== targetWorkspaceId;
-    if (!canRebind) return Deferred.done(reply, Exit.void).pipe(Effect.asVoid);
+    if (!canRebind)
+      return Deferred.done(reply, Exit.succeed(this.#startTargetFor(existing))).pipe(
+        Effect.asVoid
+      );
     if (!existing.receipt) {
-      // Never reached the server yet: update its workspace binding in place.
+      // Update binding before recording starts. Rotate occurrence_id when a prior workspace
+      // was already bound so an uncertain/dropped POST on the old group never shares an id.
       return Effect.gen({ self: this }, function* () {
+        if (existing.workspace) {
+          existing.entry = {
+            ...existing.entry,
+            occurrence_id: this.#uuid(),
+          };
+          this.#current.set(
+            `${accountKey}:${existing.key}`,
+            existing.entry.occurrence_id
+          );
+        }
         if (targetWorkspace) existing.workspace = targetWorkspace;
         else delete existing.workspace;
         yield* this.#persist();
@@ -899,7 +1118,7 @@ export class MeetingTasks {
           Deferred.done(
             reply,
             Exit.isSuccess(exit)
-              ? Exit.void
+              ? Exit.succeed(this.#startTargetFor(exit.value))
               : Exit.fail(asTaskError(Cause.squash(exit.cause)))
           ).pipe(
             Effect.andThen(
@@ -922,7 +1141,7 @@ export class MeetingTasks {
         Deferred.done(
           reply,
           Exit.isSuccess(exit)
-            ? Exit.void
+            ? Exit.succeed(this.#startTargetFor(exit.value.replacement))
             : Exit.fail(asTaskError(Cause.squash(exit.cause)))
         ).pipe(
           Effect.andThen(
@@ -963,6 +1182,24 @@ export class MeetingTasks {
                 !owned.has(e.entry.occurrence_id)
             )
           : undefined;
+      const currentAccount = this.#ctx.session.current();
+      const accountMatches =
+        currentAccount !== null &&
+        `${currentAccount.lease.audience}:${currentAccount.userId}` === account;
+      const lostWorkspace = accountMatches
+        ? this.#workspaces.lostTarget(currentAccount)
+        : null;
+      const activeWorkspace =
+        accountMatches && !lostWorkspace
+          ? this.#workspaces.targetForAccount(currentAccount)
+          : undefined;
+      // Persist the intended workspace even while provisioning or lost so local:T audio and
+      // journal binding stay locked to that workspace and can never be hijacked after switching.
+      const intendedWorkspace = lostWorkspace
+        ? { id: lostWorkspace.id, group_id: lostWorkspace.groupId }
+        : activeWorkspace
+          ? { id: activeWorkspace.id, group_id: activeWorkspace.group_id }
+          : undefined;
       const prior =
         replaced || meeting.kind === "manual"
           ? undefined
@@ -975,7 +1212,9 @@ export class MeetingTasks {
                 !closedWithoutAudio(e) &&
                 e.action !== "dismiss" &&
                 e.action !== "discard" &&
-                !owned.has(e.entry.occurrence_id)
+                !owned.has(e.entry.occurrence_id) &&
+                (intendedWorkspace === undefined ||
+                  e.workspace?.id === intendedWorkspace.id)
             );
       let entry: Entry | undefined = exactManual;
       if (prior) {
@@ -985,7 +1224,8 @@ export class MeetingTasks {
         });
         if (answer === "resume") entry = prior;
         else if (!prior.action) {
-          // The person declined the old unrecorded occurrence; preserve its archive command.
+          // The person declined an unrecorded occurrence; dismiss it cleanly.
+          // Do not auto-discard an already-recorded/paused server Task without confirmation.
           prior.action = "dismiss";
           prior.version++;
           yield* this.#persist();
@@ -1023,27 +1263,13 @@ export class MeetingTasks {
         });
         // The same meeting keeps its start time (so its title) and the archive date of its recording.
         const startedAt = replaced?.entry.started_at ?? DateTime.toEpochMillis(now);
-        const currentAccount = this.#ctx.session.current();
-        const activeWorkspace =
-          currentAccount &&
-          `${currentAccount.lease.audience}:${currentAccount.userId}` === account &&
-          !this.#workspaces.lost(currentAccount)
-            ? this.#workspaces.resolveForAccount(currentAccount, "")
-            : null;
         entry = {
           account,
           key: meeting.key,
           app: meeting.name,
           version: 0,
           outputs: [],
-          ...(activeWorkspace && workspaceUsable(activeWorkspace)
-            ? {
-                workspace: {
-                  id: activeWorkspace.id,
-                  group_id: activeWorkspace.group_id,
-                },
-              }
-            : {}),
+          ...(intendedWorkspace ? { workspace: intendedWorkspace } : {}),
           entry: {
             occurrence_id: this.#uuid(),
             name: meetingTitle(meeting, startedAt, this.#locale()),
@@ -1145,7 +1371,11 @@ export class MeetingTasks {
     });
   }
 
-  #retryPending(person: boolean): Effect.Effect<void> {
+  #retryPending(options: {
+    person: boolean;
+    occurrenceId?: string | undefined;
+    rebindToActive?: boolean | undefined;
+  }): Effect.Effect<void> {
     return Effect.gen({ self: this }, function* () {
       if (this.#loadError || this.#closed) return;
       const account = this.account();
@@ -1154,21 +1384,137 @@ export class MeetingTasks {
         this.#ctx.runner.close(this.#outputs.scope);
         this.#outputs = null;
       }
+      const { person, occurrenceId, rebindToActive } = options;
+      const matchesTarget = (e: Entry) =>
+        e.account === account &&
+        (!occurrenceId || e.entry.occurrence_id === occurrenceId);
       const shown = person
-        ? this.#entries.filter((e) => e.account === account && e.archiveFailureShown)
+        ? this.#entries.filter((e) => matchesTarget(e) && e.archiveFailureShown)
         : [];
+      let clearedArchive = false;
       for (const entry of shown) delete entry.archiveFailureShown;
+      if (person) {
+        for (const entry of this.#entries) {
+          if (
+            matchesTarget(entry) &&
+            this.#archiveFailures.delete(entry.entry.occurrence_id)
+          ) {
+            clearedArchive = true;
+          }
+        }
+      }
       if (shown.length > 0) yield* Effect.ignore(this.#persist());
-      for (const entry of this.#entries)
-        if (entry.account === account) this.#watchOutputs(entry);
-      const pending = this.#entries.filter(
+      if (clearedArchive) this.#notifyPending();
+
+      const currentAccount = this.#ctx.session.current();
+      // Explicit cross-workspace rebind requires a specific occurrenceId so callers
+      // cannot accidentally bulk-rebind every pending recording across workspaces.
+      const targetWorkspace: Workspace | null =
+        person &&
+        rebindToActive &&
+        Boolean(occurrenceId) &&
+        currentAccount &&
+        `${currentAccount.lease.audience}:${currentAccount.userId}` === account &&
+        !this.#workspaces.lostTarget(currentAccount)
+          ? (this.#workspaces.targetForAccount(currentAccount) ?? null)
+          : null;
+      const usableTarget =
+        targetWorkspace && workspaceUsable(targetWorkspace) ? targetWorkspace : null;
+
+      const watchedEntries = this.#entries.filter(matchesTarget);
+      const pending = watchedEntries.filter(
         (entry) =>
-          entry.account === account &&
           !closedWithoutAudio(entry) &&
           (!entry.receipt ||
             entry.receipt.meeting.version < entry.version ||
             entry.receipt.meeting.phase === "saving")
       );
+      const oldClosures: {
+        account: Account;
+        groupId: string;
+        occurrenceId: string;
+        action: "dismiss" | "discard";
+        version: number;
+      }[] = [];
+
+      if (usableTarget && currentAccount) {
+        let reboundAny = false;
+
+        for (const entry of pending) {
+          if (
+            !entry.final ||
+            entry.workspace?.id === usableTarget.id ||
+            (entry.receipt && entry.receipt.meeting.version >= entry.version)
+          ) {
+            continue;
+          }
+          const oldId = entry.entry.occurrence_id;
+          const oldReceipt = entry.receipt;
+          const oldWorkspace = entry.workspace;
+          const retryFiber = this.#retries.get(oldId);
+          if (retryFiber) {
+            this.#ctx.runner.interrupt(retryFiber);
+            this.#retries.delete(oldId);
+          }
+          this.#pendingErrors.delete(oldId);
+          this.#archiveFailures.delete(oldId);
+
+          const newId = this.#uuid();
+          entry.entry = { ...entry.entry, occurrence_id: newId };
+          entry.workspace = {
+            id: usableTarget.id,
+            group_id: usableTarget.group_id,
+          };
+          entry.receipt = undefined;
+          entry.upload = undefined;
+          entry.uploaded = undefined;
+          entry.outputs = [];
+          delete entry.archiveFailureShown;
+          // Keep entry.final.recording.driveFile pointing at the real audio file on disk
+          // so Open folder / Open recording stays valid; #watchOutputs isolates archive outputs.
+          for (const [k, v] of this.#current) {
+            if (v === oldId) this.#current.set(k, newId);
+          }
+          if (
+            oldReceipt &&
+            oldWorkspace &&
+            (oldReceipt.meeting.phase === "awaiting_recording" ||
+              oldReceipt.meeting.phase === "recording" ||
+              oldReceipt.meeting.phase === "paused")
+          ) {
+            oldClosures.push({
+              account: currentAccount,
+              groupId: oldWorkspace.group_id,
+              occurrenceId: oldId,
+              action:
+                oldReceipt.meeting.phase === "awaiting_recording"
+                  ? "dismiss"
+                  : "discard",
+              version: oldReceipt.meeting.version + 1,
+            });
+          }
+          reboundAny = true;
+        }
+        if (reboundAny) {
+          yield* Effect.ignore(this.#persist());
+          this.#notifyPending();
+        }
+      }
+
+      for (const entry of watchedEntries) {
+        this.#watchOutputs(entry);
+      }
+      for (const close of oldClosures) {
+        yield* Effect.ignore(
+          this.#ctx.api.request(
+            close.account,
+            "POST",
+            route`/v1/comma/groups/${close.groupId}/meeting-tasks/${close.occurrenceId}`,
+            meetingTaskReceiptSchema,
+            { action: close.action, version: close.version }
+          )
+        );
+      }
       for (const entry of pending)
         yield* Effect.exit(this.#sync(entry, { schedule: true }));
     });
@@ -1281,6 +1627,18 @@ export class MeetingTasks {
     const outputs = this.#outputs ?? this.#startOutputs(entry.account);
     if (outputs.held.has(entry.entry.occurrence_id)) return;
     outputs.held.add(entry.entry.occurrence_id);
+    const isolatedSpace = `local:${entry.workspace.id}`;
+    const outputRecording =
+      this.#isLocalArchiveTarget(entry) &&
+      entry.final.recording.driveFile.space !== isolatedSpace
+        ? {
+            ...entry.final.recording,
+            driveFile: {
+              ...entry.final.recording.driveFile,
+              space: isolatedSpace,
+            },
+          }
+        : entry.final.recording;
     Queue.offerUnsafe(outputs.jobs, {
       id: entry.entry.occurrence_id,
       account: entry.account,
@@ -1288,7 +1646,7 @@ export class MeetingTasks {
       groupId: entry.receipt.group_id,
       taskId: entry.receipt.task_id,
       title: entry.entry.name,
-      recording: entry.final.recording,
+      recording: outputRecording,
       completed: [...entry.outputs],
     });
   }
@@ -1360,8 +1718,44 @@ export class MeetingTasks {
       if (!entry.workspace) {
         entry.workspace = yield* this.#resolveWorkspace(account);
         yield* this.#persist();
+      } else {
+        if (!this.#workspaces.list(account)) {
+          yield* Effect.ignore(this.#workspaces.refresh(Priority.asked));
+        }
+        const lost = this.#workspaces.lost(account);
+        if (lost?.id === entry.workspace.id) {
+          return yield* Effect.fail(
+            new CoreError(
+              "workspace_lost",
+              "The team workspace is no longer available."
+            )
+          );
+        }
+        const list = this.#workspaces.list(account);
+        if (list && list.length > 0) {
+          const bound = list.find((w) => w.id === entry.workspace!.id);
+          if (!bound) {
+            return yield* Effect.fail(
+              new CoreError(
+                "workspace_lost",
+                "The team workspace is no longer available."
+              )
+            );
+          }
+          if (!workspaceUsable(bound)) {
+            return yield* Effect.fail(
+              new CoreError("unavailable", "Workspace is not ready.", 503)
+            );
+          }
+        }
       }
       const workspace = entry.workspace;
+      const boundWorkspaceMeta = this.#workspaces
+        .list(account)
+        ?.find((w) => w.id === workspace.id);
+      const workspaceHasLocalDrive = boundWorkspaceMeta
+        ? getWorkspaceCapabilities(boundWorkspaceMeta).has("localDrive")
+        : !entry.final?.recording.driveFile.space.startsWith("local:");
       if (!entry.receipt) {
         entry.receipt = yield* ctx.api.request(
           account,
@@ -1510,6 +1904,7 @@ export class MeetingTasks {
           if (
             command.action === "finalize" &&
             "uploadedPath" in command.file &&
+            workspaceHasLocalDrive &&
             !fallbackToLegacyRef &&
             submitError instanceof CoreError &&
             submitError.status === 400
@@ -1531,6 +1926,7 @@ export class MeetingTasks {
       }
       if (this.#uploadingId === id) this.#uploadingId = undefined;
       this.#pendingErrors.delete(id);
+      this.#archiveFailures.delete(id);
       this.#show(entry, "synced");
       this.#watchOutputs(entry);
       this.#notifyPending();
@@ -1544,10 +1940,14 @@ export class MeetingTasks {
       Effect.catch((error: unknown) =>
         Effect.suspend(() => {
           if (this.#uploadingId === id) this.#uploadingId = undefined;
-          const message = meetingSubmissionError(stage, error, this.#locale());
+          const boundInfo = this.#workspaceInfoFor(entry);
+          const message = meetingSubmissionError(stage, error, this.#locale(), {
+            teamWorkspace: boundInfo.workspaceKind === "team",
+          });
           const retryable =
             Boolean(entry.final && lease) && canRetryMeetingSubmission(stage, error);
           if (entry.final) {
+            this.#archiveFailures.delete(id);
             this.#pendingErrors.set(id, message);
           }
           this.#show(entry, "error", message);
@@ -1570,18 +1970,18 @@ export class MeetingTasks {
     account: Account
   ): Effect.Effect<{ id: string; group_id: string }, CoreError | MeetingTaskError> {
     return Effect.gen({ self: this }, function* () {
-      if (this.#workspaces.lost(account))
+      if (this.#workspaces.lostTarget(account))
         return yield* Effect.fail(
           new CoreError("workspace_lost", "The team workspace is no longer available.")
         );
       if (!this.#workspaces.list(account)) {
         yield* this.#workspaces.refresh(Priority.asked);
       }
-      if (this.#workspaces.lost(account))
+      if (this.#workspaces.lostTarget(account))
         return yield* Effect.fail(
           new CoreError("workspace_lost", "The team workspace is no longer available.")
         );
-      const resolved = this.#workspaces.resolveForAccount(account, "");
+      const resolved = this.#workspaces.targetForAccount(account);
       if (resolved) {
         if (!workspaceUsable(resolved))
           return yield* Effect.fail(new MeetingTaskError("Workspace is not ready."));
@@ -1623,7 +2023,10 @@ export class MeetingTasks {
         : this.#uploadingId === id
           ? undefined
           : this.#uploadingId;
-      if (active) this.#pendingErrors.delete(id);
+      if (active) {
+        this.#pendingErrors.delete(id);
+        this.#archiveFailures.delete(id);
+      }
       this.#notifyPending();
     };
     const notifyProgress = () => this.#notifyPending();

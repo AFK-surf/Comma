@@ -12,6 +12,11 @@
 // - Tasks' facets and next page, and the open thread's loading (a task switched to says loading at once, in the same
 //   sync as the switch, until the core knows its history: #6541);
 // - a new Task's place (`StartTaskAt`) and the still.fail devices it can run on, listed when the panel opens;
+// - the New task window's reads beyond the model (comma_app `NewTaskSource`): the account's machines read once as it
+//   opens, no station chosen by default (none is reached without the device mesh: NewStationTaskDialog's
+//   `firstReached`), a station kept from before giving way to the cloud; a coding session's repositories read as Code is chosen,
+//   the chosen repository's branches, what runs the sandbox and the run chosen, which its `coding.start` carries
+//   with the repository's default branch where none was chosen (`chosenBase`);
 // - an OAuth consent resumed on the configured API's origin only (`Bridge::capture_oauth`, `Effect::OauthResume`).
 
 import "comma_app_state"
@@ -19,6 +24,7 @@ import "comma_app"
 import "comma_core"
 import "comma_i18n"
 import "comma_protocol"
+import "signals"
 
 // The plugin whose still.fail devices a new Task can run on.
 pub let TASK_DEVICES_PLUGIN : String = "stillfail"
@@ -36,11 +42,28 @@ struct FollowLink {
   mut recs_open : Bool
   mut recs_seen : Option[comma_app_state::RoutinesFeed]
   mut paging_seen : comma_app_state::TaskPaging
+  // What the Tasks' cards wear and their Workers' steps, the list's read as last told, and the drops not saved as
+  // last counted.
+  mut meta_seen : Array[comma_app_state::TaskMeta]
+  mut steps_seen : Array[(String, String)]
+  mut load_seen : comma_app_state::TasksLoad
+  mut order_failures : Int
   mut hits_seen : Option[Array[String]]
   mut options_seen : comma_app_state::TaskFacetOptions
   mut loading_seen : Bool
   mut new_task_open : Bool
   mut devices_seen : Array[comma_app_state::NewTaskDevice]
+  // The New task window's reads (comma_app `NewTaskSource`): the core's version of them last seen and a signal the
+  // window's reads follow; the run chosen ("" the first); the repositories asked for while Code is chosen, the
+  // repository whose branches were asked for; whether the place kept from before is still to be looked at as the
+  // window opened; each coding Task's place as first sent (a retry goes the same).
+  mut places_ver : Int
+  places_rev : signals::Signal[Int]
+  run_chosen : signals::Signal[String]
+  mut repos_asked : Bool
+  mut branches_asked : String
+  mut default_pending : Bool
+  places_sent : Map[String, comma_protocol::TaskPlace]
   // The deck's Tasks being accepted: (id, whether the core was seen busy with it); the core's areas' version read.
   accepts : Array[(String, Bool)]
   mut accepts_ver : Int
@@ -56,11 +79,22 @@ fn FollowLink::new() -> FollowLink {
     recs_open: false,
     recs_seen: None,
     paging_seen: comma_app_state::TaskPaging::{ has_more: false, loading_more: false },
+    meta_seen: [],
+    steps_seen: [],
+    load_seen: comma_app_state::tasks_load_none,
+    order_failures: 0,
     hits_seen: None,
     options_seen: comma_app_state::task_facet_options_none,
     loading_seen: false,
     new_task_open: false,
     devices_seen: [],
+    places_ver: -1,
+    places_rev: signals::signal(0),
+    run_chosen: signals::signal(""),
+    repos_asked: false,
+    branches_asked: "",
+    default_pending: false,
+    places_sent: Map::new(),
     accepts: [],
     accepts_ver: -1,
   }
@@ -75,11 +109,21 @@ fn FollowLink::forget(self : FollowLink) -> Unit {
   self.recs_open = false
   self.recs_seen = None
   self.paging_seen = comma_app_state::TaskPaging::{ has_more: false, loading_more: false }
+  self.meta_seen = []
+  self.steps_seen = []
+  self.load_seen = comma_app_state::tasks_load_none
   self.hits_seen = None
   self.options_seen = comma_app_state::task_facet_options_none
   self.loading_seen = false
   self.new_task_open = false
   self.devices_seen = []
+  self.places_ver = -1
+  self.places_rev.set(self.places_rev.untracked() + 1)
+  self.run_chosen.set("")
+  self.repos_asked = false
+  self.branches_asked = ""
+  self.default_pending = false
+  self.places_sent.clear()
   self.accepts.clear()
   self.accepts_ver = -1
 }
@@ -187,8 +231,10 @@ fn Bridge::followups_from_core(self : Bridge) -> Unit {
     f.loading_seen = loading
     self.model_do(comma_app_state::AppAction::ChatLoading(loading))
   }
-  // Tasks' paging and the tasks the facets let through.
+  // Tasks' paging and the tasks the facets let through. (How the list's read went is told before the paging: a page
+  // that failed is known failed as its reading ends, so nothing asks for it again by itself.)
   let tv = s.tasks.get()
+  self.task_cards_from_core(tv)
   let paging = comma_app_state::TaskPaging::{ has_more: tv.has_more, loading_more: tv.loading_more }
   if paging != f.paging_seen {
     f.paging_seen = paging
@@ -230,6 +276,139 @@ fn Bridge::followups_from_core(self : Bridge) -> Unit {
     f.devices_seen = devices
     self.model_do(comma_app_state::AppAction::NewTaskDevicesLoaded(devices))
   }
+  self.new_task_places_from_core()
+}
+
+// The New task window's reads moved: the window reads them again. A Comma Station counts as reached only over the
+// device mesh (NewStationTaskDialog's `firstReached`), which this app has not: none is chosen by default, and a station
+// kept from before gives way to Comma's cloud as the window opens, so Create is never held back from the start.
+fn Bridge::new_task_places_from_core(self : Bridge) -> Unit {
+  let f = self.follow
+  let ver = self.ports.core.version_new_task_reads()
+  if ver != f.places_ver {
+    f.places_ver = ver
+    f.places_rev.set(f.places_rev.untracked() + 1)
+  }
+  if !f.default_pending {
+    return
+  }
+  let d = match self.model.new_task.get() {
+    Some(d) => d
+    None => return
+  }
+  f.default_pending = false
+  match d.target {
+    comma_app_state::NewTaskTarget::TargetComputer(_) => self.model_do(comma_app_state::AppAction::NewTaskRestore("salix", comma_app_state::new_task_model_code(d.model)))
+    _ => ()
+  }
+}
+
+// The New task window's reads (comma_app `NewTaskSource`), over the core.
+fn Bridge::install_new_task_source(self : Bridge) -> Unit {
+  let f = self.follow
+  let core = self.ports.core
+  comma_app::set_new_task_source(Some(comma_app::NewTaskSource::{
+    repos: fn() {
+      let _ = f.places_rev.get()
+      let v = core.coding_repos()
+      let list = match v.repos {
+        Some(xs) => {
+          let out : Array[comma_app::NewTaskRepo] = []
+          for r in xs {
+            out.push(comma_app::NewTaskRepo::{ owner: r.owner, name: r.name, default_branch: r.default_branch })
+          }
+          Some(out)
+        }
+        None => if v.error is Some(_) { Some([]) } else { None }
+      }
+      let (code, words) = v.error.unwrap_or(("", ""))
+      comma_app::NewTaskRepos::{ list, more: v.more, loading_more: v.loading_more, more_failed: v.more_failed, refusal: code, refusal_words: words }
+    },
+    more_repos: fn() {
+      (self.ports.dispatch)(comma_core::CoreCmd::MoreCodingRepos)
+      self.sync()
+    },
+    branches: fn(owner : String, name : String) {
+      let _ = f.places_rev.get()
+      core.coding_branches(owner, name)
+    },
+    machines: fn() {
+      let _ = f.places_rev.get()
+      let v = core.task_machines()
+      let stations : Array[comma_app::NewTaskMachine] = []
+      for s in v.stations {
+        stations.push(comma_app::NewTaskMachine::{ id: s.id, name: s.name, online: s.online })
+      }
+      let installs : Array[comma_app::NewTaskInstall] = []
+      for d in v.installs {
+        installs.push(comma_app::NewTaskInstall::{ device_id: d.device_id, name: d.name, outdated: d.outdated })
+      }
+      (v.known, stations, installs)
+    },
+    runs: fn() {
+      let _ = f.places_rev.get()
+      let v = core.sandbox_runs()
+      let out : Array[comma_app::NewTaskRun] = []
+      for r in v.runs {
+        out.push(comma_app::NewTaskRun::{ key: comma_protocol::sandbox_run_key(r), runtime: r.runtime, model: r.model, model_name: r.model_name, account: r.account_id, account_name: r.account_name })
+      }
+      (out, v.known)
+    },
+    run_chosen: fn() { f.run_chosen.get() },
+    choose_run: fn(key : String) { f.run_chosen.set(key) },
+  }))
+}
+
+// (the run a coding session goes with: the one chosen while offered, else the first)
+fn Bridge::sandbox_run_now(self : Bridge) -> Option[comma_protocol::SandboxRun] {
+  let runs = self.ports.core.sandbox_runs().runs
+  let chosen = self.follow.run_chosen.untracked()
+  for r in runs {
+    if comma_protocol::sandbox_run_key(r) == chosen {
+      return Some(r)
+    }
+  }
+  if runs.length() > 0 { Some(runs[0]) } else { None }
+}
+
+// Where a new Task the model asked for goes, on the wire: a coding session with what runs it and its base branch (the
+// one chosen, else the repository's default, else its first: `chosenBase`); a Task tried again goes as first sent; a
+// Comma Station is reached only over the device mesh (None: nothing is asked).
+fn Bridge::task_place_of(self : Bridge, key : String, t : comma_app_state::NewTaskTarget) -> Option[comma_protocol::TaskPlace] {
+  match self.follow.places_sent.get(key) {
+    Some(p) => return Some(p)
+    None => ()
+  }
+  let place = match t {
+    comma_app_state::NewTaskTarget::TargetCloud => comma_protocol::TaskPlace::CloudPlace
+    comma_app_state::NewTaskTarget::TargetStation(d, s) => comma_protocol::TaskPlace::StationPlace(d, s)
+    comma_app_state::NewTaskTarget::TargetComputer(_) => return None
+    comma_app_state::NewTaskTarget::TargetRepo(o, n, b) => {
+      let core = self.ports.core
+      let mut base = b
+      if base == "" {
+        match core.coding_repos().repos {
+          Some(xs) => { for r in xs { if r.owner == o && r.name == n { base = r.default_branch } } }
+          None => ()
+        }
+      }
+      if base == "" {
+        match core.coding_branches(o, n) {
+          Some(bs) => if bs.length() > 0 { base = bs[0] }
+          None => ()
+        }
+      }
+      match self.sandbox_run_now() {
+        Some(r) => comma_protocol::TaskPlace::SandboxPlace(o, n, base, r.runtime, r.model, r.account_id)
+        None => comma_protocol::TaskPlace::RepoPlace(o, n, base)
+      }
+    }
+  }
+  match place {
+    comma_protocol::TaskPlace::SandboxPlace(_, _, _, _, _, _) | comma_protocol::TaskPlace::RepoPlace(_, _, _) => self.follow.places_sent.set(key, place)
+    _ => ()
+  }
+  Some(place)
 }
 
 fn Bridge::followups_from_model(self : Bridge, route : comma_app_state::Route) -> Unit {
@@ -247,12 +426,43 @@ fn Bridge::followups_from_model(self : Bridge, route : comma_app_state::Route) -
     self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FlushDeck))
     send(comma_core::CoreCmd::CloseRecommendations)
   }
-  // (the New task panel opened: its devices listed again)
-  let open = self.model.new_task.get().is_some()
+  // (the New task panel opened: its devices listed again, the account's machines read once; the place kept from
+  // before looked at once it is put back)
+  let draft = self.model.new_task.get()
+  let open = draft.is_some()
   if open && !f.new_task_open {
     send(comma_core::CoreCmd::ListTaskDevices(TASK_DEVICES_PLUGIN))
+    send(comma_core::CoreCmd::ReadTaskMachines)
+    f.run_chosen.set("")
+    f.repos_asked = false
+    f.branches_asked = ""
+    f.default_pending = true
+  }
+  if !open {
+    f.default_pending = false
   }
   f.new_task_open = open
+  // (Code chosen: its repositories read, each time it is chosen; a repository named: its branches)
+  match draft {
+    Some(d) =>
+      match d.target {
+        comma_app_state::NewTaskTarget::TargetRepo(o, n, _) => {
+          if !f.repos_asked {
+            f.repos_asked = true
+            send(comma_core::CoreCmd::ReadCodingRepos)
+          }
+          if o != "" && n != "" && f.branches_asked != o + "/" + n {
+            f.branches_asked = o + "/" + n
+            send(comma_core::CoreCmd::ReadCodingBranches(o, n))
+          }
+        }
+        _ => {
+          f.repos_asked = false
+          f.branches_asked = ""
+        }
+      }
+    None => ()
+  }
 }
 
 // The deck's accepts as the core's areas say: busy while the request is out; then accepted, unless its `accept:<id>`
@@ -334,6 +544,12 @@ fn Bridge::followups_effect(self : Bridge, e : comma_app_state::Effect) -> Unit 
       send(comma_core::CoreCmd::SetComposer(thread, words))
       send(comma_core::CoreCmd::Send(thread))
     }
+    // (P2-2: onboarding `recommendations.start` issues the first workspace + timezone GET without force-refreshing)
+    comma_app_state::Effect::StartRecommendations => {
+      self.follow.recs_open = true
+      self.follow.recs_seen = None
+      send(comma_core::CoreCmd::OpenRecommendations("", ""))
+    }
     // (the model showed these at once: the core's view is given again after, even when it ends where it was)
     comma_app_state::Effect::RefreshRecommendations => {
       self.follow.recs_seen = None
@@ -347,11 +563,15 @@ fn Bridge::followups_effect(self : Bridge, e : comma_app_state::Effect) -> Unit 
       self.follow.recs_seen = None
       send(comma_core::CoreCmd::DismissRecommendation(src, url))
     }
-    comma_app_state::Effect::SetTaskFacets(f) =>
-    send(comma_core::CoreCmd::SetTaskFacets(f.labels.to_imm(), f.origins.to_imm(), f.client_platforms.to_imm()))
+    // (Tasks narrow their list themselves, over what each Task says (comma_app_state task_filter.pion), as
+    // TasksRoute.tsx visibleTasks does: nothing for the core)
+    comma_app_state::Effect::SetTaskFacets(_) => ()
     comma_app_state::Effect::RevisitRecommendations => send(comma_core::CoreCmd::RevisitRecommendations)
-    // (the channels' bindings are Plugins' reads: WeChat, Signal and the rest)
+    // (the catalog, and each channel whose page shows; one opening now is read as it opens)
     comma_app_state::Effect::RefreshChannels => {
+      for ch in self.extra.channels_shown {
+        send(comma_core::CoreCmd::Connector(comma_core::ConnectorCmd::Open(ch)))
+      }
       // (what comes back is taken: `plugins_from_core` follows only an opened Plugins)
       self.plugins_opened = true
       send(comma_core::CoreCmd::OpenPlugins)
@@ -360,7 +580,11 @@ fn Bridge::followups_effect(self : Bridge, e : comma_app_state::Effect) -> Unit 
       self.follow.paging_seen = comma_app_state::TaskPaging::{ has_more: true, loading_more: true }
       send(comma_core::CoreCmd::LoadMoreTasks)
     }
-    comma_app_state::Effect::StartTaskAt(key, words, target) => send(comma_core::CoreCmd::StartTaskAt(key, "", words, task_place(target)))
+    comma_app_state::Effect::StartTaskAt(key, words, target) =>
+      match self.task_place_of(key, target) {
+        Some(place) => send(comma_core::CoreCmd::StartTaskAt(key, "", words, place))
+        None => ()
+      }
     comma_app_state::Effect::ListTaskDevices => send(comma_core::CoreCmd::ListTaskDevices(TASK_DEVICES_PLUGIN))
     comma_app_state::Effect::OauthResume(handle) =>
     // (only a UUID, only to the configured API's origin: the URL the handle came in never names where to go)
@@ -384,14 +608,6 @@ pub fn Bridge::capture_oauth(self : Bridge, url : String) -> Option[String] {
       Some(c.url)
     }
     None => None
-  }
-}
-
-fn task_place(t : comma_app_state::NewTaskTarget) -> comma_protocol::TaskPlace {
-  match t {
-    comma_app_state::NewTaskTarget::TargetCloud => comma_protocol::TaskPlace::CloudPlace
-    comma_app_state::NewTaskTarget::TargetStation(d, s) => comma_protocol::TaskPlace::StationPlace(d, s)
-    comma_app_state::NewTaskTarget::TargetRepo(o, n, b) => comma_protocol::TaskPlace::RepoPlace(o, n, b)
   }
 }
 
@@ -526,5 +742,99 @@ pub fn routines_feed(v : comma_core::RecommendationsView) -> comma_app_state::Ro
     failure: v.failure.unwrap_or(""),
     discovering: v.discovering,
     refreshing: v.refreshing,
+  }
+}
+
+// The Tasks page's own of the list (TasksRoute.tsx): what each card wears beside its title, the running Tasks'
+// Workers' steps, how the list's read goes, and a drop's save the server did not take, said once each.
+fn Bridge::task_cards_from_core(self : Bridge, tv : comma_core::TasksView) -> Unit {
+  let f = self.follow
+  let core = self.ports.core
+  // (`loading` until the first read of a workspace's list is over with nothing kept to show; its failure then the
+  // error page's, later the notice's: useWorkspaceTasks.ts `loading`, `taskLoadError`, `taskSyncError`)
+  let error = tv.error.unwrap_or("")
+  let load = comma_app_state::TasksLoad::{ loading: !tv.known && error == "", error, more_failed: tv.more_failed }
+  if load != f.load_seen {
+    f.load_seen = load
+    self.fed(comma_app_state::MoreFeed::TasksLoad(load))
+  }
+  let metas : Array[comma_app_state::TaskMeta] = []
+  for t in self.tasks_seen {
+    metas.push(task_meta(t))
+  }
+  if metas != f.meta_seen {
+    f.meta_seen = metas
+    self.fed(comma_app_state::MoreFeed::TaskMeta(metas))
+  }
+  // (a Task's Worker listed and active works now: the server leaves a waiting one out, conversations.ex:959)
+  let steps : Array[(String, String)] = []
+  for p in core.all_task_participants() {
+    if p.actor_role == "worker" && p.state == "active" {
+      let words = step_words(p.status)
+      if words != "" {
+        steps.push((p.conversation_id, words))
+      }
+    }
+  }
+  if steps != f.steps_seen {
+    f.steps_seen = steps
+    self.fed(comma_app_state::MoreFeed::TaskSteps(steps))
+  }
+  let failed = core.task_order_failures()
+  if failed != f.order_failures {
+    if failed > f.order_failures {
+      self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("tasks_order_save_failed"), "", comma_app_state::NoticeTone::NoticeFailed)))
+    }
+    f.order_failures = failed
+  }
+}
+
+// (what a Worker does now, in the reader's words: the server's four phrases for its name (session_activity.ex:48,
+// "is thinking...") as the activity they are (task-status.ts taskActivityLabel); any other step as it is written)
+fn step_words(status : String) -> String {
+  match status.trim(" ").to_string() {
+    "is thinking..." => comma_app::msg("chat_activity_thinking")
+    "is executing a tool..." => comma_app::msg("chat_activity_executing")
+    "is composing a message..." => comma_app::msg("tasks_activity_messaging")
+    "is working..." | "working" => comma_app::msg("tasks_activity_working")
+    other => other
+  }
+}
+
+fn task_meta(t : comma_protocol::TaskConversation) -> comma_app_state::TaskMeta {
+  comma_app_state::TaskMeta::{
+    id: t.id,
+    activity: t.status,
+    labels: t.labels,
+    origin: t.origin.unwrap_or(""),
+    pull: match t.pull_request {
+      Some(p) => Some(comma_app_state::TaskPull::{ number: p.number, state: p.state, url: p.url })
+      None => None
+    },
+    repeats: match t.task_loop {
+      Some(l) =>
+        Some(comma_app_state::TaskLoop::{
+          state: l.state,
+          reason: l.reason,
+          cadence: match l.cadence {
+            comma_protocol::TaskCadence::NoCadence => comma_app_state::LoopCadence::NoCadence
+            comma_protocol::TaskCadence::EveryMinutes(n) => comma_app_state::LoopCadence::EveryMinutes(n)
+            comma_protocol::TaskCadence::Cron(cron, zone) => comma_app_state::LoopCadence::Cron(cron, zone)
+            comma_protocol::TaskCadence::Events(e) => comma_app_state::LoopCadence::Events(e)
+          },
+          next_run_ms: l.next_run_at.unwrap_or(0L),
+        })
+      None => None
+    },
+    together: t.together,
+    together_count: match t.together_count {
+      Some(n) => n
+      None => t.together.length()
+    },
+    runs_on: t.runs_on,
+    requested_by: if t.origin == Some("task_request") { t.requested_by.unwrap_or("") } else { "" },
+    requested_by_id: if t.origin == Some("task_request") { t.requested_by_id.unwrap_or("") } else { "" },
+    created_ms: ms_of(t.created_at),
+    client_platform: t.client_platform.unwrap_or(""),
   }
 }

@@ -228,6 +228,8 @@ pub fn button_node(
   disabled~ : () -> Bool = fn() { false },
   full_width~ : Bool = false,
   adornment~ : (view::View) -> Unit = fn(_v : view::View) { () },
+  compact? : (Double, Double),
+  hover_ground? : () -> Int64,
 ) -> view::View {
   let live = fn() { !disabled() }
   let link = is_link(hierarchy)
@@ -246,7 +248,12 @@ pub fn button_node(
     let off = eased_by(v, disabled, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
     let now = fn() -> (Int64, Int64, Int64) {
       let c = colors()
-      let (rest, on) = looks(hierarchy, c)
+      let (rest0, on0) = looks(hierarchy, c)
+      // (`--comma-button-hover-bg` set by the caller: the ground under the hand, none at rest)
+      let (rest, on) = match hover_ground {
+        Some(hg) => ((alpha(hg(), 0.0), rest0.1, rest0.2), (hg(), on0.1, on0.2))
+        None => (rest0, on0)
+      }
       let (dg, de, dw) = disabled_looks(hierarchy, c)
       let h = hand.shown(v)
       let o = off.shown(v)
@@ -264,8 +271,14 @@ pub fn button_node(
     let held = fn() { live() && v.pressed() }
     if !link {
       let pad = if icon_only { size.icon_only_pad() } else { size.pad() }
-      let _ = v.height(view::Live::Is(Some(size.height())))
-      let _ = v.padding(view::Live::Is((pad, 0.0, pad, 0.0)))
+      // (`compact`: a caller's `h-auto px-… py-…`: as tall as its words and that padding)
+      match compact {
+        Some((px, py)) => { let _ = v.padding(view::Live::Is((px, py, px, py))) }
+        None => {
+          let _ = v.height(view::Live::Is(Some(size.height())))
+          let _ = v.padding(view::Live::Is((pad, 0.0, pad, 0.0)))
+        }
+      }
       if icon_only {
         let _ = v.width(view::Live::Is(Some(size.height())))
       }
@@ -336,7 +349,11 @@ pub fn button_node(
 }
 
 ///|
-/// Comma's icon-only button (Button `iconOnly`): `icon` in a square of `size`, read out a button named `label`.
+/// Comma's icon-only button (Button `iconOnly`): `icon` in a square of `size`, read out a button named `label`. A
+/// tertiary-gray one (a close `×`, a `···`) is lit under the hand on `sidebar-bg-item`, as React's icon-only
+/// tertiary-gray buttons set `--comma-button-hover-bg` (dialog/styles.ts `dialogCloseButtonStyle`,
+/// ShellIconButton.tsx `shellIconButtonStyle`): the hierarchy's own `button-tertiary-bg-hover` (`#fafafa` in light)
+/// over a white surface shows nothing.
 pub fn icon_button_node(
   parent : view::View,
   icon : comma_icons::Icon,
@@ -346,7 +363,44 @@ pub fn icon_button_node(
   size~ : Size = Size::Sm,
   disabled~ : () -> Bool = fn() { false },
 ) -> view::View {
-  button_node(parent, label, press, hierarchy=hierarchy, size=size, leading=icon, icon_only=true, disabled=disabled)
+  if hierarchy == Hierarchy::TertiaryGray {
+    button_node(parent, label, press, hierarchy=hierarchy, size=size, leading=icon, icon_only=true, disabled=disabled, hover_ground=fn() { colors().sidebar_bg_item })
+  } else {
+    button_node(parent, label, press, hierarchy=hierarchy, size=size, leading=icon, icon_only=true, disabled=disabled)
+  }
+}
+
+///|
+/// A plain interactive button in `parent` read out as a button named `label`, drawing what `body` makes; `press` as it
+/// is pressed. Provides a restrained hover background (`bg-secondary-hover` over `css_button_state_duration`) by default
+/// when `hover_ground` is true; callers that set `b.ground(...)` or `face(b, ...)` inside `body` override it cleanly.
+pub fn plain_button_node(
+  parent : view::View,
+  label : () -> String,
+  press : () -> Unit,
+  body : (view::View) -> Unit,
+  disabled~ : () -> Bool = fn() { false },
+  cursor~ : () -> Option[view::Cursor] = fn() { interactive_cursor() },
+  hover_ground~ : Bool = true,
+) -> view::View {
+  headless::button(parent, label, fn(_v : view::View) { press() }, disabled~, fn(b : view::View, _h : headless::Button) -> Unit {
+    let _ = b.cursor(view::Live::By(fn() { if disabled() { Some(view::Cursor::NotAllowed) } else { cursor() } }))
+    let used_face = signals::ref_new(false)
+    let prev_host = plain_button_face_host.v
+    if hover_ground {
+      let hand = eased_by(b, fn() { lit(b, fn() { !disabled() }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+      let _ = b
+      .radius(view::Live::Is(comma_tokens::radius_sm))
+      .ground(view::Live::By(fn() {
+        let s = hand.shown(b)
+        if used_face.v || s <= 0.001 { 0L } else { alpha(colors().bg_secondary_hover, s) }
+      }))
+      plain_button_face_host.v = Some((b, used_face))
+    }
+    body(b)
+    plain_button_face_host.v = prev_host
+    ring_node(b, ink=focus_ink_gray())
+  })
 }
 
 ///|

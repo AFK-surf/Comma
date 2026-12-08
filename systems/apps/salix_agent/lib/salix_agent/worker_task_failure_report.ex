@@ -9,6 +9,10 @@ defmodule SalixAgent.WorkerTaskFailureReport do
   guard park. On staging on 2026-10-08 the Worker "Atlas" stopped this way six
   times, and its Router saw the failures only when it read the Task.
 
+  A model call that ended without a response (its job died, or the request
+  time limit killed it) is a model failure too. No round reports it, so its
+  owner asks for the report (`SalixAgent.Round.report_lost_call/3`).
+
   After such a stop, when the input that started the activation came from an
   `agent_task` Conversation, this sends one message to that Conversation
   through the ordinary `im_api.internal.send_message` dispatch. A Worker report
@@ -36,16 +40,27 @@ defmodule SalixAgent.WorkerTaskFailureReport do
       # A Router reads Task messages too; its failures stay with its own sources.
       {source_id, %{"conversation_id" => conversation_id} = origin}
       when is_map(config) and config.role == "worker" ->
-        send_report(
-          session,
-          config,
-          runtime_context,
-          source_ids,
-          source_id,
-          origin,
-          conversation_id,
-          text(reason, detail, loop_state(origin, conversation_id))
-        )
+        sent =
+          send_report(
+            session,
+            config,
+            runtime_context,
+            source_ids,
+            source_id,
+            origin,
+            conversation_id,
+            text(reason, detail, loop_state(origin, conversation_id))
+          )
+
+        # Counted when the Task was told, as a station's and a sandbox's are.
+        if sent == :sent do
+          SystemsRuntime.Telemetry.execute([:salix, :task, :interrupted], %{count: 1}, %{
+            kind: :worker,
+            reason: interruption(reason, detail)
+          })
+        end
+
+        sent
 
       _ ->
         :skipped
@@ -119,6 +134,18 @@ defmodule SalixAgent.WorkerTaskFailureReport do
                     insufficient_credits account_inactive missing_account)
 
   @idle " Nothing more will happen on this Task until it receives a new message."
+
+  # Why the work was cut, for `salix.tasks.interrupted.total`.
+  defp interruption(:guard, _detail), do: :guard_parked
+
+  defp interruption(:model, %{} = detail) do
+    if field(detail, :error_class) == "billing_unavailable" and
+         field(detail, :reason) in @billing_stops,
+       do: :billing,
+       else: :model_failed
+  end
+
+  defp interruption(:model, _detail), do: :model_failed
 
   # A billing stop (`SalixAgent.AccountPool`, `SalixAgent.LLM.Error`,
   # `SalixAgent.BillingAvailability`) is not a provider outage: a retry fails

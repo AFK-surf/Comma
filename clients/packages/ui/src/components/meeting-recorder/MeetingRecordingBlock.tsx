@@ -31,6 +31,8 @@ export interface MeetingRecordingBlockProps {
   onOpenPermissionSettings?: () => void;
   onOpenRecordingsFolder?: () => void;
   onRetry?: () => void;
+  onRebindRetry?: () => void;
+  rebindRetryLabel?: string;
   onDismiss?: () => void;
 }
 
@@ -50,6 +52,8 @@ export function MeetingRecordingBlock({
   onOpenPermissionSettings,
   onOpenRecordingsFolder,
   onRetry,
+  onRebindRetry,
+  rebindRetryLabel,
   onDismiss,
 }: MeetingRecordingBlockProps) {
   const m = useCommaMessages();
@@ -136,28 +140,43 @@ export function MeetingRecordingBlock({
             {issue}
           </p>
         )}
-        {(onRetry || onOpenRecordingsFolder) && (
-          <div className={hasTwo ? "grid grid-cols-2 gap-sm" : "flex"}>
-            {onOpenRecordingsFolder && (
+        {(onRetry || onOpenRecordingsFolder || onRebindRetry) && (
+          <div className="flex flex-col gap-xs">
+            {(onRetry || onOpenRecordingsFolder) && (
+              <div className={hasTwo ? "grid grid-cols-2 gap-sm" : "flex"}>
+                {onOpenRecordingsFolder && (
+                  <Button
+                    size="xs"
+                    hierarchy="secondary-gray"
+                    className="h-7 min-w-0 flex-1 rounded-sm px-sm text-xs [&_.comma-icon-slot]:size-3.5"
+                    iconLeading={<FolderIcon />}
+                    onPress={onOpenRecordingsFolder}
+                  >
+                    {m.ui_meeting_recorder_block_open_folder()}
+                  </Button>
+                )}
+                {onRetry && (
+                  <Button
+                    size="xs"
+                    hierarchy="primary"
+                    className="h-7 min-w-0 flex-1 rounded-sm px-sm text-xs [&_.comma-icon-slot]:size-3.5"
+                    iconLeading={<ReloadIcon />}
+                    onPress={onRetry}
+                  >
+                    {m.common_retry()}
+                  </Button>
+                )}
+              </div>
+            )}
+            {onRebindRetry && (
               <Button
                 size="xs"
                 hierarchy="secondary-gray"
-                className="h-7 min-w-0 flex-1 rounded-sm px-sm text-xs [&_.comma-icon-slot]:size-3.5"
-                iconLeading={<FolderIcon />}
-                onPress={onOpenRecordingsFolder}
-              >
-                {m.ui_meeting_recorder_block_open_folder()}
-              </Button>
-            )}
-            {onRetry && (
-              <Button
-                size="xs"
-                hierarchy="primary"
-                className="h-7 min-w-0 flex-1 rounded-sm px-sm text-xs [&_.comma-icon-slot]:size-3.5"
+                className="h-7 w-full min-w-0 rounded-sm px-sm text-xs [&_.comma-icon-slot]:size-3.5"
                 iconLeading={<ReloadIcon />}
-                onPress={onRetry}
+                onPress={onRebindRetry}
               >
-                {m.common_retry()}
+                {rebindRetryLabel ?? m.ui_meeting_recorder_block_retry_in_workspace()}
               </Button>
             )}
           </div>

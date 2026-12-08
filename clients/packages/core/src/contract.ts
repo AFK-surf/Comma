@@ -538,6 +538,7 @@ export interface PluginCredentialSetup {
 
 export interface PluginInstallAnswer {
   authorizationUrl?: string;
+  authorizationState?: string;
   failure?: PluginFailureReason;
   message?: string;
 }
@@ -730,6 +731,7 @@ export interface PluginSource {
     | "needs_authorization"
     | "needs_reauthorization";
   selectedAccountId?: string | null;
+  accountLabels?: string[] | undefined;
   candidates: { id: string }[];
   /** MCP OAuth grants name the plugin MCPs they authorize. */
   mcpIds?: string[];
@@ -853,6 +855,7 @@ export interface PluginNotice {
     | "install_failed"
     | "install_timed_out"
     | "authorization_timed_out"
+    | "reauthorized"
     | "reauthorize_failed"
     | "uninstall_failed"
     | "not_personal"
@@ -861,6 +864,8 @@ export interface PluginNotice {
     | "scan_failed";
   origin: PluginInstallOrigin;
   plugin: string;
+  /** The reauthorized connection id (e.g. `gmail-composio`), for `reauthorized`. */
+  connection?: string;
   reason?: PluginFailureReason;
   /** What the server said, for an uninstall or a scan that failed. */
   message?: string;
@@ -5305,8 +5310,11 @@ export interface Calls {
     result: PluginInstallAnswer;
   };
   "plugin.uninstall": { params: { workspace: string; plugin: string }; result: null };
-  /** Stops an install or reconnect under way (its authorization is let go). */
-  "plugin.cancel": { params: { workspace: string; plugin: string }; result: null };
+  /** Stops an install or reconnect under way (its authorization is let go); when `state` is given, only that authorization is stopped. */
+  "plugin.cancel": {
+    params: { workspace: string; plugin: string; state?: string };
+    result: null;
+  };
   /** Checks an authorization under way and refreshes any shown `pluginStations` list now (a window got the focus back from the browser or closed a connect-line dialog). */
   "plugin.authorization.check": { params: Record<string, never>; result: null };
   /** Takes a notice to say: true for the one window that gets it. */
@@ -8121,7 +8129,10 @@ export interface Calls {
    * Tasks again, showing how it ends even for a meeting whose failure was shown before.
    */
   "meetingRecorder.retryTaskSync": {
-    params: Record<string, never>;
+    params: {
+      occurrenceId?: string | undefined;
+      rebindToActive?: boolean | undefined;
+    };
     result: MeetingRecorderValue;
   };
   /** Removes a pending or failed local recording sync item from the recovery queue (audio stays on disk/Drive). */
@@ -8827,6 +8838,12 @@ export interface MeetingPendingSyncItem {
   archiveDate: string;
   startedAt: number;
   status: "uploading" | "pending" | "error";
+  /**
+   * Present when the recording has already synced to its Task and archiving its summary outputs did not complete
+   * (`missing`: Task settled without outputs; `pending`: timed out waiting; `error`: saving outputs failed).
+   * Omitted for upload/submission pending or error items.
+   */
+  archive?: "missing" | "pending" | "error" | undefined;
   error?: string | undefined;
   uploadProgress?:
     | {
@@ -8836,6 +8853,12 @@ export interface MeetingPendingSyncItem {
     | undefined;
   recording: MeetingRecording;
   task?: MeetingTaskReference | undefined;
+  /** Bound workspace identifier for this pending recording, when known. */
+  workspaceId?: string | undefined;
+  /** Display name of the bound workspace, when resolved from the account's workspace list. */
+  workspaceName?: string | undefined;
+  /** Kind of the bound workspace (`standard` | `team`), when resolved. */
+  workspaceKind?: WorkspaceSummary["kind"] | undefined;
 }
 
 /** The `meetingRecorder` topic's value. */

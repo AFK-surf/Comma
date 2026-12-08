@@ -1,0 +1,50 @@
+// Desktop automatic update check schedule tests (app-updates.ts cadence).
+
+import "comma_app_state"
+
+test "UpdateSchedule checks immediately, repeats hourly, retries 5s then 30s on failure, and re-checks during ReadyOnRestart" {
+  let sched = UpdateSchedule::new()
+  // Startup: due immediately at t=0.
+  debug_assert(sched.is_due(0L, comma_app_state::UpdateView::UpdateIdle), "due immediately at startup")
+  debug_assert(!sched.is_due(0L, comma_app_state::UpdateView::NoFeed), "never due when NoFeed")
+  debug_assert(!sched.is_due(0L, comma_app_state::UpdateView::Checking), "never due while Checking")
+  debug_assert(!sched.is_due(0L, comma_app_state::UpdateView::Downloading("0.2.0", 50)), "never due while Downloading")
+
+  // Start check at t=1000, settle ok -> next check in 1 hour.
+  sched.on_started(1_000L)
+  sched.on_settled(1_200L, true)
+  debug_assert(!sched.is_due(1_200L + update_every_ms - 1L, comma_app_state::UpdateView::UpToDate), "not due before 1h")
+  // wake_after armed once per due change; subsequent frames return None.
+  debug_assert(sched.next_wake_ms(1_200L) == Some(update_every_ms), "first wake armed for remaining 1h")
+  debug_assert(sched.next_wake_ms(2_200L) == None, "no redundant wake_after on next frame")
+  debug_assert(sched.is_due(1_200L + update_every_ms, comma_app_state::UpdateView::UpToDate), "due after 1h")
+
+  // Failure retries: 1st failure -> 5s, 2nd failure -> 30s, 3rd failure -> 1h.
+  let t1 = 1_200L + update_every_ms
+  sched.on_started(t1)
+  sched.on_settled(t1, false)
+  debug_assert(!sched.is_due(t1 + update_retry_1_ms - 1L, comma_app_state::UpdateView::UpdateFailed("net")), "1st retry waits 5s")
+  debug_assert(sched.next_wake_ms(t1) == Some(update_retry_1_ms), "wake armed for 5s retry")
+  debug_assert(sched.next_wake_ms(t1 + 100L) == None, "no duplicate wake during 5s retry")
+  debug_assert(sched.is_due(t1 + update_retry_1_ms, comma_app_state::UpdateView::UpdateFailed("net")), "1st retry fires at 5s")
+
+  let t2 = t1 + update_retry_1_ms
+  sched.on_started(t2)
+  sched.on_settled(t2, false)
+  debug_assert(!sched.is_due(t2 + update_retry_2_ms - 1L, comma_app_state::UpdateView::UpdateFailed("net")), "2nd retry waits 30s")
+  debug_assert(sched.next_wake_ms(t2) == Some(update_retry_2_ms), "wake armed for 30s retry")
+  debug_assert(sched.is_due(t2 + update_retry_2_ms, comma_app_state::UpdateView::UpdateFailed("net")), "2nd retry fires at 30s")
+
+  let t3 = t2 + update_retry_2_ms
+  sched.on_started(t3)
+  sched.on_settled(t3, false)
+  debug_assert(!sched.is_due(t3 + update_every_ms - 1L, comma_app_state::UpdateView::UpdateFailed("net")), "3rd failure backs off to 1h")
+  debug_assert(sched.is_due(t3 + update_every_ms, comma_app_state::UpdateView::UpdateFailed("net")), "due again after 1h")
+
+  // ReadyOnRestart keeps checking on the 1h cadence so a newer release can replace the pending one.
+  let t4 = t3 + update_every_ms
+  sched.on_started(t4)
+  sched.on_settled(t4, true)
+  debug_assert(!sched.is_due(t4 + update_every_ms - 1L, comma_app_state::UpdateView::ReadyOnRestart("0.2.0")), "ReadyOnRestart not due before 1h")
+  debug_assert(sched.is_due(t4 + update_every_ms, comma_app_state::UpdateView::ReadyOnRestart("0.2.0")), "ReadyOnRestart re-checks after 1h")
+}

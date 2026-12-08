@@ -8,10 +8,11 @@ import "hostapi"
 struct Fetch {
   urls : Array[String]
   headers : Array[String]
+  creds : Array[Bool]
 }
 
 fn fake_fetch() -> Fetch {
-  let f = Fetch::{ urls: [], headers: [] }
+  let f = Fetch::{ urls: [], headers: [], creds: [] }
   // (the requests an earlier test left open in hostapi's book: answered here, never through the host, so let go)
   for i in 1..<512 {
     let _ = hostapi::http_cancel(i)
@@ -20,10 +21,17 @@ fn fake_fetch() -> Fetch {
     open: fn(_wire : Int, method : String, url : String, headers : String, _body : Bytes) -> Int {
       f.urls.push(method + " " + url)
       f.headers.push(headers)
+      f.creds.push(false)
       hostapi::http_started
     },
     cancel: fn(_wire : Int) -> Unit { () },
   })
+  hostapi::set_http_open_with_credentials(Some(fn(_wire : Int, method : String, url : String, headers : String, _body : Bytes, credentials : Bool) -> Int {
+    f.urls.push(method + " " + url)
+    f.headers.push(headers)
+    f.creds.push(credentials)
+    hostapi::http_started
+  }))
   f
 }
 
@@ -54,25 +62,44 @@ fn header_of(f : Fetch, url_part : String) -> String {
   ""
 }
 
-test "the browser host: the API at ?api=, a sign-in's bearer kept in the page, product requests and streams carry on" {
+fn cred_of(f : Fetch, url_part : String) -> Option[Bool] {
+  for i, u in f.urls {
+    if u.contains(url_part) {
+      return Some(f.creds[i])
+    }
+  }
+  None
+}
+
+test "the browser host: Cookie transport uses credentials:include on trusted API HTTP and SSE, sends 3-header lifecycle protocol, and reconciles on logout error" {
   let f = fake_fetch()
-  let app = WebApp::new("https://api.example.test", 7L, fn(_s : comma_core::Settings) { () })
+  let app = WebApp::new("https://salix-staging.comma.surf", 7L, fn(_s : comma_core::Settings) { () })
   app.start()
+  // Cold start probes GET /v1/comma/auth/session with credentials=true and 3-header lifecycle protocol.
+  debug_assert(cred_of(f, "/v1/comma/auth/session") == Some(true), "cold-start probe sends credentials=true")
+  let probe_h = header_of(f, "/v1/comma/auth/session")
+  debug_assert(probe_h.contains("\"x-comma-session-transport\":\"cookie\"") && probe_h.contains("\"x-comma-session-lifecycle-version\":\"1\"") && probe_h.contains("\"x-comma-expected-auth-session-id\":\"unknown\""), "cold-start probe carries 3 lifecycle headers: " + probe_h)
+  debug_assert(answer(app, "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}"), "probe 401")
+  let _ = answer(app, "/v1/comma/auth/guest", 200, "{\"enabled\":true}")
   app.dispatch(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
-  debug_assert(f.urls.length() > 0 && f.urls[f.urls.length() - 1] == "POST https://api.example.test/v1/comma/auth/email/login", "to the API named: " + f.urls.length().to_string())
+  debug_assert(f.urls.length() > 0 && f.urls[f.urls.length() - 1] == "POST https://salix-staging.comma.surf/v1/comma/auth/email/login", "to the API named: " + f.urls.length().to_string())
+  debug_assert(cred_of(f, "/v1/comma/auth/email/login") == Some(true), "email login uses credentials=true")
+  let login_h = header_of(f, "/v1/comma/auth/email/login")
+  debug_assert(login_h.contains("\"x-comma-expected-auth-session-id\":\"none\""), "public auth uses expected=none")
   debug_assert(answer(app, "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "code sent")
   debug_assert(app.core.auth().awaiting_code, "the core waits for the code")
   app.dispatch(comma_core::CoreCmd::VerifyEmailCode("123456"))
-  debug_assert(answer(app, "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"bearer-web\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "verified")
+  debug_assert(answer(app, "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "verified via Cookie")
   debug_assert(answer(app, "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}"), "profile asked")
-  debug_assert(header_of(f, "/v1/comma/me/profile").contains("Bearer bearer-web"), "a product request carries the bearer the page keeps")
-  debug_assert(!header_of(f, "/v1/comma/auth/email/login").contains("Bearer"), "a sign-in carries none")
+  debug_assert(cred_of(f, "/v1/comma/me/profile") == Some(true), "product request uses credentials=true")
+  let prof_h = header_of(f, "/v1/comma/me/profile")
+  debug_assert(!prof_h.contains("Bearer") && prof_h.contains("\"x-comma-expected-auth-session-id\":\"s_1\""), "web cookie product request carries session_id and no Bearer header")
   debug_assert(answer(app, "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin\",\"status\":\"ready\"}]}"), "workspaces")
   debug_assert(answer(app, "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin\"}}"), "bootstrap")
   debug_assert(app.core.session().phase_name() == "signed_in", "signed in: " + app.core.session().phase_name())
   debug_assert(answer(app, "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t_1\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"One\",\"updated_at\":1}]}"), "tasks")
   debug_assert(app.core.tasks_in(None).length() == 1, "the task list")
-  // The group's event stream: its head opens it, a chunk says the list changed, the core reads the list again.
+  // The group's event stream opens with credentials=true, text/event-stream, and 3 lifecycle headers.
   let mut stream = -1
   for id in app.reqs.keys() {
     match app.reqs.get(id) {
@@ -80,11 +107,16 @@ test "the browser host: the API at ?api=, a sign-in's bearer kept in the page, p
       None => ()
     }
   }
-  debug_assert(stream > 0 && header_of(f, "/conversations/events").contains("text/event-stream"), "an event stream opened")
+  let sse_h = header_of(f, "/conversations/events")
+  debug_assert(stream > 0 && sse_h.contains("text/event-stream") && sse_h.contains("\"x-comma-expected-auth-session-id\":\"s_1\""), "an event stream opened with lifecycle headers")
+  debug_assert(cred_of(f, "/conversations/events") == Some(true), "SSE stream uses credentials=true")
   app.on_http(hostapi::HttpEvent::Meta(stream, 200, "{\"content-type\":\"text/event-stream\"}"))
   app.on_http(hostapi::HttpEvent::Chunk(stream, "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"v2\"}\n\n".to_bytes()))
   debug_assert(answer(app, "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[]}"), "the list read again as the stream said")
-  // A failure the browser reports (CORS, offline) is the core's network failure.
+  // Third-party WebGet (e.g. favicon / markdown image) never sends credentials=true.
+  app.web_get(499, "https://cdn.example.org/icon.png", 65536)
+  debug_assert(cred_of(f, "https://cdn.example.org/icon.png") == Some(false), "WebGet omits cross-origin credentials")
+  // Sign-out hits /v1/comma/auth/logout with credentials=true; network error keeps gate closed (indeterminate) and reconciles via /v1/comma/auth/session.
   app.dispatch(comma_core::CoreCmd::SignOut)
   let mut logout = -1
   for id in app.reqs.keys() {
@@ -93,16 +125,104 @@ test "the browser host: the API at ?api=, a sign-in's bearer kept in the page, p
       None => ()
     }
   }
-  debug_assert(logout > 0 && header_of(f, "/v1/comma/auth/logout").contains("Bearer bearer-web"), "the sign-out revokes the kept bearer")
+  debug_assert(logout > 0 && cred_of(f, "/v1/comma/auth/logout") == Some(true), "cookie logout uses credentials=true")
   app.on_http(hostapi::HttpEvent::Error(logout, "TypeError: Failed to fetch"))
-  debug_assert(app.core.session().phase_name() == "signed_out", "signed out on the device all the same")
+  debug_assert(app.core.session().phase_name() == "indeterminate" && app.gate.is_none(), "logout network error stays indeterminate with gate closed")
+  debug_assert(answer(app, "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}"), "reconcile probe after failed logout")
+  debug_assert(app.core.session().phase_name() == "signed_out", "signed out once reconcile confirms 401")
+}
+
+test "the browser host: untrusted ?api= origins fail closed locally and public credential-free endpoints omit credentials for ACAO:*" {
+  debug_assert(is_trusted_cookie_api_origin("https://salix.comma.surf"), "prod trusted")
+  debug_assert(is_trusted_cookie_api_origin("https://salix-staging.comma.surf/"), "staging trusted")
+  debug_assert(!is_trusted_cookie_api_origin("https://evil.example.org", page_origin="https://app.comma.surf"), "third-party untrusted")
+  debug_assert(!is_trusted_cookie_api_origin("http://127.0.0.1:4200", page_origin="https://app.comma.surf"), "loopback denied from prod page")
+  debug_assert(is_trusted_cookie_api_origin("http://127.0.0.1:4200", page_origin="http://127.0.0.1:8080"), "loopback allowed from loopback page")
+  debug_assert(is_trusted_cookie_api_origin("https://custom.example.test", page_origin="https://custom.example.test"), "same-origin allowed")
+
+  // Untrusted ?api= must fail closed locally without calling http_open for ALL Comma API routes (auth + public token routes)!
+  let f = fake_fetch()
+  let hostile = WebApp::new("https://evil.example.org", 9L, fn(_s : comma_core::Settings) { () }, page_origin="https://app.comma.surf")
+  hostile.start()
+  hostile.send(
+    901,
+    comma_core::HttpRequest::{
+      method: "POST",
+      path: "/v1/comma/auth/email/verify",
+      headers: [("x-comma-session-transport", "cookie")],
+      body: Some("{\"challenge_id\":\"ch_1\",\"code\":\"123456\"}"),
+      lease: None,
+      credential: None,
+    },
+    false,
+  )
+  hostile.send(
+    902,
+    comma_core::HttpRequest::{
+      method: "GET",
+      path: "/v1/comma/public/shares/tok_secret_share",
+      headers: [("accept", "application/json")],
+      body: None,
+      lease: None,
+      credential: None,
+    },
+    false,
+  )
+  hostile.send(
+    903,
+    comma_core::HttpRequest::{
+      method: "GET",
+      path: "/v1/comma/public/im-guest-claims/tok_secret_im",
+      headers: [("accept", "application/json")],
+      body: None,
+      lease: None,
+      credential: None,
+    },
+    false,
+  )
+  debug_assert(f.urls.length() == 0, "untrusted ?api= must never send probe, auth, or public token routes over the wire: " + f.urls.length().to_string())
+
+  // Trusted API: public credential-free endpoints (task shares / IM guest preview) omit credentials & session headers so ACAO:* succeeds.
+  let f2 = fake_fetch()
+  let app = WebApp::new("https://salix-staging.comma.surf", 11L, fn(_s : comma_core::Settings) { () })
+  app.start()
+  app.send(
+    904,
+    comma_core::HttpRequest::{
+      method: "GET",
+      path: "/v1/comma/public/shares/tok_123",
+      headers: [("accept", "application/json")],
+      body: None,
+      lease: None,
+      credential: None,
+    },
+    false,
+  )
+  app.send(
+    905,
+    comma_core::HttpRequest::{
+      method: "GET",
+      path: "/v1/comma/public/im-guest-claims/tok_456",
+      headers: [("accept", "application/json")],
+      body: None,
+      lease: None,
+      credential: None,
+    },
+    false,
+  )
+  debug_assert(cred_of(f2, "/v1/comma/public/shares/tok_123") == Some(false), "public share endpoint omits credentials for ACAO:*")
+  debug_assert(!header_of(f2, "/v1/comma/public/shares/tok_123").contains("x-comma-session-transport"), "public share carries no cookie transport header")
+  debug_assert(cred_of(f2, "/v1/comma/public/im-guest-claims/tok_456") == Some(false), "IM guest claim endpoint omits credentials for ACAO:*")
+  debug_assert(!header_of(f2, "/v1/comma/public/im-guest-claims/tok_456").contains("x-comma-session-transport"), "IM guest claim carries no cookie transport header")
 }
 
 // The page's sign-in answered with `body` and then `extra` bytes; the app it ran in.
 fn sign_in_answered(body : String, extra : Bytes) -> WebApp {
   let _ = fake_fetch()
-  let app = WebApp::new("https://api.example.test", 7L, fn(_s : comma_core::Settings) { () })
+  let app = WebApp::new("https://api.example.test", 7L, fn(_s : comma_core::Settings) { () }, page_origin="https://api.example.test")
   app.start()
+  let _ = answer(app, "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}")
+  let _ = answer(app, "/v1/comma/auth/guest", 200, "{\"enabled\":false}")
   app.dispatch(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
   let mut id = -1
   for k in app.reqs.keys() {

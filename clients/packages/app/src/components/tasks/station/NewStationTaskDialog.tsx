@@ -872,6 +872,7 @@ export function dismissTaskToasts() {
 }
 
 export function NewStationTaskDialog({
+  inline = false,
   initialText,
   onAccepted,
   onClose,
@@ -883,6 +884,8 @@ export function NewStationTaskDialog({
 }: {
   /** With a request: where its Task goes once made, instead of opening it among the Tasks. */
   onAccepted?: ((task: { id: string; group_id: string }) => void) | undefined;
+  /** Renders as an inline compose card (e.g. centered in the Tasks Inbox view) instead of a modal dialog. */
+  inline?: boolean | undefined;
   /** The words the window opens with: those of a Task that failed, for the person to change. */
   initialText?: string | undefined;
   onClose: () => void;
@@ -983,11 +986,13 @@ export function NewStationTaskDialog({
   const [profilesFailed, setProfilesFailed] = useState<string>();
   const [run, setRun] = useState<string>();
   const [text, setText] = useState(request?.content ?? initialText ?? "");
-  // The message is where the person starts.
+  // The message is where the person starts in the modal dialog. When mounted
+  // inline on the Tasks Split view, do not steal focus away from navigation
+  // and shell shortcuts (such as ⌘B).
   const messageRef = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
-    messageRef.current?.focus();
-  }, []);
+    if (!inline) messageRef.current?.focus();
+  }, [inline]);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
   const [key, setKey] = useState(newKey);
@@ -1483,9 +1488,13 @@ export function NewStationTaskDialog({
         stations.some((s) => (s.name || s.id) === (d.name || d.device_id));
       const subtitle = [
         twin ? deviceShortId(d.device_id) : undefined,
-        d.tasks_readiness === "station_outdated"
-          ? messages.station_task_device_outdated()
-          : messages.station_task_device_needs_station(),
+        // A station below Full access reports no Tasks capability, so its user raises Access. Only a station
+        // says its access: an old connector (no station_id) gets "read" from allows_operations, yet needs a station.
+        d.station_id && (d.access === "off" || d.access === "read")
+          ? messages.station_task_device_needs_access()
+          : d.tasks_readiness === "station_outdated"
+            ? messages.station_task_device_outdated()
+            : messages.station_task_device_needs_station(),
       ]
         .filter(Boolean)
         .join(" · ");
@@ -1728,7 +1737,14 @@ export function NewStationTaskDialog({
     task: { conversationId: string; groupId: string },
     closed = false
   ) => {
-    if (!closed) onClose();
+    if (inline) {
+      if (!closed) {
+        setText("");
+        setKey(newKey());
+      }
+    } else if (!closed) {
+      onClose();
+    }
     onCreated?.(task);
     const toastId = `station-task-created:${task.conversationId}`;
     const previewText = truncatePreview(body, CREATED_TOAST_WORDS);
@@ -1777,7 +1793,12 @@ export function NewStationTaskDialog({
           workspace,
         });
       }
-      onClose();
+      if (inline) {
+        setText("");
+        setKey(newKey());
+      } else {
+        onClose();
+      }
       toast.success(
         messages.task_requests_sent_to({
           name: chosenSwarm?.name ?? (chosenTarget ? targetLabel(chosenTarget) : ""),
@@ -1984,8 +2005,14 @@ export function NewStationTaskDialog({
             });
           }
         };
-        onClose();
-        void attempt(key);
+        const submittedKey = key;
+        if (inline) {
+          setText("");
+          setKey(newKey());
+        } else {
+          onClose();
+        }
+        void attempt(submittedKey);
         return;
       }
       if (inCloud) {
@@ -2416,6 +2443,22 @@ export function NewStationTaskDialog({
           titleTrailing={request.sender}
           variant="compose"
         >
+          {form}
+        </DialogPanel>
+      </section>
+    );
+
+  if (inline)
+    return (
+      <section
+        aria-label={messages.station_task_new()}
+        className={cx(
+          dialogComposeShell,
+          "comma-inbox-empty-composer w-full max-w-[600px]"
+        )}
+        data-testid="tasks-inbox-empty-new-task-composer"
+      >
+        <DialogPanel title={title} titleLeading={titleLeading} variant="compose">
           {form}
         </DialogPanel>
       </section>

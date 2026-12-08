@@ -87,7 +87,7 @@ test "live: a Task's sheet opens its conversation in the core, and a reply from 
   }
   debug_assert(workers == 1, "the sender over the Worker's run: \{workers}")
   // (as the sheet's composer does: the model's own act)
-  b.model.act(comma_app_state::AppAction::Send("Ship it"))
+  b.model.act(comma_app_state::AppAction::SendTo("t-smoke", "Ship it"))
   t.run_shown(400.0)
   debug_assert(posted(app, "POST", "/v1/comma/groups/g_demo/conversations/t-smoke/messages") == 1, "to the Task, not the Router chat")
   debug_assert(posted(app, "POST", "/v1/comma/groups/g_demo/conversations/r-demo/messages") == 0, "nothing to the Router chat")
@@ -97,7 +97,7 @@ test "live: a Task's sheet opens its conversation in the core, and a reply from 
   // The router's circle: Home's Router chat, and a message there goes to it.
   t.click(view::Role::Button, label="Comma")
   t.run_shown(600.0)
-  b.model.act(comma_app_state::AppAction::Send("plan my week"))
+  b.model.act(comma_app_state::AppAction::SendTo("home", "plan my week"))
   t.run_shown(400.0)
   debug_assert(posted(app, "POST", "/v1/comma/groups/g_demo/conversations/r-demo/messages") == 1, "to the Router chat")
   t.dispose()
@@ -427,6 +427,7 @@ test "live W9: Apps lists the Workspace's apps; a row runs one in its sheet; the
 
 test "live W9: the default Home view this device keeps is where the phone lands after sign-in" {
   let (_app, b, nav, t) = live_phone(false)
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("floatingLayout", "0"))))
   b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("defaultHomeView", "inbox"))))
   demo_sign_in(b)
   t.run_shown(800.0)
@@ -477,7 +478,7 @@ test "Inbox: reopening Status after changing tabs restores every option" {
   lg::assert_no_nested_glass(t, label="Inbox Status options over filters")
   t.click(view::Role::Button, label="Done")
   t.run_shown(300.0)
-  debug_assert(b.model.inbox_filter.get() == Some(comma_app_state::TaskState::Done), "the restored option can be applied")
+  debug_assert(b.model.inbox_status() == Some(comma_app_state::TaskState::Done), "the restored option can be applied")
   t.dispose()
 }
 

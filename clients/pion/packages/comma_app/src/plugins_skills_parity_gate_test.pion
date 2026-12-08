@@ -1,0 +1,313 @@
+// Plugins' Skills as a person works them, against React's PluginsRoute / SkillDetailPage (P1-125, P2-214, P2-215,
+// P2-339, P2-392) and Show all's reveal in the catalog (P2-410). The host is played by the model's own feeds; what the
+// page asks of it is read from its effects.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn psg_skill(id : String, source : String, description~ : String = "") -> comma_app_state::SkillCatalogRow {
+  comma_app_state::SkillCatalogRow::{ id, name: "Skill " + id, description: if description == "" { "Does " + id } else { description }, source }
+}
+
+// Three custom skills, five system ones.
+fn psg_catalog() -> Array[comma_app_state::SkillCatalogRow] {
+  let out : Array[comma_app_state::SkillCatalogRow] = []
+  for i in 1..<4 {
+    out.push(psg_skill("c\{i}", "custom"))
+  }
+  for i in 1..<6 {
+    out.push(psg_skill("s\{i}", "system"))
+  }
+  out
+}
+
+fn psg_fed(m : comma_app_state::AppModel, rows : Array[comma_app_state::SkillCatalogRow], status : comma_app_state::SkillsStatus) -> Unit {
+  more_fed(m, comma_app_state::MoreFeed::SkillCatalog(rows, status))
+}
+
+fn psg_open_label(name : String) -> String {
+  msg("plugins_skills_view_details", args=[("name", name)])
+}
+
+// (the skills of `rows` the tab lists)
+fn psg_listed(t : ui::Tester, rows : Array[comma_app_state::SkillCatalogRow]) -> Array[String] {
+  let out : Array[String] = []
+  for s in rows {
+    if t.query(view::Role::Button, label=psg_open_label(s.name)) is Some(_) {
+      out.push(s.id)
+    }
+  }
+  out
+}
+
+test "Skills P2-215: Custom and System capsules, Custom first with its three; System its five; a search hides them and spans all eight" {
+  let (m, fx, t) = plugins_at("plugins_skills")
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::OpenSkills), "the skills read as the tab shows")
+  psg_fed(m, psg_catalog(), comma_app_state::SkillsStatus::SkillsReady)
+  t.run_shown(300.0)
+  let custom = msg("plugins_skills_category_custom")
+  let system = msg("plugins_skills_category_system")
+  debug_assert(t.query(view::Role::Button, label=custom) is Some(_) && t.query(view::Role::Button, label=system) is Some(_), "two capsules")
+  debug_assert(t.query(view::Role::Button, label=msg("plugins_skills_category_imported")) is None, "none for a family no skill joins")
+  debug_assert(psg_listed(t, psg_catalog()) == ["c1", "c2", "c3"], "Custom first: \{psg_listed(t, psg_catalog()).join(",")}")
+  t.click(view::Role::Button, label=system)
+  t.run_shown(300.0)
+  debug_assert(psg_listed(t, psg_catalog()) == ["s1", "s2", "s3", "s4", "s5"], "System: \{psg_listed(t, psg_catalog()).join(",")}")
+  t.act(view::Role::TextField, view::Action::SetText("skill"), label=msg("plugins_skills_search"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label=custom) is None && t.query(view::Role::Button, label=system) is None, "no capsules while searching")
+  debug_assert(psg_listed(t, psg_catalog()).length() == 8, "the search spans every family: \{psg_listed(t, psg_catalog()).join(",")}")
+  t.act(view::Role::TextField, view::Action::SetText(""), label=msg("plugins_skills_search"))
+  t.run_shown(300.0)
+  debug_assert(psg_listed(t, psg_catalog()) == ["s1", "s2", "s3", "s4", "s5"], "the family chosen stays")
+  t.dispose()
+}
+
+test "Skills P2-339: being read shows the loading mark, not none; a failed read says so with Retry, which reads again; then the skills" {
+  let (m, fx, t) = plugins_at("plugins_skills")
+  psg_fed(m, [], comma_app_state::SkillsStatus::SkillsLoading)
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Status, label=msg("common_loading")) is Some(_), "loading")
+  debug_assert(!shows(t, msg("plugins_skills_no_results")) && !shows(t, msg("plugins_skills_load_failed")), "and nothing else: \{joined(drawn_words(t))}")
+  psg_fed(m, [], comma_app_state::SkillsStatus::SkillsFailed)
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("plugins_skills_load_failed")) && !shows(t, msg("plugins_skills_no_results")), "failed, not none: \{joined(drawn_words(t))}")
+  debug_assert(t.query(view::Role::Alert, label=msg("plugins_skills_load_failed")) is Some(_), "said as an alert")
+  t.click(view::Role::Button, label=msg("common_retry"))
+  t.run_shown(100.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::RefreshSkills), "read again")
+  psg_fed(m, psg_catalog(), comma_app_state::SkillsStatus::SkillsReady)
+  t.run_shown(300.0)
+  debug_assert(psg_listed(t, psg_catalog()) == ["c1", "c2", "c3"] && !shows(t, msg("plugins_skills_load_failed")), "the skills")
+  t.dispose()
+}
+
+fn psg_page_feed(path : String, file : comma_app_state::SkillFileState, content~ : String = psg_content) -> comma_app_state::SkillPageFeed {
+  comma_app_state::SkillPageFeed::{ skill: "c1", status: comma_app_state::SkillsStatus::SkillsReady, content, files: ["SKILL.md", "references/a.md"], path, file }
+}
+
+let psg_content : String = "---\nname: c1\ndescription: Does c1\n---\n\nUse it **well**."
+
+test "Skills P1-125 and P2-214: a row opens its page: back, its name, Instructions, the files' tree, a file read when chosen, its menu, Try in Chat" {
+  let (m, fx, t) = plugins_at("plugins_skills")
+  more_fed(m, comma_app_state::MoreFeed::Abilities([comma_app_state::app_menu]))
+  psg_fed(m, psg_catalog(), comma_app_state::SkillsStatus::SkillsReady)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=psg_open_label("Skill c1"))
+  t.run_shown(300.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::OpenSkill("c1")), "its page read")
+  debug_assert(t.query(view::Role::Button, label=msg("plugins_skills_back")) is Some(_), "back to the skills")
+  debug_assert(shows(t, "Skill c1") && shows(t, msg("plugins_skills_category_custom")) && shows(t, msg("plugins_skills_content")), "its name, family and Instructions: \{joined(drawn_words(t))}")
+  debug_assert(t.query(view::Role::Status, label=msg("common_loading")) is Some(_), "its words being read")
+  debug_assert(t.get(view::Role::Button, label=msg("plugins_skills_actions")).disabled, "its menu waits for them")
+  more_fed(m, comma_app_state::MoreFeed::SkillPage(Some(psg_page_feed("SKILL.md", comma_app_state::SkillFileState::SkillFileShown(psg_content)))))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label="SKILL.md") is Some(_) && t.query(view::Role::Button, label="a.md") is Some(_), "two files in the tree")
+  debug_assert(t.query(view::Role::Button, label="references") is Some(_), "under their folder")
+  debug_assert(shows(t, "Use it well.") && !joined(drawn_words(t)).contains("name: c1") && !joined(drawn_words(t)).contains("description: Does c1"), "SKILL.md rendered without its front matter: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label="a.md")
+  t.run_shown(100.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::OpenSkillFile("references/a.md")), "the file read")
+  more_fed(m, comma_app_state::MoreFeed::SkillPage(Some(psg_page_feed("references/a.md", comma_app_state::SkillFileState::SkillFileShown("# A\n\nReference body")))))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Reference body") && shows(t, "/references/a.md"), "its words under its path: \{joined(drawn_words(t))}")
+  // (Source: its lines numbered)
+  t.click(view::Role::Button, label=msg("plugins_skills_view_source"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "# A") && shows(t, "Reference body"), "its source: \{joined(drawn_words(t))}")
+  // (the menu: Open, Show in Finder (the desktop app's), Copy Markdown)
+  t.click(view::Role::Button, label=msg("plugins_skills_actions"))
+  t.run_shown(300.0)
+  debug_assert(t.all(view::Role::MenuItem).length() == 3, "three items: \{t.all(view::Role::MenuItem).length()}")
+  t.click(view::Role::MenuItem, label=msg("plugins_skills_copy_markdown"))
+  t.run_shown(300.0)
+  let copied = t.clipboard()
+  debug_assert(copied.starts_with("# Skill c1\n") && copied.contains("```yaml\nname: c1\ndescription: Does c1\n```") && copied.ends_with("Use it **well**.\n"), "portable Markdown: " + copied)
+  debug_assert(shows(t, msg("plugins_skills_markdown_copied")), "said copied")
+  t.click(view::Role::Button, label=msg("plugins_skills_actions"))
+  t.run_shown(300.0)
+  t.click(view::Role::MenuItem, label=msg("plugins_skills_open"))
+  t.run_shown(300.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::SaveSkillMarkdown("c1.md", psg_content, false)), "saved as c1.md, then opened")
+  t.click(view::Role::Button, label=msg("plugins_skills_actions"))
+  t.run_shown(300.0)
+  let reveal = if m.platform == comma_app_state::Platform::MacOS { msg("file_download_reveal_in_finder") } else { msg("file_download_show_in_folder") }
+  t.click(view::Role::MenuItem, label=reveal)
+  t.run_shown(300.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::SaveSkillMarkdown("c1.md", psg_content, true)), "saved, then shown in its folder")
+  // (Try in Chat: Home's composer on the skill's mention)
+  t.click(view::Role::Button, label=msg("plugins_try_in_chat"))
+  t.run_shown(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Home, "Home")
+  // (the composer takes the draft into its field)
+  let words = match t.query(view::Role::TextField, label=msg("chat_composer_placeholder")) {
+    Some(f) => f.value + m.ui.draft.get().1
+    None => m.ui.draft.get().1
+  }
+  debug_assert(words.starts_with("/c1"), "its draft: '\{words}'")
+  t.dispose()
+}
+
+test "Skills P2-214: a browser's menu has Copy Markdown alone; back lets the page go" {
+  let (m, fx, t) = plugins_at("plugins_skills")
+  psg_fed(m, psg_catalog(), comma_app_state::SkillsStatus::SkillsReady)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=psg_open_label("Skill c1"))
+  more_fed(m, comma_app_state::MoreFeed::SkillPage(Some(psg_page_feed("SKILL.md", comma_app_state::SkillFileState::SkillFileShown(psg_content)))))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("plugins_skills_actions"))
+  t.run_shown(300.0)
+  debug_assert(t.all(view::Role::MenuItem).length() == 1 && t.query(view::Role::MenuItem, label=msg("plugins_skills_copy_markdown")) is Some(_), "Copy Markdown alone")
+  t.key(ui::key_escape)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("plugins_skills_back"))
+  t.run_shown(300.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::OpenSkill("")), "the page let go")
+  debug_assert(psg_listed(t, psg_catalog()) == ["c1", "c2", "c3"], "back on the tab")
+  t.dispose()
+}
+
+test "Skills P2-392: one keystroke over 300 skills makes no row again: those still matching are the nodes they were" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Plugins))
+  let held : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) { held.v = Some(root); app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  t.click(view::Role::Tab, label=msg("plugins_skills"))
+  t.run_shown(300.0)
+  let tree = match held.v {
+    Some(r) => r.tree
+    None => {
+      debug_assert(false, "the root")
+      return
+    }
+  }
+  let rows : Array[comma_app_state::SkillCatalogRow] = []
+  for i in 0..<300 {
+    let n = i + 1
+    let id = if n < 10 { "00\{n}" } else if n < 100 { "0\{n}" } else { "\{n}" }
+    rows.push(psg_skill(id, "custom", description="Row"))
+  }
+  let before_feed = tree.work().made
+  psg_fed(m, rows, comma_app_state::SkillsStatus::SkillsReady)
+  t.run_shown(300.0)
+  // (the rows made for the feed: only those that come to show, the list being a window over the 300)
+  let mut made_rows = 0
+  for r in rows {
+    if t.query(view::Role::Button, label=psg_open_label(r.name)) is Some(_) {
+      made_rows += 1
+    }
+  }
+  debug_assert(made_rows > 0 && made_rows < 100, "a window of the rows made, not all 300: \{made_rows}")
+  let per_row = (tree.work().made - before_feed) / made_rows
+  let kept = t.get(view::Role::Button, label=psg_open_label("Skill 010")).id
+  let before = tree.work().made
+  t.act(view::Role::TextField, view::Action::SetText("1"), label=msg("plugins_skills_search"))
+  t.run_shown(300.0)
+  let made = tree.work().made - before
+  let mut visible = 0
+  for r in rows {
+    match t.query(view::Role::Button, label=psg_open_label(r.name)) {
+      Some(b) => if b.rect.1 < 900.0 && b.rect.1 + b.rect.3 > 0.0 { visible += 1 }
+      None => ()
+    }
+  }
+  debug_assert(t.query(view::Role::Button, label=psg_open_label("Skill 002")) is None && t.query(view::Role::Button, label=psg_open_label("Skill 012")) is Some(_), "the rows matching `1`")
+  debug_assert(made <= visible * per_row * 2, "made \{made} nodes for \{visible} rows in view of \{per_row} nodes each")
+  debug_assert(t.get(view::Role::Button, label=psg_open_label("Skill 010")).id == kept, "a row still matching is the node it was")
+  t.dispose()
+}
+
+// (where the icon of revealed plugin `id` is drawn: the artwork face (bg-primary, a border of border-primary) in that
+// plugin's row band, by its node; its centre)
+fn psg_icon_centres(t : ui::Tester) -> Array[(view::NodeId, Double, Double, Double)] {
+  let c = comma_ui::colors()
+  let out : Array[(view::NodeId, Double, Double, Double)] = []
+  for d in t.drawn() {
+    if d.ground == c.bg_primary && d.edge.1 == c.border_primary && d.w > 8.0 && d.w < 60.0 && (d.w - d.h).abs() < 0.5 {
+      out.push((d.id, d.x + d.w / 2.0, d.y + d.h / 2.0, d.alpha))
+    }
+  }
+  out
+}
+
+fn psg_words_alpha(t : ui::Tester, w : String) -> Double {
+  let mut a = -1.0
+  for d in t.drawn() {
+    if d.words == w {
+      a = d.alpha
+    }
+  }
+  a
+}
+
+fn psg_words_y(t : ui::Tester, w : String) -> Double {
+  let mut y = -1.0
+  for d in t.drawn() {
+    if d.words == w {
+      y = d.y
+    }
+  }
+  y
+}
+
+test "Plugins P2-410: Show all flies the fan's icons to their rows and reveals them a stagger apart; all there by 300 ms; reduced motion, there at once" {
+  for reduced in [false, true] {
+    let (_m, _fx, t) = pcg_page(pcg_catalog())
+    t.set_reduce_motion(reduced)
+    t.run_shown(100.0)
+    let fan = t.get(view::Role::Button, label=msg("plugins_show_all_category", args=[("category", "Aa")])).rect
+    let fan_y = fan.1 + fan.3 / 2.0
+    t.click(view::Role::Button, label=msg("plugins_show_all_category", args=[("category", "Aa")]))
+    t.run_for(if reduced { 60.0 } else { 80.0 })
+    let early = psg_icon_centres(t)
+    let a5 = psg_words_alpha(t, "Name a5")
+    let a6 = psg_words_alpha(t, "Name a6")
+    let y6 = psg_words_y(t, "Name a6")
+    // (by 300 ms from the press every row revealed is there)
+    t.run_for(300.0 - (if reduced { 60.0 } else { 80.0 }))
+    for name in ["Name a4", "Name a5", "Name a6"] {
+      debug_assert(psg_words_alpha(t, name) == 1.0, "\{name} there by 300 ms (reduced \{reduced}): \{psg_words_alpha(t, name)}")
+    }
+    t.run_shown(200.0)
+    let late = psg_icon_centres(t)
+    debug_assert(psg_words_alpha(t, "Name a5") == 1.0 && psg_words_alpha(t, "Name a6") == 1.0, "all there (reduced \{reduced})")
+    if reduced {
+      // (Invar's motion is at its end at once with motion reduced: each row there, where it rests)
+      debug_assert(a5 == 1.0 && a6 == 1.0, "there at once (reduced): \{a5}, \{a6}")
+      debug_assert((psg_words_y(t, "Name a6") - y6).abs() < 0.5, "no rise: \{y6} -> \{psg_words_y(t, "Name a6")}")
+    } else {
+      debug_assert(a5 >= 0.0 && a5 < 1.0 && a6 >= 0.0 && a6 < 1.0, "rows 2 and 3 still coming in: \{a5}, \{a6}")
+    }
+    // (the icons of a5 and a6 at their rows' place by the end; early, between the fan and there, or there at once)
+    let mut checked = 0
+    for name in ["Name a5", "Name a6"] {
+      let row_y = psg_words_y(t, name)
+      for l in late {
+        let (id, _, y_end, _) = l
+        if (y_end - (row_y + 10.0)).abs() > 30.0 {
+          continue
+        }
+        for e in early {
+          if e.0 == id {
+            checked += 1
+            if reduced {
+              debug_assert((e.2 - y_end).abs() < 0.5, "\{name}'s icon in its place at once: \{e.2} vs \{y_end}")
+            } else {
+              debug_assert(e.2 > fan_y - 12.0 && e.2 < y_end - 4.0, "\{name}'s icon on its way: fan \{fan_y}, at 80 ms \{e.2}, row \{y_end}")
+            }
+          }
+        }
+      }
+    }
+    debug_assert(checked >= 2, "both icons found (reduced \{reduced}): \{checked}")
+    t.dispose()
+  }
+}

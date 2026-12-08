@@ -1,0 +1,654 @@
+// Which HTTP proxy a request goes through, as Chromium decides it for Electron's Main (`net.fetch`, the API proxy):
+// the environment first (`https_proxy`/`HTTPS_PROXY`, `http_proxy`/`HTTP_PROXY`, `all_proxy`/`ALL_PROXY`, and
+// `no_proxy`/`NO_PROXY`; the lower-case name wins), else the system's settings (macOS `scutil --proxy`, Windows'
+// Internet Options, GNOME's gsettings or KDE's kioslaverc). A loopback host never goes through one. Only an HTTP
+// proxy is spoken (an HTTPS request tunnels through it with CONNECT, transport.pion); a SOCKS or HTTPS proxy, or an
+// automatic configuration script (PAC), leaves the request direct.
+
+import "base64"
+import "comma_protocol"
+import "url"
+
+extern "C" fn comma_system_proxy(out_len : Ptr) -> Ptr
+
+// An HTTP proxy: where it listens, and the `proxy-authorization` it is sent (`Basic …`) when its URL names a user.
+#derive(Eq)
+pub struct ProxyServer {
+  pub host : String
+  pub port : Int
+  pub authorization : Option[String]
+}
+
+// The proxies for HTTPS and HTTP requests, and the hosts that go direct (NO_PROXY's entries).
+pub struct ProxySettings {
+  pub https : Option[ProxyServer]
+  pub http : Option[ProxyServer]
+  pub bypass : Array[String]
+}
+
+pub fn ProxySettings::direct() -> ProxySettings {
+  ProxySettings::{ https: None, http: None, bypass: [] }
+}
+
+// The proxy a request to `o` goes through; None: direct.
+pub fn ProxySettings::for_origin(self : ProxySettings, o : Origin) -> Option[ProxyServer] {
+  let p = if o.scheme == "https" { self.https } else { self.http }
+  match p {
+    None => None
+    Some(s) => if bypasses(self.bypass, o.host, o.port) { None } else { Some(s) }
+  }
+}
+
+fn trimmed(s : String) -> String {
+  let mut a = 0
+  let mut b = s.length()
+  while a < b && is_space(s.slice(a, a + 1)) {
+    a = a + 1
+  }
+  while b > a && is_space(s.slice(b - 1, b)) {
+    b = b - 1
+  }
+  s.slice(a, b)
+}
+
+fn is_space(c : String) -> Bool {
+  c == " " || c == "\t" || c == "\r" || c == "\n"
+}
+
+fn strip_brackets(h : String) -> String {
+  if h.starts_with("[") && h.ends_with("]") { h.slice(1, h.length() - 1) } else { h }
+}
+
+// A proxy's URL as the environment and the system settings write it: `http://user:pass@host:port`, or `host:port`
+// (HTTP); the port 80 when none is named. None for any other scheme (socks5://, https://) or what does not parse.
+pub fn parse_proxy_url(text : String) -> Option[ProxyServer] {
+  let t = trimmed(text)
+  if t == "" {
+    return None
+  }
+  let lower = comma_protocol::ascii_lower(t)
+  let full = if lower.contains("://") {
+    if !lower.starts_with("http://") {
+      return None
+    }
+    t
+  } else {
+    "http://" + t
+  }
+  match url::Url::parse(full) {
+    Err(_) => None
+    Ok(u) => {
+      let host = strip_brackets(u.hostname())
+      if host == "" {
+        return None
+      }
+      let port = u.port().unwrap_or(80)
+      let user = url::percent_decode_str(u.username())
+      let authorization = if user == "" {
+        None
+      } else {
+        let pass = url::percent_decode_str(u.password().unwrap_or(""))
+        Some("Basic " + base64::encode((user + ":" + pass).to_bytes()))
+      }
+      Some(ProxyServer::{ host, port, authorization })
+    }
+  }
+}
+
+// A list of hosts as NO_PROXY, Windows' ProxyOverride and the desktops write it: split on commas, semicolons and
+// white space.
+pub fn split_hosts(text : String) -> Array[String] {
+  let out : Array[String] = []
+  let cur = StringBuilder::new()
+  for i in 0..<text.length() {
+    let c = text.slice(i, i + 1)
+    if c == "," || c == ";" || is_space(c) {
+      if cur.to_string() != "" {
+        out.push(cur.to_string())
+      }
+      cur.reset()
+    } else {
+      cur.write_string(c)
+    }
+  }
+  if cur.to_string() != "" {
+    out.push(cur.to_string())
+  }
+  out
+}
+
+// The environment's proxies (`get` reads a variable, "" when unset); None when it names none, so the system's
+// settings count.
+pub fn proxy_settings_from_env(get : (String) -> String) -> Option[ProxySettings] {
+  let first = fn(names : Array[String]) -> String {
+    for n in names {
+      let v = trimmed(get(n))
+      if v != "" {
+        return v
+      }
+    }
+    ""
+  }
+  let https_v = first(["https_proxy", "HTTPS_PROXY"])
+  let http_v = first(["http_proxy", "HTTP_PROXY"])
+  let all_v = first(["all_proxy", "ALL_PROXY"])
+  if https_v == "" && http_v == "" && all_v == "" {
+    return None
+  }
+  Some(ProxySettings::{
+    https: parse_proxy_url(if https_v != "" { https_v } else { all_v }),
+    http: parse_proxy_url(if http_v != "" { http_v } else { all_v }),
+    bypass: split_hosts(first(["no_proxy", "NO_PROXY"])),
+  })
+}
+
+// ---- which hosts go direct ----
+
+// An IPv4 address written whole (a.b.c.d): its 4 bytes.
+fn ipv4_bytes(s : String) -> Option[Array[Int]] {
+  let parts = s.split(".")
+  if parts.length() != 4 {
+    return None
+  }
+  ipv4_parts(parts)
+}
+
+// 1 to 4 decimal parts (a CIDR's base may be short: macOS writes `169.254/16`), the rest zero.
+fn ipv4_parts(parts : Array[String]) -> Option[Array[Int]] {
+  if parts.length() < 1 || parts.length() > 4 {
+    return None
+  }
+  let out : Array[Int] = []
+  for p in parts {
+    if p == "" || p.length() > 3 {
+      return None
+    }
+    for i in 0..<p.length() {
+      let c = p.slice(i, i + 1)
+      if c < "0" || c > "9" {
+        return None
+      }
+    }
+    let v = p.to_int().unwrap_or(-1)
+    if v < 0 || v > 255 {
+      return None
+    }
+    out.push(v)
+  }
+  while out.length() < 4 {
+    out.push(0)
+  }
+  Some(out)
+}
+
+// An IPv6 address (no zone): its 16 bytes.
+fn ipv6_bytes(s : String) -> Option[Array[Int]] {
+  if !s.contains(":") || s.contains("%") {
+    return None
+  }
+  match url::Url::parse("http://[" + s + "]/") {
+    Err(_) => None
+    Ok(u) =>
+    match u.host() {
+      Some(url::Host::Ipv6(ip)) => {
+        let seg = ip.segments()
+        let out : Array[Int] = []
+        for i in 0..<8 {
+          out.push(seg[i] / 256)
+          out.push(seg[i] % 256)
+        }
+        Some(out)
+      }
+      _ => None
+    }
+  }
+}
+
+fn ip_bytes(s : String) -> Option[Array[Int]] {
+  match ipv4_bytes(s) {
+    Some(b) => Some(b)
+    None => ipv6_bytes(s)
+  }
+}
+
+fn same_prefix(a : Array[Int], b : Array[Int], bits : Int) -> Bool {
+  if a.length() != b.length() || bits < 0 || bits > a.length() * 8 {
+    return false
+  }
+  let full = bits / 8
+  for i in 0..<full {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  let rest = bits % 8
+  if rest == 0 {
+    return true
+  }
+  a[full] >> (8 - rest) == b[full] >> (8 - rest)
+}
+
+// Whether the host (lower case, no brackets) is this machine: localhost (and *.localhost), 127.0.0.0/8, ::1.
+pub fn is_loopback_name(host : String) -> Bool {
+  let h = strip_brackets(comma_protocol::ascii_lower(host))
+  if h == "localhost" || h.ends_with(".localhost") {
+    return true
+  }
+  match ipv4_bytes(h) {
+    Some(b) => return b[0] == 127
+    None => ()
+  }
+  match ipv6_bytes(h) {
+    Some(b) => {
+      for i in 0..<15 {
+        if b[i] != 0 {
+          return false
+        }
+      }
+      b[15] == 1
+    }
+    None => false
+  }
+}
+
+// `*` anywhere in `pattern` stands for any run of characters.
+fn glob(pattern : String, s : String) -> Bool {
+  let mut p = 0
+  let mut i = 0
+  let mut star = -1
+  let mut mark = 0
+  while i < s.length() {
+    if p < pattern.length() && pattern.slice(p, p + 1) != "*" && pattern.slice(p, p + 1) == s.slice(i, i + 1) {
+      p = p + 1
+      i = i + 1
+    } else if p < pattern.length() && pattern.slice(p, p + 1) == "*" {
+      star = p
+      mark = i
+      p = p + 1
+    } else if star >= 0 {
+      p = star + 1
+      mark = mark + 1
+      i = mark
+    } else {
+      return false
+    }
+  }
+  while p < pattern.length() && pattern.slice(p, p + 1) == "*" {
+    p = p + 1
+  }
+  p == pattern.length()
+}
+
+fn count_of(s : String, c : String) -> Int {
+  let mut n = 0
+  for i in 0..<s.length() {
+    if s.slice(i, i + 1) == c {
+      n = n + 1
+    }
+  }
+  n
+}
+
+// Whether one NO_PROXY entry takes `host` (lower case, no brackets) at `port`: `*` every host; `<local>` a name with
+// no dot; `example.com` it and its subdomains, `.example.com` its subdomains only; `*.example.com`, `10.*` (a
+// wildcard); an address; a CIDR block (`10.0.0.0/8`, `169.254/16`, `fd00::/8`); each with an optional `:port`
+// (`[::1]:8080` for IPv6) and scheme (`https://`).
+pub fn bypass_rule_takes(rule : String, host : String, port : Int) -> Bool {
+  let mut r = comma_protocol::ascii_lower(trimmed(rule))
+  if r == "" {
+    return false
+  }
+  if r == "*" {
+    return true
+  }
+  if r == "<local>" {
+    return !host.contains(".") && !host.contains(":")
+  }
+  if r.starts_with("<") {
+    // (`<-loopback>` and the like: loopback always goes direct here)
+    return false
+  }
+  let scheme = r.index_of("://")
+  if scheme >= 0 {
+    r = r.slice(scheme + 3, r.length())
+  }
+  let mut want_port = -1
+  if r.starts_with("[") {
+    let close = r.index_of("]")
+    if close < 0 {
+      return false
+    }
+    let inner = r.slice(1, close)
+    let tail = r.slice(close + 1, r.length())
+    if tail.starts_with(":") {
+      match tail.slice(1, tail.length()).to_int() {
+        Some(p) => want_port = p
+        None => return false
+      }
+      r = inner
+    } else {
+      r = inner + tail
+    }
+  } else if count_of(r, ":") == 1 {
+    let c = r.index_of(":")
+    match r.slice(c + 1, r.length()).to_int() {
+      Some(p) => want_port = p
+      None => return false
+    }
+    r = r.slice(0, c)
+  }
+  if want_port >= 0 && want_port != port {
+    return false
+  }
+  if r.ends_with(".") && r.length() > 1 {
+    r = r.slice(0, r.length() - 1)
+  }
+  let slash = r.index_of("/")
+  if slash >= 0 {
+    let bits = match r.slice(slash + 1, r.length()).to_int() {
+      Some(b) => b
+      None => return false
+    }
+    let base = r.slice(0, slash)
+    let net = if base.contains(":") { ipv6_bytes(base) } else { ipv4_parts(base.split(".")) }
+    return match (net, ip_bytes(host)) {
+      (Some(a), Some(b)) => same_prefix(a, b, bits)
+      _ => false
+    }
+  }
+  if r.contains("*") {
+    return glob(r, host)
+  }
+  if r.starts_with(".") {
+    return host.ends_with(r)
+  }
+  match (ip_bytes(r), ip_bytes(host)) {
+    (Some(a), Some(b)) => return a == b
+    (Some(_), None) => return false
+    _ => ()
+  }
+  host == r || host.ends_with("." + r)
+}
+
+// Whether a request to `host`:`port` goes direct: loopback always, else when an entry of `rules` takes it.
+pub fn bypasses(rules : Array[String], host : String, port : Int) -> Bool {
+  let mut h = strip_brackets(comma_protocol::ascii_lower(trimmed(host)))
+  if h.ends_with(".") && h.length() > 1 {
+    h = h.slice(0, h.length() - 1)
+  }
+  if is_loopback_name(h) {
+    return true
+  }
+  for r in rules {
+    if bypass_rule_takes(r, h, port) {
+      return true
+    }
+  }
+  false
+}
+
+// ---- the system's settings ----
+
+// `scutil --proxy` (macOS): its HTTPS and HTTP proxies when enabled, its exceptions, and "Exclude simple hostnames".
+pub fn parse_scutil_proxy(text : String) -> ProxySettings {
+  let vals : Map[String, String] = Map::new()
+  let bypass : Array[String] = []
+  let mut in_exceptions = false
+  for raw in text.split("\n") {
+    let line = trimmed(raw)
+    if in_exceptions {
+      if line.starts_with("}") {
+        in_exceptions = false
+        continue
+      }
+      let c = line.index_of(" : ")
+      if c >= 0 {
+        bypass.push(trimmed(line.slice(c + 3, line.length())))
+      }
+      continue
+    }
+    let c = line.index_of(" : ")
+    if c < 0 {
+      continue
+    }
+    let k = trimmed(line.slice(0, c))
+    let v = trimmed(line.slice(c + 3, line.length()))
+    if k == "ExceptionsList" && v.starts_with("<array>") {
+      in_exceptions = true
+      continue
+    }
+    vals.set(k, v)
+  }
+  if vals.get("ExcludeSimpleHostnames").unwrap_or("0") == "1" {
+    bypass.push("<local>")
+  }
+  let pick = fn(kind : String) -> Option[ProxyServer] {
+    if vals.get(kind + "Enable").unwrap_or("0") != "1" {
+      return None
+    }
+    let host = vals.get(kind + "Proxy").unwrap_or("")
+    if host == "" {
+      return None
+    }
+    let port = vals.get(kind + "Port").unwrap_or("80").to_int().unwrap_or(80)
+    let h = if host.contains(":") && !host.starts_with("[") { "[" + host + "]" } else { host }
+    parse_proxy_url(h + ":" + port.to_string())
+  }
+  ProxySettings::{ https: pick("HTTPS"), http: pick("HTTP"), bypass }
+}
+
+// Windows' Internet Options proxy (`host:port` for every scheme, or `http=a:1;https=b:2`) and its bypass list
+// (`<local>;*.corp`).
+pub fn parse_windows_proxy(server : String, override : String) -> ProxySettings {
+  let s = trimmed(server)
+  let mut https : Option[ProxyServer] = None
+  let mut http : Option[ProxyServer] = None
+  if s.contains("=") {
+    for part in split_hosts(s) {
+      let eq = part.index_of("=")
+      if eq < 0 {
+        continue
+      }
+      let kind = comma_protocol::ascii_lower(part.slice(0, eq))
+      let v = part.slice(eq + 1, part.length())
+      if kind == "https" {
+        https = parse_proxy_url(v)
+      } else if kind == "http" {
+        http = parse_proxy_url(v)
+      }
+    }
+  } else {
+    https = parse_proxy_url(s)
+    http = parse_proxy_url(s)
+  }
+  ProxySettings::{ https, http, bypass: split_hosts(override) }
+}
+
+fn gsettings_value(v : String) -> String {
+  let t = trimmed(v)
+  if t.length() >= 2 && t.starts_with("'") && t.ends_with("'") { t.slice(1, t.length() - 1) } else { t }
+}
+
+// `gsettings list-recursively org.gnome.system.proxy` (GNOME and the desktops on its settings): its proxies when its
+// mode is manual.
+pub fn parse_gsettings_proxy(text : String) -> ProxySettings {
+  let vals : Map[String, String] = Map::new()
+  for raw in text.split("\n") {
+    let line = trimmed(raw)
+    let a = line.index_of(" ")
+    if a < 0 {
+      continue
+    }
+    let schema = line.slice(0, a)
+    let rest = trimmed(line.slice(a + 1, line.length()))
+    let b = rest.index_of(" ")
+    if b < 0 {
+      continue
+    }
+    vals.set(schema + " " + rest.slice(0, b), trimmed(rest.slice(b + 1, rest.length())))
+  }
+  if gsettings_value(vals.get("org.gnome.system.proxy mode").unwrap_or("")) != "manual" {
+    return ProxySettings::direct()
+  }
+  let pick = fn(kind : String, auth : Bool) -> Option[ProxyServer] {
+    let schema = "org.gnome.system.proxy." + kind
+    let host = gsettings_value(vals.get(schema + " host").unwrap_or(""))
+    let port = vals.get(schema + " port").unwrap_or("0").to_int().unwrap_or(0)
+    if host == "" || port <= 0 {
+      return None
+    }
+    let h = if host.contains(":") && !host.starts_with("[") { "[" + host + "]" } else { host }
+    match parse_proxy_url(h + ":" + port.to_string()) {
+      None => None
+      Some(p) => {
+        let user = gsettings_value(vals.get(schema + " authentication-user").unwrap_or(""))
+        if auth && vals.get(schema + " use-authentication").unwrap_or("false") == "true" && user != "" {
+          let pass = gsettings_value(vals.get(schema + " authentication-password").unwrap_or(""))
+          Some(ProxyServer::{ host: p.host, port: p.port, authorization: Some("Basic " + base64::encode((user + ":" + pass).to_bytes())) })
+        } else {
+          Some(p)
+        }
+      }
+    }
+  }
+  let ignore = vals.get("org.gnome.system.proxy ignore-hosts").unwrap_or("")
+  let bypass : Array[String] = []
+  for h in split_hosts(ignore.replace("[", " ").replace("]", " ")) {
+    let v = gsettings_value(h)
+    if v != "" {
+      bypass.push(v)
+    }
+  }
+  // (GNOME keeps the user and password on its HTTP proxy; an HTTPS proxy on the same host uses them too)
+  let http = pick("http", true)
+  let https = match pick("https", false) {
+    Some(p) =>
+    match http {
+      Some(h) if h.host == p.host && h.port == p.port => Some(h)
+      _ => Some(p)
+    }
+    None => None
+  }
+  ProxySettings::{ https, http, bypass }
+}
+
+// KDE's `kioslaverc`: its proxies when its type is manual (`ProxyType=1`). A proxy is written `http://host:port` or
+// `http://host port`.
+pub fn parse_kioslaverc(text : String) -> ProxySettings {
+  let vals : Map[String, String] = Map::new()
+  let mut in_proxy = false
+  for raw in text.split("\n") {
+    let line = trimmed(raw)
+    if line.starts_with("[") {
+      in_proxy = line == "[Proxy Settings]"
+      continue
+    }
+    if !in_proxy {
+      continue
+    }
+    let eq = line.index_of("=")
+    if eq > 0 {
+      vals.set(trimmed(line.slice(0, eq)), trimmed(line.slice(eq + 1, line.length())))
+    }
+  }
+  if vals.get("ProxyType").unwrap_or("0") != "1" {
+    return ProxySettings::direct()
+  }
+  let pick = fn(key : String) -> Option[ProxyServer] {
+    let v = vals.get(key).unwrap_or("")
+    let sp = v.index_of(" ")
+    parse_proxy_url(if sp > 0 { v.slice(0, sp) + ":" + trimmed(v.slice(sp + 1, v.length())) } else { v })
+  }
+  ProxySettings::{ https: pick("httpsProxy"), http: pick("httpProxy"), bypass: split_hosts(vals.get("NoProxyFor").unwrap_or("")) }
+}
+
+fn os_proxy_settings(w : World) -> ProxySettings {
+  if on_windows() {
+    let lb = len_buf()
+    return match take(comma_system_proxy(lb), lb) {
+      Ok(Some(text)) => {
+        let mut server = ""
+        let mut over = ""
+        for line in text.split("\n") {
+          let tab = line.index_of("\t")
+          if tab < 0 {
+            continue
+          }
+          let k = line.slice(0, tab)
+          let v = line.slice(tab + 1, line.length())
+          if k == "proxy" {
+            server = v
+          } else if k == "bypass" {
+            over = v
+          }
+        }
+        parse_windows_proxy(server, over)
+      }
+      _ => ProxySettings::direct()
+    }
+  }
+  // (Android: the system's proxy is Java's; the phone apps go direct)
+  if FileSecretStore::sealing() == 2 {
+    return ProxySettings::direct()
+  }
+  if fs_exists(w, "/usr/sbin/scutil") {
+    return match proc_exec_capture(w, ["/usr/sbin/scutil", "--proxy"]) {
+      Ok(text) => parse_scutil_proxy(text)
+      Err(_) => ProxySettings::direct()
+    }
+  }
+  let desktop = comma_protocol::ascii_lower(env_get(w, "XDG_CURRENT_DESKTOP").unwrap_or(""))
+  if desktop.contains("kde") {
+    let config = match env_get(w, "XDG_CONFIG_HOME") {
+      Some(d) if d != "" => d
+      _ => env_get(w, "HOME").unwrap_or("") + "/.config"
+    }
+    return match fs_read(w, config + "/kioslaverc") {
+      Ok(text) => parse_kioslaverc(text)
+      Err(_) => ProxySettings::direct()
+    }
+  }
+  match proc_exec_capture(w, ["gsettings", "list-recursively", "org.gnome.system.proxy"]) {
+    Ok(text) => parse_gsettings_proxy(text)
+    Err(_) => ProxySettings::direct()
+  }
+}
+
+// The system's settings, read again at most every 30 seconds (a VPN that turns its proxy on or off is followed
+// without a subprocess per request).
+struct OsProxyCache {
+  mut at : Int64
+  mut filled : Bool
+  mut settings : ProxySettings
+}
+
+let os_proxy_cache : Mutex[OsProxyCache] = Mutex::new(OsProxyCache::{ at: 0L, filled: false, settings: ProxySettings::direct() })
+
+let OS_PROXY_TTL_MS : Int64 = 30000L
+
+// The proxy settings requests go by now: the environment's when it names a proxy, else the system's.
+pub fn current_proxy_settings(w : World) -> ProxySettings {
+  match proxy_settings_from_env(fn(n : String) -> String { env_get(w, n).unwrap_or("") }) {
+    Some(s) => return s
+    None => ()
+  }
+  let now = clock_now_ms(w)
+  let mut hit : Option[ProxySettings] = None
+  os_proxy_cache.with_lock(fn(c : OsProxyCache) -> Unit {
+    if c.filled && now - c.at < OS_PROXY_TTL_MS && now >= c.at {
+      hit = Some(c.settings)
+    }
+  })
+  match hit {
+    Some(s) => s
+    None => {
+      let s = os_proxy_settings(w)
+      os_proxy_cache.with_lock(fn(c : OsProxyCache) -> Unit {
+        c.at = now
+        c.filled = true
+        c.settings = s
+      })
+      s
+    }
+  }
+}

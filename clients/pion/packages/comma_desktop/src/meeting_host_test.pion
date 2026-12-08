@@ -1,0 +1,420 @@
+// Desktop Meeting Recorder host tests:
+// - Streaming WavSink to disk (zero accumulated RAM chunks) + crash-interrupted data_size=0 WAV header repair
+// - AudioHost non-blocking utility worker (Devices & RepairRecordings never queue behind active capture)
+// - AudioHost true mute ("off") vs default mic ("") and live microphone hot-switch queue
+// - AudioHost window-close shutdown (cancels dictation, finalizes meeting recording)
+// - AudioHost.level wired to comma_app::meeting_level_heard during meeting recording
+// - MoreHost Drive upload lifecycle (never marks Saved before upload) + strict account/session isolation
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_protocol"
+import "ui"
+import "view"
+
+fn test_tmp_dir() -> String {
+  let a = ui::env("TMPDIR")
+  if a != "" {
+    return a
+  }
+  let b = ui::env("TEMP")
+  if b != "" {
+    return b
+  }
+  let c = ui::env("TMP")
+  if c != "" {
+    return c
+  }
+  "/tmp"
+}
+
+fn inspect_wav(path : String) -> Option[(Int64, Int64, Int64)] {
+  let ps = ptr_alloc(8L)
+  let pr = ptr_alloc(8L)
+  let pd = ptr_alloc(8L)
+  let rc = comma_wav_inspect_file(path.as_cstr(), ps, pr, pd)
+  let _ = path.length()
+  let sz = ptr_read_i64(ps, 0L)
+  let rf = ptr_read_i64(pr, 0L)
+  let dt = ptr_read_i64(pd, 0L)
+  ptr_free(ps)
+  ptr_free(pr)
+  ptr_free(pd)
+  if rc == 0 { Some((sz, rf, dt)) } else { None }
+}
+
+fn test_bridge() -> (comma_bridge::DemoApp, comma_bridge::Bridge) {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
+  let bridge = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, true))
+  app.on_step(fn() { bridge.sync() })
+  app.start()
+  bridge.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  bridge.act(comma_app_state::AppAction::SubmitEmail)
+  bridge.act(comma_app_state::AppAction::TypeCode("424242"))
+  bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting", comma_app_state::app_menu]))))
+  (app, bridge)
+}
+
+test "Streaming WavSink writes directly to disk with constant memory and repairs crash-interrupted data_size=0 headers" {
+  let tmp = test_tmp_dir()
+  let wav_path = tmp + "/recording-stream-1.wav"
+  comma_wav_discard(0, wav_path.as_cstr())
+
+  // Open streaming sink (writes 44-byte placeholder header with data_size=0)
+  let sink = match WavSink::open_at(wav_path, 48000, 2) {
+    Ok(s) => s
+    Err(e) => {
+      debug_assert(false, "WavSink::open_at failed: \{e}")
+      return
+    }
+  }
+  // Write 2 seconds of 48kHz stereo audio (96,000 stereo frames -> 32,000 mono 16kHz samples -> 64,000 bytes)
+  let chunk = scripted_frames(0, 960)
+  for _ in 0..<100 {
+    sink.write(chunk)
+  }
+  sink.sync_disk()
+  // Streaming mode never accumulates chunks in RAM
+  debug_assert(sink.chunks.length() == 0, "streaming sink holds 0 accumulated RAM chunks")
+  // Before finalize (simulated crash / kill -9): header on disk still reports data_size == 0
+  match inspect_wav(wav_path) {
+    Some((sz, rf, dt)) => {
+      debug_assert(sz == 44L + 64000L, "flushed PCM bytes on disk before finalize: \{sz}")
+      debug_assert(rf == 36L && dt == 0L, "pre-finalize RIFF=36, data_size=0: \{rf}, \{dt}")
+    }
+    None => debug_assert(false, "inspect pre-finalize failed")
+  }
+
+  // Finalize patches exact RIFF and data sizes
+  match sink.finalize_file() {
+    Ok(summary) => {
+      debug_assert(summary.byte_length == 64000 && summary.duration_ms == 2000L && summary.sample_rate == 16000, "summary matches 2s 16kHz mono")
+    }
+    Err(e) => debug_assert(false, "finalize_file failed: \{e}")
+  }
+  match inspect_wav(wav_path) {
+    Some((sz, rf, dt)) => {
+      debug_assert(sz == 44L + 64000L && rf == 36L + 64000L && dt == 64000L, "finalized RIFF and data sizes exact")
+    }
+    None => debug_assert(false, "inspect finalized failed")
+  }
+
+  // Simulate a kill -9 interrupted recording file with data_size == 0 and 8000 PCM bytes (without calling finalize_file)
+  let crash_path = tmp + "/recording-crash-2.wav"
+  comma_wav_discard(0, crash_path.as_cstr())
+  let h = comma_wav_open(crash_path.as_cstr(), 16000)
+  debug_assert(h > 0, "opened simulated crash WAV")
+  let pcm = Bytes::new(8000).to_string()
+  debug_assert(comma_wav_write(h, pcm.as_cstr(), 8000) == 0, "wrote 8000 PCM bytes")
+  let _ = pcm.length()
+  debug_assert(comma_wav_flush(h) == 0, "flushed PCM bytes to disk")
+  // Leave header unfinalized (data_size == 0) and run repair_wav_file
+  debug_assert(repair_wav_file(crash_path), "repair_wav_file patches crash-interrupted data_size=0 header")
+  match inspect_wav(crash_path) {
+    Some((sz, rf, dt)) => {
+      debug_assert(sz == 44L + 8000L && rf == 36L + 8000L && dt == 8000L, "repaired RIFF and data sizes exact: \{sz}, \{rf}, \{dt}")
+    }
+    None => debug_assert(false, "inspect repaired failed")
+  }
+  // Second repair pass is idempotent
+  debug_assert(!repair_wav_file(crash_path), "second repair pass returns false on already-valid WAV")
+
+  comma_wav_discard(h, crash_path.as_cstr())
+  comma_wav_discard(0, wav_path.as_cstr())
+}
+
+test "AudioHost wires level, runs utility commands without blocking capture, hot-switches mic, and shuts down by mode" {
+  let (_, bridge) = test_bridge()
+  let tmp = test_tmp_dir()
+  // Capture worker that holds commands without draining (simulating a blocked Record loop)
+  let (rec_w, _rec_ctx) : (ui::Worker[AudioCmd, AudioEv], ui::WorkerCtx[AudioCmd, AudioEv]) = ui::Worker::pair()
+  let util_cmds : Array[AudioUtilCmd] = []
+  let util_w : ui::Worker[AudioUtilCmd, AudioEv] = ui::Worker::inline(fn(cmd : AudioUtilCmd, emit : (AudioEv) -> Unit) {
+    util_cmds.push(cmd)
+    match cmd {
+      AudioUtilCmd::Devices => emit(AudioEv::Devices(["Built-in Mic", "USB Studio Mic"].to_imm()))
+      AudioUtilCmd::RepairRecordings(_, _skip, notify) => emit(AudioEv::Repaired(2, notify))
+    }
+  })
+  let audio = AudioHost::new(bridge, rec_w, tmp, util_worker=util_w)
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  comma_app::meeting_level_unwired()
+
+  // Startup repair is silent (notify=false -> no toast)
+  let toasts_before = bridge.model.ui.notice_queue.get().length()
+  audio.repair_recordings(notify=false)
+  t.run_shown(20.0)
+  debug_assert(bridge.model.ui.notice_queue.get().length() == toasts_before, "startup repair emits no toast")
+
+  // Meeting recording routes AudioEv::Level -> comma_app::meeting_level_port
+  debug_assert(audio.start(device="off", dictation=false), "starts meeting recording with muted mic")
+  audio.heard(AudioEv::Started(48000, 2))
+  audio.heard(AudioEv::Level(0.42))
+  debug_assert(comma_app::meeting_level_port.get() == Some(0.42), "AudioHost.level wired to meeting_level_heard")
+
+  // While capture worker is busy recording, list_devices and repair_recordings complete immediately via util_worker
+  audio.list_devices()
+  t.run_shown(20.0)
+  debug_assert(audio.devices.get().length() == 2, "list_devices ran on util_worker without blocking on capture")
+  bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingFolderOpening(true))))
+  audio.repair_recordings(notify=true)
+  t.run_shown(20.0)
+  debug_assert(!bridge.model.more.meeting_folder_opening.get(), "interactive repair clears meeting_folder_opening")
+  debug_assert(bridge.model.ui.notice_queue.get().length() == toasts_before + 1, "interactive repair toasts repaired count")
+  // Active recording path was passed as skip_path so live unfinalized WAV is never falsely repaired
+  let mut saw_skip = false
+  for c in util_cmds {
+    match c {
+      AudioUtilCmd::RepairRecordings(_, skip, true) =>
+        if skip != "" && skip == audio.active_path {
+          saw_skip = true
+        }
+      _ => ()
+    }
+  }
+  debug_assert(saw_skip, "interactive repair while recording passes active_path as skip_path")
+
+  // Live microphone hot-switch pushes new device id to active mic_queue
+  audio.select_mic("USB Studio Mic")
+  let switched : Array[String] = []
+  let _ = audio.mic_queue.drain(fn(d : String) { switched.push(d) })
+  debug_assert(switched.length() == 1 && switched[0] == "USB Studio Mic", "select_mic pushes live hot-switch command while recording")
+
+  // Failed hot-switch reverts selected_mic to "off" and emits failure toast
+  let toasts_before_fail = bridge.model.ui.notice_queue.get().length()
+  audio.heard(AudioEv::MicSwitchFailed("Broken USB Mic"))
+  debug_assert(audio.selected_mic == "off" && bridge.model.more.meeting_selected_mic.get() == "off", "MicSwitchFailed reverts UI selection to off")
+  debug_assert(bridge.model.ui.notice_queue.get().length() == toasts_before_fail + 1, "MicSwitchFailed notifies user")
+
+  // Window-close shutdown finalizes meeting recording (ctl == 2)
+  audio.shutdown()
+  debug_assert(audio.ctl.load() == 2, "shutdown finalizes meeting recording")
+  audio.heard(AudioEv::Cancelled)
+  debug_assert(comma_app::meeting_level_port.get() is None, "unwired when meeting recording ends")
+
+  // Window-close shutdown cancels active dictation (ctl == 3)
+  debug_assert(audio.start(dictation=true), "starts dictation")
+  audio.heard(AudioEv::Started(48000, 2))
+  audio.shutdown()
+  debug_assert(audio.ctl.load() == 3, "shutdown cancels dictation")
+  t.dispose()
+  rec_w.close()
+}
+
+test "MoreHost passes off mic directly, never marks Saved before upload, and isolates pending syncs across sessions" {
+  let (_, bridge) = test_bridge()
+  let tmp = test_tmp_dir()
+  let cmds : Array[comma_core::CoreCmd] = []
+  let orig_dispatch = bridge.ports.dispatch
+  let recorded_bridge = comma_bridge::Bridge::new(comma_bridge::BridgePorts::{
+    ..bridge.ports,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      cmds.push(c)
+      orig_dispatch(c)
+    },
+  })
+  recorded_bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting", comma_app_state::app_menu]))))
+  let seen_dev : Array[String] = []
+  let worker : ui::Worker[AudioCmd, AudioEv] = ui::Worker::inline(fn(cmd : AudioCmd, _emit : (AudioEv) -> Unit) {
+    match cmd {
+      AudioCmd::RecordLive(dev, _, _, _, _) => seen_dev.push(dev)
+      AudioCmd::Record(dev, _, _, _) => seen_dev.push(dev)
+      _ => ()
+    }
+  })
+  let audio = AudioHost::new(recorded_bridge, worker, tmp)
+  let mh = MoreHost::new(recorded_bridge, audio~, reveal=fn(_p : String) { true })
+
+  // Manual start enters Recording and passes "off" directly (not mapped to "")
+  audio.select_mic("off")
+  mh.start_manual()
+  debug_assert(match recorded_bridge.model.more.meeting.get() { comma_app_state::MeetingRecorder::Recording(_, _) => true; _ => false }, "start_manual enters Recording")
+  mh.effect(comma_app_state::MoreCmd::RecordMeeting)
+  debug_assert(seen_dev.length() == 1 && seen_dev[0] == "off", "RecordMeeting passes off mic directly without mapping to default")
+
+  // Empty bytes -> UploadFailed("too_large"), never Saved
+  audio.heard(AudioEv::Started(48000, 2))
+  audio.heard(AudioEv::Saved(tmp + "/recording-empty.wav", 1000L, [].to_imm()))
+  mh.tick()
+  debug_assert(match recorded_bridge.model.more.meeting.get() { comma_app_state::MeetingRecorder::UploadFailed("too_large", _) => true; _ => false }, "never Saved when upload fails")
+
+  // Valid WAV bytes -> UploadGroupFileIn dispatched, not Saved until upload completes
+  let sink = WavSink::new(16000, 1)
+  sink.write([0.25, -0.25, 0.5, -0.5])
+  let (wav, _) = sink.finalize()
+  let imm : Array[Byte] = []
+  for i in 0..<wav.length() {
+    imm.push(wav[i])
+  }
+  recorded_bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Discard)))
+  mh.effect(comma_app_state::MoreCmd::RecordMeeting)
+  audio.heard(AudioEv::Started(16000, 1))
+  audio.heard(AudioEv::Saved(tmp + "/recording-ok.wav", 1000L, imm.to_imm()))
+  mh.tick()
+  let mut saw_upload = false
+  for c in cmds {
+    match c {
+      comma_core::CoreCmd::UploadGroupFile(_, _, _) | comma_core::CoreCmd::UploadGroupFileIn(_, _, _, _) => saw_upload = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_upload, "stopping meeting recording dispatches Drive upload")
+
+  // Session isolation: simulate failed pending sync in current session, then sign out -> pending_syncs cleared
+  mh.upsert_pending(PendingSyncEntry::{
+    item: comma_app_state::MeetingPendingSync::{
+      id: "sync-leak-test",
+      title: "Private Sync",
+      file_name: "recording-priv.wav",
+      local_path: tmp + "/recording-priv.wav",
+      cloud_path: "",
+      workspace_id: "ws-a",
+      workspace_name: "Workspace A",
+      workspace_kind: "team",
+      status: "error",
+      archive: "",
+      error: "offline",
+      uploaded_parts: 0,
+      total_parts: 1,
+      task_id: "",
+    },
+    sgen: mh.session_gen(),
+    bytes: imm.to_imm(),
+  })
+  mh.pending_session = mh.session_gen()
+  debug_assert(recorded_bridge.model.more.meeting_pending_syncs.get().length() >= 1, "pending sync recorded before sign-out")
+  // Simulate session change by bumping pending_session to a different generation
+  mh.pending_session = mh.session_gen() + 99
+  mh.check_session_isolation()
+  debug_assert(mh.pending_syncs.length() == 0 && recorded_bridge.model.more.meeting_pending_syncs.get().length() == 0, "session change clears all retained pending syncs")
+}
+
+test "WavSink live hot-switch resamples arbitrary sample rates (48k -> 44.1k -> 22.05k) into 16kHz WAV accurately" {
+  let tmp = test_tmp_dir()
+  let path = tmp + "/recording-resamp-switch.wav"
+  comma_wav_discard(0, path.as_cstr())
+  let sink = match WavSink::open_at(path, 48000, 2) {
+    Ok(s) => s
+    Err(e) => {
+      debug_assert(false, "open_at failed: \{e}")
+      return
+    }
+  }
+  // Segment 1: 1.0s at 48 kHz stereo -> 16,000 output samples
+  let s48 = scripted_frames(0, 4800)
+  for _ in 0..<10 {
+    sink.write(s48)
+  }
+  debug_assert(sink.samples == 16000L, "1s @ 48kHz -> 16000 samples: \{sink.samples}")
+
+  // Segment 2: hot-switch to 44.1 kHz mono, write 1.0s (44,100 frames) -> +16,000 output samples
+  sink.reconfigure(44100, 1)
+  let s44 : Array[Double] = []
+  for i in 0..<44100 {
+    let t = i.to_double() / 44100.0
+    s44.push(0.4 * (6.283185307179586 * 440.0 * t).sin())
+  }
+  sink.write(s44)
+  debug_assert(sink.samples == 32000L, "1s @ 44.1kHz -> +16000 samples (total 32000): \{sink.samples}")
+
+  // Segment 3: hot-switch to 22.05 kHz stereo, write 1.0s (22,050 stereo frames) -> +16,000 output samples
+  sink.reconfigure(22050, 2)
+  let s22 : Array[Double] = []
+  for i in 0..<22050 {
+    let t = i.to_double() / 22050.0
+    let v = 0.3 * (6.283185307179586 * 440.0 * t).sin()
+    s22.push(v)
+    s22.push(v)
+  }
+  sink.write(s22)
+  debug_assert(sink.samples == 48000L, "1s @ 22.05kHz -> +16000 samples (total 48000): \{sink.samples}")
+
+  match sink.finalize_file() {
+    Ok(summary) => {
+      debug_assert(summary.sample_rate == 16000, "output WAV stays 16kHz")
+      debug_assert(summary.duration_ms == 3000L, "exact 3000ms across 48k -> 44.1k -> 22.05k: \{summary.duration_ms}")
+      debug_assert(summary.byte_length == 96000, "exact 96000 PCM bytes: \{summary.byte_length}")
+    }
+    Err(e) => debug_assert(false, "finalize_file failed: \{e}")
+  }
+  match inspect_wav(path) {
+    Some((sz, rf, dt)) => {
+      debug_assert(sz == 44L + 96000L && rf == 36L + 96000L && dt == 96000L, "WAV header matches exact 3s 16kHz PCM")
+    }
+    None => debug_assert(false, "inspect_wav failed")
+  }
+  comma_wav_discard(0, path.as_cstr())
+}
+
+test "MoreHost queue retry never hijacks active recording and new recording never drops in-flight upload" {
+  let (_, bridge) = test_bridge()
+  let tmp = test_tmp_dir()
+  let worker : ui::Worker[AudioCmd, AudioEv] = ui::Worker::inline(fn(_cmd : AudioCmd, _emit : (AudioEv) -> Unit) { () })
+  let audio = AudioHost::new(bridge, worker, tmp)
+  let mh = MoreHost::new(bridge, audio~, reveal=fn(_p : String) { true })
+
+  let sink = WavSink::new(16000, 1)
+  sink.write([0.2, -0.2, 0.3, -0.3])
+  let (wav, _) = sink.finalize()
+  let imm : Array[Byte] = []
+  for i in 0..<wav.length() {
+    imm.push(wav[i])
+  }
+  let bytes = imm.to_imm()
+
+  // Scenario 1: Active recording is running; user clicks Retry on a failed Settings recovery item.
+  // The retry settles in the background without ever switching the floating recorder card out of Recording.
+  mh.start_manual()
+  mh.effect(comma_app_state::MoreCmd::RecordMeeting)
+  audio.heard(AudioEv::Started(16000, 1))
+  debug_assert(match bridge.model.more.meeting.get() { comma_app_state::MeetingRecorder::Recording(_, _) => true; _ => false }, "recording active before queue retry")
+  mh.upsert_pending(PendingSyncEntry::{
+    item: comma_app_state::MeetingPendingSync::{
+      id: "sync-bg-retry",
+      title: "Earlier Meeting",
+      file_name: "recording-earlier.wav",
+      local_path: tmp + "/recording-earlier.wav",
+      cloud_path: "",
+      workspace_id: bridge.ports.core.current_workspace().unwrap_or(""),
+      workspace_name: "Workspace",
+      workspace_kind: "team",
+      status: "error",
+      archive: "",
+      error: "offline",
+      uploaded_parts: 0,
+      total_parts: 0,
+      task_id: "",
+    },
+    sgen: mh.session_gen(),
+    bytes,
+  })
+  mh.effect(comma_app_state::MoreCmd::RetryPendingSync("sync-bg-retry", false))
+  mh.tick()
+  debug_assert(match bridge.model.more.meeting.get() { comma_app_state::MeetingRecorder::Recording(_, _) => true; _ => false }, "queue retry never hijacks active Recording state")
+  // Single-shot uploads never report fake total_parts == 1
+  for item in bridge.model.more.meeting_pending_syncs.get() {
+    debug_assert(item.total_parts == 0, "single-shot upload uses total_parts == 0")
+  }
+
+  // Scenario 2: An upload is still in flight in meeting_uploads when a new recording starts.
+  // Starting RecordMeeting demotes is_current -> false instead of dropping the in-flight upload.
+  audio.heard(AudioEv::Cancelled)
+  let sgen = mh.session_gen()
+  mh.meeting_uploads.push(MeetingUpload::{
+    id: "sync-inflight",
+    key: "meeting-rec-inflight",
+    sgen,
+    ws: bridge.ports.core.current_workspace().unwrap_or(""),
+    ws_kind: "team",
+    local_path: tmp + "/recording-inflight.wav",
+    bytes,
+    is_current: true,
+  })
+  mh.effect(comma_app_state::MoreCmd::RecordMeeting)
+  debug_assert(mh.meeting_uploads.length() == 1 && !mh.meeting_uploads[0].is_current, "RecordMeeting keeps in-flight upload alive as background")
+  // Polling settles the background upload cleanly without disturbing the new recording
+  mh.poll_meeting_upload()
+  debug_assert(mh.meeting_uploads.length() == 0, "in-flight background upload polled and settled cleanly")
+}

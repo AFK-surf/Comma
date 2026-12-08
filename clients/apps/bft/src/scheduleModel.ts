@@ -56,6 +56,40 @@ export function creatorShortName(
 const statusOf = (schedule: BftSwarmSchedule) =>
   schedule.status === "active" ? "active" : "paused";
 
+export type ScheduleGroupId = "recurring" | "once" | "stopped" | "private";
+
+/**
+ * The rows in the groups the table shows them under, in this order: the
+ * running or not yet started ones that repeat (every day, every week, on
+ * events, ...), the running ones
+ * that run once (a reminder in two hours), the paused or stopped ones, then
+ * other people's private reminders (whose state the viewer does not read).
+ * Each group keeps the rows' order; an empty group is left out.
+ */
+export function groupSchedules<T extends BftSwarmSchedule>(
+  rows: readonly T[]
+): { id: ScheduleGroupId; rows: T[] }[] {
+  const groups: Record<ScheduleGroupId, T[]> = {
+    recurring: [],
+    once: [],
+    stopped: [],
+    private: [],
+  };
+  for (const row of rows) {
+    const id = row.private
+      ? "private"
+      : row.status !== "active" && row.status !== "pending"
+        ? "stopped"
+        : row.once
+          ? "once"
+          : "recurring";
+    groups[id].push(row);
+  }
+  return (["recurring", "once", "stopped", "private"] as const)
+    .map((id) => ({ id, rows: groups[id] }))
+    .filter((group) => group.rows.length > 0);
+}
+
 /** Whether a non-private row has a failure or possible duplicate worth reviewing. */
 export function needsAttention(schedule: BftSwarmSchedule): boolean {
   if (schedule.private) return false;

@@ -497,6 +497,9 @@ defmodule SalixIM.MailInteraction do
       automatic_present?(command) and not enabled?(conversation, owner) ->
         {:error, :proactive_disabled}
 
+      command["action"] == "close_advice" and not enabled?(conversation, owner) ->
+        {:error, :proactive_disabled}
+
       not is_binary(command["request_id"]) or byte_size(command["request_id"]) not in 1..128 ->
         {:error, :mail_request_id_required}
 
@@ -505,6 +508,9 @@ defmodule SalixIM.MailInteraction do
 
       is_map(current) and command["generation"] != current["generation"] ->
         {:error, :mail_source_changed}
+
+      command["action"] == "close_advice" and not close_advice_eligible?(current) ->
+        {:error, :mail_close_advice_not_eligible}
 
       is_map(current) and current["state"] == "handled" and command["action"] in ~w(present track) and
           command["message_id"] == current["message_id"] ->
@@ -566,6 +572,9 @@ defmodule SalixIM.MailInteraction do
         "handled" ->
           true
 
+        "close_advice" ->
+          is_binary(command["text"]) and byte_size(command["text"]) in 1..4000
+
         "track" ->
           true
 
@@ -589,6 +598,7 @@ defmodule SalixIM.MailInteraction do
       state =
         case action do
           "handled" -> "handled"
+          "close_advice" -> "handled"
           "snooze" -> "snoozed"
           "failed" -> "failed"
           "quiet" -> "quiet"
@@ -679,7 +689,27 @@ defmodule SalixIM.MailInteraction do
               true ->
                 base["decision"]
             end,
-          "home_message_id" => if(action == "handled", do: nil, else: base["home_message_id"]),
+          "home_message_id" =>
+            if(action in ~w(handled close_advice), do: nil, else: base["home_message_id"]),
+          "resolution" =>
+            cond do
+              action in ~w(handled close_advice) and is_map(command["resolution"]) ->
+                compact_resolution(
+                  Map.merge(command["resolution"], %{
+                    "advice_closed" => action == "close_advice",
+                    "closed_at" => now
+                  })
+                )
+
+              action == "close_advice" ->
+                %{"advice_closed" => true, "closed_at" => now}
+
+              action == "present" ->
+                nil
+
+              true ->
+                base["resolution"]
+            end,
           "pending" => %{"command" => command, "old_schedule_id" => old_schedule}
         })
         |> maybe_put_entry_field("channel", command["channel"] || base["channel"])
@@ -935,6 +965,10 @@ defmodule SalixIM.MailInteraction do
     |> put_or_drop("continues", compact_continues(entry["continues"]))
     |> put_or_drop("decision", compact_decision(entry["decision"], drop_reason?))
     |> put_or_drop("assessment", compact_assessment(entry["assessment"], assessment_mode))
+    |> put_or_drop(
+      "resolution",
+      if(old_detail?, do: nil, else: compact_resolution(entry["resolution"]))
+    )
     |> then(fn map -> if terminal?, do: Map.delete(map, "followup_reason"), else: map end)
     |> then(fn map ->
       if slim_read? and is_map(map["read"]),
@@ -949,6 +983,70 @@ defmodule SalixIM.MailInteraction do
     do: %{"subject" => clip_text(subject, @max_reason_chars)}
 
   defp compact_continues(_), do: nil
+
+  defp close_advice_eligible?(
+         %{
+           "state" => "active",
+           "automatic" => true,
+           "decision" => %{"decision" => "notify"}
+         } = current
+       ) do
+    is_nil(current["task_id"]) and is_nil(current["schedule_id"])
+  end
+
+  defp close_advice_eligible?(_current), do: false
+
+  defp compact_resolution(%{} = resolution) do
+    target =
+      case resolution["target"] do
+        %{"version" => [maj, min, pat]} = t
+        when is_integer(maj) and is_integer(min) and is_integer(pat) ->
+          %{
+            "version" => [maj, min, pat],
+            "tokens" => Enum.take(List.wrap(t["tokens"]), 8),
+            "label" => clip_text(t["label"], 64)
+          }
+          |> maybe_put_entry_field("build", if(is_integer(t["build"]), do: t["build"]))
+          |> maybe_put_entry_field(
+            "repo",
+            if(is_binary(t["repo"]), do: clip_text(t["repo"], 120))
+          )
+
+        _ ->
+          nil
+      end
+
+    %{}
+    |> maybe_put_entry_field(
+      "kind",
+      if(is_binary(resolution["kind"]), do: clip_text(resolution["kind"], 32))
+    )
+    |> maybe_put_entry_field(
+      "title",
+      if(is_binary(resolution["title"]), do: clip_text(resolution["title"], 160))
+    )
+    |> maybe_put_entry_field(
+      "summary",
+      if(is_binary(resolution["summary"]),
+        do: clip_text(resolution["summary"], @max_reason_chars)
+      )
+    )
+    |> maybe_put_entry_field(
+      "url",
+      if(is_binary(resolution["url"]), do: clip_text(resolution["url"], 512))
+    )
+    |> maybe_put_entry_field("target", target)
+    |> then(fn map ->
+      if resolution["advice_closed"] == true, do: Map.put(map, "advice_closed", true), else: map
+    end)
+    |> maybe_put_entry_field(
+      "closed_at",
+      if(is_integer(resolution["closed_at"]), do: resolution["closed_at"])
+    )
+    |> then(&if(map_size(&1) == 0, do: nil, else: &1))
+  end
+
+  defp compact_resolution(_), do: nil
 
   defp compact_decision(%{} = decision, true), do: Map.delete(decision, "reason")
 

@@ -254,6 +254,39 @@ defmodule SalixStore.Stations do
   end
 
   @doc """
+  Removes a control-plane Cloud VM station (`kind == "cloud_vm"`) of the Group.
+  Idempotent: a missing, already-removed, or enrolled device station returns
+  `:not_found` without changing it.
+  """
+  def remove_cloud_station(tenant_id, group_id, station_id)
+      when is_binary(tenant_id) and is_binary(group_id) and is_binary(station_id) do
+    now = SystemsClock.utc_now()
+
+    Repo.transaction(fn ->
+      case Repo.update_all(
+             from(s in in_group(tenant_id, group_id),
+               where: s.id == ^station_id and s.kind == "cloud_vm"
+             ),
+             set: [removed_at: now, updated_at: now]
+           ) do
+        {1, _} ->
+          StationTaskIndex.delete_station(station_id)
+          StationStatsIndex.delete_station(station_id)
+          :removed
+
+        {0, _} ->
+          :not_found
+      end
+    end)
+    |> case do
+      {:ok, result} -> result
+      {:error, _reason} -> :not_found
+    end
+  end
+
+  def remove_cloud_station(_tenant_id, _group_id, _station_id), do: :not_found
+
+  @doc """
   Removes a station of the Group: its signed requests answer
   `station_removed`, and the Task and Stats indexes it sent are deleted.
   """

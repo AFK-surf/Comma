@@ -1,0 +1,39 @@
+// The Skills tab's and a skill page's words without a page (PluginsRoute.tsx:391, Plugins.tsx `filteredSkills`,
+// SkillFileBrowser.tsx `buildSkillFileTree`, skillMarkdown.ts): which family is shown, what a search lists, the files'
+// tree, SKILL.md without its front matter and as portable Markdown.
+
+fn sct_row(id : String, source : String, name~ : String = "", description~ : String = "") -> SkillCatalogRow {
+  SkillCatalogRow::{ id, name: if name == "" { id } else { name }, description, source }
+}
+
+test "skills catalog: the families a skill joins, the first shown; none while searching or with one family; a search spans them" {
+  let rows = [sct_row("c1", "custom"), sct_row("s1", "system", description="Weekly Notes"), sct_row("s2", "system")]
+  debug_assert(skill_families_of(rows) == ["custom", "system"], "Imported joins none")
+  debug_assert(skill_family_shown(rows, "", "") == "custom" && skill_family_shown(rows, "system", "") == "system" && skill_family_shown(rows, "imported", "") == "custom", "the one chosen, else the first")
+  debug_assert(skill_family_shown(rows, "system", " notes ") == "", "none while searching")
+  debug_assert(skill_family_shown([sct_row("s1", "system")], "", "") == "", "none with one family")
+  let found : Array[String] = []
+  for r in skills_listed(rows, "custom", "WEEKLY notes") {
+    found.push(r.id)
+  }
+  debug_assert(found == ["s1"], "`<name> <description>` holds the words, any family: " + found.join(","))
+}
+
+test "skill files: the entry file first, then files, then folders, each by name, folders before what they hold" {
+  let tree = skill_file_tree(["references/b.md", "scripts/run.sh", "README.md", "SKILL.md", "references/a.md"])
+  let said : Array[String] = []
+  for r in tree {
+    said.push("\{r.depth}:\{r.name}" + (if r.folder { "/" } else { "" }))
+  }
+  debug_assert(said == ["0:SKILL.md", "0:README.md", "0:references/", "1:a.md", "1:b.md", "0:scripts/", "1:run.sh"], said.join(" "))
+}
+
+test "skill markdown: the body without its front matter; portable Markdown fences the front matter under a title" {
+  let md = "\u{FEFF}---\r\nname: notes\r\ndescription: Uses `a` and ```b```\r\n---\r\n\r\nWrite it.\r\n"
+  debug_assert(skill_markdown_body(md) == "Write it.", "body: " + skill_markdown_body(md))
+  let portable = portable_skill_markdown("Notes", md)
+  debug_assert(portable == "# Notes\n\n````yaml\nname: notes\ndescription: Uses `a` and ```b```\n````\n\nWrite it.\n", "portable: " + portable)
+  debug_assert(portable_skill_markdown("Notes", "# Own title\n\nBody") == "# Own title\n\nBody\n", "a body with its own title keeps it")
+  debug_assert(portable_skill_markdown("Notes", "---\nname: x\n---") == "# Notes\n\n```yaml\nname: x\n```\n", "front matter alone")
+  debug_assert(skill_markdown_body("No front matter") == "No front matter", "as it is")
+}

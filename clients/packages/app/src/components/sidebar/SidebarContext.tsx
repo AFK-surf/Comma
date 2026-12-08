@@ -45,13 +45,14 @@ export function CommaSidebarProvider({
 }) {
   const [hidden, setHidden] = useState(false);
   const collapsed = hidden || !railFits;
-  const collapsedRef = useRef(collapsed);
-  collapsedRef.current = collapsed;
+  const railFitsRef = useRef(railFits);
+  railFitsRef.current = railFits;
   // Aims at the opposite of what shows: hiding a shown rail records the
   // choice; asking for a hidden rail clears it, even while geometry keeps the
-  // rail out until the window can hold it.
+  // rail out until the window can hold it. Read `prev` from React's functional
+  // updater so two toggles in the same batch never drop the second one.
   const toggleCollapsed = useCallback(() => {
-    setHidden(!collapsedRef.current);
+    setHidden((prev) => !(prev || !railFitsRef.current));
   }, []);
   const value = useMemo<CommaSidebarContextValue>(
     () => ({ chatSidebarOpen, collapsed, toggleCollapsed }),

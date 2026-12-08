@@ -285,4 +285,57 @@ defmodule Salix.Control.GroupProjectKindTest do
                Groups.add_inbound_whitelist_member(locked, key)
     end
   end
+
+  test "patch_inbound_whitelist updates fields atomically without clobbering concurrent edits and prunes revoked department principals",
+       %{tenant_id: tenant_id} do
+    {:ok, %{"group_id" => group_id}} = preallocate(tenant_id, %{"name" => "Eng"})
+    approved = "provider_user|imc_f|ou_approved"
+    dept_f = %{"connect_id" => "imc_f", "department_id" => "od_eng", "include_children" => true}
+    dept_l = %{"connect_id" => "imc_l", "department_id" => "od_ops", "include_children" => false}
+
+    assert :ok = Groups.add_inbound_whitelist_member(group_id, approved)
+
+    # Toggling deny_external alone preserves card-approved members.
+    assert {:ok, %{"inbound_whitelist" => %{"deny_external" => true, "members" => [^approved]}}} =
+             Groups.patch_inbound_whitelist(group_id, tenant_id, %{"deny_external" => true})
+
+    # Adding departments preserves deny_external and members.
+    assert {:ok, _} =
+             Groups.patch_inbound_whitelist(group_id, tenant_id, %{"add_department" => dept_f})
+
+    assert {:ok, _} =
+             Groups.patch_inbound_whitelist(group_id, tenant_id, %{"add_department" => dept_l})
+
+    {:ok, _} =
+      Groups.update(
+        group_id,
+        %{
+          "department_principals" => [
+            "provider_user|imc_f|ou_dev1",
+            "provider_user|imc_l|ou_ops1"
+          ]
+        },
+        tenant_id
+      )
+
+    # Removing dept_f immediately prunes imc_f keys while keeping imc_l keys.
+    assert {:ok,
+            %{
+              "inbound_whitelist" => %{
+                "departments" => [^dept_l],
+                "deny_external" => true,
+                "members" => [^approved]
+              },
+              "department_principals" => ["provider_user|imc_l|ou_ops1"]
+            }} =
+             Groups.patch_inbound_whitelist(group_id, tenant_id, %{
+               "remove_department" => %{"connect_id" => "imc_f", "department_id" => "od_eng"}
+             })
+
+    # Removing the last department clears department_principals immediately.
+    assert {:ok, %{"department_principals" => []}} =
+             Groups.patch_inbound_whitelist(group_id, tenant_id, %{
+               "remove_department" => %{"connect_id" => "imc_l", "department_id" => "od_ops"}
+             })
+  end
 end

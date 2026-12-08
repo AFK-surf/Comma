@@ -3,8 +3,10 @@
 // into the model's `more`, UI-shaped (IMessageSettings, InboundApiSettings, TaskShareButton, CodingKeepaliveSection,
 // TeamMembersDirectory, System Files, the composer's `/` menu and the conversation's search).
 
+import "comma_app"
 import "comma_app_state"
 import "comma_core"
+import "comma_protocol"
 import "signals"
 
 fn more(r : Run, c : comma_app_state::MoreCmd) -> Unit {
@@ -55,7 +57,7 @@ test "more wire: a Task's link, its Always-On sandbox, the Team Workspace and Sy
   more(r, comma_app_state::MoreCmd::SetKeepalive("t-smoke", 7))
   r.b.sync()
   match signals::untracked(fn() { m.more.keepalive.get() }) {
-    Some(k) => debug_assert(k.active && k.until == "2030-01-08T00:00:00Z" && k.limit == 2 && k.occupied == 1, "kept on, a seat taken")
+    Some(k) => debug_assert(k.active && k.until == "2030-01-08T00:00:00Z" && k.quota == Some((2, 1)), "kept on, a seat taken")
     None => debug_assert(false, "keepalive")
   }
   more(r, comma_app_state::MoreCmd::OpenTeam(""))
@@ -235,4 +237,130 @@ test "more wire: Home's chat reads its image and audio attachments into the mode
     Some(comma_app_state::MediaState::MediaHere(_, ty)) => debug_assert(ty == "audio/mpeg", "the audio here")
     _ => debug_assert(false, "the audio here")
   }
+}
+
+// (signed in over the test host with `workspaces` listed (the first the one worked in), Home's Router chat `r_1` made)
+fn signed_in_host(workspaces : String) -> (comma_core::FakeHost, Bridge, () -> Unit) {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"tok_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, workspaces), "workspaces")
+  debug_assert(host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\"}}"), "bootstrap")
+  settle()
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "the Router chat")
+  settle()
+  (host, b, settle)
+}
+
+// (the requests waiting, for a failure's words)
+fn waiting_paths(host : comma_core::FakeHost) -> String {
+  let mut s = ""
+  for r in host.waiting() {
+    s = s + " " + r.req.method + " " + r.req.path
+  }
+  s
+}
+
+test "more wire: the floating Router chat keeps its reply links, senders and files while a Task is open beside it" {
+  let (host, b, settle) = signed_in_host("{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"status\":\"ready\"}]}")
+  let waiting = fn() { waiting_paths(host) }
+  // (Home's Router chat: an agent's card, the person's reply to it with a picture, the Router's answer to that reply)
+  let home = "{\"data\":[" +
+    "{\"message_id\":\"h1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_r\",\"content\":[{\"type\":\"text\",\"text\":\"Send the reply on Slack?\"}]}," +
+    "{\"message_id\":\"h2\",\"seq\":2,\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"u_1\",\"reply_to_message_id\":\"h1\",\"thread_root_message_id\":\"h1\",\"content\":[{\"type\":\"text\",\"text\":\"Already handed over.\"},{\"type\":\"image\",\"file_name\":\"proof.png\",\"mime_type\":\"image/png\",\"size\":4}]}," +
+    "{\"message_id\":\"h3\",\"seq\":3,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_r\",\"reply_to_message_id\":\"h2\",\"thread_root_message_id\":\"h1\",\"content\":[{\"type\":\"text\",\"text\":\"Understood.\"}]}" +
+    "]}"
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_1/conversations/r_1/messages", 200, home), "Home's history:" + waiting())
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t_1\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Ship\",\"updated_at\":1720000000}]}"), "the Tasks:" + waiting())
+  settle()
+  // (a Task opened in the main area, the Router chat floating over it)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("t_1")))
+  settle()
+  debug_assert(b.open_conv == "t_1", "the Task open")
+  let task = "{\"data\":[" +
+    "{\"message_id\":\"t1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"u_1\",\"content\":[{\"type\":\"text\",\"text\":\"Check the build.\"}]}," +
+    "{\"message_id\":\"t2\",\"seq\":2,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_w\",\"reply_to_message_id\":\"t1\",\"thread_root_message_id\":\"t1\",\"content\":[{\"type\":\"text\",\"text\":\"Green.\"}]}" +
+    "]}"
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_1/conversations/t_1/messages", 200, task), "the Task's history:" + waiting())
+  settle()
+  settle()
+  let links = b.model.more.chat_replies.get()
+  let linked = fn(message : String, to : String) -> Bool {
+    for l in links {
+      if l.message == message && l.reply_to == to {
+        return true
+      }
+    }
+    false
+  }
+  debug_assert(linked("h2", "h1") && linked("h3", "h2"), "Home's reply links kept beside the Task's")
+  debug_assert(linked("t2", "t1"), "the Task's reply link")
+  let senders = b.model.more.chat_senders.get()
+  let role_of = fn(message : String) -> String {
+    for x in senders {
+      if x.message == message {
+        return x.role
+      }
+    }
+    ""
+  }
+  debug_assert(role_of("h3") == "router" && role_of("h2") == "self", "Home's writers kept, its agent the Router")
+  debug_assert(role_of("t2") == "worker", "the Task's agent its Worker")
+  // (Home's picture read in Home's conversation, the Task's own in the Task's)
+  let home_picture = match b.media_source("att:h2:1") {
+    Some(comma_protocol::FileSource::Attachment(g, c, m, i)) => g == "g_1" && c == "r_1" && m == "h2" && i == 1
+    _ => false
+  }
+  debug_assert(home_picture, "Home's picture read in its own conversation while the Task is open")
+}
+
+test "more wire: each workspace's kind, organization and org icon reach the account menu, the icon read by its revision" {
+  let ws = "{\"data\":[" +
+    "{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}," +
+    "{\"id\":\"ws_t\",\"group_id\":\"g_t\",\"name\":\"Acme\",\"kind\":\"team\",\"org_name\":\"Acme AI, Inc.\",\"org_icon_hash\":\"h1\",\"status\":\"ready\"}," +
+    "{\"id\":\"ws_g\",\"group_id\":\"g_g\",\"name\":\"Partner\",\"kind\":\"guest\",\"org_name\":null,\"org_icon_hash\":null,\"status\":\"ready\"}" +
+    "]}"
+  let (host, b, settle) = signed_in_host(ws)
+  let listed = b.model.ui.workspaces.get()
+  let face = fn(id : String) -> (String, String, String) {
+    for w in listed {
+      if w.id == id {
+        return (w.kind, w.org_name, w.icon_hash)
+      }
+    }
+    ("-", "-", "-")
+  }
+  debug_assert(face("ws_1") == ("standard", "", ""), "a person's own")
+  debug_assert(face("ws_t") == ("team", "Acme AI, Inc.", "h1"), "a team's organization and icon revision")
+  debug_assert(face("ws_g") == ("guest", "", ""), "a guest's, nulls read as none")
+  // (the menu's face asks for the icon's bytes: read from the org icon route at its revision)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(comma_app::org_icon_key("ws_t", "h1")))))
+  settle()
+  debug_assert(host.has_request("GET", "/v1/comma/workspaces/ws_t/org-icon?v=h1"), "the org icon asked by its revision:" + waiting_paths(host))
 }

@@ -3,11 +3,14 @@
 // actions and filter buttons) over its rows grouped by day (`px-md pb-md`, 12 before the first; a heading `px-md
 // pb-md text-sm font-medium text-quaternary`; TaskListItem's sidebar rows 2 apart, 12 after a group's last), and the
 // detail pane beside it: "No notification selected" while nothing is open, else the task's
-// conversation under its header with the "1 / 3" stepper (TaskSequenceNavigator). M and K (and the arrows on the
-// list) step through the rows.
+// conversation under a Task's header with the "1 / 3" stepper (TaskSequenceNavigator). M and K (and the arrows on the
+// list) step through the rows. Its rows are the Task list's: while that list's first read is not over the rail says
+// Loading (`AppModel::more.tasks_load`), its next page is read as the list's end comes near, and a read that failed
+// is said in a notice that stays (useInboxSyncToasts.ts).
 
 import "comma_app_state"
 import "comma_i18n"
+import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
 import "headless"
@@ -27,8 +30,9 @@ pub let task_list_item_dot_width : Double = 16.0
 
 ///|
 /// A rail toolbar icon button (taskToolbarIconButtonClassName: `size-6 rounded-full border border-primary bg-fg-button
-/// text-markdown-icon-primary shadow-xs`, its glyph `size-3`; a 40 hit area).
-pub fn toolbar_icon_button(parent : view::View, icon : String, label : () -> String, press : () -> Unit) -> view::View {
+/// text-markdown-icon-primary shadow-xs`, its glyph `size-3`; a 40 hit area); `on`: `bg-tertiary text-primary` (the
+/// Inbox's filter while it narrows).
+pub fn toolbar_icon_button(parent : view::View, icon : String, label : () -> String, press : () -> Unit, on~ : () -> Bool = fn() { false }) -> view::View {
   plain_button(parent, label, press, fn(b : view::View) {
     let _ = b
     .width(view::Live::Is(Some(comma_tokens::space_3xl)))
@@ -36,9 +40,9 @@ pub fn toolbar_icon_button(parent : view::View, icon : String, label : () -> Str
     .shrink(view::Live::Is(0.0))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .lies_along(view::Live::Is(view::Lies::Middle))
-    comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().fg_button }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { let c = comma_ui::colors(); if on() { c.bg_tertiary } else { c.fg_button } }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
     comma_ui::press_scale(b, comma_tokens::motion_scale_tactile_pressed)
-    let _ = comma_ui::icon_node(b, ic(icon), comma_tokens::space_lg, fn() { comma_ui::colors().markdown_icon_primary })
+    let _ = comma_ui::icon_node(b, ic(icon), comma_tokens::space_lg, fn() { let c = comma_ui::colors(); if on() { c.text_primary } else { c.markdown_icon_primary } })
   })
 }
 
@@ -78,12 +82,27 @@ pub fn relative_words(at_ms : Int64, now_ms : Int64) -> String {
 /// An Inbox row in `parent` (InboxRow over TaskListItem's sidebar layout: `rounded-xl gap-lg px-lg py-md text-sm
 /// leading-5 tracking-[-0.14px]`, `hover:bg-sidebar-bg-item`, selected `bg-sidebar-bg-item`; its status glyph in a
 /// `size-5 mr-2` slot, the unread dot (`size-2 bg-utility-brand-400`) in a 16 track that moves the title (`font-normal
-/// text-primary`, one line) past it, and the time `font-medium text-quaternary`). A press opens it. Given `layer` and
+/// text-primary`, one line) past it, and the time `font-medium text-quaternary`; under that line, `gap-xxs`, what its
+/// Agent last said where the Task has it (taskListItemSubtitle: `truncate pl-7 text-xs font-normal text-tertiary`: the
+/// row two lines high then). A press opens it. Given `layer` and
 /// `actions`, its menu (InboxItemMenuPopover: `min-w-52`, rows `h-8`) opens at the pointer on a right press (the
 /// ContextMenu key or Shift+F10 at its foot) and under its "···" (`absolute right-lg top-md size-5 rounded-sm`, shown
 /// while the row is under the pointer or its menu is open, the time hidden then); the row stays lit while its menu is
 /// open. The row's node.
-pub fn inbox_row(parent : view::View, t : comma_app_state::TaskItem, selected : () -> Bool, unread : () -> Bool, when : () -> String, press : () -> Unit, layer? : comma_ui::Layer, actions? : () -> Array[comma_ui::MenuRow]) -> view::View {
+pub fn inbox_row(
+  parent : view::View,
+  t : comma_app_state::TaskItem,
+  selected : () -> Bool,
+  unread : () -> Bool,
+  when : () -> String,
+  press : () -> Unit,
+  layer? : comma_ui::Layer,
+  actions? : () -> Array[comma_ui::MenuRow],
+  icon? : (view::View) -> Unit,
+  badges? : (view::View) -> Unit,
+  on_menu_open? : (Bool) -> Unit,
+  register_menu? : (() -> Bool, () -> Unit) -> () -> Unit,
+) -> view::View {
   let role = inbox_role()
   let cm = comma_ui::ContextMenu::new()
   let menu_open = fn() { cm.is_open() }
@@ -93,17 +112,22 @@ pub fn inbox_row(parent : view::View, t : comma_app_state::TaskItem, selected : 
     let row = headless::button(wrap, fn() { t.title }, fn(_v : view::View) { press() }, fn(v : view::View, _b : headless::Button) -> Unit {
       let hand = comma_ui::eased_by(v, fn() { comma_ui::lit(v, fn() { true }) || wrap.pointed_in() }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
       let _ = v
-      .row(view::Live::Is(true))
-      .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      .gap(view::Live::Is(comma_tokens::space_lg))
+      .gap(view::Live::Is(comma_tokens::space_xxs))
       .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
       .radius(view::Live::Is(comma_tokens::radius_xl))
       .ground(view::Live::By(fn() { let c = comma_ui::colors(); if selected() || menu_open() { c.sidebar_bg_item } else { comma_ui::alpha(c.sidebar_bg_item, hand.shown(v)) } }))
-      let _ = v.box(fn(main : view::View) -> Unit {
+      // (SidebarLines: the title's line `flex w-full items-center gap-lg`, the subtitle under it)
+      let _ = v.box(fn(line : view::View) -> Unit {
+      let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
+      let _ = line.box(fn(main : view::View) -> Unit {
         let _ = main.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
         let _ = main.box(fn(slot : view::View) -> Unit {
           let _ = slot.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::space_2xl))).shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, 0.0, comma_tokens::space_md, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-          let _ = status_glyph_node(slot, t.state, comma_tokens::space_2xl)
+          // (a request's row: its sender's face or its mark in the status glyph's place)
+          match icon {
+            Some(draw) => draw(slot)
+            None => { let _ = status_glyph_node(slot, t.state, comma_tokens::space_2xl) }
+          }
         })
         // (the dot's track: 0 wide in the flow, the dot over its start; the title moved by the track's width)
         let _ = main.box(fn(track : view::View) -> Unit {
@@ -118,18 +142,47 @@ pub fn inbox_row(parent : view::View, t : comma_app_state::TaskItem, selected : 
           .ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
         })
       })
+      match badges {
+        Some(draw) => {
+          let _ = line.box(fn(bs : view::View) -> Unit {
+            let _ = bs.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
+            draw(bs)
+          })
+        }
+        None => ()
+      }
       // (the time gives way to the "···" under the pointer and while the menu is open: `transition-opacity
       // duration-[50ms]`)
       let has_menu = actions is Some(_)
-      let _ = v.box(fn(tail : view::View) -> Unit {
+      let _ = line.box(fn(tail : view::View) -> Unit {
         let _ = tail.shrink(view::Live::Is(0.0)).words(view::Live::By(fn() { when() }), look=comma_ui::words_in(role, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
         .alpha(view::Live::By(fn() { if has_menu && (menu_open() || wrap.pointed_in()) { 0.0 } else { 1.0 } }))
       })
+      })
+      if t.report != "" {
+        let _ = v.box(fn(sub : view::View) -> Unit {
+          let _ = sub.padding(view::Live::Is((comma_ui::tw(7.0), 0.0, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
+          let _ = sub.box(fn(w : view::View) -> Unit {
+            let _ = w.min_width(view::Live::Is(Some(0.0))).words(view::Live::Is(preview_line(plain_words(t.report), 240)), look=comma_ui::words_in(comma_tokens::type_mini, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+          })
+        })
+      }
       comma_ui::ring_node(v, ink=comma_ui::focus_ink_gray())
     })
     row_v = Some(row)
     match (layer, actions) {
       (Some(l), Some(acts)) => {
+        match on_menu_open {
+          Some(tell) => wrap.reacts(menu_open, tell, at_start=false)
+          None => ()
+        }
+        match register_menu {
+          Some(reg) => {
+            let unreg = reg(menu_open, fn() { cm.close() })
+            let _ = wrap.owns(unreg)
+          }
+          None => ()
+        }
         let _ = comma_ui::context_menu_on(row, cm)
         // (the "···": `size-5 p-xxs rounded-sm text-sidebar-icon-primary hover:bg-quaternary-hover`, its glyph size-4)
         wrap.show(fn() { menu_open() || wrap.pointed_in() || ui::pointing() == ui::Pointing::Finger }, fn(o : view::View) -> Unit {
@@ -185,106 +238,698 @@ fn open_row(m : comma_app_state::AppModel, id : String) -> Unit {
   match signals::untracked(fn() { m.route.get() }) {
     comma_app_state::Route::InboxOpen(cur) =>
       if cur != id {
-        // (a row opened from an open one replaces it, as the rail's links do)
-        m.act(comma_app_state::AppAction::Back)
-        m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen(id)))
+        // (a row opened from an open one replaces it without firing Back, keeping a pinned popover open: D05)
+        m.act(comma_app_state::AppAction::ReplaceRoute(comma_app_state::Route::InboxOpen(id)))
       }
     _ => m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen(id)))
   }
 }
 
-// (sequence rows for the stepper and keyboard arrows: under "Unread only", keep the currently open row in its
-// relative position among the filtered rows so opening an unread row does not drop the count to "0 / N", while
-// never stepping into previously-read hidden rows)
-fn inbox_stepper_rows(m : comma_app_state::AppModel, cur : Option[String]) -> Array[comma_app_state::TaskItem] {
-  if !m.inbox_unread_only.get() {
-    return m.inbox_shown()
+// (the rows taken out, said in a notice: InboxView.tsx deleteItems' "3 notifications deleted")
+fn delete_rows(m : comma_app_state::AppModel, ids : Array[String]) -> Unit {
+  m.act(comma_app_state::AppAction::DeleteInbox(ids))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(count_words("inbox_deleted_count", ids.length()), "", comma_app_state::NoticeTone::NoticeDone)))
+}
+
+// (the toasts of useInboxSyncToasts.ts, by their ids)
+let inbox_sync_toast : String = "inbox-sync-state"
+
+let inbox_more_toast : String = "inbox-load-more-error"
+
+// (the Task list's next page for the Inbox: whether there is one, whether it is being read, whether its last read failed)
+fn inbox_paging(m : comma_app_state::AppModel) -> (Bool, Bool, Bool) {
+  match m.inbox_feed.get() {
+    Some(f) => (f.has_more, f.loading_more, f.more_error != "")
+    None => (false, false, false)
   }
-  let all = comma_app_state::inbox_rows(m.inbox_tasks(), m.inbox_filter.get())
-  let unread = m.inbox_unread.get()
-  let out : Array[comma_app_state::TaskItem] = []
-  for t in all {
-    let is_cur = match cur { Some(id) => t.id == id; None => false }
-    if is_cur || unread.contains(t.id) {
-      out.push(t)
+}
+
+// (how many next pages in a row may be read for nothing new to list before the list's end stops asking by itself: a
+// filter that matches none of them, or a server that keeps answering the same page, never reads on without end)
+let inbox_end_idle_pages : Int = 20
+
+// (ScrollAreaLoadMore, `quiet`: nothing drawn at the list's end. The next page is asked for as the end comes within
+// one port of the port's foot (`rootMargin: 0px 0px 100% 0px`), and again while a page read still leaves it there
+// (a first page the filter hides); not while the last read failed (the failure's notice has the Retry), and after
+// `inbox_end_idle_pages` that listed nothing new not until the end has left and come back)
+fn inbox_end(lane : view::View, port : view::View, scroll : view::Scroll, m : comma_app_state::AppModel) -> Unit {
+  let armed = signals::ref_new(true)
+  let was_loading = signals::ref_new(false)
+  let idle = signals::ref_new(0)
+  let listed = signals::ref_new(0)
+  lane.reacts(fn() {
+    let (more, loading, failed) = inbox_paging(m)
+    let near = match port.laid_size_told() {
+      Some((_, h)) => Some(scroll.reach() - scroll.drawn(lane.tree) <= h)
+      None => None
+    }
+    (more, loading, failed, near)
+  }, fn(k : (Bool, Bool, Bool, Option[Bool])) -> Unit {
+    let (more, loading, failed, near) = k
+    let rows = signals::untracked(fn() { m.inbox_shown().length() })
+    if was_loading.v && !loading {
+      idle.v = if rows == listed.v { idle.v + 1 } else { 0 }
+      armed.v = idle.v < inbox_end_idle_pages
+    }
+    was_loading.v = loading
+    if !more || loading {
+      return
+    }
+    match near {
+      Some(false) => {
+        armed.v = true
+        idle.v = 0
+      }
+      Some(true) =>
+        if armed.v && !failed {
+          armed.v = false
+          listed.v = rows
+          m.act(comma_app_state::AppAction::LoadMoreInbox)
+        }
+      None => ()
+    }
+  })
+}
+
+// (PageLoading `indicator="spinner"`: `flex size-full items-center justify-center p-xl`, LoadingCircle `size-8
+// text-tertiary` turning; read out a status named Loading…)
+fn inbox_loading_node(parent : view::View) -> Unit {
+  let _ = parent.box(fn(room : view::View) -> Unit {
+    let _ = room.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl))).says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=msg("inbox_loading"))) }))
+    spins(comma_ui::icon_node(room, ic("LoadingCircleIcon"), comma_ui::tw(8.0), fn() { comma_ui::colors().text_tertiary }))
+  })
+}
+
+// (InboxFilterFooter, after the last row while a filter is on: `flex flex-col items-center gap-xs px-md text-center`,
+// "3 notifications" `font-medium text-primary` and "hidden by filters" `text-tertiary` on one `text-sm leading-5`
+// line; Clear Filters a tertiary-gray xs button, its × after its words)
+fn inbox_filter_footer(parent : view::View, m : comma_app_state::AppModel) -> Unit {
+  let _ = parent.box(fn(ft : view::View) -> Unit {
+    let _ = ft.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0))).shrink(view::Live::Is(0.0))
+    let _ = ft.box(fn(w : view::View) -> Unit {
+      let _ = w.words_runs(view::Live::By(fn() {
+        let hidden = (m.inbox_tasks().length() - m.inbox_shown().length()) + (inbox_request_items(m).length() - inbox_filtered_non_task_items(m).length())
+        [text::span(count_words("inbox_filter_notification_count", hidden), weight=comma_tokens::weight_medium, color=comma_ui::colors().text_primary), text::plain(" " + msg("inbox_hidden_by_filters"))]
+      }), look=comma_ui::words_in(inbox_role())).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+    })
+    let _ = comma_ui::button_node(ft, fn() { msg("inbox_clear_filters") }, fn() {
+      m.act(comma_app_state::AppAction::SetInboxFilters(comma_app_state::inbox_unfiltered()))
+      m.act(comma_app_state::AppAction::SetInboxUnreadOnly(false))
+    }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, trailing=ic("XIcon"))
+  })
+}
+
+// (a section of the Inbox's filter as its menu shows it: its name and glyph, and its options: each its choice's id,
+// its name, how many notifications are under it, what is drawn before its name, and the heading it stands under ("":
+// none))
+struct FilterOption {
+  id : String
+  label : String
+  count : Int
+  lead : Option[(view::View) -> Unit]
+  group : String
+}
+
+struct FilterSection {
+  id : String
+  label : String
+  icon : String
+  options : Array[FilterOption]
+}
+
+// (the filter's sections over the notifications there are, before any filter (InboxFilterMenu.tsx): the Task's status,
+// every bucket; Request once a notification came of one, each sender by name and then the rest; Platform, the origins
+// that have notifications or are chosen, Unspecified likewise; Loops once a Task is one or the filter narrows)
+fn inbox_filter_sections(m : comma_app_state::AppModel) -> Array[FilterSection] {
+  let rows = m.inbox_tasks()
+  let metas = m.more.task_meta.get()
+  let now = m.inbox_filters.get()
+  let of = fn(counts : Array[(String, Int)], key : String) -> Int {
+    for c in counts {
+      if c.0 == key {
+        return c.1
+      }
+    }
+    0
+  }
+  let out : Array[FilterSection] = []
+  let by_status = comma_app_state::inbox_counts(rows, metas, comma_app_state::inbox_by_status)
+  let statuses : Array[FilterOption] = []
+  for st in comma_app_state::task_states() {
+    let s2 = st
+    statuses.push(FilterOption::{ id: s2.id(), label: status_of(s2).label(locale()), count: of(by_status, s2.id()), lead: Some(fn(v : view::View) { let _ = status_glyph_node(v, s2, comma_tokens::space_xl) }), group: "" })
+  }
+  out.push(FilterSection::{ id: comma_app_state::inbox_by_status, label: msg("inbox_filter_task_status"), icon: "CircleDashedIcon", options: statuses })
+  let by_request = comma_app_state::inbox_counts(rows, metas, comma_app_state::inbox_by_request)
+  let people : Array[FilterOption] = []
+  for c in by_request {
+    if c.0 != comma_app_state::inbox_not_request {
+      let name = c.0.slice(10, c.0.length()).to_string()
+      let who = if name == "" { msg("task_requests_unknown_person") } else { name }
+      people.push(FilterOption::{ id: c.0, label: who, count: c.1, lead: None, group: msg("tasks_filter_from_request") })
+      // (by name, so the menu keeps its order as counts change)
+      let mut j = people.length() - 1
+      while j > 0 && people[j - 1].label > people[j].label {
+        let before = people[j - 1]
+        people[j - 1] = people[j]
+        people[j] = before
+        j -= 1
+      }
+    }
+  }
+  if people.length() > 0 {
+    people.push(FilterOption::{ id: comma_app_state::inbox_not_request, label: msg("inbox_filter_not_request"), count: of(by_request, comma_app_state::inbox_not_request), lead: None, group: "" })
+    out.push(FilterSection::{ id: comma_app_state::inbox_by_request, label: msg("tasks_filter_request"), icon: "InviteIcon", options: people })
+  }
+  let by_platform = comma_app_state::inbox_counts(rows, metas, comma_app_state::inbox_by_platform)
+  let chosen_platforms = now.chosen(comma_app_state::inbox_by_platform).unwrap_or([])
+  let platforms : Array[FilterOption] = []
+  for key in comma_app_state::task_origin_keys {
+    let k = key
+    if k != "task_request" && (of(by_platform, k) > 0 || chosen_platforms.contains(k)) {
+      platforms.push(FilterOption::{ id: k, label: origin_words(k), count: of(by_platform, k), lead: Some(fn(v : view::View) { origin_mark(v, k) }), group: "" })
+    }
+  }
+  if of(by_platform, comma_app_state::inbox_no_platform) > 0 || chosen_platforms.contains(comma_app_state::inbox_no_platform) {
+    platforms.push(FilterOption::{ id: comma_app_state::inbox_no_platform, label: msg("inbox_filter_platform_unspecified"), count: of(by_platform, comma_app_state::inbox_no_platform), lead: None, group: "" })
+  }
+  out.push(FilterSection::{ id: comma_app_state::inbox_by_platform, label: msg("tasks_filter_platform"), icon: "SquareGridCircleIcon", options: platforms })
+  let by_schedule = comma_app_state::inbox_counts(rows, metas, comma_app_state::inbox_by_schedule)
+  let chosen_schedules = now.chosen(comma_app_state::inbox_by_schedule)
+  if of(by_schedule, "scheduled") + of(by_schedule, "event_triggered") + of(by_schedule, "unknown") > 0 || chosen_schedules is Some(_) {
+    let schedules : Array[FilterOption] = []
+    for key in comma_app_state::task_loop_filter_keys {
+      let k = key
+      if k != "unknown" || of(by_schedule, k) > 0 || chosen_schedules.unwrap_or([]).contains(k) {
+        // (TaskLoopTypeIcon: a calendar, an eye, the Loop's mark; none for a Task that is no Loop)
+        let glyph = match k { "scheduled" => "CalendarIcon"; "event_triggered" => "EyeIcon"; "unknown" => "InfinityIcon"; _ => "" }
+        schedules.push(FilterOption::{
+          id: k,
+          label: msg(match k { "scheduled" => "task_loop_scheduled"; "event_triggered" => "task_loop_event_triggered"; "unknown" => "task_loop_other"; _ => "tasks_filter_no_loop" }),
+          count: of(by_schedule, k),
+          lead: if glyph == "" { None } else { Some(fn(v : view::View) { let _ = comma_ui::icon_node(v, ic(glyph), comma_tokens::space_xl, fn() { comma_ui::colors().fg_quaternary }) }) },
+          group: "",
+        })
+      }
+    }
+    out.push(FilterSection::{ id: comma_app_state::inbox_by_schedule, label: msg("tasks_loops"), icon: "InfinityIcon", options: schedules })
+  }
+  out
+}
+
+// (a menu's surface (menu/styles.ts menuSurfaceClasses with the filter's `bg-popup-secondary shadow-2xl`: `rounded-xl
+// border-0-5 border-primary`), coming and going as `e` does)
+fn filter_surface(p : view::View, e : comma_ui::Eased) -> Unit {
+  comma_ui::face(p, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_2xl, comma_tokens::shadow_dark_2xl) })
+  let _ = p.on_press(fn() { () }).alpha(view::Live::By(fn() { let x = e.shown(p); if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } })).scale(view::Live::By(fn() { comma_tokens::motion_scale_menu_enter + (1.0 - comma_tokens::motion_scale_menu_enter) * e.shown(p) }))
+}
+
+// (an option of a filter's panel: MenuItem `selectionIndicator="checkbox"`, `contentClassName="h-8"`, `activeClassName=
+// "bg-secondary-hover"`: `rounded-sm px-md py-sm gap-lg`, its leading `gap-md`: the sm checkbox, seen while the option
+// is chosen, lit or has the keys, its glyph `size-xl` and its name `text-sm font-medium text-primary`, one line; at
+// its end how many notifications it has (menuItemClasses.shortcut: `text-xs text-quaternary tabular-nums`))
+fn filter_option_look(r : view::View, it : headless::MenuItem, o : FilterOption) -> Unit {
+  let on = fn() { it.focus_shown() || comma_ui::lit(r, fn() { true }) }
+  let hand = comma_ui::eased_by(r, on, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
+  let _ = r
+  .row(view::Live::Is(true))
+  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+  .gap(view::Live::Is(comma_tokens::space_lg))
+  .height(view::Live::Is(Some(comma_ui::tw(8.0))))
+  .padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
+  .radius(view::Live::Is(comma_tokens::radius_sm))
+  .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+  .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(r)) }))
+  .on_pointer_moved(fn() { if !it.focused() { let _ = r.ask_focus() } })
+  let _ = r.box(fn(lead : view::View) -> Unit {
+    let _ = lead.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    let _ = lead.box(fn(c : view::View) -> Unit {
+      let _ = c.shrink(view::Live::Is(0.0)).alpha(view::Live::By(fn() { if it.checked() || on() { 1.0 } else { 0.0 } }))
+      comma_ui::check_look(c, fn() { it.checked() }, fn() { false }, fn() { false }, comma_ui::ControlSize::ControlSm)
+    })
+    match o.lead {
+      Some(draw) => {
+        let _ = lead.box(fn(g : view::View) -> Unit {
+          let _ = g.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          draw(g)
+        })
+      }
+      None => ()
+    }
+    let _ = lead.box(fn(w : view::View) -> Unit {
+      let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::Is(o.label), look=comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+    })
+  })
+  let _ = r.box(fn(n : view::View) -> Unit {
+    let _ = n.shrink(view::Live::Is(0.0)).words(view::Live::Is(count_words("inbox_filter_notification_count", o.count)), look=comma_ui::words_in(comma_tokens::type_mini)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
+  })
+}
+
+// (a section's options beside its row (TaskStatusFilterPanel, TaskSectionFilterPanel in a FilterOptionsPanel `w-72
+// p-0`): the filter field over the options its words leave (`flex flex-col gap-xxs px-sm py-sm`; No options where they
+// leave none), a group's heading (`px-sm pb-xs pt-sm text-xs font-medium text-quaternary`) over its own and a line
+// before those after it under none. An option chosen or let go changes the list behind at once and the menu stays
+// (`shouldCloseOnSelect={false}`); every option chosen is no filter of that section)
+fn filter_options_panel(sp : view::View, sub : headless::Submenu, m : comma_app_state::AppModel, sec : FilterSection) -> Unit {
+  let all : Array[String] = []
+  for o in sec.options {
+    all.push(o.id)
+  }
+  let chosen = fn() { match m.inbox_filters.get().chosen(sec.id) { Some(c) => c; None => all } }
+  let toggle = fn(id : String) {
+    let next = toggled(signals::untracked(chosen), id)
+    let mut every = true
+    for a in all {
+      if !next.contains(a) {
+        every = false
+      }
+    }
+    m.act(comma_app_state::AppAction::SetInboxFilters(signals::untracked(fn() { m.inbox_filters.get() }).put(sec.id, if every { None } else { Some(next) })))
+  }
+  let query = signals::signal("")
+  let _ = sub.menu(sp, typeahead=false, label=fn() { sec.label }, fn(panel : view::View, menu : headless::Menu) -> Unit {
+    let _ = comma_ui::input_node(panel, ui::Field::new(), placeholder=msg("tasks_filter_search_placeholder"), label=msg("tasks_filter_search_placeholder"), size=comma_ui::ControlSize::ControlSm, flat=true, edited=fn(q : String) { comma_ui::cause(fn() { query.set(q) }) })
+    panel.switch_by(fn() { comma_ui::picker_lower(query.get().trim(" ").to_string()) }, fn(list : view::View, words : String) -> Unit {
+      let _ = list.gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))
+      let mut any = false
+      let mut group = ""
+      for o in sec.options {
+        let opt = o
+        if words != "" && !comma_ui::picker_lower(opt.label).contains(words) {
+          continue
+        }
+        if opt.group != group {
+          if opt.group != "" {
+            let heading = opt.group
+            let _ = list.box(fn(h : view::View) -> Unit {
+              let _ = h.padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_xs)))
+              let _ = words_node(h, fn() { heading }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+            })
+          } else if any {
+            let _ = comma_ui::divider_node(list, inset=comma_tokens::space_xs)
+          }
+          group = opt.group
+        }
+        any = true
+        let _ = menu.check_item(list, fn() { opt.label }, fn() { chosen().contains(opt.id) }, fn(_v : view::View) { toggle(opt.id) }, fn(r : view::View, it : headless::MenuItem) -> Unit { filter_option_look(r, it, opt) })
+      }
+      if !any {
+        // (`m-0 px-lg py-md text-center text-sm text-disabled`)
+        let _ = list.box(fn(e : view::View) -> Unit {
+          let _ = e.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+          let _ = words_node(e, fn() { msg("tasks_filter_no_options") }, comma_tokens::type_small, fn() { comma_ui::colors().text_disabled })
+        })
+      }
+    })
+  })
+}
+
+// (the Inbox's filter (filters/InboxFilterMenu.tsx): the toolbar's Filter button, `bg-tertiary text-primary` while a
+// filter narrows; its menu `w-44 bg-popup-secondary px-sm py-sm shadow-2xl` under it at its start, `spacing.xs` off: a
+// row for each section (`h-8`, its glyph, a chevron at its end) that opens the section's options at its end, level
+// with its top (`offset={0} placement="right top"`), after the submenu's wait. Then, past a line, Unread only (the
+// rows not yet read alone), which this client adds)
+fn inbox_filter_menu(
+  tools : view::View,
+  f : Frame,
+  on_menu_open~ : (Bool) -> Unit = fn(_open : Bool) { () },
+  register_menu~ : (() -> Bool, () -> Unit) -> () -> Unit = fn(_is_open, _close) { fn() { () } },
+) -> Unit {
+  let m = f.model
+  let open = signals::signal(false)
+  let close = fn() { comma_ui::cause(fn() { open.set(false) }) }
+  let filt = toolbar_icon_button(tools, "Filter2Icon", fn() { msg("inbox_filters_actions") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, on=fn() { m.inbox_narrowed() })
+  let h = f.layer.holder(filt)
+  // (its panels close with it, however it closes)
+  let subs : Array[signals::Signal[Bool]] = []
+  let unreg = register_menu(fn() { open.get() }, close)
+  let _ = h.owns(unreg)
+  h.reacts(fn() { open.get() }, fn(o : Bool) {
+    on_menu_open(o)
+    if !o {
+      for sb in subs {
+        sb.set(false)
+      }
+    }
+  }, at_start=false)
+  comma_ui::escape_closes(h, fn() { open.get() }, close)
+  h.show(fn() { open.get() }, fn(c : view::View) { comma_ui::closes_outside(c, close, "Dismiss") })
+  h.show(fn() { open.get() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
+    let e = comma_ui::opening(p, fn() { open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
+    let _ = p.beside(filt.id(), side=view::Side::Bottom, along=view::Along::Start, offset=comma_tokens::space_xs)
+    let _ = p.width(view::Live::Is(Some(comma_ui::tw(44.0)))).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
+    filter_surface(p, e)
+    subs.clear()
+    let _ = headless::menu(p, in_node=true, label=fn() { msg("inbox_filters_actions") }, on_close=close, fn(_n : view::View, menu : headless::Menu) -> Unit {
+      for x in signals::untracked(fn() { inbox_filter_sections(m) }) {
+        let sec = x
+        let sub_open : signals::Signal[Bool] = signals::signal(false)
+        subs.push(sub_open)
+        let sub = headless::Submenu::new(fn() { sub_open.get() }, fn(v : Bool) { comma_ui::cause(fn() { sub_open.set(v) }) }, open_delay_ms=comma_tokens::ms_submenu_open_delay, close_delay_ms=comma_tokens::ms_submenu_close_delay)
+        let _ = p.box(fn(g : view::View) -> Unit {
+          let _ = g.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
+          let trigger = menu.sub_trigger(g, sub, fn() { sec.label }, fn(r : view::View, it : headless::MenuItem) -> Unit {
+            comma_ui::menu_row_look(r, it, comma_ui::menu_item(sec.label, fn() { () }, icon=ic(sec.icon)), chevron=true)
+          })
+          let sh = f.layer.holder(trigger)
+          sh.show(fn() { sub_open.get() }, leave=comma_tokens::ms_menu_exit, fn(sp : view::View) -> Unit {
+            let se = comma_ui::opening(sp, fn() { sub_open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
+            let _ = sp.beside(trigger.id(), side=view::Side::Right, along=view::Along::Start, offset=0.0)
+            let _ = sp.width(view::Live::Is(Some(comma_ui::tw(72.0))))
+            filter_surface(sp, se)
+            filter_options_panel(sp, sub, m, sec)
+          })
+        })
+      }
+      let _ = comma_ui::divider_node(p, inset=comma_tokens::space_xs)
+      let _ = p.box(fn(g : view::View) -> Unit {
+        let _ = g.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
+        let label = en_zh("Unread only", "仅看未读")
+        let _ = menu.check_item(g, fn() { label }, fn() { m.inbox_unread_only.get() }, fn(_v : view::View) { m.act(comma_app_state::AppAction::SetInboxUnreadOnly(!signals::untracked(fn() { m.inbox_unread_only.get() }))) }, fn(r : view::View, it : headless::MenuItem) -> Unit {
+          comma_ui::menu_row_look(r, it, comma_ui::menu_item(label, fn() { () }))
+          r.show(fn() { it.checked() }, fn(tick : view::View) -> Unit {
+            let _ = comma_ui::icon_node(tick, comma_icons::outlined_checkmark_1, comma_tokens::space_xl, fn() { comma_ui::colors().fg_brand_primary })
+          })
+        })
+      })
+    })
+  })
+}
+
+///|
+/// Where this device keeps the Inbox rail's width (`useRailWidth("comma.inboxRailWidth")`).
+pub let inbox_rail_pref : String = "inboxRailWidth"
+
+///|
+/// The Inbox rail's width now: from its default (320) up to half the window.
+pub fn inbox_rail_width(m : comma_app_state::AppModel) -> Double {
+  inbox_rail_clamped(m, m.pref(inbox_rail_pref, "").to_double().unwrap_or(0.0))
+}
+
+///|
+/// `want` between the Inbox rail's default width (320) and half the window.
+pub fn inbox_rail_clamped(m : comma_app_state::AppModel, want : Double) -> Double {
+  let least = comma_app_state::inbox_conversation_rail_width
+  let (w, _) = m.window.get()
+  let most = if w / 2.0 > least { w / 2.0 } else { least }
+  if want <= least { least } else if want > most { most } else { want }
+}
+
+// (RailResizeHandle `edge="inside"` on the Inbox rail's right edge, mirroring Drive's `rail_divider`: drag to resize
+// from default 320 up to half the window, kept in `inboxRailWidth`; press alone resets to default; ← / → step by 16.)
+fn inbox_rail_divider(rail : view::View, f : Frame, width : () -> Double, dragging : signals::Signal[Option[Double]]) -> Unit {
+  let m = f.model
+  let keep = fn(w : Double) {
+    let least = comma_app_state::inbox_conversation_rail_width
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(inbox_rail_pref, if w <= least { "" } else { "\{w.round().to_int()}" }))))
+  }
+  let _ = rail.box(fn(h : view::View) -> Unit {
+    let from : signals::Ref[(Double, Double)] = signals::ref_new((0.0, 0.0))
+    let moved : signals::Ref[Bool] = signals::ref_new(false)
+    let _ = h
+    .over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0)))
+    .width(view::Live::Is(Some(comma_tokens::space_xl)))
+    .cursor(view::Live::Is(Some(view::Cursor::ResizeX)))
+    .focusable(view::Live::Is(true))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Separator, label=msg("inbox_rail_resize"), value="\{width().round().to_int()}", range=(comma_app_state::inbox_conversation_rail_width, width(), inbox_rail_clamped(m, 100000.0)))) }))
+    let _ = h.on_drag(fn(d : view::Drag) {
+      match d.kind {
+        view::DragIs::Down => {
+          from.v = (signals::untracked(width), d.wx)
+          moved.v = false
+        }
+        view::DragIs::Moved | view::DragIs::Up => {
+          let (w0, x0) = from.v
+          // (railResize.tsx:156: 4px drag slop so a jittery click still resets to default instead of saving)
+          if (d.wx - x0).abs() >= 4.0 || moved.v {
+            moved.v = true
+            dragging.set(Some(inbox_rail_clamped(m, w0 + d.wx - x0)))
+          }
+          if d.kind == view::DragIs::Up {
+            match signals::untracked(fn() { dragging.get() }) {
+              Some(w) if moved.v => keep(w)
+              _ => keep(comma_app_state::inbox_conversation_rail_width)
+            }
+            dragging.set(None)
+          }
+        }
+        view::DragIs::Off => dragging.set(None)
+      }
+    })
+    let _ = h.on_focused_key(fn(k : view::Key) -> Bool {
+      if k.mods != 0 {
+        return false
+      }
+      let step = comma_tokens::space_xl
+      let now = signals::untracked(width)
+      if k.code == ui::key_code_left {
+        keep(inbox_rail_clamped(m, now - step))
+        true
+      } else if k.code == ui::key_code_right {
+        keep(inbox_rail_clamped(m, now + step))
+        true
+      } else {
+        false
+      }
+    })
+    let _ = h.box(fn(line : view::View) -> Unit {
+      let _ = line.over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0))).width(view::Live::Is(Some(1.0))).points(view::Live::Is(false))
+      .ground(view::Live::By(fn() { if h.pointed() || h.focus_shown() || dragging.get() != None { comma_ui::colors().fg_quinary_hover } else { 0L } }))
+    })
+    comma_ui::pointer_tip_node(f.layer, h, fn() { msg("rail_resize_hint") })
+  })
+}
+
+// (P2-202: Inbox row badges — Loop schedule icon and requester avatar chip, InboxGroup.tsx:121-158; each opens Tasks
+// filtered via `open_tasks_filtered`.)
+fn inbox_task_badges(bs : view::View, m : comma_app_state::AppModel, id : String) -> Unit {
+  bs.switch_by(fn() { comma_app_state::task_meta(m.more.task_meta.get(), id) }, fn(slot : view::View, meta : Option[comma_app_state::TaskMeta]) -> Unit {
+    let _ = slot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
+    match meta {
+      Some(x) => {
+        match x.repeats {
+          Some(l) => {
+            let trigger = comma_app_state::loop_trigger(l.cadence)
+            let glyph = match trigger { "scheduled" => "CalendarIcon"; "event_triggered" => "EyeIcon"; _ => "InfinityIcon" }
+            let label = msg(match trigger { "scheduled" => "task_loop_scheduled"; "event_triggered" => "task_loop_event_triggered"; _ => "task_loop_other" })
+            let _ = plain_button(slot, fn() { label }, fn() { open_tasks_filtered(m, comma_app_state::task_by_schedule, trigger) }, fn(b : view::View) {
+              let _ = b.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::space_2xl))).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+              .ground(view::Live::By(fn() { if comma_ui::lit(b, fn() { true }) { comma_ui::colors().bg_quaternary_hover } else { 0L } }))
+              let _ = comma_ui::icon_node(b, ic(glyph), comma_tokens::space_lg, fn() { comma_ui::colors().fg_quaternary })
+            })
+          }
+          None => ()
+        }
+        if x.origin == "task_request" && x.requested_by != "" {
+          let who = x.requested_by
+          let key = if x.requested_by_id != "" { "from:" + x.requested_by_id } else { "from:name:" + who }
+          let _ = plain_button(slot, fn() { who }, fn() { open_tasks_filtered(m, comma_app_state::task_by_request, key) }, fn(b : view::View) {
+            let _ = b.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::space_2xl))).radius(view::Live::Is(comma_tokens::radius_full)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+            let _ = comma_ui::avatar_node(b, fn() { who }, size=comma_ui::AvatarSize::AvatarXs)
+          })
+        }
+      }
+      None => ()
+    }
+  })
+}
+
+// (estimated height of a windowed Inbox row for `scrolls_window`: 1-line row ~36px, 2-line ~52px)
+let inbox_row_est_height : Double = comma_ui::tw(10.0)
+
+// (an entry in the windowed Inbox list: flattened day headings, rows, invitations, and footers with stable keys so a
+// single task update never rebuilds untouched rows or their context menus)
+enum InboxWindowRow {
+  InvHead
+  InvCard(comma_app_state::TeamInvitationRow)
+  DayHead(comma_app_state::InboxDay, Bool)
+  ReqItem(comma_app_state::TaskItem, Bool, String)
+  CollabItem(comma_app_state::TaskItem)
+  JoinedItem(comma_app_state::TaskItem)
+  TaskEntry(comma_app_state::TaskItem)
+  MoreReqs
+  FilterFoot
+}
+
+fn inbox_day_key(d : comma_app_state::InboxDay) -> String {
+  match d {
+    comma_app_state::InboxDay::Today => "today"
+    comma_app_state::InboxDay::Yesterday => "yesterday"
+    comma_app_state::InboxDay::On(s) => "on:" + s
+  }
+}
+
+///|
+/// Whether a sent request or `people_joined` revision has been locally hidden by batch deletion
+/// (`inboxDeletion.ts` / `revisionMarks.ts:94`), checked against both in-memory state and persisted pref.
+fn inbox_sent_hidden_locally(m : comma_app_state::AppModel, id : String, rev : Int64) -> Bool {
+  m.inbox_revision_hidden(id, rev)
+}
+
+///|
+/// Locally-deletable `(id, revision)` pairs currently visible in the Inbox list: decided sent task
+/// requests (never pending requests) and `people_joined` rows (matching InboxView.tsx:257-278 & D08).
+/// Batch delete hides these locally and persists the revision marks without calling server `HideSentRequest`.
+fn inbox_decided_sent_revs(m : comma_app_state::AppModel) -> Array[(String, Int64)] {
+  if m.inbox_unread_only.get() {
+    return []
+  }
+  let sf = m.settings_feed.get()
+  let visible = inbox_filtered_non_task_items(m)
+  let out : Array[(String, Int64)] = []
+  for r in comma_app_state::inbox_sent_rows(sf.sent_requests.unwrap_or([])) {
+    if r.status != "pending" && !inbox_sent_hidden_locally(m, r.id, r.updated_ms) {
+      let sid = comma_app_state::inbox_sent_id(r.id)
+      let mut shown = false
+      for v in visible {
+        if v.id == sid {
+          shown = true
+          break
+        }
+      }
+      if shown {
+        out.push((r.id, r.updated_ms))
+      }
+    }
+  }
+  for g in sf.joined_grants.unwrap_or([]) {
+    let (gid, _uid, _who) = g
+    let jid = comma_app_state::inbox_joined_id(gid)
+    let at = m.joined_grant_at(gid)
+    if !inbox_sent_hidden_locally(m, jid, at) {
+      let mut shown = false
+      for v in visible {
+        if v.id == jid {
+          shown = true
+          break
+        }
+      }
+      if shown {
+        out.push((jid, at))
+      }
     }
   }
   out
 }
 
-fn step_inbox(m : comma_app_state::AppModel, step : Int) -> Unit {
-  if !signals::untracked(fn() { m.inbox_unread_only.get() }) {
-    m.act(comma_app_state::AppAction::InboxStep(step))
-    return
-  }
-  let cur = signals::untracked(fn() { open_id(m) })
-  let rows = signals::untracked(fn() { inbox_stepper_rows(m, cur) })
-  match comma_app_state::inbox_step(rows, cur, step) {
-    Some(target_id) =>
-      if cur != Some(target_id) {
-        open_row(m, target_id)
-      }
-    None => ()
-  }
-}
-
 ///|
-/// The Inbox's conversation rail in `parent`.
-pub fn inbox_rail(parent : view::View, f : Frame) -> view::View {
+/// The Inbox's conversation rail in `parent`. When `popover` is true, renders the Notifications
+/// popover body (no detail pane, no resize divider, ignores URL selection, header shows
+/// Notifications + Unreads slim toggle + actions + filter, and task rows open `/tasks/<id>`).
+pub fn inbox_rail(
+  parent : view::View,
+  f : Frame,
+  popover~ : Bool = false,
+  on_row_open~ : (Bool) -> Unit = fn(_opening : Bool) { () },
+  on_menu_open~ : (Bool) -> Unit = fn(_open : Bool) { () },
+  register_menu~ : (() -> Bool, () -> Unit) -> () -> Unit = fn(_is_open, _close) { fn() { () } },
+) -> view::View {
   let m = f.model
   let actions_open = signals::signal(false)
-  let filter_open = signals::signal(false)
+  let dragging : signals::Signal[Option[Double]] = signals::signal(None)
+  let rail_w = fn() { match dragging.get() { Some(w) => w; None => inbox_rail_width(m) } }
   parent.box(fn(rail : view::View) -> Unit {
-    let _ = rail
-    .width(view::Live::Is(Some(comma_app_state::inbox_conversation_rail_width)))
-    .shrink(view::Live::Is(0.0))
-    .ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
-    .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("inbox_region")))))
+    if popover {
+      let _ = rail
+      .fill()
+      .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=msg("notifications_title"))) }))
+    } else {
+      let _ = rail
+      .width(view::Live::By(fn() { Some(rail_w()) }))
+      .shrink(view::Live::Is(0.0))
+      .ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+      .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("inbox_region")))))
+    }
+    let unreg_actions = register_menu(fn() { actions_open.get() }, fn() { comma_ui::cause(fn() { actions_open.set(false) }) })
+    let _ = rail.owns(unreg_actions)
+    rail.reacts(fn() { actions_open.get() }, on_menu_open, at_start=false)
+    // (useInboxSyncToasts: while the Inbox is shown, a list that cannot be read is said in a notice that stays, Sync
+    // failed where there is nothing to show and Showing local cache over the rows kept, with why under it; a next
+    // page that was not read likewise, with Retry. Each goes as its read succeeds, or as the Inbox is left)
+    let tell = fn(key : String, retry : Bool) -> (String, String) -> Unit {
+      let said = signals::ref_new(false)
+      fn(title : String, detail : String) {
+        if title != "" || said.v {
+          said.v = title != ""
+          m.act(comma_app_state::AppAction::InboxSaid(key, title, detail, retry))
+        }
+      }
+    }
+    let tell_sync = tell(inbox_sync_toast, false)
+    let tell_more = tell(inbox_more_toast, true)
+    rail.reacts(fn() {
+      let code = m.more.tasks_load.get().error
+      if code == "" { ("", "") } else { (if m.inbox_tasks().length() > 0 { msg("inbox_showing_cache") } else { msg("inbox_sync_failed") }, load_error_words(code)) }
+    }, fn(w : (String, String)) { tell_sync(w.0, w.1) })
+    rail.reacts(fn() {
+      match m.inbox_feed.get() {
+        Some(feed) => if feed.more_error == "" { "" } else { load_error_words(feed.more_error) }
+        None => ""
+      }
+    }, fn(w : String) { tell_more(w, "") })
+    let _ = rail.on_leaving(fn() {
+      tell_sync("", "")
+      tell_more("", "")
+    })
     let _ = content_header(rail, fn(h : view::View) {
       let _ = h.lies_along(view::Live::Is(view::Lies::Between))
-      let _ = header_title(h, fn() { msg("inbox_title") })
+      if popover {
+        let _ = h.padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_md, 0.0)))
+      }
+      let _ = header_title(h, fn() { if popover { msg("notifications_title") } else { msg("inbox_title") } })
       let _ = h.box(fn(tools : view::View) -> Unit {
         let _ = tools.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+        if popover {
+          let _ = tools.box(fn(u : view::View) -> Unit {
+            let _ = u.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).margin(view::Live::Is((0.0, 0.0, comma_tokens::space_xs, 0.0)))
+            let _ = words_node(u, fn() { msg("notifications_unreads") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium)
+            let _ = comma_ui::toggle_node(u, fn() { m.inbox_unread_only.get() }, fn(on : Bool) { m.act(comma_app_state::AppAction::SetInboxUnreadOnly(on)) }, fn() { msg("notifications_unreads") }, size=comma_ui::ControlSize::ControlSm, slim=true)
+          })
+        }
         let more = toolbar_icon_button(tools, "MoreHorizontalIcon", fn() { msg("inbox_actions") }, fn() { comma_ui::cause(fn() { actions_open.set(!signals::untracked(fn() { actions_open.get() })) }) })
         // (InboxActionsMenu: `w-44`, rows `h-8`; each act on the rows listed now, filters included, disabled where it
-        // has nothing to act on)
+        // has nothing to act on; decided sent requests are deletable, pending requests are never deleted: D08)
         comma_ui::menu_node(f.layer, more, actions_open, fn() {
           let rows = m.inbox_shown()
           let unread = m.inbox_unread.get()
-          let mut any_unread = false
-          let mut any_read = false
+          let decided_sent = inbox_decided_sent_revs(m)
+          let unread_ids : Array[String] = []
+          let read_ids : Array[String] = []
           for r in rows {
-            if unread.contains(r.id) { any_unread = true } else { any_read = true }
+            if unread.contains(r.id) { unread_ids.push(r.id) } else { read_ids.push(r.id) }
           }
           [
-            comma_ui::menu_item(msg("inbox_mark_all_read"), fn() { m.act(comma_app_state::AppAction::MarkAllRead) }, icon=ic("InboxMarkUnreadIcon"), disabled=!any_unread),
+            comma_ui::menu_item(msg("inbox_mark_all_read"), fn() {
+              if unread_ids.length() > 0 {
+                m.act(comma_app_state::AppAction::MarkReadMany(unread_ids))
+              }
+            }, icon=ic("InboxMarkUnreadIcon"), disabled=unread_ids.length() == 0),
             comma_ui::menu_item(msg("inbox_delete_all"), fn() {
               let ids : Array[String] = []
               for r in signals::untracked(fn() { m.inbox_shown() }) { ids.push(r.id) }
-              m.act(comma_app_state::AppAction::DeleteInbox(ids))
-            }, icon=ic("InboxDeleteIcon"), disabled=rows.length() == 0),
+              if ids.length() > 0 {
+                delete_rows(m, ids)
+              }
+              let sent_revs = signals::untracked(fn() { inbox_decided_sent_revs(m) })
+              if sent_revs.length() > 0 {
+                m.act(comma_app_state::AppAction::HideLocalSentRequests(sent_revs))
+              }
+            }, icon=ic("InboxDeleteIcon"), disabled=rows.length() + decided_sent.length() == 0),
             comma_ui::menu_item(msg("inbox_delete_all_read"), fn() {
               let gone = signals::untracked(fn() { m.inbox_unread.get() })
               let ids : Array[String] = []
               for r in signals::untracked(fn() { m.inbox_shown() }) { if !gone.contains(r.id) { ids.push(r.id) } }
-              m.act(comma_app_state::AppAction::DeleteInbox(ids))
-            }, icon=ic("InboxDeleteIcon"), disabled=!any_read),
+              if ids.length() > 0 {
+                delete_rows(m, ids)
+              }
+              let sent_revs = signals::untracked(fn() { inbox_decided_sent_revs(m) })
+              if sent_revs.length() > 0 {
+                m.act(comma_app_state::AppAction::HideLocalSentRequests(sent_revs))
+              }
+            }, icon=ic("InboxDeleteIcon"), disabled=read_ids.length() + decided_sent.length() == 0),
           ]
         }, label=msg("inbox_actions"), width=comma_ui::tw(44.0))
-        let filt = toolbar_icon_button(tools, "Filter2Icon", fn() { msg("inbox_filters_actions") }, fn() { comma_ui::cause(fn() { filter_open.set(!signals::untracked(fn() { filter_open.get() })) }) })
-        comma_ui::menu_node(f.layer, filt, filter_open, fn() {
-          let now = m.inbox_filter.get()
-          let unread_only = m.inbox_unread_only.get()
-          let items : Array[comma_ui::MenuRow] = [
-            comma_ui::menu_item(msg("tasks_all"), fn() { m.act(comma_app_state::AppAction::SetInboxFilter(None)) }, checked=now == None),
-          ]
-          for s in comma_app_state::task_states() {
-            let st = s
-            items.push(comma_ui::menu_item(status_of(st).label(locale()), fn() { m.act(comma_app_state::AppAction::SetInboxFilter(Some(st))) }, checked=now == Some(st), icon=status_of(st).glyph()))
-          }
-          items.push(comma_ui::menu_item(en_zh("Unread only", "仅看未读"), fn() { m.act(comma_app_state::AppAction::SetInboxUnreadOnly(!unread_only)) }, checked=unread_only, divided=true))
-          items
-        }, label=msg("inbox_filters_actions"), width=comma_ui::tw(44.0))
+        inbox_filter_menu(tools, f, on_menu_open~, register_menu~)
       })
     })
     let _ = rail.box(fn(list : view::View) -> Unit {
@@ -292,7 +937,7 @@ pub fn inbox_rail(parent : view::View, f : Frame) -> view::View {
       // (the arrows step through the rows while the list has the keys, as a list box does)
       let _ = list.on_key(fn(k : view::Key) -> Bool {
         if k.code == ui::key_code_down || k.code == ui::key_code_up {
-          step_inbox(m, if k.code == ui::key_code_down { 1 } else { -1 })
+          m.act(comma_app_state::AppAction::InboxStep(if k.code == ui::key_code_down { 1 } else { -1 }))
           true
         } else {
           false
@@ -300,142 +945,229 @@ pub fn inbox_rail(parent : view::View, f : Frame) -> view::View {
       })
       let rows = fn() { m.inbox_shown() }
       let invitations = fn() { m.more.invitations.get() }
-      let pending_requests = fn() -> Array[comma_app_state::IncomingRequestRow] {
-        let out : Array[comma_app_state::IncomingRequestRow] = []
-        for r in m.settings_feed.get().incoming_requests.unwrap_or([]) {
-          if r.status == "pending" {
-            out.push(r)
-          }
-        }
-        out
+      // (the requests, collaboration invitations, and people_joined rows among the Tasks by when
+      // each came or last changed, InboxView.tsx `mergeByTime` + `applyInboxRequestFilters`: D07)
+      let listed = fn() {
+        inbox_merged(rows(), inbox_filtered_non_task_items(m))
       }
-      let has_any = fn() { rows().length() > 0 || invitations().length() > 0 || pending_requests().length() > 0 }
+      follow_request_failures(list, m)
+      // (the list while it has a row to show or a next page to read: a page may hold only what the filter hides; else
+      // Loading until the Task list's first read is over, never the empty state before it)
+      let loading = fn() { m.more.tasks_load.get().loading }
+      let none = fn() { listed().length() == 0 && invitations().length() == 0 }
+      let has_any = fn() { !none() || inbox_paging(m).0 }
       list.show(has_any, fn(sc : view::View) -> Unit {
         let _ = sc.fill()
-        let _ = comma_ui::scroll_area_node(sc, fn(s : view::View) {
-          let _ = s.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_md)))
-          let _ = s.box(fn(col : view::View) -> Unit {
-            let _ = col.gap(view::Live::Is(comma_tokens::space_lg))
-            // Pending Team Workspace invitations at the top of the Inbox rail.
-            col.show(fn() { invitations().length() > 0 }, fn(inv_sec : view::View) -> Unit {
-              inv_sec.switch_by(fn() { (invitations(), m.more.busy.get(), locale()) }, fn(iv : view::View, k : (Array[comma_app_state::TeamInvitationRow], Array[String], comma_i18n::Locale)) -> Unit {
-                let (invs, waits, _) = k
-                let _ = iv.gap(view::Live::Is(comma_tokens::space_sm))
-                let _ = iv.box(fn(h : view::View) -> Unit {
-                  let _ = h.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, comma_tokens::space_xs)))
-                  let _ = words_node(h, fn() { msg("workspace_invitation_section") }, inbox_role(), fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
-                })
-                for inv in invs {
-                  let bid = inv.binding_id
-                  let bver = inv.binding_version
-                  let org = inv.org_name
-                  let inviter = inv.invited_by
-                  let busy = waits.contains("invite:" + bid)
-                  let _ = iv.box(fn(card : view::View) -> Unit {
-                    let _ = card.gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
-                    comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
-                    let _ = words_node(card, fn() { msg("workspace_invitation_title", args=[("orgName", org)]) }, inbox_role(), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
-                    if inviter != "" {
-                      let _ = words_node(card, fn() { msg("workspace_invitation_invited_by", args=[("inviter", inviter)]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+        let scroll = view::Scroll::list()
+        let is_open = if popover { fn(_id : String) { false } } else { sc.selected(fn() { open_id(m) }) }
+        let looks = sc.keyed_by(fn() {
+          let now = m.clock.get()
+          let unread = m.inbox_unread.get()
+          let out : Array[(String, Bool, String)] = []
+          let sf = m.settings_feed.get()
+          for t in listed() {
+            match comma_app_state::inbox_request_of(t.id) {
+              Some((sent, rid)) => out.push((t.id, inbox_request_dot_of(sf, sent, rid), inbox_request_when(sf, sent, rid, t.updated_ms, now)))
+              None =>
+                match comma_app_state::inbox_collab_of(t.id) {
+                  Some(_) => out.push((t.id, true, if t.updated_ms > 0L { relative_words(t.updated_ms, now) } else { "" }))
+                  None =>
+                    match comma_app_state::inbox_joined_of(t.id) {
+                      Some(_) => out.push((t.id, false, if t.updated_ms > 0L { relative_words(t.updated_ms, now) } else { "" }))
+                      None => out.push((t.id, unread.contains(t.id), relative_words(t.updated_ms, now)))
                     }
-                    let _ = card.box(fn(acts : view::View) -> Unit {
-                      let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
-                      let _ = comma_ui::button_node(acts, fn() { msg("workspace_invitation_accept") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AcceptInvitation(bid, bver)))) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, disabled=fn() { busy })
-                      let _ = comma_ui::button_node(acts, fn() { msg("workspace_invitation_decline") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DeclineInvitation(bid, bver)))) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, disabled=fn() { busy })
-                    })
-                  })
                 }
-              })
-            })
-            // Pending incoming Task Requests at the top of the Inbox rail (`TaskRequestInbox.tsx`).
-            col.show(fn() { pending_requests().length() > 0 }, fn(req_sec : view::View) -> Unit {
-              req_sec.switch_by(fn() { let sf = m.settings_feed.get(); (pending_requests(), sf.busy, sf.failed, locale()) }, fn(rv : view::View, k : (Array[comma_app_state::IncomingRequestRow], Array[String], Option[(String, String)], comma_i18n::Locale)) -> Unit {
-                let (reqs, busy_keys, last_failed, _) = k
-                let _ = rv.gap(view::Live::Is(comma_tokens::space_sm))
-                let _ = rv.box(fn(h : view::View) -> Unit {
-                  let _ = h.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, comma_tokens::space_xs)))
-                  let _ = words_node(h, fn() { msg("task_requests_incoming") }, inbox_role(), fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
-                })
-                for req in reqs {
-                  let rid = req.id
-                  let sender = req.sender
-                  let title = req.title
-                  let content = req.content
-                  let busy = busy_keys.contains("task_request:" + rid)
-                  let row_failed = match last_failed { Some((fk, _)) => fk == "task_request:" + rid; None => false }
-                  let _ = rv.box(fn(card : view::View) -> Unit {
-                    let _ = card.gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
-                    comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
-                    let _ = words_node(card, fn() { if title != "" { title } else { content } }, inbox_role(), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
-                    if sender != "" {
-                      let _ = words_node(card, fn() { sender }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
-                    }
-                    if row_failed {
-                      let _ = words_node(card, fn() { msg("task_requests_failed") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
-                    }
-                    let _ = card.box(fn(acts : view::View) -> Unit {
-                      let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
-                      let _ = comma_ui::button_node(acts, fn() { msg("task_requests_accept") }, fn() { m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::AcceptTaskRequest(rid)))) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, disabled=fn() { busy })
-                      let _ = comma_ui::button_node(acts, fn() { msg("task_requests_decline") }, fn() { m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::DeclineTaskRequest(rid, "")))) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, disabled=fn() { busy })
-                    })
-                  })
+            }
+          }
+          out
+        }, fn(x : (String, Bool, String)) { x.0 })
+        // (flattened windowed entries with stable keys: updating one task changes only its key, leaving untouched rows
+        // and their context menus as the exact same nodes)
+        let entries = signals::computed_ref(fn(_was : Option[(Array[String], Map[String, InboxWindowRow])]) {
+          let keys : Array[String] = []
+          let at : Map[String, InboxWindowRow] = Map::new()
+          let invs = invitations()
+          if invs.length() > 0 {
+            keys.push("~inv-head")
+            at.set("~inv-head", InboxWindowRow::InvHead)
+            for inv in invs {
+              let k = "inv:" + inv.binding_id + "|" + inv.binding_version.to_string() + "|" + inv.org_name + "|" + inv.invited_by
+              keys.push(k)
+              at.set(k, InboxWindowRow::InvCard(inv))
+            }
+          }
+          let groups = comma_app_state::inbox_groups(listed(), m.clock.get(), zh=locale() == comma_i18n::Locale::ZhCn)
+          let mut first_group = invs.length() == 0
+          for g in groups {
+            let (d, ts) = g
+            let dk = "~day:" + inbox_day_key(d) + (if first_group { ":0" } else { "" })
+            keys.push(dk)
+            at.set(dk, InboxWindowRow::DayHead(d, first_group))
+            first_group = false
+            for t in ts {
+              let id = t.id
+              match comma_app_state::inbox_request_of(id) {
+                Some((sent, rid)) => {
+                  let k = "rq:" + id + "|" + t.title + "|" + t.assignee
+                  keys.push(k)
+                  at.set(k, InboxWindowRow::ReqItem(t, sent, rid))
                 }
-              })
-            })
-            // (what each row shows of the model, kept by its id: the route, the unread list and the clock are read
-            // once here, and a row is told only as its own selection, dot or time changes, never as another's does;
-            // a hundred rows reading them each would tell every row of every change)
-            let is_open = col.selected(fn() { open_id(m) })
-            let looks = col.keyed_by(fn() {
-              let now = m.clock.get()
-              let unread = m.inbox_unread.get()
-              let out : Array[(String, Bool, String)] = []
-              for t in rows() {
-                out.push((t.id, unread.contains(t.id), relative_words(t.updated_ms, now)))
+                None =>
+                  match comma_app_state::inbox_collab_of(id) {
+                    Some(_) => {
+                      let k = "col:" + id + "|" + t.title + "|" + t.assignee
+                      keys.push(k)
+                      at.set(k, InboxWindowRow::CollabItem(t))
+                    }
+                    None =>
+                      match comma_app_state::inbox_joined_of(id) {
+                        Some(_) => {
+                          let k = "jn:" + id + "|" + t.title + "|" + t.assignee
+                          keys.push(k)
+                          at.set(k, InboxWindowRow::JoinedItem(t))
+                        }
+                        None => {
+                          let k = "t:" + id + "|" + t.state.id() + "|" + t.title + "|" + t.report
+                          keys.push(k)
+                          at.set(k, InboxWindowRow::TaskEntry(t))
+                        }
+                      }
+                  }
               }
-              out
-            }, fn(x : (String, Bool, String)) { x.0 })
-            col.switch_by(fn() { comma_app_state::inbox_groups(rows(), m.clock.get()) }, fn(all : view::View, groups : Array[(comma_app_state::InboxDay, Array[comma_app_state::TaskItem])]) -> Unit {
-              let _ = all.gap(view::Live::Is(comma_tokens::space_lg))
-              for g in groups {
-              let (d, ts) = g
-              let _ = all.box(fn(gv : view::View) -> Unit {
-              // (the heading `pb-md` right over the first row; rows 2 apart)
-              let _ = gv.gap(view::Live::Is(0.0))
-              let _ = gv.box(fn(h : view::View) -> Unit {
-                let _ = h.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, comma_tokens::space_md)))
-                let _ = words_node(h, fn() { day_label(d) }, inbox_role(), fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
-              })
-              let mut first = true
-              for t in ts {
+            }
+          }
+          if m.settings_feed.get().incoming_requests_more && !m.inbox_narrowed() {
+            keys.push("~more-reqs")
+            at.set("~more-reqs", InboxWindowRow::MoreReqs)
+          }
+          if m.inbox_narrowed() {
+            keys.push("~filter-foot")
+            at.set("~filter-foot", InboxWindowRow::FilterFoot)
+          }
+          (keys, at)
+        })
+        let _ = sc.box(fn(lane : view::View) -> Unit {
+          let _ = lane.fill().clips(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::ScrollArea, label=msg("inbox_list")))))
+          let _ = lane.fades(view::Live::By(fn() {
+            let at = scroll.drawn(lane.tree)
+            let reach = scroll.reach()
+            let top = if at < 0.0 { 0.0 } else if at > comma_tokens::space_3xl { comma_tokens::space_3xl } else { at }
+            let rest = reach - at
+            let foot = if rest < 0.0 { 0.0 } else if rest > comma_tokens::space_3xl { comma_tokens::space_3xl } else { rest }
+            (0.0, top, 0.0, foot)
+          }))
+          let _ = lane.scrolls_window(scroll, fn() { entries.get().0 }, fn(row : view::View, k : String) -> Unit {
+            let _ = row.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0))).min_width(view::Live::Is(Some(0.0)))
+            match signals::untracked(fn() { entries.get().1 }).get(k) {
+              Some(InboxWindowRow::InvHead) => {
+                let _ = row.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_xs)))
+                let _ = words_node(row, fn() { msg("workspace_invitation_section") }, inbox_role(), fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+              }
+              Some(InboxWindowRow::InvCard(inv)) => {
+                let bid = inv.binding_id
+                let bver = inv.binding_version
+                let org = inv.org_name
+                let inviter = inv.invited_by
+                let busy = fn() { m.more.busy.get().contains("invite:" + bid) }
+                let _ = row.box(fn(card : view::View) -> Unit {
+                  let _ = card.gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+                  comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+                  let _ = words_node(card, fn() { msg("workspace_invitation_title", args=[("orgName", org)]) }, inbox_role(), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+                  if inviter != "" {
+                    let _ = words_node(card, fn() { msg("workspace_invitation_invited_by", args=[("inviter", inviter)]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+                  }
+                  let _ = card.box(fn(acts : view::View) -> Unit {
+                    let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
+                    let _ = comma_ui::button_node(acts, fn() { msg("workspace_invitation_accept") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AcceptInvitation(bid, bver)))) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, disabled=busy)
+                    let _ = comma_ui::button_node(acts, fn() { msg("workspace_invitation_decline") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DeclineInvitation(bid, bver)))) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, disabled=busy)
+                  })
+                })
+              }
+              Some(InboxWindowRow::DayHead(d, first)) => {
+                let _ = row.padding(view::Live::Is((comma_tokens::space_md, if first { comma_tokens::space_lg } else { comma_tokens::space_lg }, comma_tokens::space_md, comma_tokens::space_md)))
+                let _ = words_node(row, fn() { day_label(d) }, inbox_role(), fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+              }
+              Some(InboxWindowRow::ReqItem(t, sent, rid)) => {
                 let id = t.id
-                if !first {
-                  let _ = gap_node(gv, h=comma_tokens::space_xxs)
+                inbox_request_row(row, f, t, sent, rid, fn() { is_open(id) }, fn() { match looks.get(id) { Some(x) => x.1; None => false } }, fn() { match looks.get(id) { Some(x) => x.2; None => "" } }, on_open=fn() { on_row_open(true) }, on_menu_open~, register_menu~)
+              }
+              Some(InboxWindowRow::CollabItem(t)) => {
+                let id = t.id
+                inbox_collab_row(row, f, t, fn() { is_open(id) }, fn() { match looks.get(id) { Some(x) => x.1; None => true } }, fn() { match looks.get(id) { Some(x) => x.2; None => "" } }, on_open=fn() { on_row_open(true) })
+              }
+              Some(InboxWindowRow::JoinedItem(t)) => {
+                let id = t.id
+                let face = fn(slot : view::View) {
+                  let _ = comma_ui::avatar_node(slot, fn() { t.assignee }, size=comma_ui::AvatarSize::AvatarXs)
                 }
-                first = false
-                let _ = inbox_row(gv, t, fn() { is_open(id) }, fn() { match looks.get(id) { Some(x) => x.1; None => false } }, fn() { match looks.get(id) { Some(x) => x.2; None => "" } }, fn() { open_row(m, id) }, layer=f.layer, actions=fn() { inbox_item_actions(m, id, signals::untracked(fn() { m.inbox_unread.get().contains(id) })) })
+                // (people_joined -> /people?person=<id>; NOT in openingRowSelector so hover popover stays open: D05/D09)
+                let _ = inbox_row(row, t, fn() { false }, fn() { false }, fn() { match looks.get(id) { Some(x) => x.2; None => "" } }, fn() {
+                  let mut person_id : Option[String] = None
+                  match comma_app_state::inbox_joined_of(id) {
+                    Some(gid) => {
+                      for g in signals::untracked(fn() { m.settings_feed.get().joined_grants.unwrap_or([]) }) {
+                        if g.0 == gid && g.1 != "" {
+                          person_id = Some(g.1)
+                          break
+                        }
+                      }
+                    }
+                    None => ()
+                  }
+                  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
+                  if person_id is Some(_) {
+                    m.act(comma_app_state::AppAction::OpenPerson(person_id))
+                  }
+                  on_row_open(false)
+                }, icon=face)
               }
-              })
+              Some(InboxWindowRow::TaskEntry(t)) => {
+                let id = t.id
+                let press_task = fn() {
+                  if popover {
+                    m.act(comma_app_state::AppAction::MarkRead(id))
+                    m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some(id))))
+                  } else {
+                    open_row(m, id)
+                  }
+                  on_row_open(true)
+                }
+                let _ = inbox_row(row, t, fn() { is_open(id) }, fn() { match looks.get(id) { Some(x) => x.1; None => false } }, fn() { match looks.get(id) { Some(x) => x.2; None => "" } }, press_task, layer=f.layer, actions=fn() { inbox_item_actions(m, id, signals::untracked(fn() { m.inbox_unread.get().contains(id) })) }, badges=fn(bs : view::View) { inbox_task_badges(bs, m, id) }, on_menu_open~, register_menu~)
               }
-            })
-            // (the host's live Inbox with more on the server: its next page, read once at a time)
-            let feed = fn() { match m.inbox_feed.get() { Some(f) => (f.has_more, f.loading_more); None => (false, false) } }
-            col.show(fn() { feed().0 }, fn(more : view::View) -> Unit {
-              let _ = comma_ui::button_node(more, fn() { msg("common_load_more") }, fn() { m.act(comma_app_state::AppAction::LoadMoreInbox) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, disabled=fn() { feed().1 })
-            })
-          })
-        }, label=msg("inbox_list"))
+              Some(InboxWindowRow::MoreReqs) => inbox_more_requests(row, m)
+              Some(InboxWindowRow::FilterFoot) => {
+                let _ = row.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_md)))
+                inbox_filter_footer(row, m)
+              }
+              None => ()
+            }
+          }, est=inbox_row_est_height, gap=comma_tokens::space_xxs, at_once=true, slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), end_room=fn() { comma_tokens::space_md })
+          inbox_end(lane, sc, scroll, m)
+        })
       })
-      // (no notification: the rail's own middle, level with the detail pane's words beside it)
+      // (nothing to list: Loading, or under a filter what it hides, `gap-lg px-md pb-md pt-lg`)
       list.show(fn() { !has_any() }, fn(e : view::View) -> Unit {
-        let _ = e.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        let _ = e.fill().padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_md)))
+        e.show(loading, fn(l : view::View) -> Unit {
+          let _ = l.fill()
+          inbox_loading_node(l)
+        })
+        e.switch_by(fn() { !loading() && m.inbox_narrowed() }, fn(ft : view::View, on : Bool) -> Unit { if on { inbox_filter_footer(ft, m) } })
+      })
+      // (no notification: on the rail's own middle, over what else it holds, level with the detail pane's words beside
+      // it (InboxState `overlay`: `pointer-events-none absolute inset-0 flex items-center justify-center`))
+      list.show(fn() { !loading() && !has_any() }, fn(e : view::View) -> Unit {
+        let _ = e.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
         let _ = words_node(e, fn() { msg("inbox_empty") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
       })
     })
-    // (`border-r-[0.5px] border-primary`)
-    let _ = rail.box(fn(rule : view::View) -> Unit {
-      let _ = rule.over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0))).width(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
-    })
+    if !popover {
+      // (`border-r-[0.5px] border-primary`)
+      let _ = rail.box(fn(rule : view::View) -> Unit {
+        let _ = rule.over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0))).width(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+      })
+      inbox_rail_divider(rail, f, rail_w, dragging)
+    }
   })
 }
 
@@ -458,7 +1190,7 @@ pub fn inbox_item_actions(m : comma_app_state::AppModel, id : String, unread : B
   if !running {
     rows.push(comma_ui::menu_item(msg("tasks_archive"), fn() { m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ArchiveTask(id)))) }, icon=ic("ArchiveIcon")))
   }
-  rows.push(comma_ui::menu_item(msg("inbox_delete_notification"), fn() { m.act(comma_app_state::AppAction::DeleteInbox([id])) }, icon=ic("InboxDeleteIcon")))
+  rows.push(comma_ui::menu_item(msg("inbox_delete_notification"), fn() { delete_rows(m, [id]) }, icon=ic("InboxDeleteIcon")))
   rows
 }
 
@@ -473,34 +1205,34 @@ pub fn inbox_no_selection(parent : view::View) -> view::View {
 
 ///|
 /// The stepper in a task's header (TaskSequenceNavigator: "1 / 3" `px-xs text-sm tabular-nums text-quaternary`, the
-/// index `text-secondary`; one outlined pill `h-6 rounded-full border border-primary bg-fg-button shadow-xs` split in
-/// two by a 1px border-primary rule: next (ArrowDown) and previous (ArrowUp)).
+/// index `text-secondary`, read out Task 1 of 3; one outlined pill `h-6 rounded-full border border-primary bg-fg-button
+/// shadow-xs` split in two by a 1px border-primary rule: next (ArrowDown, M) and previous (ArrowUp, K), each a
+/// StepButton, off at the list's end it would step past). `at`: where the Task is in its list (1-based) and how many
+/// there are; nothing is drawn of it while the list does not hold the Task or holds it alone (`index >= 0 && total >
+/// 1`).
 pub fn sequence_stepper(parent : view::View, at : () -> (Int, Int), step : (Int) -> Unit) -> view::View {
-  parent.box(fn(s : view::View) -> Unit {
-    let _ = s.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
-    let _ = s.box(fn(n : view::View) -> Unit {
-      let _ = n.padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0)))
-      let _ = n.words_runs(view::Live::By(fn() {
-        let (i, total) = at()
-        let a = text::plain("\{i}")
-        let b = text::plain(" / \{total}")
-        [text::Run::{ ..a, color: comma_ui::colors().text_secondary }, b]
-      }), look=comma_ui::words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
-    })
-    let _ = s.box(fn(pill : view::View) -> Unit {
-      let _ = pill.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0))
-      comma_ui::face(pill, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().fg_button }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
-      let half = fn(icon : String, label : String, d : Int, lead : Bool) {
-        let _ = plain_button(pill, fn() { label }, fn() { step(d) }, fn(b : view::View) {
-          let _ = b.height(view::Live::Is(Some(comma_tokens::space_3xl))).width(view::Live::Is(Some(comma_tokens::space_3xl + comma_tokens::space_xxs))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((if lead { comma_tokens::space_xxs } else { 0.0 }, 0.0, if lead { 0.0 } else { comma_tokens::space_xxs }, 0.0)))
-          let _ = comma_ui::icon_node(b, ic(icon), comma_tokens::space_xl, fn() { comma_ui::colors().markdown_icon_primary })
-        })
-      }
-      half("ArrowDownIcon", msg("task_sequence_next"), 1, true)
-      let _ = pill.box(fn(rule : view::View) -> Unit {
-        let _ = rule.width(view::Live::Is(Some(comma_tokens::border_width_default))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+  parent.box(fn(slot : view::View) -> Unit {
+    let _ = slot.shrink(view::Live::Is(0.0))
+    slot.show(fn() { let (i, total) = at(); i > 0 && total > 1 }, fn(s : view::View) -> Unit {
+      let _ = s.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
+      let _ = s.box(fn(n : view::View) -> Unit {
+        let _ = n.padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0))).says(view::Live::By(fn() { let (i, total) = at(); Some(view::said(view::Role::Text, label=msg("task_sequence_position", args=[("index", "\{i}"), ("total", "\{total}")]))) }))
+        let _ = n.words_runs(view::Live::By(fn() {
+          let (i, total) = at()
+          let a = text::plain("\{i}")
+          let b = text::plain(" / \{total}")
+          [text::Run::{ ..a, color: comma_ui::colors().text_secondary }, b]
+        }), look=comma_ui::words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
       })
-      half("ArrowUpIcon", msg("task_sequence_previous"), -1, false)
+      let _ = s.box(fn(pill : view::View) -> Unit {
+        let _ = pill.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0))
+        comma_ui::face(pill, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().fg_button }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+        find_step(pill, "ArrowDownIcon", msg("task_sequence_next"), fn() { let (i, total) = at(); i >= total }, fn() { step(1) }, shortcut="M")
+        let _ = pill.box(fn(rule : view::View) -> Unit {
+          let _ = rule.width(view::Live::Is(Some(comma_tokens::border_width_default))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+        })
+        find_step(pill, "ArrowUpIcon", msg("task_sequence_previous"), fn() { at().0 <= 1 }, fn() { step(-1) }, shortcut="K")
+      })
     })
   })
 }
@@ -509,6 +1241,15 @@ pub fn sequence_stepper(parent : view::View, at : () -> (Int, Int), step : (Int)
 /// The Inbox in `parent`: the rail and the detail pane.
 pub fn inbox_page(parent : view::View, f : Frame) -> Unit {
   let m = f.model
+  set_chat_layer(f.layer)
+  reset_chat_dialogs()
+  // (the dialogs a Task's conversation opens, as its own page has them: a message sent on to a collaboration, the
+  // Task's public link)
+  let _ = parent.box(fn(d : view::View) -> Unit {
+    let _ = d.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).width(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(0.0))).points(view::Live::Is(false))
+    send_to_dialog(f.layer, m)
+    share_dialog(f.layer, m)
+  })
   let _ = parent.box(fn(page : view::View) -> Unit {
     let _ = page.fill().row(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
     let _ = inbox_rail(page, f)
@@ -524,9 +1265,15 @@ pub fn inbox_page(parent : view::View, f : Frame) -> Unit {
           let _ = dv.fill()
           match oid {
             Some(id) =>
+              if comma_app_state::inbox_request_of(id) is Some((sent, rid)) {
+                inbox_request_pane(dv, f, sent, rid)
+              } else if comma_app_state::inbox_collab_of(id) is Some(cid) {
+                inbox_collab_pane(dv, f, cid)
+              } else {
               conversation_pane(dv, f, id, stepper=fn(h : view::View) {
-                let _ = sequence_stepper(h, fn() { comma_app_state::inbox_position(inbox_stepper_rows(m, Some(id)), id) }, fn(step : Int) { step_inbox(m, step) })
+                let _ = sequence_stepper(h, fn() { comma_app_state::inbox_position(m.inbox_sequence(Some(id)), id) }, fn(step : Int) { m.act(comma_app_state::AppAction::InboxStep(step)) })
               })
+              }
             None => ()
           }
         })
@@ -536,50 +1283,65 @@ pub fn inbox_page(parent : view::View, f : Frame) -> Unit {
 }
 
 ///|
-/// A task's conversation in `parent` (ConversationRoute in a detail pane): its header (`h-11`, a 0.5px border-primary
-/// foot: the title text-sm medium, the copy-link button, then `stepper` and the outline button at its end) over the
-/// conversation (the model's, `ChatLoaded`) and the composer.
+/// A task's conversation in `parent` (ConversationRoute in a detail pane), as the Task's own page has it
+/// (`task_detail_page`): its header (`h-11 gap-md pl-xl pr-lg`, a 0.5px border-primary foot: the title text-sm, one
+/// line, and its Share button; at its end the find while one is on, `stepper` and Show task details) over the
+/// conversation (the model's, `ChatLoaded`) and the composer; files dropped anywhere on it go with its next message.
 pub fn conversation_pane(parent : view::View, f : Frame, id : String, stepper~ : (view::View) -> Unit = fn(_v : view::View) { () }) -> Unit {
   let m = f.model
   // (the conversation's one scroll: made again only as another is opened)
   let ts = thread_scroll()
+  let held = signals::signal(false)
   let _ = parent.box(fn(page : view::View) -> Unit {
     let _ = page.fill().ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+    let _ = comma_ui::file_drop(page, held, fn(pick : ui::Pick) { take_drop(page, m, id, pick) })
     let _ = page.box(fn(head : view::View) -> Unit {
-      let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).height(view::Live::Is(Some(comma_ui::tw(11.0)))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_lg, 0.0))).shrink(view::Live::Is(0.0))
-      let _ = words_node(head, fn() { match comma_app_state::find_task(m.tasks.get(), id) { Some(x) => x.title; None => "" } }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
-      let _ = comma_ui::icon_button_node(head, ic("ChainLinkIcon"), fn() { msg("chat_copy_link") }, fn() { copy_task_link(m, id) }, size=comma_ui::Size::Xs)
-      let _ = spring_node(head)
+      let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).height(view::Live::Is(Some(comma_ui::tw(11.0)))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_lg, 0.0))).shrink(view::Live::Is(0.0))
+      // (a Task the list no longer holds, archived or past its pages, keeps the title its conversation was read with)
+      let title = fn() { match comma_app_state::find_task(m.tasks.get(), id) { Some(x) => x.title; None => m.thread_title(id) } }
+      let _ = head.box(fn(tw_ : view::View) -> Unit {
+        let _ = tw_.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = tw_.box(fn(t : view::View) -> Unit {
+          let _ = t.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = words_node(t, title, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+        })
+        // (TaskShareButton: `size-5 rounded-sm text-sidebar-icon-primary`, the 14 chain link)
+        let _ = plain_button(tw_, fn() { msg("task_share_button") }, fn() { open_share(m, id, signals::untracked(title)) }, fn(b : view::View) {
+          let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+          let _ = b.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::space_2xl))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().sidebar_bg_item, hand.shown(b)) }))
+          let _ = comma_ui::icon_node(b, ic("ChainLinkIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().sidebar_icon_primary })
+        })
+      })
+      task_find_node(head, m, id)
       stepper(head)
-      let _ = gap_node(head, w=comma_tokens::space_md)
-      let ob = comma_ui::icon_button_node(head, ic("ListBulletsIcon"), fn() { msg("file_preview_document_outline") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::ToggleOutline)) }, size=comma_ui::Size::Xs)
-      let _ = ob.ground(view::Live::By(fn() { if m.ui.outline.get() { comma_ui::colors().bg_tertiary } else { 0L } })).radius(view::Live::Is(comma_tokens::radius_sm))
+      task_details_toggle(head, f, id)
       let _ = head.box(fn(rule : view::View) -> Unit {
         let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
       })
     })
-    let _ = page.box(fn(th : view::View) -> Unit {
-      let _ = th.fill().row(view::Live::Is(true))
-      // (the conversation streams in: only the messages that changed are made again, the composer keeps what is typed)
-      let _ = th.box(fn(conv : view::View) -> Unit {
-        let _ = conv.fill()
-        // (a conversation switched to: its history read shows loading, never the empty thread, until it is known; then
-        // its thread, made once, following its foot as replies stream in)
-        conv.switch_by(fn() { m.thread_messages(id).length() == 0 && m.chat_loading.get() }, fn(t : view::View, loading : Bool) -> Unit {
-          let _ = t.fill()
-          if loading {
-            let _ = thread_loading(t)
-          } else {
-            followed_thread_node(t, fn() { m.thread_messages(id) }, m, id, ts, sender=true, tails=false)
-          }
-        })
+    let _ = page.box(fn(conv : view::View) -> Unit {
+      let _ = conv.fill()
+      // (a conversation switched to: its history read shows loading, never the empty thread, until it is known; then
+      // its thread, made once, following its foot as replies stream in: only the messages that changed are made again)
+      conv.switch_by(fn() { m.thread_messages(id).length() == 0 && m.chat_loading.get() }, fn(t : view::View, loading : Bool) -> Unit {
+        let _ = t.fill()
+        if loading {
+          let _ = thread_loading(t)
+        } else {
+          followed_thread_node(t, fn() { m.thread_messages(id) }, m, id, ts, sender=true, tails=false)
+        }
       })
-      outline_rail(th, m, fn() { m.thread_messages(id) })
     })
     let _ = composer_zone(page, fn(s : String) {
       follow_foot(ts)
-      m.act(comma_app_state::AppAction::Send(s))
+      m.act(comma_app_state::AppAction::SendTo(id, s))
     }, model=m, thread=id)
+    // (the drop's overlay over the whole conversation while files are held over it)
+    let _ = page.box(fn(ov : view::View) -> Unit {
+      let _ = ov.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
+      let _ = comma_ui::drop_overlay_node(ov, fn() { held.get() }, fn() { msg("ui_ai_drop_anything_here") }, fn() { en_zh("They go with your next message", "它们会随下一条消息发送") })
+    })
   })
 }
 
@@ -587,4 +1349,928 @@ pub fn conversation_pane(parent : view::View, f : Frame, id : String, stepper~ :
 /// How many notifications are unread (the rail's Inbox dot).
 pub fn inbox_unread_count(m : comma_app_state::AppModel) -> Int {
   m.inbox_unread.get().length()
+}
+
+// --- Requests in the Inbox (inbox/TaskRequestInbox.tsx, inbox/CftReplyReview.tsx) -------------------------------------
+// A request that waits for the workspace's owner, and one the person sent, are rows of the Inbox's list among the Tasks
+// (the standard row: a face or a mark, the attention dot, the time) and open in the detail pane. All of them are the
+// host's reads (`settings_feed.incoming_requests`, `sent_requests`); what is done to one is a command of the host's.
+
+fn request_do(m : comma_app_state::AppModel, cmd : comma_app_state::SettingsCmd) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(cmd)))
+}
+
+fn incoming_request(sf : comma_app_state::SettingsFeed, id : String) -> Option[comma_app_state::IncomingRequestRow] {
+  for r in sf.incoming_requests.unwrap_or([]) {
+    if r.id == id {
+      return Some(r)
+    }
+  }
+  None
+}
+
+fn sent_request(sf : comma_app_state::SettingsFeed, id : String) -> Option[comma_app_state::SentRequestRow] {
+  for r in sf.sent_requests.unwrap_or([]) {
+    if r.id == id {
+      return Some(r)
+    }
+  }
+  None
+}
+
+// (the requests, collaboration invitations, and people_joined rows as the list groups by day:
+// each its row id, title and the moment it sits at)
+fn inbox_request_items(m : comma_app_state::AppModel) -> Array[comma_app_state::TaskItem] {
+  let sf = m.settings_feed.get()
+  let out : Array[comma_app_state::TaskItem] = []
+  let item = fn(id : String, title : String, who : String, at : Int64) {
+    comma_app_state::TaskItem::{ id, title, state: comma_app_state::TaskState::NeedsReview, assignee: who, priority: 0, updated_ms: at, report: "" }
+  }
+  for r in comma_app_state::inbox_request_rows(sf.incoming_requests.unwrap_or([])) {
+    out.push(item(comma_app_state::inbox_request_id(r.id), comma_app_state::inbox_request_title(r), r.sender, r.created_ms))
+  }
+  for c in comma_app_state::inbox_collab_rows(sf.collabs.unwrap_or([])) {
+    let host = if c.host_name != "" { c.host_name } else { msg("task_requests_unknown_person") }
+    out.push(item(comma_app_state::inbox_collab_id(c.id), c.title, host, c.at_ms))
+  }
+  for r in comma_app_state::inbox_sent_rows(sf.sent_requests.unwrap_or([])) {
+    if !inbox_sent_hidden_locally(m, r.id, r.updated_ms) {
+      out.push(item(comma_app_state::inbox_sent_id(r.id), r.title, r.to, r.updated_ms))
+    }
+  }
+  for g in sf.joined_grants.unwrap_or([]) {
+    let (gid, _uid, who) = g
+    let jid = comma_app_state::inbox_joined_id(gid)
+    let at = m.joined_grant_at(gid)
+    if !inbox_sent_hidden_locally(m, jid, at) {
+      let name = if who != "" { who } else { msg("task_requests_unknown_person") }
+      out.push(item(jid, msg("people_joined", args=[("name", name)]), name, at))
+    }
+  }
+  out
+}
+
+// (Applies structured InboxFilters + Unreads toggle to non-Task rows: InboxView.tsx:174-184, inboxFilters.ts:170)
+fn inbox_filtered_non_task_items(m : comma_app_state::AppModel) -> Array[comma_app_state::TaskItem] {
+  let all = inbox_request_items(m)
+  let f = m.inbox_filters.get()
+  let unread_only = m.inbox_unread_only.get()
+  let sf = m.settings_feed.get()
+  let out : Array[comma_app_state::TaskItem] = []
+  let has_platform = f.chosen(comma_app_state::inbox_by_platform).is_some()
+  let has_schedule = f.chosen(comma_app_state::inbox_by_schedule).is_some()
+  if has_platform || has_schedule {
+    return out
+  }
+  let status_pick = f.chosen(comma_app_state::inbox_by_status)
+  let req_pick = f.chosen(comma_app_state::inbox_by_request)
+  for it in all {
+    let mut keep = true
+    match comma_app_state::inbox_request_of(it.id) {
+      Some((sent, rid)) => {
+        if unread_only && sent {
+          keep = false
+        }
+        if keep {
+          match status_pick {
+            Some(ids) =>
+              if !sent {
+                keep = ids.contains("needs_review")
+              } else {
+                let st = match sent_request(sf, rid) {
+                  Some(r) =>
+                    if r.status == "accepted" && r.task_status != "" {
+                      comma_app_state::task_status_bucket_id(r.task_status)
+                    } else if r.status == "pending" || r.status == "accepted" {
+                      "in_progress"
+                    } else {
+                      "cancelled"
+                    }
+                  None => ""
+                }
+                keep = st != "" && ids.contains(st)
+              }
+            None => ()
+          }
+        }
+        if keep {
+          match req_pick {
+            Some(ids) => keep = ids.contains(it.assignee)
+            None => ()
+          }
+        }
+      }
+      None =>
+        match comma_app_state::inbox_collab_of(it.id) {
+          Some(_) => {
+            match status_pick {
+              Some(ids) => keep = ids.contains("needs_review")
+              None => ()
+            }
+            if keep {
+              match req_pick {
+                Some(ids) => keep = ids.contains(it.assignee)
+                None => ()
+              }
+            }
+          }
+          None => {
+            // people_joined: excluded under Unreads; status bucket is "done" (inboxFilters.ts:134-141)
+            if unread_only {
+              keep = false
+            }
+            if keep {
+              match status_pick {
+                Some(ids) => keep = ids.contains("done")
+                None => ()
+              }
+            }
+            if keep {
+              match req_pick {
+                Some(ids) => keep = ids.contains(it.assignee)
+                None => ()
+              }
+            }
+          }
+        }
+    }
+    if keep {
+      out.push(it)
+    }
+  }
+  out
+}
+
+///|
+/// `mergeByTime` (InboxView.tsx): the Tasks' rows and the requests' as one list, the latest first; rows of one moment
+/// keep the Tasks first.
+pub fn inbox_merged(tasks : Array[comma_app_state::TaskItem], requests : Array[comma_app_state::TaskItem]) -> Array[comma_app_state::TaskItem] {
+  if requests.length() == 0 {
+    return tasks
+  }
+  let rest : Array[comma_app_state::TaskItem] = []
+  for r in requests {
+    rest.push(r)
+    let mut j = rest.length() - 1
+    while j > 0 && rest[j - 1].updated_ms < rest[j].updated_ms {
+      let before = rest[j - 1]
+      rest[j - 1] = rest[j]
+      rest[j] = before
+      j -= 1
+    }
+  }
+  let out : Array[comma_app_state::TaskItem] = []
+  let mut i = 0
+  for t in tasks {
+    while i < rest.length() && rest[i].updated_ms > t.updated_ms {
+      out.push(rest[i])
+      i += 1
+    }
+    out.push(t)
+  }
+  while i < rest.length() {
+    out.push(rest[i])
+    i += 1
+  }
+  out
+}
+
+fn inbox_request_dot_of(sf : comma_app_state::SettingsFeed, sent : Bool, id : String) -> Bool {
+  if sent {
+    return false
+  }
+  match incoming_request(sf, id) {
+    Some(r) => comma_app_state::inbox_request_dot(r)
+    None => false
+  }
+}
+
+fn request_status_words(status : String) -> String {
+  match status {
+    "pending" => msg("task_requests_status_pending")
+    "accepted" => msg("task_requests_status_accepted")
+    "declined" => msg("task_requests_status_declined")
+    "withdrawn" => msg("task_requests_status_withdrawn")
+    _ => msg("task_requests_status_expired")
+  }
+}
+
+// (a row's tail: when it came or changed, as the Tasks beside it; only a sent request's end that left no Task says it
+// in words, InboxSentRowView `tail`)
+fn inbox_request_when(sf : comma_app_state::SettingsFeed, sent : Bool, id : String, at : Int64, now : Int64) -> String {
+  if sent {
+    match sent_request(sf, id) {
+      Some(r) => if r.status == "declined" || r.status == "expired" { return request_status_words(r.status) }
+      None => ()
+    }
+  }
+  if at > 0L { relative_words(at, now) } else { "" }
+}
+
+// (a refused answer to a request said once (`answerFailed`): one the other side or its expiry closed first no longer
+// waits, and the lists are read again; anything else could not be done)
+fn follow_request_failures(v : view::View, m : comma_app_state::AppModel) -> Unit {
+  v.reacts(fn() { m.settings_feed.get().failed }, fn(failed : Option[(String, String)]) -> Unit {
+    match failed {
+      Some((key, code)) =>
+        if key.starts_with("task_request:") || key.starts_with("sent_request:") || key == "task_requests_more" {
+          if code == "task_request_closed" {
+            m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("task_requests_no_longer_waiting"), "", comma_app_state::NoticeTone::NoticeInfo)))
+            request_do(m, comma_app_state::SettingsCmd::OpenArea("incoming_requests"))
+          } else {
+            m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("task_requests_failed"), "", comma_app_state::NoticeTone::NoticeFailed)))
+          }
+        }
+      None => ()
+    }
+  }, at_start=false)
+}
+
+// (`InboxRequestLoadMore`: a sm secondary button in the middle, `px-md py-sm`; off while its page is read)
+fn inbox_more_requests(parent : view::View, m : comma_app_state::AppModel) -> Unit {
+  let _ = parent.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+  let _ = comma_ui::button_node(parent, fn() { msg("inbox_load_more_requests") }, fn() { request_do(m, comma_app_state::SettingsCmd::MoreTaskRequests) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { m.settings_feed.get().busy.contains("task_requests_more") })
+}
+
+// (a request's row (InboxRequestRowView, InboxSentRowView): the standard Inbox row. One that waits for the owner: its
+// sender's face, the dot until it is answered, its menu Decline. One the person sent: its Task's status mark once it is
+// a Task, else the invite mark (orange; quaternary once declined or expired); its menu withdraws it while it waits and
+// deletes it once decided)
+fn inbox_request_row(
+  parent : view::View,
+  f : Frame,
+  t : comma_app_state::TaskItem,
+  sent : Bool,
+  rid : String,
+  selected : () -> Bool,
+  dot : () -> Bool,
+  when : () -> String,
+  on_open~ : () -> Unit = fn() { () },
+  on_menu_open~ : (Bool) -> Unit = fn(_open : Bool) { () },
+  register_menu~ : (() -> Bool, () -> Unit) -> () -> Unit = fn(_is_open, _close) { fn() { () } },
+) -> Unit {
+  let m = f.model
+  let sf = signals::untracked(fn() { m.settings_feed.get() })
+  let id = t.id
+  let open = fn() {
+    open_row(m, id)
+    on_open()
+  }
+  if sent {
+    let (status, task_status) = match sent_request(sf, rid) {
+      Some(r) => (r.status, r.task_status)
+      None => ("pending", "")
+    }
+    let _ = inbox_row(parent, t, selected, dot, when, open, layer=f.layer, actions=fn() {
+      if status == "pending" {
+        [comma_ui::menu_item(msg("task_requests_withdraw_request"), fn() { request_do(m, comma_app_state::SettingsCmd::WithdrawSentRequest(rid)) }, icon=ic("ResetIcon"))]
+      } else {
+        [comma_ui::menu_item(msg("task_requests_delete_request"), fn() { request_do(m, comma_app_state::SettingsCmd::HideSentRequest(rid)) }, icon=ic("TrashCanIcon"), danger=true)]
+      }
+    }, icon=fn(slot : view::View) {
+      if status == "accepted" && task_status != "" {
+        if comma_app_state::task_status_bucket_id(task_status) == "archived" {
+          let _ = comma_ui::icon_node(slot, ic("ArchiveIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().text_quaternary })
+        } else {
+          let _ = status_glyph_node(slot, comma_app_state::task_status_bucket_state(task_status), comma_tokens::space_2xl)
+        }
+      } else {
+        let ended = status == "declined" || status == "expired"
+        let _ = comma_ui::icon_node(slot, ic("InviteIcon"), comma_tokens::space_2xl, fn() { if ended { comma_ui::colors().fg_quaternary } else { comma_tokens::palette_orange_500 } })
+      }
+    }, on_menu_open~, register_menu~)
+  } else {
+    let waiting = match incoming_request(sf, rid) {
+      Some(r) => r.status == "pending"
+      None => false
+    }
+    let face = fn(slot : view::View) {
+      let _ = comma_ui::avatar_node(slot, fn() { t.assignee }, size=comma_ui::AvatarSize::AvatarXs)
+    }
+    if waiting {
+      let _ = inbox_row(parent, t, selected, dot, when, open, layer=f.layer, actions=fn() {
+        [comma_ui::menu_item(msg("task_requests_decline"), fn() { request_do(m, comma_app_state::SettingsCmd::DeclineTaskRequest(rid, "")) }, icon=ic("CircleXIcon"))]
+      }, icon=face, on_menu_open~, register_menu~)
+    } else {
+      let _ = inbox_row(parent, t, selected, dot, when, open, icon=face)
+    }
+  }
+}
+
+// (a request's words as the person's own message shows them, and a reply's Markdown under it: the conversation's rows)
+fn request_said(parent : view::View, id : String, words : String) -> Unit {
+  let _ = message_node(parent, comma_app_state::Message::{ id, from: "", at_ms: 0L, parts: [comma_app_state::Part::Said(words)] }, [], tail=false)
+}
+
+// (`CftSourceHeading`: where a Comma for Teams request came from: `text-sm text-secondary`, `gap-xs`: the organization
+// and Swarm `font-medium text-primary`, then the chat its reply goes back to)
+fn cft_heading(parent : view::View, c : comma_app_state::CftView) -> Unit {
+  let _ = parent.box(fn(h : view::View) -> Unit {
+    let _ = h.gap(view::Live::Is(comma_tokens::space_xs)).min_width(view::Live::Is(Some(0.0)))
+    let _ = words_node(h, fn() { msg("cft_review_source") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+    let from = if c.org != "" && c.swarm != "" { c.org + " / " + c.swarm } else { c.org + c.swarm }
+    if from != "" {
+      let _ = words_node(h, fn() { from }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+    }
+    match c.destination {
+      Some((provider, chat, thread)) => {
+        let _ = words_node(h, fn() { msg("cft_review_destination", args=[("provider", provider), ("chat", chat), ("thread", thread)]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+      }
+      None => ()
+    }
+  })
+}
+
+fn cft_status_words(status : String) -> String {
+  match status {
+    "pending_review" => msg("cft_review_visibility")
+    "publishing" => msg("cft_review_publishing")
+    "published" | "published_confirmed" => msg("cft_review_published")
+    "suppressed" => msg("cft_review_suppressed")
+    _ => msg("cft_review_uncertain")
+  }
+}
+
+// (how long a draft is once trimmed, in UTF-16 units: never under what the server's 4,000 character limit counts, so
+// a draft let through here is never refused there for its length)
+fn draft_length(text : String) -> Int {
+  text.trim(" \t\r\n").to_string().length()
+}
+
+// (`CftReplyReview`'s card: `gap-sm rounded-xl border border-secondary p-md`: its heading, what its status says, when
+// it was published, the draft (a field while it waits for review and nothing was published, else its words), why a
+// publish is off or failed, and its actions: Publish (Retry once it was tried) and Keep, or Confirm where a publish's
+// arrival is not known)
+fn cft_reply_card(parent : view::View, m : comma_app_state::AppModel, request : String, p : comma_app_state::CftReplyView) -> Unit {
+  let key = "cft_reply:" + request
+  let busy = fn() { m.settings_feed.get().busy.contains(key) }
+  let failed = fn() -> String {
+    match m.settings_feed.get().failed {
+      Some((k, code)) => if k == key { msg(if code == "cft_reply_in_flight" { "cft_review_inflight" } else { "task_requests_failed" }) } else { "" }
+      None => ""
+    }
+  }
+  let pending = p.status == "pending_review"
+  let can_edit = pending && p.published is None
+  let _ = parent.box(fn(card : view::View) -> Unit {
+    let _ = card.gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md))).min_width(view::Live::Is(Some(0.0))).says(view::Live::Is(Some(view::said(view::Role::Region, label=msg("cft_review_draft")))))
+    comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { 0L }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) })
+    let _ = words_node(card, fn() { msg("cft_review_draft") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+    let _ = words_node(card, fn() { cft_status_words(p.status) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+    if p.published_ms > 0L {
+      let _ = words_node(card, fn() { comma_app_state::task_short_date(p.published_ms, locale() == comma_i18n::Locale::ZhCn) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+    }
+    let field = ui::Field::new()
+    field.set(p.draft)
+    let version : signals::Signal[Int] = signals::signal(0)
+    let draft = fn() -> String {
+      let _ = version.get()
+      field.text()
+    }
+    if can_edit {
+      let _ = comma_ui::input_node(card, field, label=msg("cft_review_draft"), size=comma_ui::ControlSize::ControlSm, lines=4, edited=fn(_v : String) { version.set(signals::untracked(fn() { version.get() }) + 1) }, disabled=busy)
+    } else {
+      let _ = words_node(card, fn() { match p.published { Some(w) => w; None => p.draft } }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
+    }
+    let too_long = fn() { can_edit && draft_length(draft()) > comma_app_state::cft_reply_limit }
+    card.show(too_long, fn(w : view::View) -> Unit {
+      let _ = words_node(w, fn() { msg("cft_review_limit") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+    })
+    card.show(fn() { failed() != "" }, fn(w : view::View) -> Unit {
+      let _ = w.says(view::Live::Is(Some(view::said(view::Role::Alert))))
+      let _ = words_node(w, failed, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+    })
+    if pending || p.status == "publishing" || p.status == "publish_uncertain" {
+      let _ = card.box(fn(acts : view::View) -> Unit {
+        let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
+        if p.status == "publish_uncertain" {
+          let _ = comma_ui::button_node(acts, fn() { msg("cft_review_confirm") }, fn() { request_do(m, comma_app_state::SettingsCmd::ReplyCftRequest(request, comma_app_state::CftAnswer::CftConfirm)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=busy)
+        } else {
+          let _ = comma_ui::button_node(acts, fn() { msg(if pending { "cft_review_publish" } else { "cft_review_retry" }) }, fn() {
+            let words = signals::untracked(draft)
+            request_do(m, comma_app_state::SettingsCmd::ReplyCftRequest(request, comma_app_state::CftAnswer::CftPublish(if can_edit { Some(words) } else { None })))
+          }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, disabled=fn() { busy() || (can_edit && (too_long() || draft_length(draft()) == 0)) })
+        }
+        if pending {
+          let _ = comma_ui::button_node(acts, fn() { msg("cft_review_keep") }, fn() { request_do(m, comma_app_state::SettingsCmd::ReplyCftRequest(request, comma_app_state::CftAnswer::CftKeep)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=busy)
+        }
+      })
+    }
+  })
+}
+
+// (a line of the pane's properties (`.comma-task-panel-section`): its heading text-tertiary over its value)
+fn request_property(parent : view::View, heading : String, value : String, note~ : String = "") -> Unit {
+  let _ = parent.box(fn(sec : view::View) -> Unit {
+    let _ = sec.gap(view::Live::Is(comma_tokens::space_xs)).min_width(view::Live::Is(Some(0.0)))
+    let _ = words_node(sec, fn() { heading }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium)
+    let _ = words_node(sec, fn() { value }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
+    if note != "" {
+      let _ = words_node(sec, fn() { note }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+    }
+  })
+}
+
+// (the notice in the thread when a request was declined instead of becoming a Task (`DeclinedRequestNotice`): the
+// circled X beside what happened and what it means)
+fn declined_notice(parent : view::View, title : String) -> Unit {
+  let _ = parent.box(fn(n : view::View) -> Unit {
+    let _ = n.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+    comma_ui::face(n, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) })
+    let _ = comma_ui::icon_node(n, ic("CircleXIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_tertiary })
+    let _ = n.box(fn(t : view::View) -> Unit {
+      let _ = t.gap(view::Live::Is(comma_tokens::space_xxs)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = words_node(t, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+      let _ = words_node(t, fn() { msg("task_requests_declined_detail") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+    })
+  })
+}
+
+// (the pane's frame: the Task header with the request's title and `tools`, then the thread's column beside the
+// properties (`.comma-task-panel`: a 0.5px border-primary rule before it, `padding xl`, `gap xl`))
+fn request_pane_frame(parent : view::View, title : String, tools : (view::View) -> Unit, thread : (view::View) -> Unit, properties : (view::View) -> Unit, foot~ : (view::View) -> Unit = fn(_v : view::View) { () }) -> Unit {
+  let _ = parent.box(fn(pane : view::View) -> Unit {
+    let _ = pane.fill().says(view::Live::Is(Some(view::said(view::Role::Region, label=title))))
+    let _ = content_header(pane, fn(h : view::View) {
+      let _ = h.box(fn(t : view::View) -> Unit {
+        let _ = t.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = header_title(t, fn() { title })
+      })
+      tools(h)
+    })
+    let _ = pane.box(fn(body : view::View) -> Unit {
+      let _ = body.grow(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0))).row(view::Live::Is(true))
+      let _ = body.box(fn(main : view::View) -> Unit {
+        let _ = main.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = comma_ui::scroll_area_node(main, fn(col : view::View) -> Unit {
+          let _ = col.gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+          thread(col)
+        }, label=title)
+        foot(main)
+      })
+      let _ = body.box(fn(side : view::View) -> Unit {
+        let _ = side.width(view::Live::Is(Some(comma_ui::tw(64.0)))).shrink(view::Live::Is(0.0)).gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl))).says(view::Live::Is(Some(view::said(view::Role::Region, label=msg("task_panel_region")))))
+        let _ = side.box(fn(rule : view::View) -> Unit {
+          let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+        })
+        properties(side)
+      })
+    })
+  })
+}
+
+// (the place and model an accepted request's Task runs on, chosen on the request's card: the workspace's default, or
+// Comma's cloud on one of the models a cloud Task can run on)
+struct RequestRun {
+  cloud : signals::Signal[Bool]
+  model : signals::Signal[String]
+}
+
+fn RequestRun::place(self : RequestRun) -> comma_app_state::RequestPlace {
+  if signals::untracked(fn() { self.cloud.get() }) { comma_app_state::RequestPlace::RequestCloud(signals::untracked(fn() { self.model.get() })) } else { comma_app_state::RequestPlace::RequestDefault }
+}
+
+fn request_run_chips(parent : view::View, f : Frame, run : RequestRun) -> Unit {
+  let m = f.model
+  let place_open = signals::signal(false)
+  let place = property_chip(parent, fn() { msg(if run.cloud.get() { "station_task_cloud" } else { "station_task_workspace_default" }) }, msg("station_task_machine"), fn() { comma_ui::cause(fn() { place_open.set(!signals::untracked(fn() { place_open.get() })) }) })
+  chip_menu(f.layer, place, place_open, fn() {
+    let on = run.cloud.get()
+    [
+      comma_ui::menu_item(msg("station_task_workspace_default"), fn() { comma_ui::cause(fn() { run.cloud.set(false) }) }, checked=!on),
+      comma_ui::menu_item(msg("station_task_cloud"), fn() { comma_ui::cause(fn() { run.cloud.set(true) }) }, checked=on),
+    ]
+  }, label=msg("station_task_machine"), width=comma_ui::tw(56.0), ground_first=true)
+  parent.show(fn() { run.cloud.get() }, fn(v : view::View) -> Unit {
+    let model_open = signals::signal(false)
+    let name = fn() -> String {
+      let id = run.model.get()
+      for x in m.new_task_models.get() {
+        if x.id == id && id != "" {
+          return x.name
+        }
+      }
+      msg("station_task_builtin_model")
+    }
+    let chip = property_chip(v, name, msg("station_task_model"), fn() { comma_ui::cause(fn() { model_open.set(!signals::untracked(fn() { model_open.get() })) }) })
+    chip_menu(f.layer, chip, model_open, fn() {
+      let now = run.model.get()
+      let rows : Array[comma_ui::MenuRow] = []
+      let mut builtin = false
+      for x in m.new_task_models.get() {
+        let id = x.id
+        if id == "" {
+          builtin = true
+        }
+        rows.push(comma_ui::menu_item(if id == "" { msg("station_task_builtin_model") } else { x.name }, fn() { comma_ui::cause(fn() { run.model.set(id) }) }, checked=id == now))
+      }
+      if !builtin {
+        rows.push(comma_ui::menu_item(msg("station_task_builtin_model"), fn() { comma_ui::cause(fn() { run.model.set("") }) }, checked=now == ""))
+      }
+      rows
+    }, label=msg("station_task_model"), width=comma_ui::tw(60.0), ground_first=true)
+  })
+}
+
+// (a request that waits (InboxRequestPane): what its Task would look like behind it (its words, and a reply still to
+// come, dimmed: no conversation yet), and its card where the Task's message box would be: where it came from, a held
+// reply, who asks, where and on what the Task runs, and Create task or Decline)
+fn waiting_request_pane(parent : view::View, f : Frame, r : comma_app_state::IncomingRequestRow) -> Unit {
+  let m = f.model
+  let key = "task_request:" + r.id
+  let busy = fn() { m.settings_feed.get().busy.contains(key) }
+  let run = RequestRun::{ cloud: signals::signal(false), model: signals::signal("") }
+  request_pane_frame(parent, r.title, fn(_h : view::View) { () }, fn(col : view::View) {
+    let _ = col.box(fn(preview : view::View) -> Unit {
+      let _ = preview.gap(view::Live::Is(comma_tokens::space_lg)).points(view::Live::Is(false))
+      request_said(preview, "request:" + r.id, r.content)
+      // (`.comma-inbox-request-reply`: the reply still to come: `max-width: 500px`, `gap-md`, `border-radius: 20px`,
+      // markdown-bg-message, `padding: 10px 13px`, `text-sm` text-primary)
+      let _ = preview.box(fn(reply : view::View) -> Unit {
+        let _ = reply.max_width(view::Live::Is(Some(500.0)), within=true).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((13.0, 10.0, 13.0, 10.0))).radius(view::Live::Is(20.0)).ground(view::Live::By(fn() { comma_ui::colors().markdown_bg_message }))
+        let _ = words_node(reply, fn() { msg("inbox_request_preview_reply") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
+        let _ = words_node(reply, fn() { msg("inbox_request_preview_steps") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
+      })
+      // (`.comma-inbox-request-preview::after`: the veil over what is no conversation yet: main-panel-bg, 65% at its
+      // foot; the page's surfaces are solid here, so no blur behind it)
+      let _ = preview.box(fn(veil : view::View) -> Unit {
+        let _ = veil.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().main_panel_bg, 0.65) }))
+      })
+    })
+  }, fn(side : view::View) {
+    request_property(side, msg("task_panel_properties"), request_status_words(r.status))
+    request_property(side, msg("task_panel_request"), if r.sender != "" { r.sender } else { msg("task_requests_unknown_person") }, note=if r.email != r.sender { r.email } else { "" })
+  }, foot=fn(main : view::View) {
+    let _ = main.box(fn(zone : view::View) -> Unit {
+      let _ = zone.shrink(view::Live::Is(0.0)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, comma_tokens::space_xl)))
+      match r.cft {
+        Some(c) => {
+          cft_heading(zone, c)
+          match c.reply {
+            Some(p) => cft_reply_card(zone, m, r.id, p)
+            None => ()
+          }
+        }
+        None => ()
+      }
+      let _ = zone.box(fn(card : view::View) -> Unit {
+        let _ = card.gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_lg))).says(view::Live::Is(Some(view::said(view::Role::Group, label=r.title))))
+        comma_ui::face(card, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
+        // (who asks: `rounded-full bg-tertiary py-0.5 px-sm text-xs text-secondary`, the face and the name `font-medium`)
+        let _ = card.box(fn(from : view::View) -> Unit {
+          let _ = from.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+          let _ = words_node(from, fn() { msg("task_requests_from_label") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary })
+          let _ = comma_ui::avatar_node(from, fn() { r.sender }, size=comma_ui::AvatarSize::AvatarXs)
+          let _ = words_node(from, fn() { if r.sender != "" { r.sender } else { msg("task_requests_unknown_person") } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+        })
+        let _ = words_node(card, fn() { r.content }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
+        let _ = card.box(fn(foot : view::View) -> Unit {
+          let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Between)).gap(view::Live::Is(comma_tokens::space_md))
+          let _ = foot.box(fn(chips : view::View) -> Unit {
+            let _ = chips.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            request_run_chips(chips, f, run)
+          })
+          let _ = foot.box(fn(acts : view::View) -> Unit {
+            let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
+            let _ = comma_ui::button_node(acts, fn() { msg("task_requests_decline") }, fn() { request_do(m, comma_app_state::SettingsCmd::DeclineTaskRequest(r.id, "")) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=busy)
+            let _ = comma_ui::button_node(acts, fn() { msg("station_task_create") }, fn() { request_do(m, comma_app_state::SettingsCmd::AcceptTaskRequestOn(r.id, run.place())) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, disabled=busy)
+          })
+        })
+      })
+    })
+  })
+}
+
+// (a received request already answered (InboxAnsweredRequestPane), read-only: where it came from and its held reply, its
+// words, that it was declined, and beside them its status and who sent it)
+fn answered_request_pane(parent : view::View, f : Frame, r : comma_app_state::IncomingRequestRow) -> Unit {
+  let declined = r.status == "declined"
+  request_pane_frame(parent, r.title, fn(_h : view::View) { () }, fn(col : view::View) {
+    match r.cft {
+      Some(c) => {
+        cft_heading(col, c)
+        match c.reply {
+          Some(p) => cft_reply_card(col, f.model, r.id, p)
+          None => ()
+        }
+      }
+      None => ()
+    }
+    request_said(col, "request:" + r.id, r.content)
+    if declined {
+      declined_notice(col, msg("task_requests_declined_by_you"))
+    }
+  }, fn(side : view::View) {
+    request_property(side, msg("task_panel_properties"), request_status_words(r.status))
+    request_property(side, msg("task_panel_request"), if r.sender != "" { r.sender } else { msg("task_requests_unknown_person") }, note=r.decline_reason)
+  })
+}
+
+// (a request the person sent (InboxSentRequestPane): whom it went to and what came of it, its words, and the reply of
+// its Task once the Task has one; its menu withdraws it while it waits, and deletes it once decided after asking)
+fn sent_request_pane(parent : view::View, f : Frame, r : comma_app_state::SentRequestRow) -> Unit {
+  let m = f.model
+  let key = "sent_request:" + r.id
+  let busy = fn() { m.settings_feed.get().busy.contains(key) }
+  let declined = r.status == "declined"
+  let to = if r.to != "" { r.to } else { msg("task_requests_unknown_person") }
+  let asking = signals::signal(false)
+  let menu_open = signals::signal(false)
+  comma_ui::dialog_node(f.layer, asking, fn() { msg("task_requests_delete_title") }, description=fn() { msg("task_requests_delete_description") }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("people_cancel") }, fn() { comma_ui::cause(fn() { asking.set(false) }) })
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("task_requests_delete") }, fn() {
+      comma_ui::cause(fn() { asking.set(false) })
+      request_do(m, comma_app_state::SettingsCmd::HideSentRequest(r.id))
+    }, hierarchy=comma_ui::Hierarchy::Destructive)
+  })
+  request_pane_frame(parent, r.title, fn(h : view::View) {
+    let more = comma_ui::button_node(h, fn() { msg("inbox_item_actions") }, fn() { comma_ui::cause(fn() { menu_open.set(!signals::untracked(fn() { menu_open.get() })) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, leading=ic("MoreHorizontalIcon"), icon_only=true, disabled=busy)
+    chip_menu(f.layer, more, menu_open, fn() {
+      if r.status == "pending" {
+        [comma_ui::menu_item(msg("task_requests_withdraw_request"), fn() { request_do(m, comma_app_state::SettingsCmd::WithdrawSentRequest(r.id)) }, icon=ic("ResetIcon"))]
+      } else {
+        [comma_ui::menu_item(msg("task_requests_delete_request"), fn() { comma_ui::cause(fn() { asking.set(true) }) }, icon=ic("TrashCanIcon"), danger=true)]
+      }
+    }, label=msg("inbox_item_actions"), width=comma_ui::tw(44.0), ground_first=true)
+  }, fn(col : view::View) {
+    request_said(col, "sent:" + r.id, r.content)
+    if r.reply != "" {
+      let _ = message_node(col, comma_app_state::Message::{ id: "sent-reply:" + r.id, from: "Comma", at_ms: 0L, parts: [comma_app_state::Part::Markdown(r.reply)] }, [], tail=false)
+    } else if declined {
+      declined_notice(col, msg("task_requests_declined_by", args=[("name", to)]))
+    } else {
+      let _ = words_node(col, fn() { msg("task_requests_no_result") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+    }
+  }, fn(side : view::View) {
+    let status = if r.status == "accepted" && r.task_status != "" {
+      if comma_app_state::task_status_bucket_id(r.task_status) == "archived" {
+        msg("tasks_archived")
+      } else {
+        status_of(comma_app_state::task_status_bucket_state(r.task_status)).label(locale())
+      }
+    } else {
+      request_status_words(r.status)
+    }
+    request_property(side, msg("task_panel_properties"), status)
+    request_property(side, msg("task_panel_to"), to, note=r.decline_reason)
+  })
+}
+
+///|
+/// A request opened in the Inbox's detail pane (InboxRequestPane): one that waits as the Task it would become, with the
+/// card that makes it one; one answered, or one the person sent, as what came of it. A request the lists no longer hold
+/// (answered elsewhere, withdrawn, deleted) closes its pane: nothing is selected.
+fn inbox_request_pane(parent : view::View, f : Frame, sent : Bool, rid : String) -> Unit {
+  let m = f.model
+  let found = fn() -> (Option[comma_app_state::IncomingRequestRow], Option[comma_app_state::SentRequestRow], Bool) {
+    let sf = m.settings_feed.get()
+    if sent {
+      (None, sent_request(sf, rid), sf.sent_requests is Some(_))
+    } else {
+      match incoming_request(sf, rid) {
+        Some(r) => (Some(r), None, true)
+        None =>
+          match sent_request(sf, rid) {
+            Some(s) => (None, Some(s), true)
+            None => (None, None, sf.incoming_requests is Some(_) && sf.sent_requests is Some(_))
+          }
+      }
+    }
+  }
+  parent.switch_by(found, fn(v : view::View, now : (Option[comma_app_state::IncomingRequestRow], Option[comma_app_state::SentRequestRow], Bool)) -> Unit {
+    let _ = v.fill()
+    match now {
+      (Some(r), _, _) => if r.status == "pending" { waiting_request_pane(v, f, r) } else { answered_request_pane(v, f, r) }
+      (_, Some(r), _) => if r.status == "withdrawn" { let _ = inbox_no_selection(v) } else { sent_request_pane(v, f, r) }
+      // (its list read and it is not there: gone; not read yet: nothing to show of it so far)
+      (_, _, _) => { let _ = inbox_no_selection(v) }
+    }
+  })
+}
+
+// --- Collaboration invitations in the Inbox (people/Invitations.tsx) ------------------------------------------------
+
+fn inbox_collab_row(
+  parent : view::View,
+  f : Frame,
+  t : comma_app_state::TaskItem,
+  selected : () -> Bool,
+  dot : () -> Bool,
+  when : () -> String,
+  on_open~ : () -> Unit = fn() { () },
+) -> Unit {
+  let m = f.model
+  let id = t.id
+  let face = fn(slot : view::View) {
+    let _ = comma_ui::avatar_node(slot, fn() { t.assignee }, size=comma_ui::AvatarSize::AvatarXs)
+  }
+  let _ = inbox_row(parent, t, selected, dot, when, fn() {
+    open_row(m, id)
+    on_open()
+  }, icon=face)
+}
+
+fn collab_invited(sf : comma_app_state::SettingsFeed, id : String) -> Option[comma_app_state::CollabRow] {
+  for c in sf.collabs.unwrap_or([]) {
+    if c.id == id && c.invited {
+      return Some(c)
+    }
+  }
+  None
+}
+
+// (`InvitationDetail`, people/Invitations.tsx:169-288): header title, dimmed fake thread behind an overlay of
+// AvatarStack + "With {names}" + preview note, and composer-zone card with host avatar, invited-by + relative time,
+// who pays, scope, and Decline / Join buttons.
+fn invitation_detail(parent : view::View, f : Frame, c : comma_app_state::CollabRow) -> Unit {
+  let m = f.model
+  let key = "answer:" + c.id
+  let busy = fn() { m.more_busy(key) || (m.ui.workspace_id.get() == "" && m.account.get().workspace == "") }
+  let host = if c.host_name != "" { c.host_name } else { msg("task_requests_unknown_person") }
+  let self_id = signals::untracked(fn() { m.more.work.me.get() })
+  let everyone = comma_app_state::collab_everyone(c, self_id)
+  let names : Array[String] = []
+  for p in everyone {
+    names.push(if p.1 != "" { p.1 } else { msg("task_requests_unknown_person") })
+  }
+  let _ = parent.box(fn(pane : view::View) -> Unit {
+    let _ = pane.fill().ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg })).says(view::Live::Is(Some(view::said(view::Role::Region, label=c.title))))
+    let _ = content_header(pane, fn(h : view::View) {
+      let _ = h.box(fn(t : view::View) -> Unit {
+        let _ = t.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = header_title(t, fn() { c.title })
+      })
+    })
+    let _ = pane.box(fn(mid : view::View) -> Unit {
+      let _ = mid.grow(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0)))
+      // (`.comma-invitation-preview`: blurred fake thread shape behind a veil)
+      let _ = mid.box(fn(preview : view::View) -> Unit {
+        let _ = preview.fill().gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl))).points(view::Live::Is(false))
+        let _ = preview.box(fn(b1 : view::View) -> Unit {
+          let _ = b1.max_width(view::Live::Is(Some(500.0)), within=true).padding(view::Live::Is((13.0, 10.0, 13.0, 10.0))).radius(view::Live::Is(20.0)).ground(view::Live::By(fn() { comma_ui::colors().markdown_bg_message }))
+          let _ = words_node(b1, fn() { c.title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
+        })
+        let _ = preview.box(fn(b2 : view::View) -> Unit {
+          let _ = b2.max_width(view::Live::Is(Some(500.0)), within=true).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((13.0, 10.0, 13.0, 10.0))).radius(view::Live::Is(20.0)).ground(view::Live::By(fn() { comma_ui::colors().markdown_bg_message }))
+          for w in [0.92, 0.80, 0.56] {
+            let _ = b2.box(fn(bar : view::View) -> Unit {
+              let _ = bar.height(view::Live::Is(Some(comma_tokens::space_md))).width(view::Live::Is(Some(420.0 * w))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
+            })
+          }
+        })
+        let _ = preview.box(fn(veil : view::View) -> Unit {
+          let _ = veil.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().main_panel_bg, 0.72) }))
+        })
+      })
+      // (overlay: AvatarStack + "With {names}" + preview note)
+      let _ = mid.box(fn(ov : view::View) -> Unit {
+        let _ = ov.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+        if names.length() > 0 {
+          let _ = face_stack(ov, names, size=comma_ui::AvatarSize::AvatarSm)
+          let _ = words_node(ov, fn() { msg("people_together_with", args=[("names", names_joined(names))]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
+        }
+        let _ = words_node(ov, fn() { msg("people_invite_preview") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+      })
+    })
+    // (composer-zone card: `max-w-[480px] rounded-2xl border-[0.5px] border-primary bg-popup-primary p-md gap-md`)
+    let _ = pane.box(fn(zone : view::View) -> Unit {
+      let _ = zone.shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, comma_tokens::space_xl)))
+      let _ = zone.box(fn(card : view::View) -> Unit {
+        let _ = card.width(view::Live::Is(Some(480.0))).max_width(view::Live::Is(Some(480.0)), within=true).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
+        comma_ui::face(card, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().bg_popup_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+        let _ = card.box(fn(top : view::View) -> Unit {
+          let _ = top.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, 0.0)))
+          let _ = comma_ui::avatar_node(top, fn() { host }, size=comma_ui::AvatarSize::AvatarSm)
+          let _ = top.box(fn(info : view::View) -> Unit {
+            let _ = info.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xs))
+            let _ = info.box(fn(line : view::View) -> Unit {
+              let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+              let _ = words_node(line, fn() { msg("people_invited_by", args=[("name", host)]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+              if c.at_ms > 0L {
+                let _ = words_node(line, fn() { relative_words(c.at_ms, m.clock.get()) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+              }
+            })
+            let _ = info.box(fn(meta : view::View) -> Unit {
+              let _ = meta.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
+              let _ = meta.box(fn(paid : view::View) -> Unit {
+                let _ = paid.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+                let _ = comma_ui::icon_node(paid, ic("CoinsIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().text_quaternary })
+                let _ = words_node(paid, fn() { msg("people_invite_paid", args=[("name", host)]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+              })
+              let _ = meta.box(fn(sc : view::View) -> Unit {
+                let _ = sc.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+                let _ = comma_ui::icon_node(sc, ic("LockIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().text_quaternary })
+                let _ = words_node(sc, fn() { msg("people_invite_scope") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+              })
+            })
+          })
+        })
+        let _ = card.box(fn(acts : view::View) -> Unit {
+          let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
+          let dec = comma_ui::button_node(acts, fn() { msg("people_decline") }, fn() {
+            m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AnswerCollaboration(c.id, "decline"))))
+          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=busy)
+          let _ = dec.grow(view::Live::Is(1.0))
+          let join = comma_ui::button_node(acts, fn() { msg("people_join") }, fn() {
+            m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AnswerCollaboration(c.id, "accept"))))
+          }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, disabled=busy)
+          let _ = join.grow(view::Live::Is(1.0))
+        })
+      })
+    })
+  })
+}
+
+fn inbox_collab_pane(parent : view::View, f : Frame, cid : String) -> Unit {
+  let m = f.model
+  let found = fn() -> (Option[comma_app_state::CollabRow], Bool) {
+    let sf = m.settings_feed.get()
+    (collab_invited(sf, cid), sf.collabs is Some(_))
+  }
+  parent.switch_by(found, fn(v : view::View, now : (Option[comma_app_state::CollabRow], Bool)) -> Unit {
+    let _ = v.fill()
+    match now {
+      (Some(c), _) => invitation_detail(v, f, c)
+      (None, loaded) => {
+        if loaded && signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::InboxOpen(comma_app_state::inbox_collab_id(cid)) {
+          m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+        }
+        let _ = inbox_no_selection(v)
+      }
+    }
+  })
+}
+
+///|
+/// A report's words without their Markdown marks, for a row's one-line preview (the web's rows show the server's plain
+/// `latest_agent_text`): emphasis and code marks (`**`, `__`, `*`, `_` around words, `~~`, backticks) dropped, a line's
+/// heading, quote and list marker dropped, a link shown as its words.
+pub fn plain_words(text : String) -> String {
+  let sb = StringBuilder::new()
+  let n = text.length()
+  let at = fn(i : Int) -> Int { if i >= 0 && i < n { text.code_unit_at(i) } else { 0 } }
+  let space = fn(c : Int) -> Bool { c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0 }
+  let mut i = 0
+  let mut line_start = true
+  while i < n {
+    let c = at(i)
+    if line_start {
+      // (a line's marker: `#`s, `>`, or `-`/`*`/`+` before a space)
+      let mut j = i
+      while at(j) == 0x20 || at(j) == 0x09 {
+        j += 1
+      }
+      let mut k = j
+      while at(k) == 0x23 {
+        k += 1
+      }
+      if k > j && at(k) == 0x20 {
+        i = k + 1
+        line_start = false
+        continue
+      }
+      if (at(j) == 0x2D || at(j) == 0x2A || at(j) == 0x2B || at(j) == 0x3E) && at(j + 1) == 0x20 {
+        i = j + 2
+        line_start = false
+        continue
+      }
+    }
+    line_start = c == 0x0A
+    if c == 0x60 || c == 0x7E && at(i + 1) == 0x7E {
+      // (backticks; `~~`)
+      i += if c == 0x7E { 2 } else { 1 }
+      continue
+    }
+    if c == 0x2A || c == 0x5F {
+      // (`*` or `_` that opens or closes emphasis: beside a word on one side and not on the other, or doubled)
+      let twice = at(i + 1) == c
+      let before = space(at(i - 1))
+      let after = space(at(i + (if twice { 2 } else { 1 })))
+      if twice || before != after || c == 0x2A {
+        i += if twice { 2 } else { 1 }
+        continue
+      }
+    }
+    if c == 0x5B {
+      // (`[words](link)`: the words)
+      let mut close = i + 1
+      while close < n && at(close) != 0x5D && at(close) != 0x0A {
+        close += 1
+      }
+      if at(close) == 0x5D && at(close + 1) == 0x28 {
+        let mut end = close + 2
+        while end < n && at(end) != 0x29 && at(end) != 0x0A {
+          end += 1
+        }
+        if at(end) == 0x29 {
+          sb.write_substring(text, i + 1, close)
+          i = end + 1
+          continue
+        }
+      }
+    }
+    sb.write_substring(text, i, i + 1)
+    i += 1
+  }
+  sb.to_string()
 }

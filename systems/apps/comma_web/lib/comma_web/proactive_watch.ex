@@ -40,7 +40,15 @@ defmodule CommaWeb.ProactiveWatch do
          :ok <- related_binding(args["related"], workspace, user, binding),
          :ok <- trigger_supported(args["trigger"], binding),
          :ok <- poll_interval_supported(args["poll_interval_ms"] || 0, binding),
-         {:ok, row, prior} <- program(args, ctx, workspace, user, home, binding),
+         {:ok, binding, limits} <-
+           implicit_and_limit_rules(
+             args,
+             binding,
+             ctx,
+             user,
+             "/loops/proactive/" <> args["key"] <> ".elf"
+           ),
+         {:ok, row, prior} <- program(args, ctx, workspace, user, home, binding, limits),
          {:ok, result} <- enable(row, prior, args["trigger"], ctx) do
       {:ok, Map.take(result, ~w(loop_id status name))}
     end
@@ -69,7 +77,10 @@ defmodule CommaWeb.ProactiveWatch do
              {:ok,
               Map.merge(
                 current,
-                Map.take(old, ~w(name elf_path elf_sha256 composio_trigger config session_id))
+                Map.take(
+                  old,
+                  ~w(name elf_path elf_sha256 composio_trigger config session_id ends_at max_runs)
+                )
               )}
            end),
          true <- old["status"] == "active" do
@@ -95,9 +106,12 @@ defmodule CommaWeb.ProactiveWatch do
   @doc """
   Records a watch's wake as the owner's Home matter and hands it to the
   Router through the one proactive delivery path, as every other proactive
-  handoff. The owner asked for the watch, so it spends no automatic budget.
-  The Loop's origin and label stay on the Router input. Loops Comma does not
-  own return `:default` and wake their Session directly.
+  handoff. Explicit user-requested watches spend no automatic budget; bounded
+  implicit watches (`implicit: true`) run with `automatic: true` and
+  `proactive_handoff: true` so they obey the proactive switch, automatic
+  handoff/notification budgets, and no-delegation rules. The Loop's origin and
+  label stay on the Router input. Loops Comma does not own return `:default`
+  and wake their Session directly.
   """
   def deliver(row, content, dedup, origin) do
     case get_in(row, ["config", "comma_proactive"]) do
@@ -120,23 +134,44 @@ defmodule CommaWeb.ProactiveWatch do
     with {:ok, _, ctx, home} <- CommaWeb.HomeMail.context(%{"id" => owner}, %{}, row["group_id"]),
          {:ok, conversation} <- Conversations.get_group_conversation_record(ctx.group_id, home) do
       current = SalixIM.MailInteraction.entries(conversation)[key]
+      implicit? = get_in(config, ["comma_proactive", "implicit"]) == true
 
-      command = %{
-        "action" => "present",
-        "automatic" => false,
-        "key" => key,
-        "request_id" => request,
-        "generation" => if(is_map(current), do: current["generation"]),
-        "account_id" => account,
-        "thread_id" => config["source_ref"],
-        "message_id" => "loop:" <> dedup,
-        # A matter the owner already follows keeps its subject and link.
-        "subject" => (is_map(current) && current["subject"]) || config["intent"] || "",
-        "source_url" => (is_map(current) && current["source_url"]) || "",
-        "read" => config["source"],
-        "text" => bounded(content),
-        "trusted_origin" => origin
-      }
+      trusted_origin =
+        if implicit? and is_map(origin),
+          do: Map.put(origin, "proactive_handoff", true),
+          else: origin
+
+      command =
+        %{
+          "action" => "present",
+          "automatic" => implicit?,
+          "key" => key,
+          "request_id" => request,
+          "generation" => if(is_map(current), do: current["generation"]),
+          "account_id" => account,
+          "thread_id" => config["source_ref"],
+          "message_id" => "loop:" <> dedup,
+          # A matter the owner already follows keeps its subject and link.
+          "subject" => (is_map(current) && current["subject"]) || config["intent"] || "",
+          "source_url" => (is_map(current) && current["source_url"]) || "",
+          "read" => config["source"],
+          "text" => bounded(content),
+          "trusted_origin" => trusted_origin
+        }
+        |> then(fn map ->
+          if implicit? do
+            map
+            |> Map.put("pool", "ordinary")
+            |> Map.put("assessment", %{
+              "role" => "act",
+              "code" => false,
+              "signal" => false,
+              "implicit_watch" => true
+            })
+          else
+            map
+          end
+        end)
 
       cond do
         # A redelivered wake was already handed over.
@@ -160,6 +195,12 @@ defmodule CommaWeb.ProactiveWatch do
 
             # The same observation was already handled: the wake is a duplicate.
             {:error, :mail_source_handled} ->
+              {:ok, :duplicate}
+
+            # An implicit watch respects the owner's proactive switch and automatic
+            # handoff budget cleanly without faulting the Loop.
+            {:error, reason}
+            when implicit? and reason in [:proactive_disabled, :proactive_budget_exhausted] ->
               {:ok, :duplicate}
 
             # A concurrent change moved the matter; read it again once.
@@ -487,6 +528,181 @@ defmodule CommaWeb.ProactiveWatch do
   def source_binding(_, _, _), do: {:error, :proactive_source_required}
 
   @web_watch_min_poll_ms 900_000
+  @implicit_watch_limit 5
+  @implicit_watch_poll_ms 86_400_000
+  @implicit_watch_default_ttl_ms 30 * 86_400_000
+  @implicit_watch_max_ttl_ms 90 * 86_400_000
+  @implicit_watch_default_max_runs 6
+  @implicit_watch_max_runs 10
+  @implicit_pii_email_re ~r/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/
+  @implicit_pii_digits_re ~r/\d{8,}/
+
+  @secondary_repost_hosts MapSet.new(~w(
+    zhihu.com xiaohongshu.com toutiao.com sohu.com 163.com qq.com sina.com.cn
+    weibo.com mp.weixin.qq.com bilibili.com csdn.net medium.com reddit.com
+    x.com twitter.com facebook.com instagram.com douyin.com kuaishou.com
+    baijiahao.baidu.com 36kr.com jianshu.com t.co bit.ly tinyurl.com
+  ))
+
+  @official_domain_suffixes ~w(
+    .gov .gov.cn .edu .edu.cn .org.cn .gov.uk .ac.uk .go.jp .gouv.fr .gc.ca
+    .gov.au .gov.sg .gov.hk .europa.eu .who.int .un.org
+  )
+  @official_exact_or_sub_hosts ~w(hzsc.com.cn)
+
+  @doc """
+  Whether `url` points to a public HTTPS official primary source host (such as
+  `.gov.cn`, `.gov`, `.edu`, `.org.cn`, or verified municipal portals) rather
+  than a secondary social/blog/aggregator repost or URL shortener.
+  """
+  def official_source_url?(url) when is_binary(url) do
+    trimmed = String.trim(url)
+
+    with true <- SalixAgent.Tools.Web.public_url?(trimmed),
+         %URI{scheme: "https", host: host} when is_binary(host) <- URI.parse(trimmed),
+         host_down = host |> String.downcase() |> String.trim_trailing("."),
+         false <- secondary_repost_host?(host_down) do
+      Enum.any?(@official_domain_suffixes, &String.ends_with?(host_down, &1)) or
+        Enum.any?(
+          @official_exact_or_sub_hosts,
+          &(host_down == &1 or String.ends_with?(host_down, "." <> &1))
+        )
+    else
+      _ -> false
+    end
+  end
+
+  def official_source_url?(_url), do: false
+
+  @doc "Whether `host` is a known secondary repost/social/aggregator host."
+  def secondary_repost_host?(host) when is_binary(host) do
+    host_down = host |> String.downcase() |> String.trim_trailing(".")
+
+    Enum.any?(@secondary_repost_hosts, fn blocked ->
+      host_down == blocked or String.ends_with?(host_down, "." <> blocked)
+    end)
+  end
+
+  def secondary_repost_host?(_host), do: false
+
+  defp implicit_and_limit_rules(args, binding, ctx, user, path) do
+    now_ms = SystemsClock.system_time(:millisecond)
+    implicit? = args["implicit"] == true
+
+    if implicit? do
+      with :ok <- valid_implicit_source(args, binding),
+           :ok <- check_implicit_capacity(ctx, user, path),
+           {:ok, limits} <- resolve_implicit_limits(args, now_ms) do
+        {:ok, Map.put(binding, "implicit", true), limits}
+      end
+    else
+      with {:ok, limits} <- resolve_explicit_limits(args, now_ms) do
+        {:ok, Map.delete(binding, "implicit"), limits}
+      end
+    end
+  end
+
+  defp valid_implicit_source(args, %{"toolkit" => "web"}) do
+    interval = args["poll_interval_ms"]
+    query = get_in(args, ["source", "arguments", "query"])
+    urls = web_watch_urls(get_in(args, ["source", "arguments"]) || %{})
+
+    pii_clean? =
+      if is_binary(query) do
+        not Regex.match?(@implicit_pii_email_re, query) and
+          not Regex.match?(@implicit_pii_digits_re, query)
+      else
+        true
+      end
+
+    urls_clean? =
+      if urls != [] do
+        not Enum.any?(urls, fn u ->
+          case URI.parse(u) do
+            %URI{host: h} when is_binary(h) -> secondary_repost_host?(h)
+            _ -> true
+          end
+        end)
+      else
+        true
+      end
+
+    if is_nil(args["trigger"]) and interval == @implicit_watch_poll_ms and pii_clean? and
+         urls_clean? do
+      :ok
+    else
+      {:error, :invalid_implicit_watch}
+    end
+  end
+
+  defp valid_implicit_source(_args, _binding), do: {:error, :invalid_implicit_watch}
+
+  defp check_implicit_capacity(ctx, user, path) do
+    case Store.proactive_monitors(ctx.agent_id) do
+      {:ok, rows} ->
+        active_implicit =
+          Enum.count(rows, fn row ->
+            row["status"] in ~w(active paused) and
+              row["elf_path"] != path and
+              get_in(row, ["config", "comma_proactive", "user_id"]) == user and
+              get_in(row, ["config", "comma_proactive", "implicit"]) == true
+          end)
+
+        if active_implicit < @implicit_watch_limit,
+          do: :ok,
+          else: {:error, :implicit_watch_limit_reached}
+
+      error ->
+        error
+    end
+  end
+
+  defp resolve_implicit_limits(args, now_ms) do
+    ends_at =
+      case args["ends_at_ms"] do
+        nil ->
+          {:ok, now_ms + @implicit_watch_default_ttl_ms}
+
+        ts
+        when is_integer(ts) and ts >= now_ms + 3_600_000 and
+               ts <= now_ms + @implicit_watch_max_ttl_ms ->
+          {:ok, ts}
+
+        _ ->
+          {:error, :invalid_implicit_watch}
+      end
+
+    max_runs =
+      case args["max_runs"] do
+        nil -> {:ok, @implicit_watch_default_max_runs}
+        n when is_integer(n) and n in 1..@implicit_watch_max_runs -> {:ok, n}
+        _ -> {:error, :invalid_implicit_watch}
+      end
+
+    with {:ok, ea} <- ends_at, {:ok, mr} <- max_runs do
+      {:ok, %{ends_at: ea, max_runs: mr}}
+    end
+  end
+
+  defp resolve_explicit_limits(args, now_ms) do
+    ends_at =
+      case args["ends_at_ms"] do
+        nil -> {:ok, nil}
+        ts when is_integer(ts) and ts > now_ms -> {:ok, ts}
+        _ -> {:error, :invalid_proactive_watch}
+      end
+
+    max_runs =
+      case args["max_runs"] do
+        nil -> {:ok, nil}
+        n when is_integer(n) and n in 1..20 -> {:ok, n}
+        _ -> {:error, :invalid_proactive_watch}
+      end
+
+    with {:ok, ea} <- ends_at, {:ok, mr} <- max_runs do
+      {:ok, %{ends_at: ea, max_runs: mr}}
+    end
+  end
 
   defp poll_interval_supported(interval, %{"toolkit" => "web"}) do
     if is_integer(interval) and interval >= @web_watch_min_poll_ms,
@@ -826,7 +1042,7 @@ defmodule CommaWeb.ProactiveWatch do
 
   defp mime_preview(_), do: nil
 
-  defp program(args, ctx, _workspace, user, home, binding) do
+  defp program(args, ctx, _workspace, user, home, binding, limits) do
     path = "/loops/proactive/" <> args["key"] <> ".elf"
 
     existing =
@@ -866,6 +1082,8 @@ defmodule CommaWeb.ProactiveWatch do
         "elf_path" => path,
         "elf_sha256" => committed["artifact_sha256"],
         "composio_trigger" => nil,
+        "ends_at" => limits.ends_at,
+        "max_runs" => limits.max_runs,
         "config" => %{
           "comma_proactive" => binding,
           "watch_id" => id,
@@ -1015,6 +1233,7 @@ defmodule CommaWeb.ProactiveWatch do
       is_binary(args["key"]) and Regex.match?(~r/^[a-z0-9_-]{1,80}$/, args["key"]) and
         is_binary(args["source_ref"]) and byte_size(args["source_ref"]) in 1..500 and
         is_binary(args["intent"]) and byte_size(args["intent"]) in 1..500 and
+        (is_nil(args["implicit"]) or is_boolean(args["implicit"])) and
         is_map(source) and is_map(source["arguments"]) and
         byte_size(Jason.encode!([source, args["related"]])) <= 5000 and
         is_integer(interval) and (interval == 0 or interval in 60_000..86_400_000) and

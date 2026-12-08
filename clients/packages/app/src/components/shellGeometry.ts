@@ -12,6 +12,7 @@ export const commaSidebarRailWidth = LEFT_RAIL_WIDTH;
 export const commaChatSidebarDefaultWidth = RIGHT_SIDEBAR_DEFAULT_WIDTH;
 export const commaChatSidebarMinWidth = RIGHT_SIDEBAR_MIN_WIDTH;
 export const commaChatSidebarMaxWidth = RIGHT_SIDEBAR_MAX_WIDTH;
+export const commaSplitPanelGap = 8;
 export const commaDefaultPrimaryContentMinWidth = 240;
 // Home keeps its chat column at least this wide; below that the rails are
 // eaten by the drag (see .comma-home-layout in styles.css) and the Chat Sidebar
@@ -149,7 +150,9 @@ export function chatSidebarMaxWidthForFrame({
   if (frameWidth <= 0) return undefined;
   return Math.max(
     commaChatSidebarMinWidth,
-    Math.floor(frameWidth - appSidebarFloor - primaryContentMinWidth)
+    Math.floor(
+      frameWidth - appSidebarFloor - primaryContentMinWidth - commaSplitPanelGap
+    )
   );
 }
 
@@ -169,7 +172,9 @@ export function railFitsFrame({
   primaryContentMinWidth: number;
 }) {
   if (frameWidth <= 0) return true;
-  const trailingMinWidth = chatSidebarOpen ? commaChatSidebarMinWidth : 0;
+  const trailingMinWidth = chatSidebarOpen
+    ? commaChatSidebarMinWidth + commaSplitPanelGap
+    : 0;
   return (
     frameWidth >= commaSidebarRailWidth + primaryContentMinWidth + trailingMinWidth
   );

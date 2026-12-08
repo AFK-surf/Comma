@@ -552,6 +552,51 @@ defmodule SalixIM.TaskExecutionTest do
     end
   end
 
+  # A Feishu, Lark or Slack requester has no device timezone, so the Task card
+  # showed an interval Loop's next run in UTC.
+  test "a Router can state the requester's timezone for the Task card, never as local time", f do
+    create = fn params ->
+      Provider.call_api(f.router, "internal", "internal.task.create", %{
+        "connect_id" => "internal",
+        "tool_context" => router_context_saying(f, "每 15 分钟查一次余额"),
+        "params" =>
+          Map.merge(
+            %{"agent_id" => f.worker, "content" => "查余额", "runs_on" => %{"kind" => "salix"}},
+            params
+          )
+      })
+    end
+
+    assert {:error, message} = create.(%{"requester_timezone" => "Shanghai"})
+    assert message =~ "requester_timezone must be an IANA timezone name"
+
+    assert {:ok, %{"conversation_id" => id}} =
+             create.(%{"requester_timezone" => "Asia/Shanghai"})
+
+    {:ok, task} = Conversations.get_group_conversation(f.group, id)
+    assert get_in(task, ["metadata", "origin", "stated_timezone"]) == "Asia/Shanghai"
+    refute get_in(task, ["metadata", "origin", "client_timezone"])
+  end
+
+  # A Feishu, Lark or Slack requester has no device timezone: a cron Loop that
+  # names none runs in the timezone the Router stated for them.
+  test "a cron Loop without a timezone runs in the requester's stated timezone", f do
+    assert {:ok, %{"loop" => %{"cadence" => cadence}}} =
+             Provider.call_api(f.router, "internal", "internal.task.create", %{
+               "connect_id" => "internal",
+               "tool_context" => router_context_saying(f, "每天早上 9 点查一次余额"),
+               "params" => %{
+                 "agent_id" => f.worker,
+                 "content" => "查余额",
+                 "runs_on" => %{"kind" => "salix"},
+                 "requester_timezone" => "Asia/Shanghai",
+                 "loop" => %{"cadence" => %{"cron" => "0 9 * * *"}}
+               }
+             })
+
+    assert cadence == %{"cron" => "0 9 * * *", "timezone" => "Asia/Shanghai"}
+  end
+
   test "Task admission rejects unsupported scopes and cannot widen an exact retry", f do
     context = router_request_context(f)
     params = task_params(f)

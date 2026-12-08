@@ -8210,6 +8210,46 @@
         "postgres.index/salix_tenant_purge_queue_due_idx=valid"
       ],
       "repair": "rerun_step"
+    },
+    {
+      "id": "salix-20261208150100",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261208150100,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261208150100_remove_orphaned_cloud_vm_stations.exs",
+      "checksum": "sha256:b5522c616b724a76d0df803630a4578b04972749f58801eae886ff1e8266c88e",
+      "execution": {
+        "transactional": true,
+        "idempotent": true,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.salix_store.migration-ledger/20261208150100=orphaned-cloud-vm-stations-removed"
+      ],
+      "repair": "rerun_step"
+    },
+    {
+      "id": "bridge-20261208140000",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261208140000,
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261208140000_add_org_pay_per_use_fallback.exs",
+      "checksum": "sha256:0dc84217d6b7cdcf67af417ec261fe3af5eccc6d1b99d950fc037302bc443624",
+      "postconditions": [
+        "bridge_for_teams.migration-ledger/20261208140000=applied-and-schema-ready"
+      ]
+    },
+    {
+      "id": "bridge-20261208150000",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261208150000,
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261208150000_create_dashboard_versions.exs",
+      "checksum": "sha256:9f3687c48aa09b7abca70165702ef8172f7669741a9377e6e14303314980cc0d",
+      "postconditions": [
+        "bridge_for_teams.migration-ledger/20261208150000=applied-and-schema-ready"
+      ]
     }
   ],
   "orderingConstraints": [

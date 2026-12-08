@@ -1,0 +1,1090 @@
+// The Chat Sidebar's tabs (app chat-sidebar/ChatSidebarContext.tsx, ChatSidebar.tsx `kindOrderedTabs`): one strip of what
+// is open beside a conversation (the Tasks, the files previewed, the Mini Apps, the screens, the session histories, the
+// branches' changes, the still.fail chats and emails, the web pages and terminals), the ones pinned first.
+// Each conversation keeps a sidebar of its own (`chatSidebarHostKey`): whether it is open, its tabs, the one shown and
+// the ones pinned. `AppModel`'s signals hold the one beside the route now; the others are kept here, the latest 32.
+
+import "signals"
+
+///|
+/// How many conversations keep a sidebar, and how many web pages all of them hold
+/// (capability-leaves.ts `maxBrowserSidebarSessionsPerOwner`).
+pub let sidebar_hosts_kept : Int = 32
+
+///|
+/// How many session histories a conversation's sidebar holds (ChatSidebarContext.tsx openSessionHistory).
+pub let sidebar_histories_kept : Int = 24
+
+///|
+/// A participant's session history open in the sidebar (ChatSidebarHistoryPage): whose, in which conversation, by the
+/// name its tab has.
+#derive(Eq, Debug)
+pub struct HistoryTab {
+  pub conversation : String
+  pub participant : String
+  pub name : String
+}
+
+///|
+/// A Task's conversation open in the sidebar (ChatSidebarConversationTarget): its id and the title it was opened by (""
+/// none: the list names it).
+#derive(Eq, Debug)
+pub struct TaskTab {
+  task : String
+  title : String
+}
+
+///|
+/// A coding Task's changes (ChatSidebarChangesPage): its session branch and the one it starts from, its repository
+/// (`owner/name`), each "" where not said, the file shown first ("" none), and how many times it was opened (each reads
+/// the changes again).
+#derive(Eq, Debug)
+pub struct ChangesTab {
+  task : String
+  branch : String
+  base : String
+  repo : String
+  file : String
+  revision : Int
+}
+
+///|
+/// A computer's screen (ChatSidebarScreenPage): its Device, and the Task whose sandbox it is ("" a computer's own).
+#derive(Eq, Debug)
+pub struct ScreenTab {
+  device : String
+  task : String
+}
+
+///|
+/// A link read in the sidebar: a still.fail chat's or an email's (`kind`: `link_tab_kind`), by its address and its title
+/// once read ("" not yet).
+#derive(Eq, Debug)
+pub struct LinkTab {
+  kind : String
+  href : String
+  title : String
+}
+
+///|
+/// A Mini App run beside the chat (ChatSidebarAppPage): the app, its workspace ("" the one worked in), its name.
+#derive(Eq, Debug)
+pub struct AppTab {
+  app : String
+  workspace : String
+  name : String
+}
+
+///|
+/// A tab that is no file, session history or web page.
+#derive(Eq, Debug)
+pub enum SideTab {
+  Task(TaskTab)
+  App(AppTab)
+  Screen(ScreenTab)
+  Changes(ChangesTab)
+  Link(LinkTab)
+}
+
+///|
+/// Its id in the strip: one tab per Task, app, Device, branch and link.
+pub fn SideTab::id(self : SideTab) -> String {
+  match self {
+    SideTab::Task(t) => "task:" + t.task
+    SideTab::App(a) => "app:" + a.app
+    SideTab::Screen(s) => "screen:" + s.device
+    SideTab::Changes(c) => "changes:" + c.task
+    SideTab::Link(l) => l.kind + ":" + l.href
+  }
+}
+
+// (its kind, as the strip orders them (ChatSidebar.tsx `kindOrderedTabs`): files come between Tasks and apps, session
+// histories between screens and changes, web pages last)
+fn SideTab::kind(self : SideTab) -> Int {
+  match self {
+    SideTab::Task(_) => 0
+    SideTab::App(_) => 1
+    SideTab::Screen(_) => 2
+    SideTab::Changes(_) => 3
+    SideTab::Link(l) => if l.kind == "stillfail" { 4 } else { 5 }
+  }
+}
+
+// (how many of a kind a conversation's sidebar holds: three apps run at once, four screens, 24 of the others)
+fn SideTab::most(self : SideTab) -> Int {
+  match self {
+    SideTab::App(_) => 3
+    SideTab::Screen(_) => 4
+    _ => sidebar_histories_kept
+  }
+}
+
+///|
+/// What a tab of the strip shows.
+#derive(Eq, Debug)
+pub enum SidebarItem {
+  SideFile(String)
+  SideHistory(HistoryTab)
+  SidePage(BrowserTab)
+  SideMore(SideTab)
+}
+
+///|
+/// Its id in the strip (ChatSidebar.tsx's tab ids).
+pub fn SidebarItem::id(self : SidebarItem) -> String {
+  match self {
+    SidebarItem::SideFile(k) => "file:" + k
+    SidebarItem::SideHistory(h) => "history:" + h.conversation + ":" + h.participant
+    SidebarItem::SidePage(p) => "page:\{p.id}"
+    SidebarItem::SideMore(t) => t.id()
+  }
+}
+
+///|
+/// What the sidebar shows under its strip: a tab's, the Task's context, its files or the workers running, or nothing
+/// open (ChatSidebarEmptyState).
+#derive(Eq, Debug)
+pub enum SidebarPanel {
+  PanelItem(SidebarItem)
+  PanelContext
+  PanelFiles
+  PanelWorkers
+  PanelEmpty
+}
+
+///|
+/// The sidebar as it is drawn: whose it is, its tabs in the strip's order, the ids pinned, and what it shows.
+#derive(Eq, Debug)
+pub struct SidebarView {
+  pub host : String
+  pub items : Array[SidebarItem]
+  pub pinned : Array[String]
+  pub panel : SidebarPanel
+}
+
+///|
+/// The id of the tab shown ("": none).
+pub fn SidebarView::active(self : SidebarView) -> String {
+  match self.panel {
+    SidebarPanel::PanelItem(i) => i.id()
+    _ => ""
+  }
+}
+
+///|
+/// What is done to the sidebar's tabs, each by its id.
+#derive(Eq, Debug)
+pub enum SidebarAct {
+  SelectTab(String)
+  CloseTab(String)
+  CloseOtherTabs(String)
+  CloseTabsRight(String)
+  PinTab(String, Bool)
+  // (a web page's address open again in a tab right after it)
+  DuplicateTab(String)
+  // (the tab after or before the one shown, round past the ends)
+  StepTab(Int)
+  OpenHistory(HistoryTab)
+  // A Task's conversation beside the one shown (a reference to it pressed); on its own page instead, its tab closed;
+  // words sent into it from there.
+  OpenTask(String)
+  ExpandTask(String)
+  SendTask(String, String)
+  // A coding Task's changes, at a file ("" none).
+  OpenChanges(String, String)
+  // A still.fail chat or an email by its address; a Mini App.
+  OpenLink(String)
+  OpenApp(AppTab)
+  // What the host's web view says of a web page (its tab's id): the address it is at now and its title, as a link
+  // followed, a redirect or the page itself changed them.
+  PageAt(Int, String, String)
+  // Who drives a web page as its host says it (None: no Agent has it), and the person taking it from the Agent or
+  // handing it back.
+  PageControl(Int, Option[BrowserControl])
+  TakeControl(Int)
+  ReturnControl(Int)
+}
+
+///|
+/// Who drives a web page an Agent works in (RightSidebarBrowserControlToolbar.tsx `agentControl`): the Agent, or the
+/// person who took it over.
+#derive(Eq, Debug)
+pub enum BrowserControl {
+  ByAgent
+  ByHuman
+}
+
+#derive(Eq, Debug)
+struct SidebarSession {
+  open : Bool
+  tab : SidebarTab
+  files : PreviewTabs
+  pages : Array[BrowserTab]
+  page_at : Int
+  histories : Array[HistoryTab]
+  history_at : String
+  tabs : Array[SideTab]
+  tab_at : String
+  pinned : Array[String]
+}
+
+fn sidebar_session_new() -> SidebarSession {
+  SidebarSession::{ open: false, tab: SidebarTab::Context, files: PreviewTabs::new(), pages: [], page_at: 0, histories: [], history_at: "", tabs: [], tab_at: "", pinned: [] }
+}
+
+///|
+/// The sidebar's own state beside `AppModel`'s signals: whose it is now, its histories and the tabs pinned, and the
+/// other conversations' (the one left last at the end).
+pub struct SidebarBook {
+  host : signals::Signal[String]
+  histories : signals::Signal[Array[HistoryTab]]
+  history_at : signals::Signal[String]
+  // (the tabs that are no file, session history or web page, and the one of them shown)
+  tabs : signals::Signal[Array[SideTab]]
+  tab_at : signals::Signal[String]
+  pinned : signals::Signal[Array[String]]
+  // (the web pages that are a Task's terminal, by their tab's id: no address bar, one per Task)
+  terminals : signals::Signal[Array[(Int, String)]]
+  // (the web pages an Agent works in, by their tab's id, and who drives each)
+  control : signals::Signal[Array[(Int, BrowserControl)]]
+  // (one more each time a web page of any conversation's sidebar opened or went: the host lets go of the web views of
+  // the pages gone, `AppModel::browser_pages_all`)
+  pages_rev : signals::Signal[Int]
+  priv mut kept : Array[(String, SidebarSession)]
+}
+
+fn SidebarBook::new(host : String) -> SidebarBook {
+  SidebarBook::{ host: signals::signal(host), histories: signals::signal([]), history_at: signals::signal(""), tabs: signals::signal([]), tab_at: signals::signal(""), pinned: signals::signal([]), terminals: signals::signal([]), control: signals::signal([]), pages_rev: signals::signal(0), kept: [] }
+}
+
+///|
+/// Whose sidebar a route shows (useRegisterChatSidebarHost): the conversation's open there, by its id, else the page's
+/// one (Home, the Tasks board, Drive, Apps), else the one the other pages share.
+pub fn sidebar_host(r : Route) -> String {
+  match r {
+    Route::Chat(id) | Route::Tasks(_, _, Some(id)) | Route::InboxOpen(id) => id
+    Route::Home => "home"
+    Route::Tasks(_, _, None) => "place:tasks"
+    Route::Place(Nav::Drive) => "place:drive"
+    Route::Place(Nav::Apps) => "place:apps"
+    _ => "place:"
+  }
+}
+
+// (the last `most` of `xs`)
+fn latest[T](xs : Array[T], most : Int) -> Array[T] {
+  let out : Array[T] = []
+  for n, x in xs {
+    if n >= xs.length() - most {
+      out.push(x)
+    }
+  }
+  out
+}
+
+// (the item after the one closed, or the last: ChatSidebarContext.tsx's `Math.min(index, length - 1)`)
+fn after_closed[T](kept : Array[T], at : Int) -> Option[T] {
+  if kept.length() == 0 { None } else { Some(kept[if at < kept.length() { at } else { kept.length() - 1 }]) }
+}
+
+///|
+/// The tabs in the strip's order: the pinned ones as they were pinned, then by kind (ChatSidebar.tsx
+/// `kindOrderedTabs`): Tasks, files, apps, screens, session histories (while this device shows them), changes, still.fail
+/// chats, emails and web pages.
+pub fn AppModel::sidebar_items(self : AppModel) -> Array[SidebarItem] {
+  let all : Array[SidebarItem] = []
+  let more = self.sidebar.tabs.get()
+  let of_kinds = fn(from : Int, to : Int) {
+    for k in from..<(to + 1) {
+      for t in more {
+        if t.kind() == k {
+          all.push(SidebarItem::SideMore(t))
+        }
+      }
+    }
+  }
+  of_kinds(0, 0)
+  for k in self.more.preview_tabs.get().tabs {
+    all.push(SidebarItem::SideFile(k))
+  }
+  of_kinds(1, 2)
+  if self.session_history_enabled() {
+    for h in self.sidebar.histories.get() {
+      all.push(SidebarItem::SideHistory(h))
+    }
+  }
+  of_kinds(3, 5)
+  for p in self.ui.browser_tabs.get() {
+    all.push(SidebarItem::SidePage(p))
+  }
+  let pinned = self.sidebar.pinned.get()
+  let out : Array[SidebarItem] = []
+  for id in pinned {
+    for i in all {
+      if i.id() == id {
+        out.push(i)
+      }
+    }
+  }
+  for i in all {
+    if !pinned.contains(i.id()) {
+      out.push(i)
+    }
+  }
+  out
+}
+
+///|
+/// The sidebar beside the route now. What is chosen and has nothing to show falls to the first tab there is, so it is
+/// never empty beside open tabs; with none, the Task's context beside a Task, else nothing open.
+pub fn AppModel::sidebar_view(self : AppModel) -> SidebarView {
+  let items = self.sidebar_items()
+  let host = self.sidebar.host.get()
+  let want = match self.sidebar_tab.get() {
+    SidebarTab::Files => match self.more.preview_tabs.get().active { Some(k) => "file:" + k; None => "" }
+    SidebarTab::History => self.sidebar.history_at.get()
+    SidebarTab::Browser => "page:\{self.ui.browser_at.get()}"
+    SidebarTab::Tabs => self.sidebar.tab_at.get()
+    _ => ""
+  }
+  let mut panel = if items.length() > 0 { SidebarPanel::PanelItem(items[0]) } else { SidebarPanel::PanelEmpty }
+  for i in items {
+    if i.id() == want {
+      panel = SidebarPanel::PanelItem(i)
+    }
+  }
+  match self.sidebar_tab.get() {
+    SidebarTab::Files => if want == "" { panel = SidebarPanel::PanelFiles }
+    SidebarTab::Workers => panel = SidebarPanel::PanelWorkers
+    SidebarTab::Context => if find_task(self.tasks.get(), host) != None { panel = SidebarPanel::PanelContext }
+    _ => ()
+  }
+  SidebarView::{ host, items, pinned: self.sidebar.pinned.get(), panel }
+}
+
+fn AppModel::sidebar_now(self : AppModel) -> SidebarView {
+  signals::untracked(fn() { self.sidebar_view() })
+}
+
+// (the session history shown read by the host, where what it read last is another's;
+// leaving History or closing the right sidebar closes any open history SSE stream immediately
+// while preserving the last loaded snapshot in case the reader switches back to the tab)
+fn AppModel::sidebar_read(self : AppModel) -> Array[Effect] {
+  let open = signals::untracked(fn() { self.right_sidebar_open.get() })
+  match self.sidebar_now().panel {
+    SidebarPanel::PanelItem(SidebarItem::SideHistory(h)) if open => {
+      let here = match signals::untracked(fn() { self.more.session_history.get() }) {
+        Some(f) => f.conversation == h.conversation && f.participant == h.participant
+        None => false
+      }
+      let streaming = signals::untracked(fn() { self.more.history_stream_active.get() })
+      if here && streaming { [] } else { self.apply_more(MoreAct::Do(MoreCmd::LoadSessionHistory(h.conversation, h.participant, None))) }
+    }
+    _ => {
+      let streaming = signals::untracked(fn() { self.more.history_stream_active.get() })
+      if streaming { self.apply_more(MoreAct::Do(MoreCmd::StopSessionHistoryStream)) } else { [] }
+    }
+  }
+}
+
+fn AppModel::sidebar_opened(self : AppModel, open : Bool) -> Unit {
+  if signals::untracked(fn() { self.right_sidebar_open.get() }) != open {
+    self.right_sidebar_open.set(open)
+    self.refold()
+  }
+}
+
+fn AppModel::sidebar_select(self : AppModel, id : String) -> Array[Effect] {
+  for i in self.sidebar_now().items {
+    if i.id() == id {
+      match i {
+        SidebarItem::SideFile(k) => {
+          self.more.preview_tabs.set(signals::untracked(fn() { self.more.preview_tabs.get() }).open(k))
+          self.sidebar_tab.set(SidebarTab::Files)
+        }
+        SidebarItem::SideHistory(_) => {
+          self.sidebar.history_at.set(id)
+          self.sidebar_tab.set(SidebarTab::History)
+        }
+        SidebarItem::SidePage(p) => {
+          self.ui.browser_at.set(p.id)
+          self.sidebar_tab.set(SidebarTab::Browser)
+        }
+        SidebarItem::SideMore(_) => {
+          self.sidebar.tab_at.set(id)
+          self.sidebar_tab.set(SidebarTab::Tabs)
+        }
+      }
+      return self.sidebar_read()
+    }
+  }
+  []
+}
+
+// (tabs closed, unpinned first: where the one shown goes with them, the next of its kind is shown, else a web page, a
+// session history or a file; with none left the sidebar closes: finishSidebarTabClose)
+fn AppModel::sidebar_close(self : AppModel, ids : Array[String]) -> Array[Effect] {
+  let before = self.sidebar_now()
+  let fx : Array[Effect] = []
+  let pins : Array[String] = []
+  for p in before.pinned {
+    if !ids.contains(p) {
+      pins.push(p)
+    }
+  }
+  if pins != before.pinned {
+    self.sidebar.pinned.set(pins)
+  }
+  let mut closed = false
+  for i in before.items {
+    if !ids.contains(i.id()) {
+      continue
+    }
+    closed = true
+    match i {
+      SidebarItem::SideFile(k) => self.more.preview_tabs.set(signals::untracked(fn() { self.more.preview_tabs.get() }).close(k))
+      SidebarItem::SideHistory(h) => {
+        let keep : Array[HistoryTab] = []
+        let mut at = 0
+        for n, x in signals::untracked(fn() { self.sidebar.histories.get() }) {
+          if x == h { at = n } else { keep.push(x) }
+        }
+        self.sidebar.histories.set(keep)
+        if signals::untracked(fn() { self.sidebar.history_at.get() }) == i.id() {
+          self.sidebar.history_at.set(match after_closed(keep, at) { Some(x) => SidebarItem::SideHistory(x).id(); None => "" })
+        }
+        match signals::untracked(fn() { self.more.session_history.get() }) {
+          Some(f) if f.conversation == h.conversation && f.participant == h.participant => {
+            for x in self.apply_more(MoreAct::Do(MoreCmd::CloseSessionHistory)) {
+              fx.push(x)
+            }
+          }
+          _ => ()
+        }
+      }
+      SidebarItem::SidePage(p) => {
+        let keep : Array[BrowserTab] = []
+        let mut at = 0
+        for n, x in signals::untracked(fn() { self.ui.browser_tabs.get() }) {
+          if x.id == p.id { at = n } else { keep.push(x) }
+        }
+        self.ui.browser_tabs.set(keep)
+        if signals::untracked(fn() { self.ui.browser_at.get() }) == p.id {
+          self.ui.browser_at.set(match after_closed(keep, at) { Some(x) => x.id; None => 0 })
+        }
+        self.page_controlled(p.id, None)
+        self.pages_changed()
+      }
+      SidebarItem::SideMore(t) => {
+        let keep : Array[SideTab] = []
+        // (the next of its kind is shown after it)
+        let kin : Array[SideTab] = []
+        let mut at = 0
+        for x in signals::untracked(fn() { self.sidebar.tabs.get() }) {
+          if x == t {
+            at = kin.length()
+          } else {
+            keep.push(x)
+            if x.kind() == t.kind() {
+              kin.push(x)
+            }
+          }
+        }
+        self.sidebar.tabs.set(keep)
+        if signals::untracked(fn() { self.sidebar.tab_at.get() }) == i.id() {
+          self.sidebar.tab_at.set(match after_closed(kin, at) { Some(x) => x.id(); None => "" })
+        }
+      }
+    }
+  }
+  if !closed {
+    return fx
+  }
+  if self.sidebar_now().items.length() == 0 {
+    self.sidebar_tab.set(SidebarTab::Context)
+    self.sidebar_opened(false)
+    return fx
+  }
+  if ids.contains(before.active()) {
+    let files = signals::untracked(fn() { self.more.preview_tabs.get() }).tabs.length() > 0
+    let histories = signals::untracked(fn() { self.session_history_enabled() && self.sidebar.histories.get().length() > 0 })
+    let pages = signals::untracked(fn() { self.ui.browser_tabs.get() }).length() > 0
+    let stays = match signals::untracked(fn() { self.sidebar_tab.get() }) {
+      SidebarTab::Files => files
+      SidebarTab::History => histories
+      SidebarTab::Browser => pages
+      SidebarTab::Tabs => signals::untracked(fn() { self.sidebar.tab_at.get() }) != ""
+      _ => false
+    }
+    if !stays {
+      if pages || histories || files {
+        self.sidebar_tab.set(if pages { SidebarTab::Browser } else if histories { SidebarTab::History } else { SidebarTab::Files })
+      } else {
+        let left = signals::untracked(fn() { self.sidebar.tabs.get() })
+        self.sidebar.tab_at.set(if left.length() > 0 { left[0].id() } else { "" })
+        self.sidebar_tab.set(SidebarTab::Tabs)
+      }
+    }
+    for x in self.sidebar_read() {
+      fx.push(x)
+    }
+  }
+  fx
+}
+
+// (the tabs other than `id` that close with "close others", or only those after it; a pinned one stays; the tab they are
+// closed around is shown where the one shown is among them)
+fn AppModel::sidebar_close_round(self : AppModel, id : String, right : Bool) -> Array[Effect] {
+  let v = self.sidebar_now()
+  let going = sidebar_closes_round(v, id, right)
+  let fx = if going.contains(v.active()) { self.sidebar_select(id) } else { [] }
+  for x in self.sidebar_close(going) {
+    fx.push(x)
+  }
+  fx
+}
+
+///|
+/// The tabs "close others" (or, `right`, "close to the right") of tab `id` closes: never a pinned one
+/// (RightSidebar.tsx `closableIds`).
+pub fn sidebar_closes_round(v : SidebarView, id : String, right : Bool) -> Array[String] {
+  let out : Array[String] = []
+  let mut past = !right
+  for i in v.items {
+    let x = i.id()
+    if x == id {
+      past = true
+    } else if past && !v.pinned.contains(x) {
+      out.push(x)
+    }
+  }
+  out
+}
+
+// (a tab's act)
+fn AppModel::sidebar_acted(self : AppModel, a : SidebarAct) -> Array[Effect] {
+  match a {
+    SidebarAct::SelectTab(id) => self.sidebar_select(id)
+    SidebarAct::CloseTab(id) => self.sidebar_close([id])
+    SidebarAct::CloseOtherTabs(id) => self.sidebar_close_round(id, false)
+    SidebarAct::CloseTabsRight(id) => self.sidebar_close_round(id, true)
+    SidebarAct::PinTab(id, on) => {
+      let now : Array[String] = []
+      for p in signals::untracked(fn() { self.sidebar.pinned.get() }) {
+        if p != id {
+          now.push(p)
+        }
+      }
+      if on {
+        now.push(id)
+      }
+      self.sidebar.pinned.set(now)
+      []
+    }
+    SidebarAct::DuplicateTab(id) => {
+      let next : Array[BrowserTab] = []
+      let mut copy = 0
+      for t in signals::untracked(fn() { self.ui.browser_tabs.get() }) {
+        next.push(t)
+        if SidebarItem::SidePage(t).id() == id && t.url != "" && signals::untracked(fn() { self.terminal_of(t.id) }) == "" {
+          copy = self.ui.next()
+          next.push(BrowserTab::{ id: copy, url: t.url, title: t.title })
+        }
+      }
+      if copy != 0 {
+        self.ui.browser_tabs.set(next)
+        self.ui.browser_at.set(copy)
+        self.sidebar_tab.set(SidebarTab::Browser)
+        self.sidebar_pages_held()
+      }
+      []
+    }
+    SidebarAct::StepTab(by) => {
+      let v = self.sidebar_now()
+      if v.items.length() == 0 {
+        return []
+      }
+      let mut at = -1
+      for n, i in v.items {
+        if i.id() == v.active() {
+          at = n
+        }
+      }
+      let next = if at < 0 { if by > 0 { 0 } else { v.items.length() - 1 } } else { palette_move(at, by, v.items.length()) }
+      self.sidebar_select(v.items[next].id())
+    }
+    SidebarAct::OpenHistory(h) => {
+      let id = SidebarItem::SideHistory(h).id()
+      let next : Array[HistoryTab] = []
+      let mut there = false
+      for x in signals::untracked(fn() { self.sidebar.histories.get() }) {
+        if SidebarItem::SideHistory(x).id() == id {
+          next.push(h)
+          there = true
+        } else {
+          next.push(x)
+        }
+      }
+      if !there {
+        next.push(h)
+      }
+      self.sidebar.histories.set(latest(next, sidebar_histories_kept))
+      self.sidebar_opened(true)
+      self.sidebar_select(id)
+    }
+    SidebarAct::OpenTask(id) => {
+      // (the conversation shown is open already)
+      if id == "" || id == signals::untracked(fn() { self.sidebar.host.get() }) {
+        return []
+      }
+      let title = match find_task(signals::untracked(fn() { self.tasks.get() }), id) { Some(t) => t.title; None => signals::untracked(fn() { self.thread_title(id) }) }
+      self.sidebar_open_tab(SideTab::Task(TaskTab::{ task: id, title }))
+    }
+    SidebarAct::ExpandTask(id) => {
+      let fx = self.sidebar_close(["task:" + id])
+      for x in self.dispatch(AppAction::Navigate(Route::Tasks(signals::untracked(fn() { self.tasks_view.get() }), None, Some(id)))) {
+        fx.push(x)
+      }
+      fx
+    }
+    SidebarAct::SendTask(id, words) => self.send_into(id, words)
+    SidebarAct::OpenChanges(task, file) => {
+      let mut revision = 1
+      for t in signals::untracked(fn() { self.sidebar.tabs.get() }) {
+        match t {
+          SideTab::Changes(c) if c.task == task => revision = c.revision + 1
+          _ => ()
+        }
+      }
+      let (branch, base, repo) = match signals::untracked(fn() { self.coding_task(task) }) {
+        Some(c) => match c.sandbox { Some(s) => (s.branch, s.base, s.repo()); None => ("", "", "") }
+        None => ("", "", "")
+      }
+      self.sidebar_open_tab(SideTab::Changes(ChangesTab::{ task, branch, base, repo, file, revision }))
+    }
+    SidebarAct::OpenLink(href) => {
+      let kind = link_tab_kind(href)
+      let at = href.trim(" \t\r\n").to_string()
+      if kind == "" {
+        return []
+      }
+      // (one open already keeps the title it was read by)
+      let mut title = ""
+      for t in signals::untracked(fn() { self.sidebar.tabs.get() }) {
+        match t {
+          SideTab::Link(l) if l.href == at => title = l.title
+          _ => ()
+        }
+      }
+      self.sidebar_open_tab(SideTab::Link(LinkTab::{ kind, href: at, title }))
+    }
+    SidebarAct::OpenApp(a) => self.sidebar_open_tab(SideTab::App(a))
+    SidebarAct::PageAt(id, url, title) => {
+      self.page_said(id, url, title)
+      []
+    }
+    SidebarAct::PageControl(id, who) => {
+      self.page_controlled(id, who)
+      []
+    }
+    // (only a page an Agent has is taken, only one taken is handed back)
+    SidebarAct::TakeControl(id) => {
+      if self.browser_control_now(id) == Some(BrowserControl::ByAgent) {
+        self.page_controlled(id, Some(BrowserControl::ByHuman))
+      }
+      []
+    }
+    SidebarAct::ReturnControl(id) => {
+      if self.browser_control_now(id) == Some(BrowserControl::ByHuman) {
+        self.page_controlled(id, Some(BrowserControl::ByAgent))
+      }
+      []
+    }
+  }
+}
+
+// (a tab opened, or brought to the front as it is now: the sidebar open on it)
+fn AppModel::sidebar_open_tab(self : AppModel, t : SideTab) -> Array[Effect] {
+  let id = t.id()
+  let next : Array[SideTab] = []
+  let mut there = false
+  let mut kin = 0
+  for x in signals::untracked(fn() { self.sidebar.tabs.get() }) {
+    if x.id() == id {
+      next.push(t)
+      there = true
+    } else {
+      next.push(x)
+      if x.kind() == t.kind() {
+        kin += 1
+      }
+    }
+  }
+  if !there {
+    next.push(t)
+    // (past what its kind holds the oldest go)
+    let mut over = kin + 1 - t.most()
+    let kept : Array[SideTab] = []
+    for x in next {
+      if over > 0 && x.kind() == t.kind() {
+        over -= 1
+      } else {
+        kept.push(x)
+      }
+    }
+    self.sidebar.tabs.set(kept)
+  } else {
+    self.sidebar.tabs.set(next)
+  }
+  self.sidebar_opened(true)
+  self.sidebar_select(id)
+}
+
+// (a link's tab named by what it was read as)
+fn AppModel::links_named(self : AppModel, read : Array[(String, LinkView)]) -> Unit {
+  let now = signals::untracked(fn() { self.sidebar.tabs.get() })
+  let next : Array[SideTab] = []
+  for t in now {
+    next.push(match t {
+      SideTab::Link(l) => {
+        let mut title = l.title
+        for r in read {
+          if r.0 == l.href {
+            match r.1 {
+              LinkView::LinkMail(m) => title = m.title
+              LinkView::LinkStillfail(s) => title = s.title
+              _ => ()
+            }
+          }
+        }
+        SideTab::Link(LinkTab::{ ..l, title })
+      }
+      _ => t
+    })
+  }
+  if next != now {
+    self.sidebar.tabs.set(next)
+  }
+}
+
+///|
+/// The Task web page `id` is the terminal of ("" a web page).
+pub fn AppModel::terminal_of(self : AppModel, id : Int) -> String {
+  for t in self.sidebar.terminals.get() {
+    if t.0 == id {
+      return t.1
+    }
+  }
+  ""
+}
+
+// (a Task's terminal: its one tab brought to the front at the address it answers at now, else a new one)
+fn AppModel::open_terminal(self : AppModel, task : String, url : String) -> Array[Effect] {
+  let pages = signals::untracked(fn() { self.ui.browser_tabs.get() })
+  for p in pages {
+    if signals::untracked(fn() { self.terminal_of(p.id) }) == task {
+      let next : Array[BrowserTab] = []
+      for x in pages {
+        next.push(if x.id == p.id { BrowserTab::{ ..x, url } } else { x })
+      }
+      self.ui.browser_tabs.set(next)
+      self.sidebar_opened(true)
+      return self.sidebar_select("page:\{p.id}")
+    }
+  }
+  let id = self.ui.next()
+  let next = pages.copy()
+  next.push(BrowserTab::{ id, url, title: "" })
+  self.ui.browser_tabs.set(next)
+  let terminals = signals::untracked(fn() { self.sidebar.terminals.get() }).copy()
+  terminals.push((id, task))
+  self.sidebar.terminals.set(latest(terminals, sidebar_hosts_kept))
+  self.sidebar_pages_held()
+  self.sidebar_opened(true)
+  self.sidebar_select("page:\{id}")
+}
+
+///|
+/// The Task whose conversation the sidebar shows beside the route's ("" none): the host keeps it open as the route's is.
+pub fn AppModel::side_task(self : AppModel) -> String {
+  if !self.right_sidebar_open.get() {
+    return ""
+  }
+  match self.sidebar_view().panel {
+    SidebarPanel::PanelItem(SidebarItem::SideMore(SideTab::Task(t))) => t.task
+    _ => ""
+  }
+}
+
+// (words sent into `thread`, wherever it is shown: what `Send` does for the route's)
+fn AppModel::send_into(self : AppModel, thread : String, words : String) -> Array[Effect] {
+  let w = words.trim(" ").to_string()
+  if w == "" && signals::untracked(fn() { self.attachments_for(thread) }).length() == 0 {
+    return []
+  }
+  match self.words_with_attachments(thread, w) {
+    Some(all) =>
+      match signals::untracked(fn() { self.reply_target.get() }) {
+        Some(t) if t.thread == thread => {
+          self.reply_target.set(None)
+          [Effect::SendReply(thread, all, t.message_id)]
+        }
+        _ => [Effect::SendMessage(thread, all)]
+      }
+    None => []
+  }
+}
+
+// --- The web pages as their host says them ---------------------------------------------------------------------------
+
+// (`t` at `url` titled `title`: "" for an address keeps the one it has, as a host that has not said where it is yet)
+fn page_at(t : BrowserTab, url : String, title : String) -> BrowserTab {
+  BrowserTab::{ ..t, url: if url == "" { t.url } else { url }, title }
+}
+
+// (the host's word of page `id`, in the sidebar shown or in one kept for another conversation)
+fn AppModel::page_said(self : AppModel, id : Int, url : String, title : String) -> Unit {
+  let now = signals::untracked(fn() { self.ui.browser_tabs.get() })
+  let next : Array[BrowserTab] = []
+  for t in now {
+    next.push(if t.id == id { page_at(t, url, title) } else { t })
+  }
+  if next != now {
+    self.ui.browser_tabs.set(next)
+    return
+  }
+  for n, k in self.sidebar.kept {
+    let pages : Array[BrowserTab] = []
+    for t in k.1.pages {
+      pages.push(if t.id == id { page_at(t, url, title) } else { t })
+    }
+    if pages != k.1.pages {
+      self.sidebar.kept[n] = (k.0, SidebarSession::{ ..k.1, pages })
+    }
+  }
+}
+
+fn AppModel::page_controlled(self : AppModel, id : Int, who : Option[BrowserControl]) -> Unit {
+  let now = signals::untracked(fn() { self.sidebar.control.get() })
+  let next : Array[(Int, BrowserControl)] = []
+  for c in now {
+    if c.0 != id {
+      next.push(c)
+    }
+  }
+  match who {
+    Some(w) => next.push((id, w))
+    None => ()
+  }
+  if next != now {
+    self.sidebar.control.set(next)
+  }
+}
+
+fn AppModel::browser_control_now(self : AppModel, id : Int) -> Option[BrowserControl] {
+  signals::untracked(fn() { self.browser_control(id) })
+}
+
+///|
+/// Who drives web page `id` while an Agent works in it: None where no Agent has it (no control strip).
+pub fn AppModel::browser_control(self : AppModel, id : Int) -> Option[BrowserControl] {
+  for c in self.sidebar.control.get() {
+    if c.0 == id {
+      return Some(c.1)
+    }
+  }
+  None
+}
+
+fn AppModel::pages_changed(self : AppModel) -> Unit {
+  self.sidebar.pages_rev.set(signals::untracked(fn() { self.sidebar.pages_rev.get() }) + 1)
+}
+
+///|
+/// The ids of the web pages open in any conversation's sidebar, the one shown and the ones kept: the host keeps a web
+/// view for each (its page, form and scroll as they were left) and lets go of the rest. Read again as any opens or goes.
+pub fn AppModel::browser_pages_all(self : AppModel) -> Array[Int] {
+  let _ = self.sidebar.pages_rev.get()
+  let out : Array[Int] = []
+  for t in self.ui.browser_tabs.get() {
+    out.push(t.id)
+  }
+  for k in self.sidebar.kept {
+    for t in k.1.pages {
+      out.push(t.id)
+    }
+  }
+  out
+}
+
+///|
+/// Whose data a web page of sidebar `host` keeps (the host's web view's partition: cookies, storage, cache): a Team
+/// workspace's own (`team`: never shared with Personal nor another Team, browser-sidebar/index.ts
+/// `browserSidebarPartition`), else the one the other workspaces share; with `isolated` (Settings › Browser) a Task's or
+/// a conversation's own under it, so a sign-in in one is not one in another. Only letters, digits, `_` and `-` of an
+/// id are kept.
+pub fn browser_partition_of(workspace : String, team : Bool, isolated : Bool, host : String) -> String {
+  let base = if team && workspace != "" { browser_partition_team + partition_part(workspace) } else { browser_partition_shared }
+  if isolated && host != "" && host != "home" && !host.starts_with("place:") { base + browser_partition_task + partition_part(host) } else { base }
+}
+
+///|
+/// The partition the workspaces that are no Team's share, a Team workspace's prefix, and what comes before a Task's id.
+pub let browser_partition_shared : String = "comma-browser"
+
+///|
+pub let browser_partition_team : String = "comma-browser-ws-"
+
+///|
+pub let browser_partition_task : String = ".task-"
+
+fn partition_part(id : String) -> String {
+  let out = StringBuilder()
+  for i in 0..<id.length() {
+    let c = id.code_unit_at(i)
+    let ok = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F || c == 0x2D
+    out.write_string(if ok { id.slice(i, i + 1) } else { "_" })
+  }
+  out.to_string()
+}
+
+///|
+/// The partition a web page opened beside the route now keeps its data in (`browser_partition_of`; Settings › Browser's
+/// "Separate sign-ins per Task" is this device's `browserIsolated`, off unless turned on).
+pub fn AppModel::browser_partition(self : AppModel) -> String {
+  browser_partition_of(self.ui.workspace_id.get(), self.settings_feed.get().team, self.pref_on("browserIsolated", false), self.sidebar.host.get())
+}
+
+// (a key of the sidebar's tabs, taken only while the sidebar is open with a tab to close, or with two to go between:
+// ChatSidebar.tsx useApplicationMenu's `enabled`)
+fn AppModel::sidebar_keyed(self : AppModel, k : SidebarKey) -> Option[Array[Effect]] {
+  if !signals::untracked(fn() { self.right_sidebar_open.get() }) {
+    return None
+  }
+  let v = self.sidebar_now()
+  match k {
+    SidebarKey::KeyCloseTab => if v.active() == "" { None } else { Some(self.sidebar_close([v.active()])) }
+    SidebarKey::KeyNextTab => if v.items.length() > 1 { Some(self.sidebar_acted(SidebarAct::StepTab(1))) } else { None }
+    SidebarKey::KeyPreviousTab => if v.items.length() > 1 { Some(self.sidebar_acted(SidebarAct::StepTab(-1))) } else { None }
+  }
+}
+
+// --- Each conversation's own -----------------------------------------------------------------------------------------
+
+fn AppModel::sidebar_session(self : AppModel) -> SidebarSession {
+  signals::untracked(fn() {
+    SidebarSession::{
+      open: self.right_sidebar_open.get(),
+      tab: self.sidebar_tab.get(),
+      files: self.more.preview_tabs.get(),
+      pages: self.ui.browser_tabs.get(),
+      page_at: self.ui.browser_at.get(),
+      histories: self.sidebar.histories.get(),
+      history_at: self.sidebar.history_at.get(),
+      tabs: self.sidebar.tabs.get(),
+      tab_at: self.sidebar.tab_at.get(),
+      pinned: self.sidebar.pinned.get(),
+    }
+  })
+}
+
+fn AppModel::sidebar_put(self : AppModel, s : SidebarSession) -> Unit {
+  self.right_sidebar_open.set(s.open)
+  self.sidebar_tab.set(s.tab)
+  self.more.preview_tabs.set(s.files)
+  self.ui.browser_tabs.set(s.pages)
+  self.ui.browser_at.set(s.page_at)
+  self.sidebar.histories.set(s.histories)
+  self.sidebar.history_at.set(s.history_at)
+  self.sidebar.tabs.set(s.tabs)
+  self.sidebar.tab_at.set(s.tab_at)
+  self.sidebar.pinned.set(s.pinned)
+}
+
+// (the route went to another conversation or page: its sidebar shown as it was left, the one before kept)
+fn AppModel::sidebar_follow(self : AppModel) -> Array[Effect] {
+  let route = signals::untracked(fn() { self.route.get() })
+  let host = match route {
+    Route::Tasks(TasksView::Inbox, _, None) =>
+      match signals::untracked(fn() { self.split.selected.get() }) {
+        Some(id) if id != "" => id
+        _ => sidebar_host(route)
+      }
+    _ => sidebar_host(route)
+  }
+  let was = signals::untracked(fn() { self.sidebar.host.get() })
+  if host == was {
+    return []
+  }
+  let book = self.sidebar
+  let left = self.sidebar_session()
+  let mut next = sidebar_session_new()
+  let others : Array[(String, SidebarSession)] = []
+  for k in book.kept {
+    if k.0 == host {
+      next = k.1
+    } else {
+      others.push(k)
+    }
+  }
+  if left != sidebar_session_new() {
+    others.push((was, left))
+  }
+  // (the one shown now is one of them)
+  book.kept = latest(others, sidebar_hosts_kept - 1)
+  signals::start_batch()
+  book.host.set(host)
+  self.sidebar_put(next)
+  signals::end_batch()
+  self.pages_changed()
+  self.refold()
+  self.sidebar_read()
+}
+
+// (at most 32 web pages in all the sidebars: past that the oldest conversation's go, those it does not show first:
+// limitBrowserPageSessions)
+fn AppModel::sidebar_pages_held(self : AppModel) -> Unit {
+  let now = signals::untracked(fn() { self.ui.browser_tabs.get() })
+  let mut over = now.length() - sidebar_hosts_kept
+  for k in self.sidebar.kept {
+    over += k.1.pages.length()
+  }
+  for shown in [false, true] {
+    for n, k in self.sidebar.kept {
+      let keep : Array[BrowserTab] = []
+      for p in k.1.pages {
+        if over > 0 && (p.id == k.1.page_at) == shown {
+          over -= 1
+        } else {
+          keep.push(p)
+        }
+      }
+      if keep.length() != k.1.pages.length() {
+        self.sidebar.kept[n] = (k.0, SidebarSession::{ ..k.1, pages: keep, page_at: if keep.length() > 0 && shown { keep[0].id } else { k.1.page_at } })
+      }
+    }
+  }
+  if over > 0 {
+    let at = signals::untracked(fn() { self.ui.browser_at.get() })
+    let keep : Array[BrowserTab] = []
+    for p in now {
+      if over > 0 && p.id != at {
+        over -= 1
+      } else {
+        keep.push(p)
+      }
+    }
+    self.ui.browser_tabs.set(keep)
+  }
+  self.pages_changed()
+}
+
+// (another account or workspace: no conversation's sidebar kept, no page an Agent's)
+fn AppModel::sidebar_forget(self : AppModel) -> Unit {
+  self.sidebar.kept.clear()
+  self.sidebar_put(sidebar_session_new())
+  self.sidebar.control.set([])
+  self.sidebar.terminals.set([])
+  self.pages_changed()
+  self.refold()
+}

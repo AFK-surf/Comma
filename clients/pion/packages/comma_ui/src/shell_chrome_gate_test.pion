@@ -1,0 +1,125 @@
+// The window's chrome as a person meets it in light: icon buttons lit under the hand, the window bar giving up the
+// traffic lights' slot in full screen and naming its buttons in the app's language, a menu of long names and many rows
+// held to the window and scrolled, and a second toast coming in without the first jumping.
+
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "signals"
+import "ui"
+import "view"
+
+// (the ground drawn exactly over `r`, 0 where none is)
+fn chrome_ground(t : ui::Tester, r : (Double, Double, Double, Double)) -> Int64 {
+  let (x, y, w, h) = r
+  let mut g = 0L
+  for d in t.drawn() {
+    if (d.x - x).abs() < 0.5 && (d.y - y).abs() < 0.5 && (d.w - w).abs() < 0.5 && (d.h - h).abs() < 0.5 && d.ground != 0L {
+      g = d.ground
+    }
+  }
+  g
+}
+
+test "icon buttons: a tertiary-gray close and the window bar's back are lit on sidebar-bg-item under the hand in light" {
+  let t = case(fn(p : view::View) {
+    let _ = icon_button_node(p, comma_icons::outlined_cross_small, fn() { "Close dialog" }, fn() { () })
+    let _ = shell_icon_button_node(p, comma_icons::outlined_arrow_left, fn() { "Go back" }, fn() { () })
+  })
+  let lit_on = colors().sidebar_bg_item
+  for name in ["Close dialog", "Go back"] {
+    let r = rect_of(t, view::Role::Button, name)
+    debug_assert(chrome_ground(t, r) != lit_on, "\{name}: no ground at rest")
+    t.move_to(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+    t.run_shown(300.0)
+    debug_assert(chrome_ground(t, r) == lit_on, "\{name}: sidebar-bg-item under the hand")
+    t.move_to(880.0, 580.0)
+    t.run_shown(300.0)
+  }
+  t.dispose()
+}
+
+test "window bar: full screen gives up the traffic lights' slot; back and forward read out in Chinese" {
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(row : view::View) -> Unit {
+      let _ = row.width(view::Live::Is(Some(800.0)))
+      let _ = window_bar_node(row, fn() { "搜索" }, fn() { () }, fn() { () }, traffic_lights=true, window_keys=fn() { false }, loc=fn() { comma_i18n::Locale::ZhCn })
+    })
+  })
+  // (a Mac's window as it opens: its buttons over the window's top-left)
+  t.set_window_inset(true)
+  t.run_shown(200.0)
+  let back = comma_i18n::format(comma_i18n::Locale::ZhCn, comma_i18n::m_shell_back, [])
+  let forward = comma_i18n::format(comma_i18n::Locale::ZhCn, comma_i18n::m_shell_forward, [])
+  debug_assert(back != "Back" && t.query(view::Role::Button, label=forward) is Some(_), "back and forward named in the app's language")
+  let x0 = rect_of(t, view::Role::Button, back).0
+  t.ctx().set_full_screen(true)
+  t.set_window_inset(false)
+  t.run_shown(200.0)
+  let x1 = rect_of(t, view::Role::Button, back).0
+  debug_assert(x0 - x1 >= tw(16.0) - 0.5, "full screen: back moves left by the 64 slot and the inset's change: \{x0} -> \{x1}")
+  t.ctx().set_full_screen(false)
+  t.set_window_inset(true)
+  t.run_shown(200.0)
+  debug_assert((rect_of(t, view::Role::Button, back).0 - x0).abs() < 0.5, "and back again as the window leaves it")
+  t.dispose()
+}
+
+test "menu: a long name is cut on one line inside it; many rows are held to the window and scrolled to the last" {
+  let open = signals::signal(false)
+  let long = "A very long recent task title that goes on and on well past what the menu is wide enough to hold"
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let a = button_node(p, fn() { "Recent" }, fn() { open.set(true) }, hierarchy=Hierarchy::SecondaryGray)
+    menu_node(layer, a, open, fn() {
+      let rows = [menu_item(long, fn() { () })]
+      for i in 0..<40 {
+        rows.push(menu_item("Task \{i}", fn() { () }))
+      }
+      rows
+    })
+  })
+  t.click(view::Role::Button, label="Recent")
+  t.run_shown(400.0)
+  // (its rows' list as far as it is seen: the menu's room)
+  let rows = t.get(view::Role::Menu, label="Menu")
+  let (sx0, sy0, sx1, sy1) = t.seen_bounds_of(rows)
+  let menu = (sx0, sy0, sx1 - sx0, sy1 - sy0)
+  let (_, wh) = t.size()
+  let anchor = t.get(view::Role::Button, label="Recent").rect
+  debug_assert(menu.1 >= anchor.1 + anchor.3 && menu.1 + menu.3 <= wh - comma_tokens::space_lg + 0.5, "held inside the window: \{menu.1} + \{menu.3}")
+  let row = t.get(view::Role::MenuItem, label=long).rect
+  debug_assert(row.0 >= menu.0 - 0.5 && row.0 + row.2 <= menu.0 + menu.2 + 0.5, "the long row stays inside the menu")
+  let short = t.get(view::Role::MenuItem, label="Task 0").rect
+  debug_assert((row.3 - short.3).abs() < 0.5, "its words kept to one line, as tall as a short row: \{row.3} vs \{short.3}")
+  let last = t.get(view::Role::MenuItem, label="Task 39")
+  debug_assert(t.seen_bounds_of(last).3 <= t.seen_bounds_of(last).1 + 0.5 || last.rect.1 > menu.1 + menu.3, "the last row is out of sight at first")
+  for _i in 0..<12 {
+    t.wheel(menu.0 + menu.2 / 2.0, menu.1 + menu.3 / 2.0, 400.0)
+    t.run_shown(100.0)
+  }
+  t.run_shown(400.0)
+  let seen = t.seen_bounds_of(t.get(view::Role::MenuItem, label="Task 39"))
+  debug_assert(seen.3 - seen.1 > 1.0 && seen.3 <= menu.1 + menu.3 + 0.5, "scrolled, the last row is in sight inside the menu: \{seen.1}..\{seen.3}")
+  t.click(view::Role::MenuItem, label="Task 39")
+  t.run_shown(400.0)
+  debug_assert(!open.get(), "and pressed, it acts and closes the menu")
+  t.dispose()
+}
+
+test "toast: a second one coming in at 120 Hz moves the first up smoothly, never a jump" {
+  let toaster = Toaster::new()
+  let t = layered(fn(_p : view::View, layer : Layer) { toaster_node(layer, toaster) })
+  t.set_fps(120.0)
+  cause(fn() { toaster.show("First toast", description="Details one", stays=10000.0) })
+  t.run_shown(600.0)
+  let y0 = t.drawn_of("First toast").unwrap_or((0.0, -1.0)).1
+  cause(fn() { toaster.show("Second toast", stays=10000.0) })
+  t.run_for(16.0)
+  let y_early = t.drawn_of("First toast").unwrap_or((0.0, -1.0)).1
+  t.run_shown(800.0)
+  let y1 = t.drawn_of("First toast").unwrap_or((0.0, -1.0)).1
+  let second = t.drawn_of("Second toast").unwrap_or((0.0, -1.0))
+  debug_assert(y1 < y0 && second.1 > y1, "both stacked, the newest at the foot: \{y0} -> \{y1}")
+  debug_assert(y0 - y_early < (y0 - y1) * 0.75, "two frames in the first has not jumped its whole way: \{y0} -> \{y_early} -> \{y1}")
+  t.dispose()
+}

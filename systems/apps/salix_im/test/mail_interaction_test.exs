@@ -1599,4 +1599,174 @@ defmodule SalixIM.MailInteractionTest do
     assert snoozed["followup_reason"] == "Remind before Friday launch"
     assert snoozed["schedule_id"] == "sched-1"
   end
+
+  test "close_advice transitions a notified active automatic entry to handled once, spends zero quota, and rejects ineligible entries" do
+    now = 1_796_640_000_000
+    key = MailInteraction.key("ca_outlook", "testflight-105")
+
+    # Exhaust both ordinary handoff/notification and signal notification pools first.
+    conv = %{"metadata" => %{}}
+
+    conv =
+      Enum.reduce(1..5, conv, fn idx, acc ->
+        k = MailInteraction.key("ca_outlook", "other-#{idx}")
+        t = now - (6 - idx) * 40 * @minute
+
+        acc
+        |> run(t, %{
+          "action" => "present",
+          "automatic" => true,
+          "key" => k,
+          "request_id" => "present-other-#{idx}",
+          "account_id" => "ca_outlook",
+          "thread_id" => "other-#{idx}",
+          "message_id" => "m-other-#{idx}",
+          "subject" => "Other #{idx}",
+          "text" => "Other #{idx}"
+        })
+        |> run(t + 1_000, %{
+          "action" => "notify",
+          "key" => k,
+          "generation" => 1,
+          "request_id" => "notify-other-#{idx}",
+          "reason" => "Notified #{idx}"
+        })
+      end)
+
+    # Create a notified signal matter (using signal pool so we can present & notify cleanly).
+    conv =
+      conv
+      |> run(now - 20 * @minute, %{
+        "action" => "present",
+        "automatic" => true,
+        "pool" => "signal",
+        "assessment" => %{"role" => "act", "signal" => true, "code" => false},
+        "key" => key,
+        "request_id" => "present-tf-105",
+        "account_id" => "ca_outlook",
+        "thread_id" => "testflight-105",
+        "message_id" => "msg-105",
+        "subject" => "App Store Connect: Comma 1.0.5 (27) rejected",
+        "text" => "Do not click Re-run; dispatch version_bump=patch."
+      })
+
+    # Before notify (pre-delivery race: decision is nil), close_advice is rejected.
+    assert {:error, :mail_close_advice_not_eligible} =
+             MailInteraction.plan(
+               conv,
+               @owner,
+               %{
+                 "action" => "close_advice",
+                 "key" => key,
+                 "generation" => 1,
+                 "request_id" => "close-early",
+                 "text" => "Superseded by 1.0.6 (27)"
+               },
+               now
+             )
+
+    # Notify the owner on the signal pool, then exhaust the remaining signal notification slot too.
+    conv =
+      conv
+      |> run(now - 19 * @minute, %{
+        "action" => "notify",
+        "key" => key,
+        "generation" => 1,
+        "request_id" => "notify-tf-105",
+        "reason" => "Delivered release blocker fix"
+      })
+
+    assert {:closed, _} = MailInteraction.notification_budget(conv, @owner, now)
+    assert {:closed, _} = MailInteraction.signal_budget(conv, @owner, :notification, now)
+
+    close_cmd = %{
+      "action" => "close_advice",
+      "key" => key,
+      "generation" => 1,
+      "request_id" => "close-tf-105",
+      "text" => "Comma 1.0.6 (27) finished TestFlight processing.",
+      "resolution" => %{
+        "kind" => "resolved",
+        "title" => "Comma 1.0.6 (27) is ready to test",
+        "summary" => "Comma 1.0.6 (27) completed TestFlight processing.",
+        "target" => %{
+          "version" => [1, 0, 6],
+          "build" => 27,
+          "tokens" => ["comma", "testflight"],
+          "label" => "1.0.6 (27)"
+        }
+      }
+    }
+
+    # Succeeds even when both ordinary and signal notification pools are closed.
+    closed = run(conv, now, close_cmd)
+    entry = MailInteraction.entries(closed)[key]
+    assert entry["state"] == "handled"
+    assert entry["generation"] == 2
+    assert entry["resolution"]["advice_closed"] == true
+    assert entry["resolution"]["target"]["version"] == [1, 0, 6]
+    assert entry["resolution"]["target"]["build"] == 27
+
+    # Zero budget spent: ordinary handoff count unchanged.
+    assert MailInteraction.automatic_budget(closed, @owner, now) ==
+             MailInteraction.automatic_budget(conv, @owner, now)
+
+    # Same request_id replays idempotently as unchanged.
+    assert {:ok, :unchanged} = MailInteraction.plan(closed, @owner, close_cmd, now + 1_000)
+
+    # Stale generation is rejected, and new generation is already handled so cannot close again.
+    assert {:error, :mail_source_changed} =
+             MailInteraction.plan(
+               closed,
+               @owner,
+               Map.put(close_cmd, "request_id", "close-tf-105-dup-1"),
+               now + 1_000
+             )
+
+    assert {:error, :mail_close_advice_not_eligible} =
+             MailInteraction.plan(
+               closed,
+               @owner,
+               Map.merge(close_cmd, %{"generation" => 2, "request_id" => "close-tf-105-dup-2"}),
+               now + 1_000
+             )
+
+    # Quiet entry cannot trigger close_advice.
+    quiet_key = MailInteraction.key("ca_outlook", "quiet-one")
+
+    quiet_conv =
+      %{"metadata" => %{}}
+      |> run(now - 5 * @minute, %{
+        "action" => "present",
+        "automatic" => true,
+        "key" => quiet_key,
+        "request_id" => "present-quiet-one",
+        "account_id" => "ca_outlook",
+        "thread_id" => "quiet-one",
+        "message_id" => "m-quiet",
+        "subject" => "Quiet item",
+        "text" => "Quiet"
+      })
+      |> run(now - 4 * @minute, %{
+        "action" => "quiet",
+        "key" => quiet_key,
+        "generation" => 1,
+        "request_id" => "quiet-one",
+        "reason" => "Already fixed"
+      })
+
+    assert {:error, :mail_close_advice_not_eligible} =
+             MailInteraction.plan(
+               quiet_conv,
+               @owner,
+               %{
+                 "action" => "close_advice",
+                 "key" => quiet_key,
+                 "generation" => 2,
+                 "request_id" => "close-quiet-one",
+                 "text" => "Resolved"
+               },
+               now
+             )
+  end
 end

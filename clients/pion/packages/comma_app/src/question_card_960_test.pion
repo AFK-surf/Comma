@@ -1,0 +1,37 @@
+// The question card in a 960×720 window (QuestionCard.tsx: a card that opens while the person sits in an empty
+// composer takes the keyboard on its picked choice, and the browser's focus brings that choice, and so the card, into
+// sight): the whole card shown in the thread above the composer, the thread at its foot (no Back to bottom).
+
+import "comma_app_state"
+import "view"
+
+fn q960_card() -> comma_app_state::Card {
+  comma_app_state::Card::Question("q-960", "Which report should I send?", [
+    comma_app_state::Choice::{ id: "short", label: "The short one", detail: "A one-page summary of the week.", recommended: false },
+    comma_app_state::Choice::{ id: "long", label: "The long one", detail: "Every thread, with its screenshots.", recommended: true },
+    comma_app_state::Choice::{ id: "none", label: "Neither", detail: "", recommended: false },
+  ], comma_app_state::QuestionMeta::{ multi: false, allow_other: true, dismiss: false })
+}
+
+test "Question card at 960×720: opened while the empty composer has the keyboard, it takes it on its picked choice and is shown whole above the composer, the thread at its foot" {
+  let first = [ctc_said("u-1", 0L, "Draft the weekly report"), ctc_reply("a-1", 5L, "Two drafts are on their way.")]
+  let m = ctc_task("t-q960", first)
+  let t = page(m, w=960.0, h=720.0)
+  t.set_a11y(true)
+  t.run_shown(800.0)
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.run_shown(100.0)
+  let ask = ctc_msg("a-2", "Comma", 105L, [comma_app_state::Part::Markdown("Both drafts are ready.\n\nThe short one is a page: what moved this week, what is blocked and who is on it.\n\nThe long one has every thread, its screenshots and the numbers behind each chart.\n\nPick one and I will send it to the team."), comma_app_state::Part::Card(q960_card())])
+  m.act(comma_app_state::AppAction::ChatLoaded("t-q960", [first[0], first[1], ctc_said("u-2", 100L, "Which one is better for the team?"), ask]))
+  t.run_shown(1500.0)
+  match t.focused() {
+    Some(s) => debug_assert(s.role == view::Role::Button && s.label == "The long one", "the card took the keyboard on its picked choice: " + t.focus_said())
+    None => debug_assert(false, "the card took the keyboard on its picked choice: none has it")
+  }
+  let (_cx, cy, _cw, ch) = t.get(view::Role::Group, label="Which report should I send?").rect
+  let (_ax, ay, _aw, ah) = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  debug_assert(cy >= ay && cy + ch <= ay + ah, "the whole card in the thread: card \{cy}..\{cy + ch}, thread \{ay}..\{ay + ah}")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_back_to_bottom")) is None, "the thread at its foot: no Back to bottom (card \{cy}..\{cy + ch}, thread \{ay}..\{ay + ah})")
+  t.dispose()
+}
+

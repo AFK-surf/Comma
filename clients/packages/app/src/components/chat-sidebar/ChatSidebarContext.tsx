@@ -424,6 +424,21 @@ export const tasksSidebarHost: ChatSidebarHost = {
   workspaceId: "__global__",
 };
 
+/**
+ * People is not a conversation either: a person's Tasks open beside it on a host of its own, one per Workspace, so a
+ * Task opened in one Workspace is not shown beside another's People.
+ */
+export const peopleSidebarHost = (workspaceId: string): ChatSidebarHost => ({
+  conversationId: `__global_people__:${workspaceId}`,
+  // The shared hosts' group: what tells a page's host from a conversation's elsewhere (screenToChat).
+  groupId: "__global__",
+  workspaceId: "__global__",
+});
+
+/** A host that is a page, not a conversation (Drive, Apps, Tasks, People, the global browser). */
+export const isPageSidebarHost = (host: ChatSidebarHost) =>
+  host.conversationId.startsWith("__global_");
+
 // Every `BrowserSidebarState` field the renderer reads; `surface` is Main's
 // window-registry geometry, carried for tooling and changing on every frame
 // of a drag.
@@ -771,6 +786,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
           }));
           return {
             ...current,
+            activeHost: current.activeHost ?? host,
             openSessionKeys: openSidebarSession(
               current.openSessionKeys,
               sessions,
@@ -802,6 +818,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
         );
         return {
           ...current,
+          activeHost: current.activeHost ?? host,
           openSessionKeys: openSidebarSession(current.openSessionKeys, sessions, host),
           sessions,
         };
@@ -888,6 +905,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
         });
         return {
           ...current,
+          activeHost: current.activeHost ?? host,
           openSessionKeys: openSidebarSession(current.openSessionKeys, sessions, host),
           sessions,
         };
@@ -912,6 +930,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       }));
       return {
         ...current,
+        activeHost: current.activeHost ?? host,
         commaCenterLineage: addLineage(
           addLineage(current.commaCenterLineage, host),
           target
@@ -1112,6 +1131,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
         }));
         return {
           ...current,
+          activeHost: revision ? current.activeHost : (current.activeHost ?? host),
           sessions,
           openSessionKeys: openSidebarSession(current.openSessionKeys, sessions, host),
         };
@@ -1188,6 +1208,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
         });
         return {
           ...current,
+          activeHost: current.activeHost ?? host,
           openSessionKeys: openSidebarSession(current.openSessionKeys, sessions, host),
           sessions,
         };
@@ -1318,6 +1339,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
         });
         return {
           ...current,
+          activeHost: current.activeHost ?? host,
           sessions,
           openSessionKeys: openSidebarSession(current.openSessionKeys, sessions, host),
         };
@@ -1347,6 +1369,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
         });
         return {
           ...current,
+          activeHost: current.activeHost ?? host,
           sessions,
           openSessionKeys: openSidebarSession(current.openSessionKeys, sessions, host),
         };
@@ -1373,6 +1396,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       });
       return {
         ...current,
+        activeHost: current.activeHost ?? host,
         sessions,
         openSessionKeys: openSidebarSession(current.openSessionKeys, sessions, host),
       };
@@ -1483,6 +1507,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
         });
         return {
           ...current,
+          activeHost: current.activeHost ?? host,
           sessions,
           openSessionKeys: openSidebarSession(current.openSessionKeys, sessions, host),
         };
@@ -1572,6 +1597,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       });
       return {
         ...current,
+        activeHost: current.activeHost ?? host,
         sessions,
         openSessionKeys: openSidebarSession(current.openSessionKeys, sessions, host),
       };
@@ -1687,6 +1713,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
         });
         return {
           ...current,
+          activeHost: current.activeHost ?? host,
           sessions,
           openSessionKeys: openSidebarSession(current.openSessionKeys, sessions, host),
         };

@@ -1,0 +1,500 @@
+// An Agent's request as its card draws it (requests/AgentRequestCard.tsx) and the Inbox's requests
+// (inbox/TaskRequestInbox.tsx, inbox/CftReplyReview.tsx), on the app's own pages: what each card shows and asks of the
+// host, its time left and its last 30 seconds, why an answer was refused, the receipt it ends as; a request as a row of
+// the Inbox's list and in its detail pane; and a question nobody answered folded to one line.
+
+fn rp_card_page(card : comma_app_state::Card) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let msgs : Array[comma_app_state::Message] = [
+    comma_app_state::Message::{ id: "m-me", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("Open the pull request")] },
+    comma_app_state::Message::{ id: "m-agent", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown("I need one thing first."), comma_app_state::Part::Card(card)] },
+  ]
+  let m = comma_app_state::AppModel::new(chat=msgs, tasks=[])
+  let fx = effects_of(m)
+  let t = page(m, h=1400.0)
+  t.set_a11y(true)
+  t.run_shown(300.0)
+  (m, fx, t)
+}
+
+// (whether some words drawn hold `part`: a receipt's ending and its note are one line)
+fn rp_says(t : ui::Tester, part : String) -> Bool {
+  for w in drawn_words(t) {
+    if w.contains(part) {
+      return true
+    }
+  }
+  false
+}
+
+fn rp_asked(fx : Array[comma_app_state::Effect]) -> Array[comma_app_state::AskFx] {
+  let out : Array[comma_app_state::AskFx] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Ask(x) => out.push(x)
+      _ => ()
+    }
+  }
+  out
+}
+
+fn rp_device(expires : Option[Int64]) -> comma_app_state::AgentAsk {
+  comma_app_state::AgentAsk::{
+    ..comma_app_state::agent_ask("rq:gh", comma_app_state::AskKind::AskPage(false, "ABCD-1234"), "Log in to gh", reason="To open the pull request"),
+    account: comma_app_state::AskAccount::AccountCli,
+    brand: "github",
+    name: "Cli",
+    page: "https://github.com/login/device",
+    expires_at: expires,
+  }
+}
+
+test "Device code: the card shows the code; Copy code and open puts it on the clipboard's way and opens the page; then it waits for the browser and offers Reopen" {
+  let a = rp_device(None)
+  let (m, fx, t) = rp_card_page(comma_app_state::Card::Agent(a))
+  debug_assert(shows(t, "Log in to gh") && shows(t, "To open the pull request") && shows(t, "ABCD-1234"), "its title, why, and the code to enter")
+  debug_assert(shows(t, msg("agent_request_login_copy_open")) && shows(t, msg("agent_request_decline")) && shows(t, msg("agent_request_browser_hint")), "Copy code and open, Decline, and where it goes on")
+  t.click(view::Role::Button, label=msg("agent_request_login_copy_open"))
+  t.run_shown(300.0)
+  debug_assert(rp_asked(fx) == [comma_app_state::AskFx::OpenPage("https://github.com/login/device", "ABCD-1234")], "the page opened with the code to copy, once")
+  debug_assert(m.ask_local("rq:gh").opened && shows(t, msg("agent_request_waiting_browser")) && shows(t, msg("agent_request_reopen")) && !shows(t, msg("agent_request_login_copy_open")), "it waits for the browser and offers Reopen")
+  t.click(view::Role::Button, label=msg("agent_request_decline"))
+  t.run_shown(200.0)
+  debug_assert(rp_asked(fx).contains(comma_app_state::AskFx::Decline("rq:gh")), "Decline tells the host")
+  t.dispose()
+}
+
+test "Time left: counted down each second, said as soon in its last 30 seconds, and the card gives way to its expired receipt at 0" {
+  let a = rp_device(Some(comma_app_state::fixture_now_ms + 32000L))
+  let (m, fx, t) = rp_card_page(comma_app_state::Card::Agent(a))
+  let left = fn(key : String, time : String) { msg(key, args=[("time", time)]) }
+  debug_assert(shows(t, left("agent_request_expires_in", "0:32")), "0:32 left, not soon yet (32 > 30)")
+  t.run_shown(1000.0)
+  debug_assert(shows(t, left("agent_request_expires_in", "0:31")), "a second later 0:31")
+  t.run_shown(1000.0)
+  debug_assert(shows(t, left("agent_request_expires_soon", "0:30")) && !shows(t, left("agent_request_expires_in", "0:30")), "at 30 seconds it says soon (AgentRequestCard.tsx:616 `seconds <= 30`)")
+  t.run_shown(29000.0)
+  debug_assert(shows(t, left("agent_request_expires_soon", "0:01")), "still counting at its last second")
+  t.run_shown(1500.0)
+  debug_assert(rp_says(t, msg("agent_request_expired")) && rp_says(t, msg("agent_request_expired_note")) && !shows(t, msg("agent_request_decline")), "its time up: the expired receipt, no buttons, though the server has not settled it")
+  // Nothing is asked of the host for a request whose time is up.
+  let _ = m.dispatch(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskClock(comma_app_state::fixture_now_ms + 60000L)))
+  debug_assert(m.dispatch(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskDecline(a))) == [] && rp_asked(fx).length() == 0, "no answer goes for an expired request")
+  t.dispose()
+}
+
+test "Location: Share once, Always share and Decline; the host's position goes once; a host that cannot read one says so on the card" {
+  let a = comma_app_state::AgentAsk::{ ..comma_app_state::agent_ask("rq:loc", comma_app_state::AskKind::AskLocation, msg("agent_request_location_title"), reason="To find a cafe near you"), icon: "MapPinIcon" }
+  let (m, fx, t) = rp_card_page(comma_app_state::Card::Agent(a))
+  debug_assert(shows(t, msg("agent_request_location_share_once")) && shows(t, msg("agent_request_location_share_always")) && shows(t, msg("agent_request_decline")), "the three answers")
+  t.click(view::Role::Button, label=msg("agent_request_location_share_once"))
+  t.run_shown(200.0)
+  debug_assert(rp_asked(fx) == [comma_app_state::AskFx::Locate("rq:loc", false)] && shows(t, msg("agent_request_location_locating")), "the host is asked where the device is; the card says it is locating")
+  // The host has no way to read a position: the card says so and can be answered again.
+  m.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskLocated("rq:loc", false, comma_app_state::AskPosition::PositionUnavailable)))
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("agent_request_location_unavailable")) && !shows(t, msg("agent_request_location_locating")), "unavailable said on the card")
+  // Always share: the position, once it is read, is sent with always.
+  t.click(view::Role::Button, label=msg("agent_request_location_share_always"))
+  t.run_shown(200.0)
+  m.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskLocated("rq:loc", true, comma_app_state::AskPosition::PositionAt(31.2304, 121.4737, Some(12.5)))))
+  debug_assert(rp_asked(fx).contains(comma_app_state::AskFx::ShareLocation("rq:loc", 31.2304, 121.4737, Some(12.5), true)), "the position sent once")
+  // The system refused: said as denied. A position told twice is sent once.
+  m.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskLocated("rq:loc", true, comma_app_state::AskPosition::PositionAt(1.0, 2.0, None))))
+  let mut shared = 0
+  for x in rp_asked(fx) {
+    match x {
+      comma_app_state::AskFx::ShareLocation(_, _, _, _, _) => shared += 1
+      _ => ()
+    }
+  }
+  debug_assert(shared == 1, "an answer the card did not wait for sends nothing")
+  t.dispose()
+  // Shared: the receipt never shows the coordinates.
+  let done = comma_app_state::AgentAsk::{ ..a, status: "completed", outcome: "shared" }
+  let (_m2, _fx2, t2) = rp_card_page(comma_app_state::Card::Agent(done))
+  debug_assert(shows(t2, msg("agent_request_location_shared")) && !shows(t2, msg("agent_request_location_share_once")), "the shared receipt")
+  t2.dispose()
+}
+
+fn rp_secret(failure : String, busy : Bool) -> comma_app_state::AgentAsk {
+  comma_app_state::AgentAsk::{
+    ..comma_app_state::agent_ask("rq:key", comma_app_state::AskKind::AskFill([comma_app_state::RequestField::{ name: "value", label: "DiDi API key", secret: false, optional: false }], comma_app_state::AskFill::FillSecret), "Fill in DiDi API key", reason="To book the ride"),
+    account: comma_app_state::AskAccount::AccountSecret,
+    name: "Secret",
+    failure,
+    busy,
+  }
+}
+
+test "Filling in a value: not sent until it holds something; refused as not yours (403) or failed (500) the card says why and gives the value back" {
+  let a = rp_secret("", false)
+  let (m, fx, t) = rp_card_page(comma_app_state::Card::Agent(a))
+  debug_assert(shows(t, msg("agent_request_fill_hint")) && shows(t, msg("agent_request_save")), "its hint and Save")
+  t.click(view::Role::Button, label=msg("agent_request_save"))
+  t.run_shown(150.0)
+  debug_assert(rp_asked(fx).length() == 0, "nothing typed: nothing sent")
+  t.click(view::Role::TextField, label="DiDi API key")
+  t.type_text("sk-test")
+  t.run_shown(150.0)
+  t.click(view::Role::Button, label=msg("agent_request_save"))
+  t.run_shown(150.0)
+  debug_assert(rp_asked(fx) == [comma_app_state::AskFx::Fill("rq:key", [("value", "sk-test")])], "the value as typed, once")
+  // The server refused it: the card comes back as the host says it stands, with the value and the reason.
+  let refused = fn(code : String) {
+    m.act(comma_app_state::AppAction::ChatLoaded("home", [
+      comma_app_state::Message::{ id: "m-me", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("Open the pull request")] },
+      comma_app_state::Message::{ id: "m-agent", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown("I need one thing first."), comma_app_state::Part::Card(comma_app_state::Card::Agent(rp_secret(code, false)))] },
+    ]))
+    t.run_shown(300.0)
+  }
+  refused("forbidden")
+  debug_assert(shows(t, msg("agent_request_not_yours")) && !shows(t, msg("agent_request_fill_hint")), "403: not this person's to fill")
+  debug_assert(m.ask_local("rq:key").kept == [("value", "sk-test")] && t.get(view::Role::TextField, label="DiDi API key").value == "sk-test", "what was typed is given back: " + t.get(view::Role::TextField, label="DiDi API key").value)
+  refused("server_error")
+  debug_assert(shows(t, msg("agent_request_fill_failed")) && t.get(view::Role::TextField, label="DiDi API key").value == "sk-test", "500: it failed, the value still there")
+  // Taken by the server: what was typed is not kept.
+  refused("")
+  debug_assert(m.ask_local("rq:key").kept == [], "let go once the server took it")
+  t.dispose()
+  // An app's credentials refused are the owner's alone; its redirect URL shows.
+  let app = comma_app_state::AgentAsk::{
+    ..comma_app_state::agent_ask("rq:app", comma_app_state::AskKind::AskFill([
+      comma_app_state::RequestField::{ name: "client_id", label: msg("agent_request_app_id"), secret: false, optional: false },
+      comma_app_state::RequestField::{ name: "client_secret", label: msg("agent_request_app_secret"), secret: true, optional: false },
+    ], comma_app_state::AskFill::FillApp), "Connect Notion", reason="To read the page"),
+    name: "Notion",
+    redirect: "https://example.com/oauth/callback",
+    failure: "forbidden",
+  }
+  let (_m3, _fx3, t3) = rp_card_page(comma_app_state::Card::Agent(app))
+  debug_assert(shows(t3, msg("agent_request_owner_only")) && shows(t3, msg("agent_request_redirect_url")) && shows(t3, "https://example.com/oauth/callback") && shows(t3, msg("agent_request_next")), "owner only, the redirect URL, Next")
+  t3.dispose()
+}
+
+test "Receipts: declined, expired, cancelled and failed each say their own ending; a plugin's Add asks for its install and follows it" {
+  let account = comma_app_state::AgentAsk::{ ..comma_app_state::agent_ask("rq:gh", comma_app_state::AskKind::AskPage(false, ""), "Connect GitHub"), name: "GitHub", brand: "github" }
+  let ending = fn(status : String, outcome : String) -> String {
+    let (_m, _fx, t) = rp_card_page(comma_app_state::Card::Agent(comma_app_state::AgentAsk::{ ..account, status, outcome }))
+    let words = drawn_words(t).join("\n")
+    t.dispose()
+    words
+  }
+  let named = fn(key : String) { msg(key, args=[("name", "GitHub")]) }
+  debug_assert(ending("completed", "declined").contains(named("agent_request_declined")) && !ending("completed", "declined").contains(msg("agent_request_phone_denied")), "declined says the account declined, never the phone's Denied")
+  debug_assert(ending("expired", "").contains(msg("agent_request_expired")) && ending("expired", "").contains(msg("agent_request_expired_note")), "expired, with what to do")
+  debug_assert(ending("cancelled", "").contains(msg("agent_request_cancelled")), "cancelled")
+  debug_assert(ending("failed", "").contains(msg("agent_request_failed")), "failed")
+  debug_assert(ending("completed", "connected").contains(named("agent_request_connected")), "connected")
+  // A plugin: Add is its install; while it installs the card says so and Add waits; installed, its receipt.
+  let plugin = comma_app_state::AgentAsk::{ ..comma_app_state::agent_ask("rq:linear", comma_app_state::AskKind::AskPlugin("linear", "ws_demo"), msg("agent_request_plugin_title", args=[("name", "Linear")]), reason="To file the issue"), name: "Linear", brand: "linear" }
+  let (m, fx, t) = rp_card_page(comma_app_state::Card::Agent(plugin))
+  t.click(view::Role::Button, label=msg("plugins_add_to_comma"))
+  t.run_shown(200.0)
+  debug_assert(rp_asked(fx) == [comma_app_state::AskFx::Install("linear", "ws_demo")], "Add asks for the plugin's install")
+  debug_assert(m.dispatch(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskInstall(comma_app_state::AgentAsk::{ ..plugin, activity: "installing" }))) == [], "not asked again while it installs")
+  debug_assert(m.dispatch(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskInstall(comma_app_state::AgentAsk::{ ..plugin, activity: "authorizing" }))) == [comma_app_state::Effect::Ask(comma_app_state::AskFx::Install("linear", "ws_demo"))], "an authorization waiting on the browser can be started again")
+  t.dispose()
+  let (_m2, _fx2, t2) = rp_card_page(comma_app_state::Card::Agent(comma_app_state::AgentAsk::{ ..plugin, activity: "installing" }))
+  debug_assert(shows(t2, msg("agent_request_plugin_installing")), "installing said on the card")
+  t2.dispose()
+  let (_m3, _fx3, t3) = rp_card_page(comma_app_state::Card::Agent(comma_app_state::AgentAsk::{ ..plugin, status: "completed", outcome: "installed" }))
+  debug_assert(shows(t3, msg("agent_request_plugin_installed", args=[("name", "Linear")])), "installed: its receipt")
+  t3.dispose()
+}
+
+fn rp_question(id : String, prompt : String) -> comma_app_state::Card {
+  comma_app_state::Card::Question(id, prompt, [
+    comma_app_state::Choice::{ id: "yes", label: "Yes", detail: "", recommended: true },
+    comma_app_state::Choice::{ id: "no", label: "No", detail: "", recommended: false },
+  ], comma_app_state::QuestionMeta::{ multi: false, allow_other: true, dismiss: false })
+}
+
+test "Questions nobody answered fold to one line: replaced by a newer question, or answered in the chat; the newest still asks" {
+  let q1 = rp_question("q-1", "Ship the first?")
+  let q2 = rp_question("q-2", "Ship the second?")
+  let q3 = rp_question("q-3", "Ship the third?")
+  let msgs : Array[comma_app_state::Message] = []
+  for q in [q1, q2, q3] {
+    msgs.push(comma_app_state::Message::{ id: "m-" + q.id(), from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Card(q)] })
+  }
+  let m = comma_app_state::AppModel::new(chat=msgs, tasks=[])
+  let t = page(m, h=1400.0)
+  t.run_shown(300.0)
+  debug_assert(t.all(view::Role::Button, label=msg("chat_question_send")).length() == 3, "before the host says what became of them, three open cards")
+  let mark = fn(id : String, answer : comma_app_state::CardAnswer) {
+    comma_app_state::CardMark::{ id, state: comma_app_state::CardState::{ ..comma_app_state::card_state_blank(), answer } }
+  }
+  m.act(comma_app_state::AppAction::CardsLoaded([mark("q-1", comma_app_state::CardAnswer::Replaced), mark("q-2", comma_app_state::CardAnswer::Replied)]))
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("chat_question_replaced")) && shows(t, msg("chat_question_replied")), "one line each: Replaced by a newer question, Answered in the chat")
+  debug_assert(shows(t, "Ship the first?") && shows(t, "Ship the second?"), "each line still says what was asked")
+  debug_assert(t.all(view::Role::Button, label=msg("chat_question_send")).length() == 1 && m.card_state(q3).answer == comma_app_state::CardAnswer::Open, "only the newest still asks")
+  t.dispose()
+}
+
+test "Question card: the Other row is one target: after the keyboard went elsewhere, a press on the row or on its words chooses Other and types into it" {
+  let card = rp_question("q-other", "Which one?")
+  let (m, _fx, t) = question_page(card)
+  // The words take the keyboard, then lose it to another control.
+  t.click(view::Role::TextField, label="Other")
+  t.type_text("First")
+  t.run_shown(150.0)
+  debug_assert(m.card_state(card).other == "First" && m.card_state(card).other_on, "typed into Other")
+  t.click(view::Role::Button, label="No")
+  t.run_shown(150.0)
+  debug_assert(m.card_state(card).pick == "no", "another control took the press and the keyboard")
+  // Back on the Other row's label (the row, not the field): Other chosen again and its words have the keyboard.
+  t.tap_text(msg("chat_question_other"))
+  t.run_shown(150.0)
+  t.type_text(" again")
+  t.run_shown(150.0)
+  debug_assert(m.card_state(card).other_on && m.card_state(card).other == "First again", "the row chose Other and what is typed goes into its words: " + m.card_state(card).other)
+  // And straight on the words after losing the keyboard once more.
+  t.click(view::Role::Button, label="Yes")
+  t.run_shown(150.0)
+  t.click(view::Role::TextField, label="Other")
+  t.type_text("!")
+  t.run_shown(150.0)
+  debug_assert(m.card_state(card).other == "First again!" && m.card_state(card).other_on, "a press on the words after a blur types into them: " + m.card_state(card).other)
+  t.dispose()
+}
+
+fn rp_feed(more : Bool, reply : String) -> comma_app_state::SettingsFeed {
+  let day = 86400000L
+  comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    incoming_requests: Some([
+      comma_app_state::IncomingRequestRow::{ id: "rq-1", sender_id: "", task: "", sender: "Kai", email: "kai@example.com", title: "Audit release notes", content: "Please check the changelog against the release.", status: "pending", created_ms: comma_app_state::fixture_now_ms - day, decline_reason: "", cft: None },
+      comma_app_state::IncomingRequestRow::{
+        id: "rq-cft",
+        sender_id: "",
+        task: "",
+        sender: "Acme Support",
+        email: "",
+        title: "Refund question",
+        content: "A customer asks about a refund.",
+        status: "accepted",
+        created_ms: comma_app_state::fixture_now_ms - 3600000L,
+        decline_reason: "",
+        cft: Some(comma_app_state::CftView::{ org: "Acme", swarm: "Support", destination: Some(("slack", "C1", "T1")), reply: Some(comma_app_state::CftReplyView::{ status: reply, draft: "We refunded the order.", published: None, published_ms: 0L }) }),
+      },
+      comma_app_state::IncomingRequestRow::{ id: "rq-old", sender_id: "", task: "", sender: "Mia", email: "mia@example.com", title: "Old request", content: "Done", status: "declined", created_ms: comma_app_state::fixture_now_ms - day, decline_reason: "", cft: None },
+    ]),
+    incoming_requests_more: more,
+    sent_requests: Some([
+      comma_app_state::SentRequestRow::{ id: "sr-1", to_id: "", to: "Mia", email: "mia@example.com", title: "Book a room", content: "Please book a room for Friday.", status: "accepted", decline_reason: "", task_status: "done", reply: "**Booked** room 4.", updated_ms: comma_app_state::fixture_now_ms - 7200000L },
+      comma_app_state::SentRequestRow::{ id: "sr-2", to_id: "", to: "Noor", email: "noor@example.com", title: "Review my draft", content: "Could you review it?", status: "pending", decline_reason: "", task_status: "", reply: "", updated_ms: comma_app_state::fixture_now_ms - 600000L },
+      comma_app_state::SentRequestRow::{ id: "sr-3", to_id: "", to: "Ravi", email: "ravi@example.com", title: "Withdrawn one", content: "Never mind", status: "withdrawn", decline_reason: "", task_status: "", reply: "", updated_ms: comma_app_state::fixture_now_ms },
+    ]),
+  }
+}
+
+fn rp_inbox(feed : comma_app_state::SettingsFeed) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new()
+  let fx = effects_of(m)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  let t = page(m)
+  t.set_a11y(true)
+  t.run_shown(400.0)
+  (m, fx, t)
+}
+
+fn rp_settings(fx : Array[comma_app_state::Effect]) -> Array[comma_app_state::SettingsCmd] {
+  let out : Array[comma_app_state::SettingsCmd] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Settings(c) => out.push(c)
+      _ => ()
+    }
+  }
+  out
+}
+
+test "Inbox: requests are rows of the list among the Tasks by time, each a standard row; sent ones show; more are loaded by the button" {
+  let (m, fx, t) = rp_inbox(rp_feed(true, "pending_review"))
+  // A waiting request, one whose held reply waits, and the requests sent (but the withdrawn one); never one answered.
+  debug_assert(shows(t, "Audit release notes") && shows(t, "Refund question — Acme") && shows(t, "Book a room") && shows(t, "Review my draft"), "the rows")
+  debug_assert(!shows(t, "Old request") && !shows(t, "Withdrawn one") && !shows(t, msg("task_requests_incoming")), "no answered or withdrawn request, and no pinned section over the list")
+  // By time among the rows: the request of an hour ago before the one of yesterday.
+  let rows = comma_app_state::inbox_groups(inbox_merged(m.inbox_shown(), inbox_request_items(m)), m.clock.get())
+  let mut order : Array[String] = []
+  for g in rows {
+    for r in g.1 {
+      if comma_app_state::inbox_request_of(r.id) is Some(_) {
+        order.push(r.id)
+      }
+    }
+  }
+  debug_assert(order == ["task-request-sent:sr-2", "task-request:rq-cft", "task-request-sent:sr-1", "task-request:rq-1"], "the latest first, each in its day's group: " + order.join(" "))
+  let mut yesterday = false
+  for g in rows {
+    if g.0 == comma_app_state::InboxDay::Yesterday {
+      for r in g.1 {
+        if r.id == "task-request:rq-1" {
+          yesterday = true
+        }
+      }
+    }
+  }
+  debug_assert(yesterday, "yesterday's request sits in Yesterday's group")
+  // The row is the list's own: as high as a Task's row beside it.
+  let rh = t.get(view::Role::Button, label="Audit release notes").rect.3
+  debug_assert(rh >= 35.0 && rh <= 37.0, "a 36 row: " + rh.to_string())
+  // More requests than were read: the button reads the next page.
+  t.click(view::Role::Button, label=msg("inbox_load_more_requests"))
+  t.run_shown(150.0)
+  debug_assert(rp_settings(fx).contains(comma_app_state::SettingsCmd::MoreTaskRequests), "Load more requests asks for the next page")
+  t.dispose()
+  let (_m2, _fx2, t2) = rp_inbox(rp_feed(false, "pending_review"))
+  debug_assert(!shows(t2, msg("inbox_load_more_requests")), "no button once every page is read")
+  t2.dispose()
+}
+
+test "Inbox: a waiting request opens with its whole words and where its Task runs; Create task accepts it there and its Task opens in its place; Decline declines it" {
+  let (m, fx, t) = rp_inbox(rp_feed(false, "pending_review"))
+  t.click(view::Role::Button, label="Audit release notes")
+  t.run_shown(400.0)
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("task-request:rq-1"), "the request is open in the detail pane")
+  debug_assert(shows(t, "Please check the changelog against the release.") && shows(t, msg("inbox_request_preview_reply")) && shows(t, "Kai"), "its whole words, the Task it would become, and who asks")
+  debug_assert(shows(t, msg("station_task_workspace_default")) && shows(t, msg("station_task_create")), "where it runs, and Create task")
+  t.click(view::Role::Button, label=msg("station_task_create"))
+  t.run_shown(200.0)
+  debug_assert(rp_settings(fx).contains(comma_app_state::SettingsCmd::AcceptTaskRequestOn("rq-1", comma_app_state::RequestPlace::RequestDefault)), "accepted where the workspace's default runs it")
+  // The host says the Task it became: it opens where the request was, and Back does not return to the request.
+  m.act(comma_app_state::AppAction::InboxRequestAccepted("rq-1", "t1"))
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("t1"), "the new Task opens in the request's place")
+  // One accepted while another page shows opens nothing.
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  m.act(comma_app_state::AppAction::InboxRequestAccepted("rq-1", "t2"))
+  debug_assert(m.route.get() == comma_app_state::Route::Home, "nothing opens over another page")
+  t.dispose()
+  // Declined from the pane; a request the lists no longer hold closes its pane.
+  let (m2, fx2, t2) = rp_inbox(rp_feed(false, "pending_review"))
+  t2.click(view::Role::Button, label="Audit release notes")
+  t2.run_shown(400.0)
+  t2.click(view::Role::Button, label=msg("task_requests_decline"))
+  t2.run_shown(200.0)
+  debug_assert(rp_settings(fx2).contains(comma_app_state::SettingsCmd::DeclineTaskRequest("rq-1", "")), "declined")
+  m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..rp_feed(false, "pending_review"), incoming_requests: Some([]) })))
+  t2.run_shown(400.0)
+  debug_assert(shows(t2, msg("inbox_no_selection")) && !shows(t2, msg("station_task_create")), "gone from the list: nothing is selected")
+  t2.dispose()
+}
+
+test "Inbox: a Comma for Teams request names its source; its held reply is edited and published, or kept back; one of unknown arrival is confirmed" {
+  let (_m, fx, t) = rp_inbox(rp_feed(false, "pending_review"))
+  t.click(view::Role::Button, label="Refund question — Acme")
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("cft_review_source")) && shows(t, "Acme / Support") && shows(t, msg("cft_review_destination", args=[("provider", "slack"), ("chat", "C1"), ("thread", "T1")])), "where it came from and where its reply goes")
+  debug_assert(shows(t, msg("cft_review_draft")) && shows(t, msg("cft_review_visibility")) && shows(t, msg("cft_review_publish")) && shows(t, msg("cft_review_keep")), "the draft held for review, Publish and Keep")
+  t.click(view::Role::TextField, label=msg("cft_review_draft"))
+  t.type_text(" Sorry for the wait.")
+  t.run_shown(150.0)
+  t.click(view::Role::Button, label=msg("cft_review_publish"))
+  t.run_shown(150.0)
+  debug_assert(rp_settings(fx).contains(comma_app_state::SettingsCmd::ReplyCftRequest("rq-cft", comma_app_state::CftAnswer::CftPublish(Some("We refunded the order. Sorry for the wait.")))), "published with the draft as edited")
+  t.click(view::Role::Button, label=msg("cft_review_keep"))
+  t.run_shown(150.0)
+  debug_assert(rp_settings(fx).contains(comma_app_state::SettingsCmd::ReplyCftRequest("rq-cft", comma_app_state::CftAnswer::CftKeep)), "kept back")
+  t.dispose()
+  let (_m2, fx2, t2) = rp_inbox(rp_feed(false, "publish_uncertain"))
+  t2.click(view::Role::Button, label="Refund question — Acme")
+  t2.run_shown(400.0)
+  debug_assert(shows(t2, msg("cft_review_uncertain")) && shows(t2, msg("cft_review_confirm")) && !shows(t2, msg("cft_review_keep")), "its arrival not known: Confirm alone")
+  t2.click(view::Role::Button, label=msg("cft_review_confirm"))
+  t2.run_shown(150.0)
+  debug_assert(rp_settings(fx2).contains(comma_app_state::SettingsCmd::ReplyCftRequest("rq-cft", comma_app_state::CftAnswer::CftConfirm)), "confirmed")
+  t2.dispose()
+}
+
+test "Inbox: a request the person sent opens as what came of it: its words, whom it went to, its Task's reply; one that waits is withdrawn" {
+  let (m, fx, t) = rp_inbox(rp_feed(false, "pending_review"))
+  t.click(view::Role::Button, label="Book a room")
+  t.run_shown(400.0)
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("task-request-sent:sr-1"), "open in the detail pane")
+  debug_assert(shows(t, "Please book a room for Friday.") && shows(t, msg("task_panel_to")) && shows(t, "Mia"), "its words and whom it went to")
+  debug_assert(!shows(t, msg("task_requests_no_result")), "its Task has a reply: no `no result yet`")
+  t.dispose()
+  let (_m2, fx2, t2) = rp_inbox(rp_feed(false, "pending_review"))
+  t2.click(view::Role::Button, label="Review my draft")
+  t2.run_shown(400.0)
+  debug_assert(shows(t2, msg("task_requests_no_result")) && shows(t2, msg("task_requests_status_pending")), "one that waits: no result yet, and that it waits")
+  // (its row's menu: Withdraw while it waits)
+  let row = t2.get(view::Role::Button, label="Review my draft").rect
+  t2.right_click(row.0 + row.2 / 2.0, row.1 + row.3 / 2.0)
+  t2.run_shown(300.0)
+  t2.tap_text(msg("task_requests_withdraw_request"))
+  t2.run_shown(300.0)
+  debug_assert(rp_settings(fx2).contains(comma_app_state::SettingsCmd::WithdrawSentRequest("sr-2")), "withdrawn while it waits")
+  let _ = fx
+  t2.dispose()
+}
+
+test "Share: a Team Workspace's Task offers no public link as soon as the host says the workspace's kind, before any Settings read" {
+  let m = comma_app_state::AppModel::new()
+  debug_assert(!shares_unavailable(m), "a personal workspace: a link can be made")
+  // (before: only `settings_feed.team`, which is read when Settings first opens)
+  m.act(comma_app_state::AppAction::WorkspaceKind(true))
+  debug_assert(shares_unavailable(m) && m.settings_feed.get() == comma_app_state::settings_feed_empty, "a team's, known with no Settings read")
+  m.act(comma_app_state::AppAction::WorkspaceKind(false))
+  debug_assert(!shares_unavailable(m), "switched back to a personal workspace")
+}
+
+test "Send to collaboration: New collaboration asks who it starts with; with a person picked, Send starts the Task together for this message" {
+  let m = comma_app_state::AppModel::new()
+  let fx = effects_of(m)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  let t = page(m)
+  t.set_a11y(true)
+  t.run_shown(300.0)
+  let everyone = people_of(m)
+  let mut who : Option[comma_app_state::PersonRow] = None
+  for p in everyone {
+    if who is None && p.id != "" && !p.blocked {
+      who = Some(p)
+    }
+  }
+  let person = match who {
+    Some(p) => p
+    None => {
+      debug_assert(false, "the fixture has someone to pick")
+      return
+    }
+  }
+  open_send_to(m, "m-forwarded")
+  t.run_shown(400.0)
+  // (before: New collaboration closed the dialog and opened the New task panel, the message left behind)
+  t.tap_text(msg("collab_forward_new"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("collab_forward_new_people_label")) && shows(t, person_words(person)) && shows(t, msg("collab_forward_send")), "the dialog asks who the new Task together starts with")
+  t.click(view::Role::Button, label=msg("collab_forward_send"))
+  t.run_shown(150.0)
+  let started = fn() -> Array[(String, Array[String], String)] {
+    let out : Array[(String, Array[String], String)] = []
+    for e in fx {
+      match e {
+        comma_app_state::Effect::More(comma_app_state::MoreCmd::ForwardNew(ws, people, message, _)) => out.push((ws, people, message))
+        _ => ()
+      }
+    }
+    out
+  }
+  debug_assert(started().length() == 0, "nobody picked: nothing starts")
+  t.click(view::Role::Button, label=person_words(person))
+  t.run_shown(150.0)
+  t.click(view::Role::Button, label=msg("collab_forward_send"))
+  t.run_shown(150.0)
+  debug_assert(started() == [("", [person.id], "m-forwarded")], "a Task together started in the workspace worked in, with the person picked, for the message")
+  t.click(view::Role::Button, label=msg("collab_forward_send"))
+  t.run_shown(150.0)
+  debug_assert(started().length() == 1, "one send at a time")
+  t.dispose()
+}
+
+test "Inbox row preview: a report's Markdown marks are not shown" {
+  let report = "简报已完成：\n- 共检查 **12** 个页面\n- 发现 `2` 个问题"
+  debug_assert(plain_words(report) == "简报已完成：\n共检查 12 个页面\n发现 2 个问题", "list markers, bold and code marks dropped: " + plain_words(report))
+  let notes = "## Done\nSee [the notes](https://example.com/n) and snake_case_name"
+  debug_assert(plain_words(notes) == "Done\nSee the notes and snake_case_name", "a heading, a link as its words, an underscore inside a word kept: " + plain_words(notes))
+}

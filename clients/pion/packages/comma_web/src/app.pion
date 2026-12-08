@@ -13,6 +13,7 @@
 //   ?palette=1                                                                 the command palette open
 //   ?platform=mac                                                              Cmd shortcuts (default: Ctrl)
 
+import "comma_app"
 import "comma_app_state"
 import "comma_bridge"
 import "comma_core"
@@ -189,11 +190,16 @@ pub fn resolve_web_route(pathname : String, hash : String, query_route~ : String
 #derive(Eq, Debug)
 pub enum ShellHash {
   Home
+  HomeQuery(String, String)
   Tasks(Option[comma_app_state::TasksView], Option[comma_app_state::TaskState])
   TaskDetail(String, String, String)
   Inbox
   InboxDetail(String, String, String)
+  InboxRequest(String)
+  InboxInvitation(String)
   Drive
+  // Drive with a locate request (`/drive?space=&path=`, useDriveFileReveal): the space and the file's path in it.
+  DriveLocate(String, String)
   Plugins
   Apps
   People
@@ -273,21 +279,15 @@ pub fn parse_shell_hash(hash : String) -> Option[ShellHash] {
     }
   }
   if segs.length() == 0 {
-    return Some(ShellHash::Home)
+    let ws = web_query_param(query, "workspace")
+    let draft = web_query_param(query, "draft")
+    return Some(if ws != "" || draft != "" { ShellHash::HomeQuery(ws, draft) } else { ShellHash::Home })
   }
   let head = segs[0]
   if head == "tasks" {
     if segs.length() == 1 {
       let v_raw = web_query_param(query, "view")
-      let view = if v_raw == "feed" {
-        Some(comma_app_state::TasksView::Feed)
-      } else if v_raw == "list" {
-        Some(comma_app_state::TasksView::List)
-      } else if v_raw == "board" {
-        Some(comma_app_state::TasksView::Board)
-      } else {
-        None
-      }
+      let view = comma_app_state::tasks_view_of(v_raw)
       let s_raw = web_query_param(query, "status")
       let status = if s_raw != "" { comma_app_state::task_state_of(s_raw) } else { None }
       return Some(ShellHash::Tasks(view, status))
@@ -304,13 +304,18 @@ pub fn parse_shell_hash(hash : String) -> Option[ShellHash] {
     if segs.length() == 4 && web_seg_ok(segs[1]) && web_seg_ok(segs[2]) && web_seg_ok(segs[3]) {
       return Some(ShellHash::InboxDetail(segs[1], segs[2], segs[3]))
     }
-    if segs.length() == 3 && (segs[1] == "request" || segs[1] == "invitation") && web_seg_ok(segs[2]) {
-      return Some(ShellHash::Inbox)
+    if segs.length() == 3 && segs[1] == "request" && web_seg_ok(segs[2]) {
+      return Some(ShellHash::InboxRequest(segs[2]))
+    }
+    if segs.length() == 3 && segs[1] == "invitation" && web_seg_ok(segs[2]) {
+      return Some(ShellHash::InboxInvitation(segs[2]))
     }
     return None
   }
   if head == "drive" && segs.length() == 1 {
-    return Some(ShellHash::Drive)
+    let space = web_query_param(query, "space")
+    let file = web_query_param(query, "path")
+    return Some(if space != "" && file != "" { ShellHash::DriveLocate(space, file) } else { ShellHash::Drive })
   }
   if head == "plugins" && segs.length() == 1 {
     return Some(ShellHash::Plugins)
@@ -338,6 +343,14 @@ fn format_web_route_hash(r : comma_app_state::WebRoute) -> String {
     comma_app_state::WebRoute::DocumentWindow(w, g, c, n) =>
       "#/documents/window?w=" + comma_protocol::enc(w) + "&g=" + comma_protocol::enc(g) + "&c=" + comma_protocol::enc(c) + "&n=" + comma_protocol::enc(n)
     comma_app_state::WebRoute::PublicShare(t) => "#/s/" + comma_protocol::enc(t)
+  }
+}
+
+let web_sent_request_ids : Array[String] = []
+
+fn note_web_sent_request(rid : String) -> Unit {
+  if rid != "" && !web_sent_request_ids.contains(rid) {
+    web_sent_request_ids.push(rid)
   }
 }
 
@@ -382,9 +395,10 @@ pub fn format_web_hash(b : comma_bridge::Bridge) -> Option[String] {
           None => {
             let parts : Array[String] = []
             match view {
+              comma_app_state::TasksView::Inbox => parts.push("view=inbox")
               comma_app_state::TasksView::Feed => parts.push("view=feed")
               comma_app_state::TasksView::List => parts.push("view=list")
-              comma_app_state::TasksView::Board => ()
+              comma_app_state::TasksView::Board => parts.push("view=board")
             }
             match status {
               Some(s) => parts.push("status=" + s.id())
@@ -399,14 +413,27 @@ pub fn format_web_hash(b : comma_bridge::Bridge) -> Option[String] {
             }
           }
         }
-      comma_app_state::Route::InboxOpen(id) => {
-        let (ws, group) = b.task_location(id)
-        if ws != "" && group != "" {
-          Some("#/inbox/" + comma_protocol::enc(ws) + "/" + comma_protocol::enc(group) + "/" + comma_protocol::enc(id))
-        } else {
-          None
+      comma_app_state::Route::InboxOpen(id) =>
+        match comma_app_state::inbox_request_of(id) {
+          Some((sent, rid)) => {
+            if sent {
+              note_web_sent_request(rid)
+            }
+            Some("#/inbox/request/" + comma_protocol::enc(rid))
+          }
+          None =>
+            match comma_app_state::inbox_collab_of(id) {
+              Some(cid) => Some("#/inbox/invitation/" + comma_protocol::enc(cid))
+              None => {
+                let (ws, group) = b.task_location(id)
+                if ws != "" && group != "" {
+                  Some("#/inbox/" + comma_protocol::enc(ws) + "/" + comma_protocol::enc(group) + "/" + comma_protocol::enc(id))
+                } else {
+                  None
+                }
+              }
+            }
         }
-      }
       comma_app_state::Route::Place(comma_app_state::Nav::Inbox) => Some("#/inbox")
       comma_app_state::Route::Place(comma_app_state::Nav::Drive) => Some("#/drive")
       comma_app_state::Route::Place(comma_app_state::Nav::Plugins) => Some("#/plugins")
@@ -434,15 +461,55 @@ fn apply_shell_hash(b : comma_bridge::Bridge, target : ShellHash) -> Unit {
         b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen(conv)))
       }
     }
+    ShellHash::InboxRequest(id) => {
+      b.act(comma_app_state::AppAction::CloseSettings)
+      let row_id = signals::untracked(fn() {
+        let sf = b.model.settings_feed.get()
+        let mut is_incoming = false
+        for r in sf.incoming_requests.unwrap_or([]) {
+          if r.id == id {
+            is_incoming = true
+            break
+          }
+        }
+        let mut is_sent = false
+        if !is_incoming {
+          for r in sf.sent_requests.unwrap_or([]) {
+            if r.id == id {
+              is_sent = true
+              break
+            }
+          }
+          if !is_sent && web_sent_request_ids.contains(id) {
+            is_sent = true
+          }
+        }
+        if is_sent { comma_app_state::inbox_sent_id(id) } else { comma_app_state::inbox_request_id(id) }
+      })
+      b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen(row_id)))
+    }
+    ShellHash::InboxInvitation(id) => {
+      b.act(comma_app_state::AppAction::CloseSettings)
+      b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen(comma_app_state::inbox_collab_id(id))))
+    }
     ShellHash::Home => {
       b.act(comma_app_state::AppAction::CloseSettings)
       b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
     }
-    ShellHash::Tasks(view, status) => {
-      let v = match view {
-        Some(v) => v
-        None => signals::untracked(fn() { b.model.tasks_view.get() })
+    ShellHash::HomeQuery(ws, draft) => {
+      b.act(comma_app_state::AppAction::CloseSettings)
+      b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+      if ws != "" {
+        b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace(ws)))
+        b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
       }
+      if draft != "" {
+        b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TryPluginInChat(draft)))
+      }
+    }
+    ShellHash::Tasks(view, status) => {
+      b.act(comma_app_state::AppAction::TasksSplit(comma_app_state::TasksSplitAct::SetExplicitViewParam(view is Some(_))))
+      let v = signals::untracked(fn() { b.model.resolve_tasks_view(view) })
       b.act(comma_app_state::AppAction::CloseSettings)
       b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(v, status, None)))
     }
@@ -450,7 +517,7 @@ fn apply_shell_hash(b : comma_bridge::Bridge, target : ShellHash) -> Unit {
       b.act(comma_app_state::AppAction::CloseSettings)
       b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
     }
-    ShellHash::Drive => {
+    ShellHash::Drive | ShellHash::DriveLocate(_, _) => {
       b.act(comma_app_state::AppAction::CloseSettings)
       b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
     }
@@ -503,6 +570,62 @@ pub struct WebRouter {
   pub mut last_rev : Int
   pub mut was_signed_in : Bool
   pub mut pending_shell : Option[ShellHash]
+  // A Drive locate request waiting for the core's Drive (space, path, whether its listing was seen loading, the ticks
+  // waited); one at a time, a newer one in its place.
+  pub mut pending_locate : Option[(String, String, Bool, Int)]
+}
+
+///|
+/// The most frames a locate request waits for Drive's first listing to start before it is said to have failed.
+pub let drive_locate_wait_ticks : Int = 600
+
+// (a shell hash carried out: a Drive locate request kept till the core's Drive can answer it)
+fn WebRouter::apply(self : WebRouter, b : comma_bridge::Bridge, sh : ShellHash) -> Unit {
+  apply_shell_hash(b, sh)
+  match sh {
+    ShellHash::DriveLocate(space, file) => self.pending_locate = Some((space, file, false, 0))
+    _ => ()
+  }
+}
+
+///|
+/// A Drive locate request answered once the core's Drive is listed (useDriveFileReveal): the file found by its path
+/// without listing the rest (`Core::drive_reveal`), its space chosen, its folder opened and its row chosen with its
+/// preview; a bad path, a space or a file not there said with a toast, never waited on past its listing.
+pub fn WebRouter::follow_locate(self : WebRouter, b : comma_bridge::Bridge) -> Unit {
+  let (space, file, seen, ticks) = match self.pending_locate {
+    Some(p) => p
+    None => return
+  }
+  if signals::untracked(fn() { b.model.route.get() }) == comma_app_state::Route::Login {
+    return
+  }
+  let d = b.ports.core.drive()
+  if d.loading {
+    self.pending_locate = Some((space, file, true, ticks + 1))
+    return
+  }
+  if !seen && d.files.length() == 0 && d.error == None && ticks < drive_locate_wait_ticks {
+    self.pending_locate = Some((space, file, false, ticks + 1))
+    return
+  }
+  self.pending_locate = None
+  match b.ports.core.drive_reveal(space, file) {
+    Ok(id) => {
+      let folder : Array[String] = []
+      let parts = file.split("/")
+      for i, part in parts {
+        if i < parts.length() - 1 {
+          folder.push(part.to_string())
+        }
+      }
+      b.act(comma_app_state::AppAction::OpenDriveSpace(space))
+      b.act(comma_app_state::AppAction::OpenDrivePath(folder))
+      b.act(comma_app_state::AppAction::PreviewFile(Some(id)))
+    }
+    Err(_) =>
+      b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("recording_reveal_failed"), "", comma_app_state::NoticeTone::NoticeFailed)))
+  }
 }
 
 pub fn WebRouter::new(b : comma_bridge::Bridge, pathname : String, hash : String, query_route~ : String = "") -> WebRouter {
@@ -513,6 +636,7 @@ pub fn WebRouter::new(b : comma_bridge::Bridge, pathname : String, hash : String
     last_rev: -1,
     was_signed_in: signed_in,
     pending_shell: None,
+    pending_locate: None,
   }
   match resolve_web_route(pathname, hash, query_route~) {
     Some(path) => {
@@ -528,7 +652,7 @@ pub fn WebRouter::new(b : comma_bridge::Bridge, pathname : String, hash : String
       if !signed_in {
         r.pending_shell = Some(sh)
       } else {
-        apply_shell_hash(b, sh)
+        r.apply(b, sh)
       }
     None => ()
   }
@@ -541,8 +665,11 @@ pub fn WebRouter::new(b : comma_bridge::Bridge, pathname : String, hash : String
 /// Synchronizes `b` with browser `now_hash`. `set_hash(next, replace)` writes to `history.replaceState` when
 /// `replace` is true (initial post-login landing) and `history.pushState` when false (in-app navigation).
 pub fn WebRouter::tick(self : WebRouter, b : comma_bridge::Bridge, pathname : String, now_hash : String, set_hash : (String, Bool) -> Unit) -> Unit {
+  self.follow_locate(b)
   if now_hash != self.last_hash {
     self.last_hash = now_hash
+    // (#6870: browser history / popstate navigation closes the Notifications popover)
+    b.act(comma_app_state::AppAction::NotificationsPopover(comma_app_state::NotificationsPopoverAct::Close))
     let signed_now = signals::untracked(fn() { b.model.route.get() }) != comma_app_state::Route::Login
     match resolve_web_route(pathname, now_hash) {
       Some(path) => {
@@ -557,7 +684,7 @@ pub fn WebRouter::tick(self : WebRouter, b : comma_bridge::Bridge, pathname : St
               self.pending_shell = Some(sh)
             } else {
               self.pending_shell = None
-              apply_shell_hash(b, sh)
+              self.apply(b, sh)
             }
           None => ()
         }
@@ -575,7 +702,7 @@ pub fn WebRouter::tick(self : WebRouter, b : comma_bridge::Bridge, pathname : St
     match self.pending_shell {
       Some(sh) => {
         self.pending_shell = None
-        apply_shell_hash(b, sh)
+        self.apply(b, sh)
       }
       None => ()
     }
@@ -601,8 +728,12 @@ pub fn WebRouter::tick(self : WebRouter, b : comma_bridge::Bridge, pathname : St
             set_hash(h, true)
           }
         } else {
+          // Replacing `?view=` on `#/tasks` (e.g. `#/tasks?view=board` -> `#/tasks?view=list`) replaces history
+          // instead of pushing a duplicate Tasks entry (TasksRoute.tsx:209 `replace: true`).
+          let is_tasks_root = fn(x : String) -> Bool { x == "#/tasks" || x.starts_with("#/tasks?") }
+          let replace = is_tasks_root(self.last_hash) && is_tasks_root(h)
           self.last_hash = h
-          set_hash(h, false)
+          set_hash(h, replace)
         }
       }
     None => ()

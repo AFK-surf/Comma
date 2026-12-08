@@ -18,6 +18,28 @@ fn chat_card(parent : view::View, model : comma_app_state::AppModel, card : comm
         }
       }
     }
+    // (an Agent's request as the server says it: while it still asks for a secret and nothing was sent or refused, its
+    // values are typed in the secure editor, as a request card's are; sent, refused or ended, the card the server's
+    // state draws)
+    comma_app_state::Card::Agent(a) =>
+      match a.kind {
+        comma_app_state::AskKind::AskFill(fields, _) => {
+          let mut secret = false
+          for field in fields {
+            if field.secret {
+              secret = true
+            }
+          }
+          if secret && a.status == "pending" && a.failure == "" && !a.busy {
+            let form = comma_app_state::Card::Request(a.id, a.title, a.reason, fields)
+            if signals::untracked(fn() { model.card_state(form).answer }) == comma_app_state::CardAnswer::Open {
+              secure_request(parent, model, form, a.id, a.title, a.reason, fields)
+              return
+            }
+          }
+        }
+        _ => ()
+      }
     _ => ()
   }
   let _ = comma_app::card_node(parent, model, card)

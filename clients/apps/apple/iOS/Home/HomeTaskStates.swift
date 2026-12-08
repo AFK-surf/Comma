@@ -3,6 +3,9 @@ import CommaCore
 
 /// Six grey rows laid out exactly like Task rows while the first page of Tasks loads.
 struct TaskSkeletonRows: View {
+    /// True outside a `List` (the pager's strip), where `listRowInsets` has no effect and padding matches it.
+    var padded = false
+
     private static let rows = (0..<6).map { index in
         TaskSummary(placeholder: "placeholder-\(index)",
                     title: index.isMultiple(of: 2) ? "Summarizing the latest updates and writing them up"
@@ -16,6 +19,7 @@ struct TaskSkeletonRows: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Loading tasks")
                 .accessibilityHidden(task.id != Self.rows[0].id)
+                .padding(padded ? ListRowInset.task.edges : EdgeInsets())
                 .commaListRow(.task)
         }
     }

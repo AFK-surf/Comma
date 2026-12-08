@@ -571,19 +571,39 @@ export class ComputeNodeService {
         // make native work look complete; native still fences the exact target even after a failed claim.
         let cloudError: unknown;
         if (this.intent.registrationId) {
+          let cloudRevoked = false;
           try {
-            if (request.kind === "remove") await owner?.revoke(target());
-            else await owner?.configure({ ...target(), enabled: false });
+            if (request.kind === "remove") {
+              const status = await owner?.revoke(target());
+              cloudRevoked = status === "removed";
+            } else await owner?.configure({ ...target(), enabled: false });
           } catch (error) {
-            cloudError = error;
+            if (
+              request.kind === "remove" &&
+              error instanceof ComputeNodeAuthorizationNotFoundError
+            ) {
+              cloudRevoked = true;
+            } else {
+              cloudError = error;
+            }
           }
           this.requireRequest(request.requestId);
-          if (request.kind === "remove")
-            await this.options.adapter.remove(
-              request.requestId,
-              this.intent.registrationId
-            );
-          else
+          if (request.kind === "remove") {
+            try {
+              await this.options.adapter.remove(
+                request.requestId,
+                this.intent.registrationId
+              );
+            } catch (nativeError) {
+              this.requireRequest(request.requestId);
+              if (await this.isHostUninstalled()) {
+                this.requireRequest(request.requestId);
+                if (cloudRevoked) return this.clearDisconnectedIntent();
+                if (cloudError) throw cloudError;
+              }
+              throw nativeError;
+            }
+          } else
             await this.options.adapter.drain(
               request.requestId,
               this.intent.registrationId
@@ -603,23 +623,17 @@ export class ComputeNodeService {
           if (!canceled.hostBound && cancelingUnsubmittedPreparation) {
             // This process still awaited the new request's first preparation. No native mutation was submitted.
             // The cloud's request tombstone fences a late authorization; closing this intent deletes no local data.
-            delete this.intent.request;
-            delete this.intent.registrationId;
-            delete this.intent.workspaceId;
-            delete this.intent.authorizationRequestId;
-            delete this.intent.continuation;
-            this.receipt = undefined;
-            this.problem = undefined;
-            this.detail = undefined;
-            this.cancelTimer();
-            await this.save();
-            return this.publish("not_set", this.snapshot.observed);
+            return this.clearDisconnectedIntent(this.snapshot.observed);
           }
           const local = await this.options.adapter.observe(
             canceled.registrationId,
             this.intent.authorizationRequestId
           );
           this.requireRequest(request.requestId);
+          if (request.kind === "remove" && (await this.isHostUninstalled(local))) {
+            this.requireRequest(request.requestId);
+            return this.clearDisconnectedIntent();
+          }
           const original = this.options.adapter.receipt
             ? await this.options.adapter.receipt(
                 this.intent.authorizationRequestId,
@@ -1274,6 +1288,42 @@ export class ComputeNodeService {
     } else this.cancelTimer();
     return this.publish(status, observed);
   }
+  private async isHostUninstalled(observed?: ComputeNodeRuntimeObservation) {
+    const sample =
+      observed ??
+      (await this.options.adapter
+        .observe(this.intent.registrationId, this.intent.request?.requestId)
+        .catch(() => undefined));
+    if (sample?.reason !== "helper_missing") return false;
+    return (
+      (await this.options.hostInstallation?.().catch(() => undefined)) ===
+      "not_installed"
+    );
+  }
+  private async clearDisconnectedIntent(
+    observed: ComputeNodeRuntimeObservation = absentObservation
+  ) {
+    delete this.intent.request;
+    delete this.intent.registrationId;
+    delete this.intent.workspaceId;
+    delete this.intent.authorizationRequestId;
+    delete this.intent.boundDeviceId;
+    delete this.intent.resetPendingRebind;
+    delete this.intent.continuation;
+    this.receipt = undefined;
+    this.receiptUnreadable = false;
+    this.problem = undefined;
+    this.detail = undefined;
+    this.hostAbsent = false;
+    this.confirmedLocalReset = false;
+    this.remoteStatus = undefined;
+    this.remoteHostBound = undefined;
+    this.identityMismatch = false;
+    this.workActivity = "unknown";
+    this.cancelTimer();
+    await this.save();
+    return this.publish("not_set", observed);
+  }
   private unsubmittedPreparationFailed() {
     return (
       this.preparingRequest !== undefined &&
@@ -1293,11 +1343,12 @@ export class ComputeNodeService {
           ? "continue"
           : "check_status"
         : undefined;
+    const hostUninstalledAction = this.hostAbsent && this.problem !== "removal_failed";
     if (
       this.readable &&
       !this.readOnly &&
       status === "action_required" &&
-      (observed.helperContractFailure === "too_old" || this.hostAbsent)
+      (observed.helperContractFailure === "too_old" || hostUninstalledAction)
     )
       action = "update_host";
     else if (!blocked && status === "action_required")
@@ -1325,7 +1376,7 @@ export class ComputeNodeService {
                     : "continue";
     const problem = !this.readable
       ? "intent_unreadable"
-      : this.hostAbsent
+      : hostUninstalledAction
         ? "host_uninstalled"
         : this.receiptUnreadable
           ? "operation_unknown"

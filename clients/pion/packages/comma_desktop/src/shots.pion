@@ -30,16 +30,23 @@ fn live_app(dark : Bool, signed_in : Bool, route : comma_app_state::Route, tab :
     b.act(comma_app_state::AppAction::SubmitEmail)
     b.act(comma_app_state::AppAction::TypeCode("424242"))
   }
-  match route {
+  let target_thread = match route {
     comma_app_state::Route::Tasks(_, _, Some(id)) => {
       b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
       b.act(comma_app_state::AppAction::SelectTask(Some(id)))
+      id
     }
-    comma_app_state::Route::Login | comma_app_state::Route::Home => ()
-    r => b.act(comma_app_state::AppAction::Navigate(r))
+    comma_app_state::Route::Login | comma_app_state::Route::Home => "home"
+    r => {
+      b.act(comma_app_state::AppAction::Navigate(r))
+      match r {
+        comma_app_state::Route::Chat(id) => id
+        _ => "home"
+      }
+    }
   }
   if send != "" {
-    b.act(comma_app_state::AppAction::Send(send))
+    b.act(comma_app_state::AppAction::SendTo(target_thread, send))
   }
   match tab {
     Some(t) => b.act(comma_app_state::AppAction::OpenSettings(t))

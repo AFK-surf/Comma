@@ -1,0 +1,45 @@
+// System Files' editor as DriveFileEditor.tsx's textarea is (`font-mono text-sm`): the whole text written in the code
+// face, edited, and saved with the hash it was opened at.
+
+import "comma_app_state"
+import "comma_tokens"
+import "view"
+
+test "P2-035 System Files' editor: written in the code face (each letter as wide as the next), edited and saved with its hash" {
+  let (m, fx, t) = dg_drive([])
+  t.tap_text(msg("drive_system_files_space"))
+  t.run_shown(300.0)
+  dg_sys_feed(m, comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [dg_sys_row("/Instructions.md")] })
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label="Instructions.md")
+  t.run_shown(200.0)
+  dg_sys_feed(m, comma_app_state::SystemFilesFeed::{ ..m.more.system_files.get(), open: Some(("/Instructions.md", "# Rules", "h:/Instructions.md")) })
+  t.run_shown(500.0)
+  t.click(view::Role::Button, label=msg("drive_editor_edit"))
+  t.run_shown(300.0)
+  let label = msg("drive_editor_text", args=[("fileName", "Instructions.md")])
+  t.click(view::Role::TextField, label~)
+  t.run_shown(100.0)
+  let (x0, _, _, _) = t.ime_rect()
+  // (ten letters, narrow and wide: in the code face each moves the caret by the same advance)
+  t.type_text("iiiiiWWWWW")
+  t.run_shown(100.0)
+  let (x1, _, _, _) = t.ime_rect()
+  let per = (x1 - x0) / 10.0 / comma_tokens::type_small.size
+  debug_assert(per > 0.58 && per < 0.62, "the code face's advance (0.6 of the size on the test host), got \{per}")
+  debug_assert(t.ime().1 == "# RulesiiiiiWWWWW" || t.ime().1.contains("iiiiiWWWWW"), "typed into the text: " + t.ime().1)
+  let at = fx.length()
+  let save = t.get(view::Role::Button, label=msg("drive_editor_save"))
+  debug_assert(!save.disabled, "Save on once the text changed")
+  t.click(view::Role::Button, label=msg("drive_editor_save"))
+  t.run_shown(200.0)
+  let mut sent = ""
+  for i, e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::WriteSystemFile(p, text, hash)) => if i >= at && p == "/Instructions.md" && hash == "h:/Instructions.md" { sent = text }
+      _ => ()
+    }
+  }
+  debug_assert(sent.contains("iiiiiWWWWW") && sent.contains("# Rules"), "saved the whole edited text with its hash: " + sent)
+  t.dispose()
+}

@@ -1,0 +1,142 @@
+// Settings › Keyboard shortcuts, Notifications, Labels, Task requests and the system prompt's dialog as the React pages
+// write them (AppSettingsRoute.tsx, settings-shortcut.css, TaskLabelsSettings.tsx, LabelProposalList.tsx,
+// useTaskRequestsCategory.tsx, RouterInstructionsDialog.tsx).
+
+fn b2_pref(m : comma_app_state::AppModel, k : String, v : String) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(k, v))))
+}
+
+test "Keyboard: Quick Chat says what starts it, no placeholder; its keycaps 39.6 square; off, its row goes (P1-018, P2-063)" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, _) = opened(comma_app_state::SettingsTab::KeyboardShortcuts)
+  debug_assert(shows(t, "Double-tap ⌘ and speak a message to Comma, from anywhere."), "the trigger filled: \{joined(drawn_words(t))}")
+  for w in drawn_words(t) {
+    debug_assert(!w.contains("{"), "no placeholder left: \{w}")
+  }
+  match t.query(view::Role::Button, label=msg("settings_new_task") + ": ⌘ N") {
+    // (the caps' row: one keycap high, and the ridge's spacing-xxs under it)
+    Some(n) => debug_assert((n.rect.3 - comma_tokens::space_xxs - 39.6).abs() < 0.5, "keycap \{n.rect.3}")
+    None => debug_assert(false, "New task's keys")
+  }
+  b2_pref(m, "quickChatEnabled", "false")
+  t.run_shown(300.0)
+  debug_assert(!shows(t, msg("settings_quick_chat")), "Quick Chat off: no row")
+  t.dispose()
+}
+
+test "Keyboard: keys recorded show as kept; a taken chord says so; Reset all puts the defaults back (P1-149)" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, _) = opened(comma_app_state::SettingsTab::KeyboardShortcuts)
+  debug_assert(t.query(view::Role::Button, label=msg("settings_reset_shortcuts"), disabled=true) is Some(_), "Reset all disabled at the defaults")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_new_task") + ": ⌘ N")
+  t.run_shown(100.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::Recording("app:new-task"), "recording")
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyK", mods="cmd"), 0.0, false))
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("settings_shortcut_conflict")), "⌘K taken: said")
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyN", mods="cmd+shift"), 0.0, false))
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::Button, label=msg("settings_new_task") + ": ⇧ ⌘ N") is Some(_) && !shows(t, msg("settings_shortcut_conflict")), "⇧⌘N shown")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_reset_shortcuts"))
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::Button, label=msg("settings_new_task") + ": ⌘ N") is Some(_) && t.query(view::Role::Button, label=msg("settings_reset_shortcuts"), disabled=true) is Some(_), "defaults back, Reset all disabled")
+  // (a global shortcut the system refused: said under its row)
+  b2_pref(m, "openCommaShortcutStatus", "unavailable")
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("settings_open_comma_shortcut_registration_failed")), "registration failed said")
+  t.dispose()
+}
+
+test "Notifications: a refusal opens the system's settings; none on this system disables it; the switches under it follow (P1-152, P2-234, P1-265)" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Notifications)
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_notification_sound_preview"))
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_request_sound_preview"))
+  t.run_shown(100.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::PlaySound("notification")) && sent(fx, comma_app_state::SettingsCmd::PlaySound("request")), "the samples")
+  b2_pref(m, "routerNotifications", "false")
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::Switch, label=msg("settings_notification_sound"), disabled=true) is Some(_) && t.query(view::Role::Switch, label=msg("settings_router_notifications"), disabled=false) is Some(_), "Router off: only the sound disabled")
+  b2_pref(m, "routerNotifications", "true")
+  b2_pref(m, "systemNotifications", "false")
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::Switch, label=msg("settings_router_notifications"), disabled=true) is Some(_) && t.query(view::Role::Switch, label=msg("settings_notification_sound"), disabled=true) is Some(_), "system off: both disabled")
+  t.click(view::Role::Switch, label=msg("settings_router_notifications"))
+  t.run_shown(100.0)
+  debug_assert(m.pref("routerNotifications", "") == "true", "a disabled switch changes nothing")
+  b2_pref(m, "systemNotifications", "true")
+  b2_pref(m, "notificationPermission", "denied")
+  t.run_shown(200.0)
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_permission_open_settings"))
+  t.run_shown(100.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::OpenNotificationSettings), "denied: the system's settings")
+  b2_pref(m, "notificationPermission", "unsupported")
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("settings_system_notifications_unsupported_description")) && t.query(view::Role::Switch, label=msg("settings_system_notifications"), disabled=true) is Some(_), "unsupported: disabled, said")
+  t.dispose()
+}
+
+test "Labels: a proposal approved, the table's head and Tasks column, View labeled tasks narrows the Tasks (P2-232, P2-124, P2-366)" {
+  set_locale(comma_i18n::Locale::En)
+  let label = comma_app_state::LabelRow::{ id: "lb-bug", name: "Bug", color: "#EF4444", description: "Something is broken", created_ms: 0L, task_count: Some(3) }
+  let proposal = comma_app_state::LabelProposalRow::{ id: "p1", op: "create", names: ["Bug"], task_title: "Fix login", summary: "" }
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([label]), label_proposals: [proposal] }
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed~)
+  debug_assert(shows(t, msg("settings_labels_proposals")) && shows(t, "Create labels: Bug") && shows(t, "Task: Fix login"), "the proposal: \{joined(drawn_words(t))}")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_labels_proposal_approve"))
+  t.run_shown(100.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::ResolveLabelProposal("p1", true)), "approved")
+  match (t.query(view::Role::Text, label=msg("settings_labels_column_tasks")), t.query(view::Role::Text, label="3")) {
+    (Some(h), Some(n)) => debug_assert((h.rect.0 + h.rect.2 - (n.rect.0 + n.rect.2)).abs() < 1.0, "the count right-aligned under its head")
+    _ => ()
+  }
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_labels_actions"))
+  t.run_shown(200.0)
+  t.act(view::Role::MenuItem, view::Action::Activate, label=msg("settings_labels_view_tasks"))
+  t.run_shown(300.0)
+  debug_assert(m.settings.get() == None, "Settings closed")
+  match m.route.get() {
+    comma_app_state::Route::Tasks(_, _, None) => ()
+    _ => debug_assert(false, "on the Tasks")
+  }
+  t.dispose()
+}
+
+test "Task requests: Sent with Withdraw, a linked account's Unlink, the own requests' switch, an invite made and copied (P1-268, P1-269, P2-238, P2-239)" {
+  set_locale(comma_i18n::Locale::En)
+  let sent_row = comma_app_state::SentRequestRow::{ id: "s1", to_id: "", to: "Alice", email: "", title: "", content: "Review the deck", status: "pending", decline_reason: "", task_status: "", reply: "", updated_ms: 0L }
+  let feed = comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    incoming_requests: Some([]),
+    sent_requests: Some([sent_row]),
+    linked_accounts: Some([comma_app_state::LinkedAccountRow::{ id: "l1", provider: "slack", title: "lin@example.com" }]),
+    own_auto: Some(true),
+    invite: Some(("https://app.comma.surf/?invite=abc", 1800000000000L)),
+  }
+  let (_m, t, fx) = opened(comma_app_state::SettingsTab::TaskRequests, feed~)
+  debug_assert(shows(t, msg("task_requests_sent_to", args=[("name", "Alice")])) && shows(t, "Slack account"), "the sections: \{joined(drawn_words(t))}")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("task_requests_withdraw"))
+  t.act(view::Role::Button, view::Action::Activate, label=msg("task_requests_unlink"))
+  t.act(view::Role::Switch, view::Action::Activate, label=msg("task_requests_own_auto"))
+  t.act(view::Role::Button, view::Action::Activate, label=msg("task_requests_create_invite"))
+  t.run_shown(200.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::WithdrawSentRequest("s1")), "withdrawn")
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::Unlink("l1")), "unlinked")
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::SetOwnAuto(false)), "own requests to review")
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::CreateInvite), "an invite made here")
+  debug_assert(shows(t, "https://app.comma.surf/?invite=abc") && shows(t, msg("task_requests_copy_link")), "the invite and Copy")
+  t.dispose()
+}
+
+test "System prompt: Reset while one is held; Save waits for a change (P2-231)" {
+  set_locale(comma_i18n::Locale::En)
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, instructions: Some("Be brief.") }
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::General, feed~)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::SystemPrompt)))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("settings_system_prompt_save"), disabled=true) is Some(_), "unchanged: Save disabled")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_system_prompt_reset"))
+  t.run_shown(100.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::SaveInstructions("")), "Reset clears them")
+  t.dispose()
+}

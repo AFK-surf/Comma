@@ -1,5 +1,5 @@
 import { flush } from "@comma/test-utils/fake-clock";
-import { render, screen, within } from "@comma/test-utils/render";
+import { act, render, screen, within } from "@comma/test-utils/render";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import {
   createMemoryHistory,
@@ -7,6 +7,7 @@ import {
   createRoute,
   createRouter,
   RouterProvider,
+  type AnyRouter,
 } from "@tanstack/react-router";
 import userEvent from "@testing-library/user-event";
 import { defaultCommaClientSettings } from "@comma/native-bridge";
@@ -41,6 +42,7 @@ const colleague = (id: string, name: string, extra: Record<string, unknown> = {}
 });
 
 describe("PeopleRoute in team workspace", () => {
+  let shownRouter: AnyRouter | undefined;
   function renderTeam(
     people: unknown[],
     calls: (name: string) => unknown = () => null
@@ -98,8 +100,32 @@ describe("PeopleRoute in team workspace", () => {
         {core.wrap(<RouterProvider router={router} />)}
       </CommaAuthContext.Provider>
     );
+    shownRouter = router;
     return core;
   }
+
+  it("shows the person again on coming back to People", async () => {
+    renderTeam([colleague("u_li", "Li Wei"), colleague("u_priya", "Priya Raman")]);
+    await flush();
+
+    await user().click(screen.getByText("Priya Raman"));
+    await flush();
+    expect(
+      screen.getByRole("button", { name: "More for Priya Raman" })
+    ).toBeInTheDocument();
+
+    // Away (as to a Task's page) and back.
+    await act(() => shownRouter?.navigate({ to: "/" }));
+    await flush();
+    await act(async () => shownRouter?.history.back());
+    await flush();
+
+    expect(screen.getByTestId("people-route")).toBeInTheDocument();
+    expect(screen.queryByTestId("people-no-selection")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "More for Priya Raman" })
+    ).toBeInTheDocument();
+  });
 
   it("lists the org's colleagues as people, with nothing to connect and no public invite", async () => {
     renderTeam([colleague("u_li", "Li Wei"), colleague("u_priya", "Priya Raman")]);
@@ -142,6 +168,22 @@ describe("PeopleRoute in team workspace", () => {
       "taskRequests.unblock",
       { workspace: "ws_team", user: "u_li" },
     ]);
+  });
+
+  it("starts a new Task together handed to People while it already shows someone", async () => {
+    renderTeam([colleague("u_li", "Li Wei"), colleague("u_priya", "Priya Raman")]);
+    await flush();
+    await user().click(screen.getByText("Priya Raman"));
+    await flush();
+    expect(screen.queryByTestId("people-together-with")).toBeNull();
+
+    // A done Task's "same people", in the sidebar beside People.
+    await act(() =>
+      shownRouter?.navigate({ to: "/people", search: { with: "u_li" } } as never)
+    );
+    await flush();
+
+    expect(screen.getByTestId("people-together-with")).toBeInTheDocument();
   });
 
   it("excludes blocked colleagues from the start-together picker", async () => {

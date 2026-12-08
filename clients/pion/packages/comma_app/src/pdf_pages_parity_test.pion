@@ -1,0 +1,189 @@
+// The PDF reader (pdf_pages.pion, PdfFilePreview.tsx): only the pages near the view are made; the keys go a page at
+// a time, Home and End to the ends, and the page pill says where the view is; the zoom menu's 150% draws a page
+// 1.5 times its 100% width; a thumbnail takes the view to its page; an area of a page is asked about with a request.
+
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn pdfp_doc(n : Int) -> PdfDoc {
+  let sizes : Array[(Double, Double)] = []
+  for _i in 0..<n {
+    sizes.push((612.0, 792.0))
+  }
+  PdfDoc::{ pages: n, sizes, src: fn(i : Int) { "mem:pdf-test/" + i.to_string() } }
+}
+
+fn pdfp_tree(doc : PdfDoc, out : Array[PdfReader], asked : Array[PdfAsk], rail~ : Bool = false, w~ : Double = 1000.0, h~ : Double = 800.0) -> ui::Tester {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let _ = root.box(fn(b : view::View) -> Unit {
+      let _ = b.fill()
+      out.push(pdf_reader_node(b, doc, ask=fn(a : PdfAsk) { asked.push(a) }, layer~, rail~))
+    })
+  }, w~, h~, theme=comma_ui::ui_theme, platform=0)
+}
+
+fn pdfp_pages_made(t : ui::Tester) -> Int {
+  let mut n = 0
+  for i in 1..=30 {
+    if t.query(view::Role::Image, label=msg("file_preview_pdf_page", args=[("page", i.to_string())])) is Some(_) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn pdfp_page_rect(t : ui::Tester, page : Int) -> (Double, Double, Double, Double) {
+  t.get(view::Role::Image, label=msg("file_preview_pdf_page", args=[("page", page.to_string())])).rect
+}
+
+test "P2-157 pdf: a 30-page PDF makes only the pages near the view; End goes to page 30 and the pill says 30/30" {
+  let out : Array[PdfReader] = []
+  let asked : Array[PdfAsk] = []
+  let t = pdfp_tree(pdfp_doc(30), out, asked)
+  t.run_shown(400.0)
+  let r = out[0]
+  debug_assert(pdfp_pages_made(t) > 0 && pdfp_pages_made(t) < 10, "pages made at the start: \{pdfp_pages_made(t)}")
+  debug_assert(r.mounted.get().length() < 10, "mounted: \{r.mounted.get().length()}")
+  debug_assert(t.query(view::Role::Status, label="pdf-page-pill:1/30") is Some(_), "the pill at 1/30")
+  let _ = r.view.ask_focus()
+  t.run_shown(50.0)
+  t.key(ui::key_code_end)
+  t.run_shown(400.0)
+  debug_assert(r.current.get() == 29, "End: page 30 (\{r.current.get() + 1})")
+  debug_assert(t.query(view::Role::Status, label="pdf-page-pill:30/30") is Some(_), "the pill at 30/30")
+  debug_assert(t.query(view::Role::Image, label=msg("file_preview_pdf_page", args=[("page", "30")])) is Some(_), "page 30 made")
+  debug_assert(t.query(view::Role::Image, label=msg("file_preview_pdf_page", args=[("page", "1")])) is None, "page 1 let go")
+  debug_assert(pdfp_pages_made(t) < 10 && r.mounted.get().length() < 10, "pages made at the end: \{pdfp_pages_made(t)}")
+  // (the last page in the view: its top at the view's, or the view at its foot)
+  let area = t.get(view::Role::ScrollArea, label="pdf-pages").rect
+  let p30 = pdfp_page_rect(t, 30)
+  debug_assert(p30.1 >= area.1 - 1.0 && p30.1 < area.1 + area.3, "page 30 in sight: \{p30.1} in \{area.1}..\{area.1 + area.3}")
+  t.key(ui::key_code_home)
+  t.run_shown(400.0)
+  debug_assert(r.current.get() == 0 && t.query(view::Role::Status, label="pdf-page-pill:1/30") is Some(_), "Home: page 1")
+  t.dispose()
+}
+
+test "P2-157 pdf: PageDown, Right, PageUp and Left go a page at a time; keys outside the reader's focus do nothing" {
+  let out : Array[PdfReader] = []
+  let asked : Array[PdfAsk] = []
+  let t = pdfp_tree(pdfp_doc(30), out, asked)
+  t.run_shown(400.0)
+  let r = out[0]
+  t.key(ui::key_code_page_down)
+  t.run_shown(100.0)
+  debug_assert(r.current.get() == 0, "no focus: still page 1")
+  let _ = r.view.ask_focus()
+  t.run_shown(50.0)
+  t.key(ui::key_code_page_down)
+  t.run_shown(200.0)
+  debug_assert(r.current.get() == 1, "PageDown: page 2 (\{r.current.get() + 1})")
+  t.key(ui::key_code_right)
+  t.run_shown(200.0)
+  debug_assert(r.current.get() == 2, "Right: page 3 (\{r.current.get() + 1})")
+  t.key(ui::key_code_page_up)
+  t.run_shown(200.0)
+  debug_assert(r.current.get() == 1, "PageUp: page 2 (\{r.current.get() + 1})")
+  t.key(ui::key_code_left)
+  t.run_shown(200.0)
+  debug_assert(r.current.get() == 0, "Left: page 1 (\{r.current.get() + 1})")
+  t.key(ui::key_code_left)
+  t.run_shown(200.0)
+  debug_assert(r.current.get() == 0, "Left at page 1 stays")
+  t.dispose()
+}
+
+test "P2-157 pdf: the zoom menu's 150% draws a page 1.5 times as wide as 100%, the button says 150%" {
+  let out : Array[PdfReader] = []
+  let asked : Array[PdfAsk] = []
+  let t = pdfp_tree(pdfp_doc(30), out, asked, w=1400.0, h=900.0)
+  t.run_shown(400.0)
+  let r = out[0]
+  r.zoom_to(PdfZoom::ZoomStep(1.0))
+  t.run_shown(300.0)
+  let w100 = pdfp_page_rect(t, 1).2
+  debug_assert((w100 - 612.0 * 96.0 / 72.0).abs() <= 1.0, "100%: the page at its printed size: \{w100}")
+  // (through the menu: its button, then 150%)
+  t.click(view::Role::Button, label=msg("file_preview_pdf_zoom", args=[("percent", "100")]))
+  t.run_shown(400.0)
+  t.tap_text("150%")
+  t.run_shown(400.0)
+  debug_assert(r.zoom.get() == PdfZoom::ZoomStep(1.5), "the zoom chosen")
+  let w150 = pdfp_page_rect(t, r.current.get() + 1).2
+  debug_assert((w150 - w100 * 1.5).abs() <= 1.0, "150%: \{w150} = 1.5 × \{w100}")
+  debug_assert(t.query(view::Role::Button, label=msg("file_preview_pdf_zoom", args=[("percent", "150")])) is Some(_), "the button says 150%")
+  debug_assert(pdfp_pages_made(t) < 10, "still few pages made: \{pdfp_pages_made(t)}")
+  t.dispose()
+}
+
+test "P2-157 pdf: the rail lists the pages as thumbnails; one pressed takes the view to its page" {
+  let out : Array[PdfReader] = []
+  let asked : Array[PdfAsk] = []
+  let t = pdfp_tree(pdfp_doc(30), out, asked, rail=true)
+  t.run_shown(400.0)
+  let r = out[0]
+  debug_assert(t.query(view::Role::Group, label=msg("file_preview_pdf_thumbnails")) is Some(_), "the rail is open")
+  debug_assert(t.query(view::Role::Status, label="pdf-page-pill:1/30") is None, "no pill beside the rail")
+  t.click(view::Role::Button, label=msg("file_preview_pdf_thumbnail", args=[("page", "4")]))
+  t.run_shown(400.0)
+  debug_assert(r.current.get() == 3, "the thumbnail's page: \{r.current.get() + 1}")
+  // (the rail has the focus: Down and Up step through the pages; on the pages they would scroll)
+  t.key(ui::key_code_down)
+  t.run_shown(300.0)
+  debug_assert(r.current.get() == 4, "Down in the rail: page 5 (\{r.current.get() + 1})")
+  t.key(ui::key_code_up)
+  t.run_shown(300.0)
+  debug_assert(r.current.get() == 3, "Up in the rail: page 4 (\{r.current.get() + 1})")
+  // (the rail closed: the pill says where the view is)
+  t.click(view::Role::Button, label=msg("file_preview_pdf_hide_pages"))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Status, label="pdf-page-pill:4/30") is Some(_), "the pill at 4/30")
+  t.dispose()
+}
+
+test "P2-157 pdf: an area chosen on a page in Request edits goes with the request: its page and area in points" {
+  let out : Array[PdfReader] = []
+  let asked : Array[PdfAsk] = []
+  let t = pdfp_tree(pdfp_doc(3), out, asked)
+  t.run_shown(400.0)
+  let r = out[0]
+  r.zoom_to(PdfZoom::ZoomStep(1.0))
+  t.click(view::Role::Button, label=msg("file_preview_pdf_request_edits"))
+  t.run_shown(200.0)
+  debug_assert(r.editing.get(), "Request edits on")
+  let p = pdfp_page_rect(t, 1)
+  // (from 30, 40 to 130, 100 px on the page: at 4/3 px a point)
+  t.drag(p.0 + 40.0, p.1 + 40.0, p.0 + 160.0, p.1 + 120.0, steps=6)
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Group, label="pdf-area:1") is Some(_), "the area is drawn")
+  t.type_text("Make this heading larger")
+  t.key(ui::key_code_enter)
+  t.run_shown(300.0)
+  debug_assert(asked.length() == 1, "one request: \{asked.length()}")
+  let a = asked[0]
+  debug_assert(a.prompt == "Make this heading larger" && a.page == 1 && a.page_count == 3, "the request: \{a.prompt} p\{a.page}/\{a.page_count}")
+  let (x, y, w, h) = a.region
+  debug_assert((x - 30.0).abs() <= 1.0 && (y - 30.0).abs() <= 1.0 && (w - 90.0).abs() <= 1.0 && (h - 60.0).abs() <= 1.0, "the area in points: \{x},\{y} \{w}×\{h}")
+  debug_assert(!r.editing.get(), "sent: the mode is left")
+  t.dispose()
+}
+
+test "P2-157 pdf: the reader's sums: the page a height falls in, the pages made, the key's page, the fit scale" {
+  let tops = pdf_offsets([100.0, 100.0, 100.0], 16.0, 12.0)
+  debug_assert(tops == [16.0, 128.0, 240.0], "tops")
+  debug_assert(pdf_page_at(tops, 0.0) == 0 && pdf_page_at(tops, 128.0) == 1 && pdf_page_at(tops, 1000.0) == 2, "page at")
+  debug_assert(pdf_mounted(30, 4, 6, [20]) == [4, 5, 6, 18, 19, 20, 21, 22], "mounted")
+  debug_assert(pdf_key_target(ui::key_code_end, 0, 30) == Some(29) && pdf_key_target(ui::key_code_home, 9, 30) == Some(0), "Home / End")
+  debug_assert(pdf_key_target(ui::key_code_up, 3, 30) is None && pdf_key_target(ui::key_code_up, 3, 30, in_rail=true) == Some(2), "Up only in the rail")
+  debug_assert(pdf_key_target(ui::key_code_end, 0, 1) is None, "one page: no keys")
+  debug_assert((pdf_scale(PdfZoom::ZoomStep(1.5), 0.0, 612.0) - 2.0).abs() < 1.0e-9, "150%: 2 px a point")
+  debug_assert((pdf_scale(PdfZoom::ZoomFit, 644.0, 612.0) - 1.0).abs() < 1.0e-9, "fit: the view less its gutters")
+  debug_assert(pdf_percent(2.0) == 150, "the percent: \{pdf_percent(2.0)}")
+}

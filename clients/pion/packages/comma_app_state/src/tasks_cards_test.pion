@@ -1,0 +1,42 @@
+// What a Task's card reads of its Loop and the page keeps of itself: a cron folded into the pattern it is
+// (comma/task-loop.ts cronPattern), the Tasks named for Comma after a draft (taskMentionsDraft), and the Tasks view
+// kept with the device's preferences (tasksSearch.ts).
+
+test "cron_recurrence: a cron folds into its plain pattern, or is custom" {
+  debug_assert(cron_recurrence("0 9 * * *") == Recurrence::Daily(9, 0), "daily")
+  debug_assert(cron_recurrence("@daily") == Recurrence::Daily(0, 0) && cron_recurrence("@hourly") == Recurrence::Hourly(0), "macros")
+  debug_assert(cron_recurrence("30 8 * * 1-5") == Recurrence::Weekdays(8, 30), "weekdays")
+  debug_assert(cron_recurrence("0 9 * * mon,WED,7") == Recurrence::Weekly([0, 1, 3], 9, 0), "named days, 7 Sunday, sorted")
+  debug_assert(cron_recurrence("15 10 1 * *") == Recurrence::Monthly(1, 10, 15), "monthly")
+  debug_assert(cron_recurrence("*/15 * * * *") == Recurrence::Interval(15), "stepped minutes")
+  debug_assert(cron_recurrence("15 */2 * * *") == Recurrence::Interval(120) && cron_minute("15 */2 * * *") == 15, "stepped hours keep their minute apart")
+  debug_assert(cron_recurrence("5 * * * *") == Recurrence::Hourly(5), "hourly")
+  for odd in ["*/7 * * * *", "0 9 1 2 *", "0 9 1 * 1", "0 9 * * 5-1", "0 9 * *", "61 9 * * *", "*/15 9 * * *"] {
+    debug_assert(cron_recurrence(odd) == Recurrence::Custom, "no plain pattern: " + odd)
+  }
+  debug_assert(loop_trigger(LoopCadence::Cron("0 9 * * *", "UTC")) == "scheduled" && loop_trigger(LoopCadence::Events("a pull request")) == "event_triggered" && loop_trigger(LoopCadence::NoCadence) == "unknown", "trigger types")
+  debug_assert(loop_stopped_on_error("failed") && loop_stopped_on_error("exited") && loop_stopped_on_error("undeliverable") && !loop_stopped_on_error("budget") && !loop_stopped_on_error(""), "stopped on an error or not")
+  debug_assert(wall_time(9, 0, false) == "9:00 AM" && wall_time(21, 5, true) == "21:05", "a wall clock's time")
+}
+
+test "task_mentions_draft: each Task named after the draft, a space before, between and after" {
+  debug_assert(task_mentions_draft([], "hello") == "hello", "none: the draft as it is")
+  debug_assert(task_mentions_draft([("Fix login", "t1")], "hello") == "hello [Fix login](comma:task/t1) ", "after the draft")
+  debug_assert(task_mentions_draft([("Fix login", "t1"), ("Ship it", "t2")], "") == "[Fix login](comma:task/t1) [Ship it](comma:task/t2) ", "an empty draft")
+  debug_assert(task_mentions_draft([("Fix login", "t1")], "hello\n") == "hello\n[Fix login](comma:task/t1) ", "a draft ending in white space takes no more")
+}
+
+test "Tasks P2-363: the view chosen is kept as a preference and taken back as the preferences come" {
+  let m = AppModel::new(route=Route::Tasks(TasksView::Board, None, None), tasks=[], threads=[], unread=[])
+  let fx = m.dispatch(AppAction::SetTasksView(TasksView::List))
+  debug_assert(fx.contains(Effect::Settings(SettingsCmd::SetPref(tasks_view_pref, "list"))) && m.pref(tasks_view_pref, "") == "list", "kept as it is chosen")
+  let again = AppModel::new(route=Route::Tasks(TasksView::Board, None, None), tasks=[], threads=[], unread=[])
+  let _ = again.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([(tasks_view_pref, "list")])))
+  debug_assert(again.tasks_view.get() == TasksView::List && again.route.get() == Route::Tasks(TasksView::List, None, None), "taken back, the page on it following")
+  let none = AppModel::new(route=Route::Home, tasks=[], threads=[], unread=[])
+  let _ = none.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([(tasks_view_pref, "kanban")])))
+  debug_assert(none.tasks_view.get() == TasksView::Inbox, "an unknown view kept falls back to Split when floating layout is on")
+  let off = AppModel::new(route=Route::Home, tasks=[], threads=[], unread=[])
+  let _ = off.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([(floating_layout_pref, "false"), (tasks_view_pref, "kanban")])))
+  debug_assert(off.tasks_view.get() == TasksView::Board, "an unknown view kept falls back to Board when floating layout is off")
+}

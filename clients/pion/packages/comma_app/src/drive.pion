@@ -1,14 +1,18 @@
 // Drive (packages/app drive/DriveRoute.tsx, DriveToolbar.tsx, DriveSpaceRail.tsx, DriveBreadcrumb.tsx,
-// DriveFileList.tsx, DrivePreviewPanel.tsx): the toolbar as the header (the filter button, then Transfer and Add files
-// at its end), the spaces rail (320, `border-r-[0.5px] border-primary`, rows `gap-md rounded-lg px-md py-sm`, the open
-// one's folder open and `bg-sidebar-bg-item`) beside the file pane (`px-md py-lg gap-xxs`: the breadcrumb, the column
-// header, folder and file rows `gap-md rounded-lg p-md`, the name `text-sm text-sidebar-text-secondary`, versions,
-// size and modified `text-sm text-quaternary`), in rows or tiles; and the preview beside it once a file is open
-// (FilePreviewPanel in the right column, FilePreviewContent.tsx's kinds: Markdown and code drawn here, plain text, a
-// table (CSV), a web page's source, a vector picture, a picture across the panel's width, audio and video in the
-// player, an Office file read natively, a PDF in the host's web view filling the panel's height; the file's facts
-// under it, scrolled to). The list is made again only as its rows change: a file's text arriving for its preview
-// leaves it where it was scrolled to, its rows the same nodes.
+// DriveFileList.tsx, DrivePreviewPanel.tsx, DriveTransferPanel.tsx, DriveFileEditor.tsx): the toolbar as the header
+// (Transfer and Add files at its end), the spaces rail (320 by default, dragged wider up to half the window and kept on
+// this device, folded away while a selection's bar needs its room; rows `gap-md rounded-lg px-md py-sm`, a long name
+// ending in "…") beside the file pane: the breadcrumb, the columns' header (each a sort button, the sorting one's arrow
+// turned half round from the largest down), folder and file rows (`gap-md rounded-lg p-md`) windowed as the list scrolls
+// (only those in sight made), or tiles; while the listing is read, why it failed with Try again, an empty folder in the
+// pane's middle, and where the server cut the listing short, said at its end. A row's name loses its middle where it has
+// not the room; a picture's thumbnail (two read at a time, those in sight); Download and "…" on hover (the whole row lit
+// while the pointer is on anything in it), its menu on a secondary press; the selection (a folder's checkbox over every
+// file under it) kept per space, a press joining it while it is under way; files held over a space that takes them
+// drawn over by the drop overlay naming the folder. The preview beside the list once a file is open (FilePreviewPanel's
+// kinds), System Files listed as a space the same way with their own preview, editor and delete confirmation, and the
+// Transfers panel in the page's corner (Upload and Download tabs, scrolling past 500, retry, the folder a download
+// landed in) clear of the preview. The window back in front reads Drive again, the list where it was.
 
 import "comma_app_state"
 import "comma_tokens"
@@ -34,6 +38,55 @@ pub fn file_bytes(id : String) -> Option[Result[Bytes, String]] {
     Some(f) => f(id)
     None => None
   }
+}
+
+let file_asker : signals::Ref[Option[(String) -> Unit]] = signals::ref_new(None)
+
+///|
+/// How the host is asked for a Drive file's bytes before its preview opens (a picture's thumbnail in the list): `ask(id)`
+/// reads it unless it holds it; the answer comes through `set_file_reader`. None: no thumbnail is read.
+pub fn set_file_asker(ask : Option[(String) -> Unit]) -> Unit {
+  file_asker.v = ask
+}
+
+///|
+/// What the host changes in a writable Drive space: entries deleted (their ids) and a folder made (the space, the
+/// folder it goes in, its name). The core's Drive takes no change from a client (its API reads only), so no host
+/// gives one yet: without it Delete and New folder are not offered.
+pub struct DriveWriter {
+  delete : (Array[String]) -> Unit
+  new_folder : (String, Array[String], String) -> Unit
+}
+
+let drive_writer : signals::Ref[Option[DriveWriter]] = signals::ref_new(None)
+
+///|
+/// The host's Drive writer (None: none).
+pub fn set_drive_writer(w : Option[DriveWriter]) -> Unit {
+  drive_writer.v = w
+}
+
+///|
+/// The system's apps that open a file (FileActionsMenu's Open with): `apps(name)` the apps for a file so named (an id
+/// and a name each, the system's default first), `open(file, app)` the Drive file `file` handed to app `app`. Listing
+/// the system's apps is the host's (Launch Services, the registry's handlers, the desktop entries); without one, the
+/// Download menu has no Open with.
+pub struct OpenWith {
+  apps : (String) -> Array[(String, String)]
+  open : (String, String) -> Unit
+}
+
+let open_with_port : signals::Ref[Option[OpenWith]] = signals::ref_new(None)
+
+///|
+/// The host's Open with (None: none).
+pub fn set_open_with(o : Option[OpenWith]) -> Unit {
+  open_with_port.v = o
+}
+
+// (whether the pages speak Chinese now)
+fn zh_now() -> Bool {
+  locale() == comma_i18n::Locale::ZhCn
 }
 
 // (the bytes' state as a key: 0 read, 1 there, 2 refused)
@@ -87,8 +140,34 @@ pub let drive_modified_narrow_width : Double = 120.0
 /// The file list's own width now (its container queries read it): the route less the spaces rail, the preview beside
 /// it and the pane's `px-md`.
 pub fn drive_list_width(m : comma_app_state::AppModel) -> Double {
-  let preview = match m.drive.get().preview { Some(_) => comma_app_state::chat_sidebar_default_width; None => 0.0 }
-  m.route_width() - comma_app_state::drive_space_rail_width - preview - 2.0 * comma_tokens::space_md
+  drive_list_width_beside(m, drive_rail_width(m), m.drive.get().preview != None)
+}
+
+///|
+/// The file list's width beside a spaces rail `rail` wide, the preview beside it or not.
+pub fn drive_list_width_beside(m : comma_app_state::AppModel, rail : Double, preview : Bool) -> Double {
+  let side = if preview { m.clamped_sidebar_width() } else { 0.0 }
+  m.route_width() - rail - side - 2.0 * comma_tokens::space_md
+}
+
+///|
+/// Where this device keeps the spaces rail's width (DriveRoute.tsx `useRailWidth("comma.driveSpaceRailWidth")`).
+pub let drive_rail_pref : String = "driveSpaceRailWidth"
+
+///|
+/// The spaces rail's width now (railResize.tsx `useRailWidth`): the width kept on this device, from the default
+/// (`commaDriveSpaceRailWidth`, 320) up to half the window; the default where none is kept.
+pub fn drive_rail_width(m : comma_app_state::AppModel) -> Double {
+  drive_rail_clamped(m, m.pref(drive_rail_pref, "").to_double().unwrap_or(0.0))
+}
+
+///|
+/// `want` between the rail's default width and half the window (railResize.tsx `clampWidth`).
+pub fn drive_rail_clamped(m : comma_app_state::AppModel, want : Double) -> Double {
+  let least = comma_app_state::drive_space_rail_width
+  let (w, _) = m.window.get()
+  let most = if w / 2.0 > least { w / 2.0 } else { least }
+  if want <= least { least } else if want > most { most } else { want }
 }
 
 ///|
@@ -103,14 +182,6 @@ pub fn drive_columns(w : Double) -> (Double, Double, Double) {
   (versions, size, modified)
 }
 
-fn column_width(m : comma_app_state::AppModel, which : Int) -> Double {
-  let (v, s2, m2) = drive_columns(drive_list_width(m))
-  match which {
-    0 => v
-    1 => s2
-    _ => m2
-  }
-}
 
 ///|
 /// DriveFileList.tsx actionColumnClassName: `w-[56px]`.
@@ -125,29 +196,34 @@ pub fn file_icon_node(parent : view::View, f : comma_app_state::DriveFile, side 
   comma_ui::icon_node(parent, ic(if f.folder { "Folder1Icon" } else { "FileIcon" }), side, fn() { comma_ui::colors().text_quaternary })
 }
 
-// (DriveSecondaryButton / DrivePrimaryButton at the toolbar's text-xs: `gap-xs rounded-md border px-md py-xs
-// font-medium shadow-xs`)
-fn drive_button(parent : view::View, label : String, primary : Bool, lead? : String, trail? : String, press : () -> Unit) -> view::View {
-  plain_button(parent, fn() { label }, press, fn(b : view::View) {
-    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
-    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((match lead { Some(_) => comma_tokens::space_md; None => comma_tokens::space_md }, comma_tokens::space_xs, match lead { Some(_) => comma_tokens::space_lg; None => comma_tokens::space_md }, comma_tokens::space_xs)))
-    comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() { let c = comma_ui::colors(); if primary { comma_ui::mix(c.button_primary_bg_hover, hand.shown(b), c.button_primary_bg) } else { comma_ui::mix(c.bg_secondary_hover, hand.shown(b), c.button_secondary_bg) } }, edge=fn() { let c = comma_ui::colors(); (comma_tokens::border_width_default, if primary { comma_ui::mix(c.button_primary_border_hover, hand.shown(b), c.button_primary_border) } else { c.button_secondary_border }) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+// (DriveSecondaryButton / DrivePrimaryButton (driveButtonStyles.ts): `gap-xs rounded-md border px-md py-xs font-medium
+// shadow-xs transition-colors`, the secondary `hover:bg-secondary`, the primary `hover:bg-button-primary-bg-hover
+// hover:border-button-primary-border-hover`; the words `text-xs` in the toolbar, `text-sm` where `role` says so (the
+// empty folder's call to action))
+fn drive_button(parent : view::View, label : String, primary : Bool, lead? : String, trail? : String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }, role~ : comma_tokens::TypeRole = comma_tokens::type_mini) -> view::View {
+  plain_button(parent, fn() { label }, press, disabled~, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { !disabled() }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+    // (a space that takes no file: the button greyed and still (DriveToolbar `isDisabled={!writable}`))
+    let _ = b.alpha(view::Live::By(fn() { if disabled() { 0.5 } else { 1.0 } }))
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, match trail { Some(_) => comma_tokens::space_lg; None => comma_tokens::space_md }, comma_tokens::space_xs)))
+    comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() { let c = comma_ui::colors(); if primary { comma_ui::mix(c.button_primary_bg_hover, hand.shown(b), c.button_primary_bg) } else { comma_ui::mix(c.bg_secondary, hand.shown(b), c.button_secondary_bg) } }, edge=fn() { let c = comma_ui::colors(); (comma_tokens::border_width_default, if primary { comma_ui::mix(c.button_primary_border_hover, hand.shown(b), c.button_primary_border) } else { c.button_secondary_border }) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    let fg = fn() { let c = comma_ui::colors(); if primary { c.button_primary_fg } else { c.button_secondary_fg } }
     match lead {
-      Some(i) => { let _ = comma_ui::icon_node(b, ic(i), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary }) }
+      Some(i) => { let _ = comma_ui::icon_node(b, ic(i), if role.size > comma_tokens::type_mini.size { comma_ui::tw(5.0) } else { comma_tokens::space_xl }, if primary { fg } else { fn() { comma_ui::colors().text_quaternary } }) }
       None => ()
     }
     let _ = b.box(fn(w : view::View) -> Unit {
       let _ = w.padding(view::Live::Is((comma_tokens::space_xxs, 0.0, comma_tokens::space_xxs, 0.0)))
-      let _ = words_node(w, fn() { label }, comma_ui::with_line(comma_tokens::type_mini, comma_tokens::type_small.line), fn() { let c = comma_ui::colors(); if primary { c.button_primary_fg } else { c.button_secondary_fg } }, weight=comma_tokens::weight_medium)
+      let _ = words_node(w, fn() { label }, comma_ui::with_line(role, if role.size > comma_tokens::type_mini.size { role.line } else { comma_tokens::type_small.line }), fg, weight=comma_tokens::weight_medium)
     })
     match trail {
-      Some(i) => { let _ = comma_ui::icon_node(b, ic(i), comma_tokens::space_xl, fn() { comma_ui::colors().button_primary_fg }) }
+      Some(i) => { let _ = comma_ui::icon_node(b, ic(i), comma_tokens::space_xl, fg) }
       None => ()
     }
   })
 }
 
-fn drive_toolbar(parent : view::View, f : Frame) -> Unit {
+fn drive_toolbar(parent : view::View, f : Frame, writable : () -> Bool) -> Unit {
   let m = f.model
   let add_open = signals::signal(false)
   let _ = content_header(parent, fn(h : view::View) {
@@ -160,8 +236,9 @@ fn drive_toolbar(parent : view::View, f : Frame) -> Unit {
     })
     let _ = h.box(fn(tail : view::View) -> Unit {
       let _ = tail.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
+      // (`transfersOpen ? setTransfersOpen(false) : openTransfers()`)
       let _ = drive_button(tail, msg("drive_toolbar_transfer"), false, lead="ArrowTopBottomIcon", fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::ToggleTransfers)) })
-      let add = drive_button(tail, msg("drive_toolbar_add_files"), true, trail="ChevronDownSmallIcon", fn() { comma_ui::cause(fn() { add_open.set(!signals::untracked(fn() { add_open.get() })) }) })
+      let add = drive_button(tail, msg("drive_toolbar_add_files"), true, trail="ChevronDownSmallIcon", fn() { if writable() { comma_ui::cause(fn() { add_open.set(!signals::untracked(fn() { add_open.get() })) }) } }, disabled=fn() { !writable() })
       comma_ui::menu_node(f.layer, add, add_open, fn() {
         [
           comma_ui::menu_item(msg("drive_add_menu_upload_folder"), fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPick(comma_app_state::PickFor::PickUploadFolder))) }, icon=ic("FolderUploadIcon")),
@@ -171,6 +248,7 @@ fn drive_toolbar(parent : view::View, f : Frame) -> Unit {
     })
   })
 }
+
 
 ///|
 /// A type filter's name in the locale now.
@@ -212,45 +290,183 @@ pub fn view_switch(parent : view::View, is_list : () -> Bool, choose : (Bool) ->
   })
 }
 
-fn space_rail(parent : view::View, m : comma_app_state::AppModel, system~ : signals::Signal[Bool] = signals::signal(false)) -> Unit {
-  let _ = parent.box(fn(rail : view::View) -> Unit {
-    let _ = rail.width(view::Live::Is(Some(comma_app_state::drive_space_rail_width))).shrink(view::Live::Is(0.0)).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("drive_spaces")))))
-    let _ = comma_ui::scroll_area_node(rail, fn(s : view::View) {
-      let _ = s.gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg)))
-      // (the host's spaces as they come: `drive_spaces`)
-      s.switch_by(fn() { m.drive_spaces.get() }, fn(s : view::View, spaces : Array[comma_app_state::DriveSpace]) -> Unit {
-      for sp in spaces {
-        let id = sp.id
-        let open = fn() { m.drive.get().space == id && !system.get() }
-        let _ = plain_button(s, fn() { sp.name }, fn() { comma_ui::cause(fn() { system.set(false) }); m.act(comma_app_state::AppAction::OpenDriveSpace(id)) }, fn(r : view::View) {
-          let hand = comma_ui::eased_by(r, fn() { comma_ui::lit(r, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
-          let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_lg))
-          .ground(view::Live::By(fn() { let c = comma_ui::colors(); if open() { c.sidebar_bg_item } else { comma_ui::alpha(c.sidebar_bg_item, hand.shown(r)) } }))
-          r.switch_by(open, fn(slot : view::View, o : Bool) -> Unit {
-            let _ = comma_ui::icon_node(slot, ic(if o { "FolderOpenIcon" } else { "Folder1Icon" }), comma_tokens::space_2xl, fn() { comma_ui::colors().text_quaternary })
-          })
-          let _ = words_node(r, fn() { sp.name }, comma_tokens::type_small, fn() { let c = comma_ui::colors(); if open() { c.sidebar_text_highlight } else { c.sidebar_text_secondary } }, max_lines=1)
-          if !sp.synced {
-            let _ = comma_ui::icon_node(r, ic("CloudOffIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary })
+// (one line of words that gives way where its row is too narrow, ending in "…" (`truncate`): the box laid out with the
+// words is what shrinks, so they are drawn cut, never clipped mid-glyph)
+fn drive_cut_words(parent : view::View, words : () -> String, role : comma_tokens::TypeRole, ink : () -> Int64, weight~ : Int = comma_tokens::weight_regular, grows~ : Bool = false) -> view::View {
+  parent.box(fn(w : view::View) -> Unit {
+    let _ = w.grow(view::Live::Is(if grows { 1.0 } else { 0.0 })).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    .words(view::Live::By(words), look=comma_ui::words_in(role, weight~, max_lines=1)).ink(view::Live::By(ink))
+  })
+}
+
+// (a rail row: `gap-md rounded-lg px-md py-sm`, the open one `bg-sidebar-bg-item`, the others on hover; its glyph, its
+// name losing its end to "…" where the rail is too narrow (`truncate`), then what follows it)
+fn rail_row(parent : view::View, label : () -> String, open : () -> Bool, press : () -> Unit, glyph : (view::View, Bool) -> Unit, after~ : (view::View) -> Unit = fn(_v : view::View) { () }) -> view::View {
+  plain_button(parent, label, press, fn(r : view::View) {
+    let hand = comma_ui::eased_by(r, fn() { comma_ui::lit(r, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_lg)).min_width(view::Live::Is(Some(0.0)))
+    .ground(view::Live::By(fn() { let c = comma_ui::colors(); if open() { c.sidebar_bg_item } else { comma_ui::alpha(c.sidebar_bg_item, hand.shown(r)) } }))
+    r.switch_by(open, fn(slot : view::View, o : Bool) -> Unit { glyph(slot, o) })
+    drive_cut_words(r, label, comma_tokens::type_small, fn() { let c = comma_ui::colors(); if open() { c.sidebar_text_highlight } else { c.sidebar_text_secondary } }, grows=true)
+    after(r)
+  })
+}
+
+///|
+/// How the spaces rail sits beside the list: as wide as `width()` (dragged on its edge and kept on this device), and
+/// folded away (`folded()`: a selection whose bar needs the room in a narrow window, DriveRoute.tsx `spaceRailCollapsed`):
+/// its room in one step, its content going `md` left and fading over the shell's transition
+/// (`--comma-shell-transition-duration` on `--comma-rail-fold-ease`, drive-rail.css).
+// (window-chrome.css `--comma-shell-transition-duration: 150ms`)
+let rail_fold_ms : Double = 150.0
+
+struct RailFold {
+  width : () -> Double
+  folded : () -> Bool
+  // How wide it is wanted while its edge is dragged (None: as kept).
+  dragging : signals::Signal[Option[Double]]
+}
+
+fn space_rail(parent : view::View, f : Frame, writable : () -> Bool, system : signals::Signal[Bool], fold : RailFold) -> Unit {
+  let m = f.model
+  // (New folder's dialog: its name, made by the host's writer in the folder the list shows)
+  let naming = signals::signal(false)
+  let folder_name = ui::Field::new(text=msg("drive_new_folder_default_name"))
+  let _ = parent.box(fn(slot : view::View) -> Unit {
+    let e = comma_ui::eased_by(slot, fold.folded, rail_fold_ms, comma_tokens::ease_surface_smooth_out)
+    // (its room given back or taken in one step, the list laid out anew at its new width in that frame (as the preview
+    // beside it takes its room, RightSidebar.tsx:277-278); what it shows folds away and comes back on its own way)
+    let _ = slot.width(view::Live::By(fn() { Some(if (fold.folded)() { 0.0 } else { (fold.width)() }) })).shrink(view::Live::Is(0.0)).clips(view::Live::Is(true))
+    // (folded, neither it nor what it holds takes a press: `inert`)
+    .presses(view::Live::By(fn() { !(fold.folded)() }))
+    let _ = slot.box(fn(rail : view::View) -> Unit {
+      let _ = rail.width(view::Live::By(fn() { Some((fold.width)()) })).grow(view::Live::Is(0.0)).shrink(view::Live::Is(0.0)).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("drive_spaces")))))
+      .alpha(view::Live::By(fn() { 1.0 - e.shown(slot) }))
+      .offset(view::Live::By(fn() { (-comma_tokens::space_md * e.shown(slot), 0.0) }))
+      let _ = comma_ui::scroll_area_node(rail, fn(s : view::View) {
+        let _ = s.gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg)))
+        // (the host's spaces as they come: `drive_spaces`)
+        s.switch_by(fn() { m.drive_spaces.get() }, fn(s : view::View, spaces : Array[comma_app_state::DriveSpace]) -> Unit {
+          for sp in spaces {
+            let id = sp.id
+            let open = fn() { m.drive.get().space == id && !system.get() }
+            let _ = rail_row(s, fn() { sp.name }, open, fn() { comma_ui::cause(fn() { system.set(false) }); m.act(comma_app_state::AppAction::OpenDriveSpace(id)) }, fn(slot : view::View, o : Bool) {
+              let _ = comma_ui::icon_node(slot, ic(if o { "FolderOpenIcon" } else { "Folder1Icon" }), comma_tokens::space_2xl, fn() { comma_ui::colors().text_quaternary })
+            }, after=fn(r : view::View) {
+              if !sp.synced {
+                let _ = comma_ui::icon_node(r, ic("CloudOffIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary })
+              }
+            })
           }
+          // (System Files: the workspace's Group's own files (memory, skills), read and written through the core)
+          let _ = rail_row(s, fn() { msg("drive_system_files_space") }, fn() { system.get() }, fn() {
+            comma_ui::cause(fn() { system.set(true) })
+            m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ListSystemFiles("/"))))
+          }, fn(slot : view::View, _o : Bool) {
+            let _ = comma_ui::icon_node(slot, ic("SettingsIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().text_quaternary })
+          })
         })
-      }
-      // (System Files: the workspace's Group's own files (memory, skills), read and written through the core)
-      let _ = plain_button(s, fn() { msg("drive_system_files_space") }, fn() {
-        comma_ui::cause(fn() { system.set(true) })
-        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ListSystemFiles("/"))))
-      }, fn(r : view::View) {
-        let hand = comma_ui::eased_by(r, fn() { comma_ui::lit(r, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
-        let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_lg))
-        .ground(view::Live::By(fn() { let c = comma_ui::colors(); if system.get() { c.sidebar_bg_item } else { comma_ui::alpha(c.sidebar_bg_item, hand.shown(r)) } }))
-        let _ = comma_ui::icon_node(r, ic("SettingsIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().text_quaternary })
-        let _ = words_node(r, fn() { msg("drive_system_files_space") }, comma_tokens::type_small, fn() { let c = comma_ui::colors(); if system.get() { c.sidebar_text_highlight } else { c.sidebar_text_secondary } }, max_lines=1)
-      })
-      })
-    }, label=msg("drive_spaces"))
-    let _ = rail.box(fn(rule : view::View) -> Unit {
+      }, label=msg("drive_spaces"))
+      // (DriveRailMenuPopover: a secondary press on the rail opens New folder and Upload folder, into the folder the
+      // list shows; each only where the space takes changes, New folder where the host can make one)
+      let cm = comma_ui::ContextMenu::new()
+      let _ = comma_ui::context_menu_on(rail, cm)
+      comma_ui::context_menu_node(f.layer, rail, cm, fn() {
+        [
+          comma_ui::context_row(comma_ui::menu_item(msg("drive_rail_menu_new_folder"), fn() {
+            folder_name.set(msg("drive_new_folder_default_name"))
+            comma_ui::cause(fn() { naming.set(true) })
+          }, icon=ic("FolderAddRightIcon"), disabled=!writable() || drive_writer.v is None)),
+          comma_ui::context_row(comma_ui::menu_item(msg("drive_rail_menu_upload_folder"), fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPick(comma_app_state::PickFor::PickUploadFolder))) }, icon=ic("FolderUploadIcon"), disabled=!writable())),
+        ]
+      }, label=msg("drive_spaces"), min_width=comma_ui::tw(52.0))
+    })
+    // (`border-r-[0.5px] border-primary`)
+    let _ = slot.box(fn(rule : view::View) -> Unit {
       let _ = rule.over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0))).width(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
     })
+    rail_divider(slot, f, fold)
+  })
+  comma_ui::dialog_node(f.layer, naming, fn() { msg("drive_new_folder_title") }, body=fn(b : view::View) {
+    let _ = comma_ui::input_node(b, folder_name, label=msg("drive_new_folder_name_label"))
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("drive_new_folder_cancel") }, fn() { comma_ui::cause(fn() { naming.set(false) }) })
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("drive_new_folder_create") }, fn() {
+      let name = folder_name.text().trim(" ").to_string()
+      let at = signals::untracked(fn() { m.drive.get() })
+      match drive_writer.v {
+        Some(w) => if name != "" { (w.new_folder)(at.space, at.path, name) }
+        None => ()
+      }
+      comma_ui::cause(fn() { naming.set(false) })
+    }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { folder_name.text().trim(" ").to_string() == "" })
+  })
+}
+
+// (RailResizeHandle `edge="inside"` on the rail's right edge: `w-4` taking the pointer, its 1px line shown while the
+// pointer, the keys or a drag are on it. Dragged, the rail is as wide as the pointer has it, from its default up to half
+// the window, kept on this device as it is let go; a press alone puts it back to its default. ← and → step by 16 with the
+// keys on it. Read out as a separator, its hint by the pointer (`rail_resize_hint`).)
+fn rail_divider(slot : view::View, f : Frame, fold : RailFold) -> Unit {
+  let m = f.model
+  let keep = fn(w : Double) {
+    let least = comma_app_state::drive_space_rail_width
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(drive_rail_pref, if w <= least { "" } else { "\{w.round().to_int()}" }))))
+  }
+  let _ = slot.box(fn(h : view::View) -> Unit {
+    let from : signals::Ref[(Double, Double)] = signals::ref_new((0.0, 0.0))
+    let moved : signals::Ref[Bool] = signals::ref_new(false)
+    let _ = h
+    .over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0)))
+    .width(view::Live::Is(Some(comma_tokens::space_xl)))
+    .cursor(view::Live::Is(Some(view::Cursor::ResizeX)))
+    .focusable(view::Live::Is(true))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Separator, label=msg("drive_space_rail_resize"), value="\{(fold.width)().round().to_int()}", range=(comma_app_state::drive_space_rail_width, (fold.width)(), drive_rail_clamped(m, 100000.0)))) }))
+    let _ = h.on_drag(fn(d : view::Drag) {
+      match d.kind {
+        view::DragIs::Down => {
+          from.v = (signals::untracked(fold.width), d.wx)
+          moved.v = false
+        }
+        view::DragIs::Moved | view::DragIs::Up => {
+          let (w0, x0) = from.v
+          if d.wx != x0 || moved.v {
+            moved.v = true
+            fold.dragging.set(Some(drive_rail_clamped(m, w0 + d.wx - x0)))
+          }
+          if d.kind == view::DragIs::Up {
+            match signals::untracked(fn() { fold.dragging.get() }) {
+              Some(w) if moved.v => keep(w)
+              // (a press alone: back to the default)
+              _ => keep(comma_app_state::drive_space_rail_width)
+            }
+            fold.dragging.set(None)
+          }
+        }
+        view::DragIs::Off => fold.dragging.set(None)
+      }
+    })
+    let _ = h.on_focused_key(fn(k : view::Key) -> Bool {
+      if k.mods != 0 {
+        return false
+      }
+      let step = comma_tokens::space_xl
+      let now = signals::untracked(fold.width)
+      if k.code == ui::key_code_left {
+        keep(drive_rail_clamped(m, now - step))
+        true
+      } else if k.code == ui::key_code_right {
+        keep(drive_rail_clamped(m, now + step))
+        true
+      } else {
+        false
+      }
+    })
+    let _ = h.box(fn(line : view::View) -> Unit {
+      let _ = line.over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0))).width(view::Live::Is(Some(1.0))).points(view::Live::Is(false))
+      .ground(view::Live::By(fn() { if h.pointed() || h.focus_shown() || fold.dragging.get() != None { comma_ui::colors().fg_quinary_hover } else { 0L } }))
+    })
+    comma_ui::pointer_tip_node(f.layer, h, fn() { msg("rail_resize_hint") })
   })
 }
 
@@ -263,15 +479,17 @@ fn space_label(m : comma_app_state::AppModel, id : String) -> String {
   id
 }
 
-fn breadcrumb(parent : view::View, m : comma_app_state::AppModel, at : comma_app_state::DriveAt) -> Unit {
-  let space_name = fn() { space_label(m, at.space) }
+// (DriveBreadcrumb: `gap-xxs px-md py-sm`, the space then each folder entered; each but the last a button back to it
+// (`text-sm text-quaternary hover:text-secondary`, at once), the last `text-sm font-medium text-primary`; each losing its
+// end where the row is too narrow (`truncate`))
+fn breadcrumb(parent : view::View, space_name : () -> String, path : Array[String], go : (Array[String]) -> Unit) -> Unit {
   let crumbs : Array[() -> String] = [space_name]
-  for p in at.path {
+  for p in path {
     let seg = p
     crumbs.push(fn() { seg })
   }
   let _ = parent.box(fn(nav : view::View) -> Unit {
-    let _ = nav.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("drive_breadcrumb_label")))))
+    let _ = nav.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("drive_breadcrumb_label")))))
     let mut depth = 0
     while depth < crumbs.length() {
       let d = depth
@@ -280,19 +498,21 @@ fn breadcrumb(parent : view::View, m : comma_app_state::AppModel, at : comma_app
         let _ = comma_ui::icon_node(nav, ic("ChevronRightSmallIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary })
       }
       if d == crumbs.length() - 1 {
-        let _ = words_node(nav, crumb, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+        let _ = drive_cut_words(nav, crumb, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
       } else {
-        let _ = plain_button(nav, crumb, fn() {
+        let b = plain_button(nav, crumb, fn() {
           let p : Array[String] = []
           let mut i = 0
           while i < d {
-            p.push(at.path[i])
+            p.push(path[i])
             i += 1
           }
-          m.act(comma_app_state::AppAction::OpenDrivePath(p))
+          go(p)
         }, fn(b : view::View) {
-          let _ = words_node(b, crumb, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+          let _ = b.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).radius(view::Live::Is(comma_tokens::radius_xs))
+          let _ = drive_cut_words(b, crumb, comma_tokens::type_small, fn() { let c = comma_ui::colors(); if comma_ui::lit(b, fn() { true }) { c.text_secondary } else { c.text_quaternary } }, grows=true)
         })
+        let _ = b
       }
       depth += 1
     }
@@ -300,84 +520,300 @@ fn breadcrumb(parent : view::View, m : comma_app_state::AppModel, at : comma_app
 }
 
 fn meta_cell(parent : view::View, width : () -> Double, words : String, center~ : Bool = false) -> Unit {
+  meta_cell_by(parent, width, fn() { words }, center~)
+}
+
+fn meta_cell_by(parent : view::View, width : () -> Double, words : () -> String, center~ : Bool = false) -> Unit {
   let _ = parent.box(fn(c : view::View) -> Unit {
     let _ = c.width(view::Live::By(fn() { Some(width()) })).shrink(view::Live::Is(0.0)).clips(view::Live::Is(true)).alpha(view::Live::By(fn() { if width() > 0.0 { 1.0 } else { 0.0 } })).lines_up(view::Live::Is(Some(if center { view::Along::Middle } else { view::Along::Start })))
-    if words != "" {
-      let _ = words_node(c, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
-    }
+    let _ = words_node(c, words, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
   })
 }
 
-// (DriveListHeader: `gap-md rounded-lg px-md py-sm`, the columns' names `text-sm text-quaternary`)
-fn list_header(parent : view::View, cols : signals::Signal[(Double, Double, Double)], ids : Array[String], checked : signals::Signal[Array[String]]) -> Unit {
+// (`ids` checked into the selection, or out of it: a folder's checkbox, select all (DriveRoute.tsx `onToggleFiles`))
+fn with_ids(xs : Array[String], ids : Array[String], on : Bool) -> Array[String] {
+  let drop : Map[String, Bool] = Map::new()
+  for x in ids {
+    drop.set(x, true)
+  }
+  let out : Array[String] = []
+  for x in xs {
+    if !drop.contains(x) {
+      out.push(x)
+    }
+  }
+  if on {
+    for x in ids {
+      out.push(x)
+    }
+  }
+  out
+}
+
+fn ids_of(files : Array[comma_app_state::DriveFile]) -> Array[String] {
+  let out : Array[String] = []
+  for f in files {
+    out.push(f.id)
+  }
+  out
+}
+
+// (the ids checked, as a set: what a count of a folder's or the list's checked files reads, never a scan per file)
+fn id_set(xs : Array[String]) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map::new()
+  for x in xs {
+    out.set(x, true)
+  }
+  out
+}
+
+// (how many of `ids` are in `set`)
+fn checked_among(set : Map[String, Bool], ids : Array[String]) -> Int {
+  let mut n = 0
+  for i in ids {
+    if set.contains(i) {
+      n += 1
+    }
+  }
+  n
+}
+
+// (DriveSortHeader's arrow: `transition-transform duration-[160ms] ease-[cubic-bezier(0.23,1,0.32,1)]`)
+let sort_turn_ms : Double = 160.0
+
+let sort_turn_ease : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.23, y1: 1.0, x2: 0.32, y2: 1.0 }
+
+///|
+/// A column's name in the list's header (DriveSortHeader): a button sorting the list by it (`inline-flex gap-xxs
+/// rounded-xs text-xs font-medium`, `text-primary` while it sorts the list, else `text-quaternary hover:text-secondary`),
+/// read out "Sort by {column}"; the column sorting the list has the arrow (`size-4`) after its name, turned half round
+/// while it sorts from the largest down.
+fn sort_head(parent : view::View, col : comma_app_state::DriveSortColumn, label : String, sort : signals::Signal[comma_app_state::DriveSort]) -> view::View {
+  let active = fn() { sort.get().column == col }
+  plain_button(parent, fn() { msg("drive_sort_by", args=[("column", label)]) }, fn() {
+    comma_ui::cause(fn() { sort.set(signals::untracked(fn() { sort.get() }).pressed(col)) })
+  }, fn(b : view::View) {
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs)).radius(view::Live::Is(comma_tokens::radius_xs)).shrink(view::Live::Is(0.0))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=msg("drive_sort_by", args=[("column", label)]), selected=active())) }))
+    let _ = words_node(b, fn() { label }, comma_tokens::type_mini, fn() { let c = comma_ui::colors(); if active() { c.text_primary } else if comma_ui::lit(b, fn() { true }) { c.text_secondary } else { c.text_quaternary } }, weight=comma_tokens::weight_medium, max_lines=1)
+    b.show(active, fn(a : view::View) -> Unit {
+      let turned = comma_ui::eased_by(a, fn() { sort.get().desc }, sort_turn_ms, sort_turn_ease)
+      let _ = a.shrink(view::Live::Is(0.0)).says(view::Live::Is(Some(view::said(view::Role::Image, label="drive-sort-arrow"))))
+      let arrow = comma_ui::icon_node(a, ic("ArrowUpIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().text_primary })
+      let _ = arrow.turn(view::Live::By(fn() { 3.141592653589793 * turned.shown(a) }))
+    })
+  })
+}
+
+// (DriveListHeader: `gap-md rounded-lg px-md py-sm`; its checkbox speaks for every file the list shows, the folders'
+// files too: on while all are checked, mixed while some are; then each column's sort button in its column's room)
+fn list_header(parent : view::View, cols : signals::Signal[(Double, Double, Double)], visible : () -> Array[String], checked : signals::Signal[Array[String]], set : () -> Map[String, Bool], sort : signals::Signal[comma_app_state::DriveSort]) -> Unit {
   let _ = parent.box(fn(h : view::View) -> Unit {
-    let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
-    // (select all: on while every row is checked, mixed while some are)
-    let some = fn() { let c = checked.get(); let mut n = 0; for i in ids { if c.contains(i) { n += 1 } }; n }
+    // (as wide as the list whatever its columns ask: as the list widens they follow it, never held at their sum)
+    let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).min_width(view::Live::Is(Some(0.0))).says(view::Live::Is(Some(view::said(view::Role::Group, label="drive-list-header"))))
+    let some = fn() { checked_among(set(), visible()) }
     let _ = h.box(fn(cb : view::View) -> Unit {
       let _ = cb.width(view::Live::Is(Some(comma_tokens::space_xl))).shrink(view::Live::Is(0.0))
-      let _ = comma_ui::check_node(cb, fn() { ids.length() > 0 && some() == ids.length() }, fn(on : Bool) { comma_ui::cause(fn() { checked.set(if on { ids.copy() } else { [] }) }) }, fn() { msg("drive_select_all") }, mixed=fn() { some() > 0 && some() < ids.length() })
+      let _ = comma_ui::check_node(cb, fn() { visible().length() > 0 && some() == visible().length() }, fn(on : Bool) { comma_ui::cause(fn() { checked.set(with_ids(signals::untracked(fn() { checked.get() }), signals::untracked(visible), on)) }) }, fn() { msg("drive_select_all") }, mixed=fn() { some() > 0 && some() < visible().length() })
     })
-    // (Name, sorted by it ascending: the arrow up beside it, `font-medium text-primary`)
     let _ = h.box(fn(n : view::View) -> Unit {
-      let _ = n.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
-      let _ = words_node(n, fn() { msg("drive_column_name") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-      let _ = comma_ui::icon_node(n, ic("ArrowUpIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_primary })
+      let _ = n.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let _ = sort_head(n, comma_app_state::DriveSortColumn::SortName, msg("drive_column_name"), sort)
     })
-    meta_cell(h, fn() { cols.get().0 }, msg("drive_column_versions"))
-    meta_cell(h, fn() { cols.get().1 }, msg("drive_column_size"))
-    meta_cell(h, fn() { cols.get().2 }, msg("drive_column_modified"))
+    let column = fn(width : () -> Double, col : comma_app_state::DriveSortColumn, label : String) {
+      let _ = h.box(fn(c : view::View) -> Unit {
+        let _ = c.width(view::Live::By(fn() { Some(width()) })).shrink(view::Live::Is(0.0)).clips(view::Live::Is(true)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        c.show(fn() { width() > 0.0 }, fn(s : view::View) -> Unit { let _ = sort_head(s, col, label, sort) })
+      })
+    }
+    column(fn() { cols.get().0 }, comma_app_state::DriveSortColumn::SortVersions, msg("drive_column_versions"))
+    column(fn() { cols.get().1 }, comma_app_state::DriveSortColumn::SortSize, msg("drive_column_size"))
+    column(fn() { cols.get().2 }, comma_app_state::DriveSortColumn::SortModified, msg("drive_column_modified"))
     let _ = gap_node(h, w=drive_action_width)
   })
 }
 
 ///|
-/// What a row of the list reads of the list's state, each told to the rows it changes alone (View::selected,
-/// signals::keyed, View::keyed_by): whether its file is previewed, whether it is checked, the columns' widths.
-struct ListedRow {
-  open : (String) -> Bool
-  checked : signals::Keyed[String]
-  widths : signals::KeyedList[String, (String, (Double, Double, Double))]
-  all : signals::Signal[(Double, Double, Double)]
+/// What a row does past its own file: where its menu floats, the selection it is part of, whether the space takes
+/// changes and what the selection's actions do with files (Ask Comma Agent, download them, delete them); `system` for
+/// System Files (their files are opened and deleted, never downloaded nor handed to the agent), `deletable` whether a
+/// file may be deleted.
+struct RowActs {
+  layer : comma_ui::Layer
+  checked : signals::Signal[Array[String]]
+  writable : () -> Bool
+  ask : (Array[comma_app_state::DriveFile]) -> Unit
+  download : (Array[comma_app_state::DriveFile]) -> Unit
+  delete : (Array[comma_app_state::DriveFile]) -> Unit
+  selected : () -> Array[comma_app_state::DriveFile]
+  system : Bool
+  deletable : (comma_app_state::DriveFile) -> Bool
 }
 
-fn ListedRow::cols(self : ListedRow, id : String) -> (Double, Double, Double) {
+// (a row's glyph: a picture's thumbnail once its bytes are here (DriveFileIcon: `size-6 rounded-xs object-cover`), the
+// file's glyph till then)
+fn row_glyph(parent : view::View, fl : comma_app_state::DriveFile, here : () -> Bool) -> Unit {
+  if fl.folder || fl.kind != comma_app_state::FileKind::KindImage {
+    let _ = file_icon_node(parent, fl, comma_tokens::space_3xl)
+    return
+  }
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_xs)).clips(view::Live::Is(true))
+    b.switch_by(here, fn(slot : view::View, here : Bool) -> Unit {
+      let _ = slot.fill()
+      match (here, signals::untracked(fn() { file_bytes(fl.id) })) {
+        (true, Some(Ok(bytes))) => {
+          let key = "mem:comma-drive/" + fl.id
+          ui::add_image(key, bytes)
+          let _ = slot.image(view::Live::Is(Some((key, "", 0)))).image_contains(view::Live::Is(false)).image_fades(view::Live::Is(false)).says(view::Live::Is(Some(view::said(view::Role::Group, label="drive-thumbnail:" + fl.id))))
+        }
+        _ => { let _ = file_icon_node(slot, fl, comma_tokens::space_3xl) }
+      }
+    })
+  })
+}
+
+///|
+/// The room a row's name has in a list `w` wide with columns `cols` (DriveFileRow: `p-md`, `gap-md` between the
+/// checkbox, the name, the three columns and the actions, the name's 24 glyph and `gap-md` before it).
+pub fn drive_name_room(w : Double, cols : (Double, Double, Double)) -> Double {
+  let (v, s2, m2) = cols
+  w - 2.0 * comma_tokens::space_md - comma_tokens::space_xl - 5.0 * comma_tokens::space_md - v - s2 - m2 - drive_action_width - comma_tokens::space_3xl - comma_tokens::space_md
+}
+
+// (DriveFileName: the name whole where it has the room; else it loses its middle, never its end (the head ellipsized,
+// the tail whole), and shows whole as the pointer rests on it)
+fn name_node(parent : view::View, name : String, fits : () -> Bool, layer : comma_ui::Layer) -> Unit {
+  let _ = parent.box(fn(nb : view::View) -> Unit {
+    let _ = nb.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).clips(view::Live::Is(true))
+    nb.switch_by(fits, fn(slot : view::View, fits : Bool) -> Unit {
+      let _ = slot.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true))
+      let ink = fn() { comma_ui::colors().sidebar_text_secondary }
+      if fits {
+        let _ = words_node(slot, fn() { name }, comma_tokens::type_small, ink, max_lines=1)
+        return
+      }
+      let (head, tail) = comma_app_state::split_drive_file_name(name)
+      let _ = slot.says(view::Live::Is(Some(view::said(view::Role::Group, label=name))))
+      let _ = slot.box(fn(h : view::View) -> Unit {
+        let _ = h.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = words_node(h, fn() { head }, comma_tokens::type_small, ink, max_lines=1)
+      })
+      let _ = slot.box(fn(t : view::View) -> Unit {
+        let _ = t.shrink(view::Live::Is(0.0))
+        let _ = words_node(t, fn() { tail }, comma_tokens::type_small, ink, max_lines=1)
+      })
+      comma_ui::tooltip_node(layer, slot, fn() { name })
+    })
+  })
+}
+
+// (a row's hover action: `size-5 rounded-sm text-quaternary`, `hover:text-secondary` at once, its glyph `size-5`)
+fn row_action(parent : view::View, icon : String, label : () -> String, press : () -> Unit) -> view::View {
+  plain_button(parent, label, press, fn(b : view::View) {
+    let _ = b.width(view::Live::Is(Some(comma_ui::tw(5.0)))).height(view::Live::Is(Some(comma_ui::tw(5.0)))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    let _ = comma_ui::icon_node(b, ic(icon), comma_ui::tw(5.0), fn() { let c = comma_ui::colors(); if comma_ui::lit(b, fn() { true }) { c.text_secondary } else { c.text_quaternary } })
+  })
+}
+
+///|
+/// A file row's menu (DriveFileMenuPopover): Ask Comma Agent, Download, and in a space that takes changes Delete alone
+/// after a separator; a row that is one of several selected acts on all of them (DriveSelectionMenuPopover: Ask Comma
+/// Agent, Download all, Delete). `writable` where the host can delete.
+pub fn drive_row_menu(fl : comma_app_state::DriveFile, selection : Array[comma_app_state::DriveFile], writable : Bool, ask : (Array[comma_app_state::DriveFile]) -> Unit, download : (Array[comma_app_state::DriveFile]) -> Unit, delete : (Array[comma_app_state::DriveFile]) -> Unit) -> Array[comma_ui::ContextEntry] {
+  let mut many = false
+  if selection.length() > 1 {
+    for x in selection {
+      if x.id == fl.id {
+        many = true
+      }
+    }
+  }
+  let these = if many { selection } else { [fl] }
+  let out : Array[comma_ui::ContextEntry] = [
+    comma_ui::context_row(comma_ui::menu_item(msg("drive_ask_comma_agent"), fn() { ask(these) }, icon=ic("Cursor1Icon"))),
+    comma_ui::context_row(comma_ui::menu_item(if many { msg("drive_download_all") } else { msg("drive_file_menu_download") }, fn() { download(these) }, icon=ic("DownloadIcon"))),
+  ]
+  if writable {
+    out.push(comma_ui::context_row(comma_ui::menu_item(if many { msg("drive_delete_selected") } else { msg("drive_file_menu_delete") }, fn() { delete(these) }, danger=true, divided=true, icon=ic("TrashCanIcon"))))
+  }
+  out
+}
+
+// (whether the pointer is on `r` or on what it holds (a checkbox, a hover action): DriveFileList's `group-hover`, at
+// once (rows are scanned, not admired), never dropped as the pointer crosses onto a control the row holds; read once
+// for the row, what in it follows it reading the row's own)
+fn row_hovered(r : view::View) -> () -> Bool {
+  let on = signals::signal(false)
+  r.reacts(fn() { r.pressed() || (ui::pointing() == ui::Pointing::Mouse && r.pointed_in()) }, fn(now : Bool) -> Unit { on.set(now) })
+  fn() { on.get() }
+}
+
+// (what a row reads of a list-wide value, read once for the row: a list of rows stays within the graph's fan-out)
+fn row_copy[T : Eq](r : view::View, of : () -> T) -> () -> T {
+  let mine = signals::signal(signals::untracked(of))
+  r.reacts(of, fn(now : T) -> Unit { mine.set(now) }, at_start=false)
+  fn() { mine.get() }
+}
+
+///|
+/// What a row reads of the list: whether its file is the one open, whether it is checked (each told to the rows it
+/// changes alone), the columns' widths and the room its name has.
+struct RowCtx {
+  open : (String) -> Bool
+  checked : signals::Keyed[String]
+  cols : signals::Signal[(Double, Double, Double)]
+  // (each row's columns told to it alone, in the frame the list's width changes)
+  widths : signals::KeyedList[String, (String, (Double, Double, Double))]
+  room : () -> Double
+}
+
+fn RowCtx::cols_of(self : RowCtx, id : String) -> (Double, Double, Double) {
   match self.widths.get(id) {
     Some(p) => p.1
-    None => signals::untracked(fn() { self.all.get() })
+    None => signals::untracked(fn() { self.cols.get() })
   }
 }
 
-// (a row: what it reads of the list's state is its own (`ListedRow`), so a change touches only the rows it changes)
-fn file_row(parent : view::View, m : comma_app_state::AppModel, fl : comma_app_state::DriveFile, at : comma_app_state::DriveAt, rows : ListedRow, checked : signals::Signal[Array[String]]) -> Unit {
+// (a file row: pressed while a selection is under way it joins it or leaves it, else its file opens (DriveFileRow
+// `press`); its checkbox cell takes its own press (`stopPropagation`); its secondary press or its "…" opens its menu)
+fn file_row(parent : view::View, m : comma_app_state::AppModel, fl : comma_app_state::DriveFile, ctx : RowCtx, acts : RowActs, open_file : (comma_app_state::DriveFile) -> Unit) -> view::View {
   let id = fl.id
-  let cols = fn() { rows.cols(id) }
-  let is_checked = fn() { rows.checked.has(id) }
-  let selected = fn() { (rows.open)(id) || is_checked() }
-  let _ = plain_button(parent, fn() { fl.name }, fn() {
-    if fl.folder {
-      let p : Array[String] = []
-      for x in at.path {
-        p.push(x)
-      }
-      p.push(fl.name)
-      m.act(comma_app_state::AppAction::OpenDrivePath(p))
+  let cols = fn() { ctx.cols_of(id) }
+  let is_checked = fn() { ctx.checked.has(id) }
+  let selected = fn() { (ctx.open)(id) || is_checked() }
+  let checked = acts.checked
+  let cm = comma_ui::ContextMenu::new()
+  let toggle = fn() { comma_ui::cause(fn() { checked.set(toggled_id(signals::untracked(fn() { checked.get() }), id)) }) }
+  let zh = zh_now()
+  let check_label = msg("drive_select_file", args=[("fileName", fl.name)])
+  let download_label = msg("drive_row_download", args=[("fileName", fl.name)])
+  let more_label = msg("drive_row_more_actions", args=[("fileName", fl.name)])
+  let stamp_full = if fl.modified_ms > 0L { comma_app_state::drive_stamp(fl.modified_ms, zh) } else { "" }
+  let stamp_short = if fl.modified_ms > 0L { comma_app_state::drive_stamp_short(fl.modified_ms, zh) } else { "" }
+  // (the name's whole width, measured once as the row is made: whether it fits follows the room alone)
+  let (whole, _) = signals::untracked(fn() { ui::host_words_measure(fl.name, comma_ui::words_in(comma_tokens::type_small), -1.0, 1.0) })
+  let row = plain_button(parent, fn() { fl.name }, fn() {
+    if signals::untracked(acts.selected).length() > 0 {
+      toggle()
     } else {
-      m.act(comma_app_state::AppAction::PreviewFile(Some(id)))
+      open_file(fl)
     }
   }, fn(r : view::View) {
-    let hand = comma_ui::eased_by(r, fn() { comma_ui::lit(r, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
-    let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_lg))
-    .ground(view::Live::By(fn() { let c = comma_ui::colors(); if selected() { c.sidebar_bg_item } else { comma_ui::alpha(c.sidebar_bg_item, hand.shown(r)) } }))
-    // (the checkbox cell, seen on hover or while selecting: its room kept)
+    let hov = row_hovered(r)
+    // (read in the frame the room changes: a name not cut yet would push the row's columns out for a frame)
+    let fits = fn() { whole <= (ctx.room)() }
+    let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_lg)).min_width(view::Live::Is(Some(0.0)))
+    .ground(view::Live::By(fn() { if selected() || cm.is_open() || hov() { comma_ui::colors().sidebar_bg_item } else { 0L } }))
+    // (the checkbox cell, seen on hover or while checked, its room kept; a press on it toggles, never opens)
     let _ = r.box(fn(cb : view::View) -> Unit {
-      let _ = cb.width(view::Live::Is(Some(comma_tokens::space_xl))).shrink(view::Live::Is(0.0)).alpha(view::Live::By(fn() { if is_checked() { 1.0 } else { hand.shown(r) } }))
-      let _ = comma_ui::check_node(cb, is_checked, fn(_on : Bool) { comma_ui::cause(fn() { checked.set(toggled_id(signals::untracked(fn() { checked.get() }), id)) }) }, fn() { fl.name })
+      let _ = cb.width(view::Live::Is(Some(comma_tokens::space_xl))).shrink(view::Live::Is(0.0)).alpha(view::Live::By(fn() { if is_checked() || hov() || cb.focus_within() { 1.0 } else { 0.0 } }))
+      let _ = comma_ui::check_node(cb, is_checked, fn(_on : Bool) { toggle() }, fn() { check_label })
     })
     let _ = r.box(fn(n : view::View) -> Unit {
       let _ = n.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
-      let _ = file_icon_node(n, fl, comma_tokens::space_3xl)
-      let _ = words_node(n, fn() { fl.name }, comma_tokens::type_small, fn() { comma_ui::colors().sidebar_text_secondary }, max_lines=1)
+      row_glyph(n, fl, fn() { let _ = m.ui.reads.get(); match file_bytes(id) { Some(Ok(_)) => true; _ => false } })
+      name_node(n, fl.name, fits, acts.layer)
     })
     let _ = r.box(fn(v : view::View) -> Unit {
       let _ = v.width(view::Live::By(fn() { Some(cols().0) })).shrink(view::Live::Is(0.0)).clips(view::Live::Is(true)).alpha(view::Live::By(fn() { if cols().0 > 0.0 { 1.0 } else { 0.0 } })).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
@@ -389,8 +825,64 @@ fn file_row(parent : view::View, m : comma_app_state::AppModel, fl : comma_app_s
         let _ = words_node(v, fn() { "-" }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary })
       }
     })
-    meta_cell(r, fn() { cols().1 }, if fl.folder { msg("drive_folder_items", args=[("count", "\{comma_app_state::drive_folder_count(signals::untracked(fn() { m.files.get() }), fl.space, child_path(at.path, fl.name))}")]) } else { comma_app_state::size_label(fl.size) })
-    meta_cell(r, fn() { cols().2 }, if fl.folder { "" } else { comma_app_state::stamp(fl.modified_ms) })
+    meta_cell(r, fn() { cols().1 }, comma_app_state::drive_size_label(fl.size))
+    // (the full stamp where the column is `@xl` wide, the short date below it)
+    meta_cell_by(r, fn() { cols().2 }, fn() { if cols().2 >= drive_modified_width { stamp_full } else { stamp_short } })
+    // (the hover actions: Download straight to the transfers, and "…" for the menu; there on hover or while the menu
+    // is open (`opacity-0 group-hover:opacity-100`), their column's room kept; a System File is opened, never
+    // downloaded)
+    let _ = r.box(fn(a : view::View) -> Unit {
+      let _ = a.width(view::Live::Is(Some(drive_action_width))).shrink(view::Live::Is(0.0)).row(view::Live::Is(true))
+      a.show(fn() { hov() || cm.is_open() }, fn(acts_box : view::View) -> Unit {
+        let _ = acts_box.grow(view::Live::Is(1.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(if acts.system { view::Lies::End } else { view::Lies::Between }))
+        if !acts.system {
+          let _ = row_action(acts_box, "DownloadIcon", fn() { download_label }, fn() { (acts.download)([fl]) })
+        }
+        let _ = row_action(acts_box, "MoreHorizontalIcon", fn() { more_label }, fn() {
+          let (w, h) = r.laid_size()
+          cm.open_at(w, h)
+        })
+      })
+    })
+  })
+  let _ = comma_ui::context_menu_on(row, cm)
+  comma_ui::context_menu_node(acts.layer, row, cm, fn() {
+    if acts.system {
+      let out = [comma_ui::context_row(comma_ui::menu_item(msg("drive_editor_edit"), fn() { open_file(fl) }, icon=ic("FileTextIcon")))]
+      if (acts.deletable)(fl) {
+        out.push(comma_ui::context_row(comma_ui::menu_item(msg("drive_file_menu_delete"), fn() { (acts.delete)([fl]) }, danger=true, divided=true, icon=ic("TrashCanIcon"))))
+      }
+      return out
+    }
+    drive_row_menu(fl, signals::untracked(acts.selected), signals::untracked(acts.writable) && drive_writer.v is Some(_), acts.ask, acts.download, acts.delete)
+  }, label=more_label, min_width=comma_ui::tw(60.0))
+  row
+}
+
+// (a folder row (DriveFolderRow): pressed it opens; its checkbox checks every file under it, on while all are, mixed
+// while some are; "{count} items" all of them)
+fn folder_row(parent : view::View, fl : comma_app_state::DriveFile, under : Array[String], checked : signals::Signal[Array[String]], set : () -> Map[String, Bool], cols : () -> (Double, Double, Double), open : () -> Unit) -> view::View {
+  let some = row_copy(parent, fn() { checked_among(set(), under) })
+  let all = fn() { under.length() > 0 && some() == under.length() }
+  plain_button(parent, fn() { msg("drive_folder_row_open", args=[("name", fl.name)]) }, open, fn(r : view::View) {
+    let hov = row_hovered(r)
+    let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_lg)).min_width(view::Live::Is(Some(0.0)))
+    .ground(view::Live::By(fn() { if all() || hov() { comma_ui::colors().sidebar_bg_item } else { 0L } }))
+    let _ = r.box(fn(cb : view::View) -> Unit {
+      let _ = cb.width(view::Live::Is(Some(comma_tokens::space_xl))).shrink(view::Live::Is(0.0)).alpha(view::Live::By(fn() { if some() > 0 || hov() || cb.focus_within() { 1.0 } else { 0.0 } }))
+      let _ = comma_ui::check_node(cb, all, fn(on : Bool) { comma_ui::cause(fn() { checked.set(with_ids(signals::untracked(fn() { checked.get() }), under, on)) }) }, fn() { msg("drive_select_folder", args=[("name", fl.name)]) }, mixed=fn() { some() > 0 && some() < under.length() })
+    })
+    let _ = r.box(fn(n : view::View) -> Unit {
+      let _ = n.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+      let _ = file_icon_node(n, fl, comma_tokens::space_3xl)
+      let _ = n.box(fn(w : view::View) -> Unit {
+        let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+        let _ = words_node(w, fn() { fl.name }, comma_tokens::type_small, fn() { comma_ui::colors().sidebar_text_secondary }, max_lines=1)
+      })
+    })
+    meta_cell(r, fn() { cols().0 }, "-")
+    meta_cell(r, fn() { cols().1 }, msg("drive_folder_items", args=[("count", "\{under.length()}")]))
+    meta_cell(r, fn() { cols().2 }, "")
     let _ = gap_node(r, w=drive_action_width)
   })
 }
@@ -405,18 +897,16 @@ fn child_path(p : Array[String], name : String) -> Array[String] {
 }
 
 // (a tile of the grid: the file's glyph over its name, the Apps gallery card's face)
-fn file_tile(parent : view::View, m : comma_app_state::AppModel, fl : comma_app_state::DriveFile, at : comma_app_state::DriveAt, open : (String) -> Bool) -> Unit {
+fn file_tile(parent : view::View, m : comma_app_state::AppModel, fl : comma_app_state::DriveFile, items : Int, open : (String) -> Bool, press : () -> Unit) -> view::View {
   let id = fl.id
   let selected = fn() { open(id) }
-  let _ = plain_button(parent, fn() { fl.name }, fn() {
-    if fl.folder { m.act(comma_app_state::AppAction::OpenDrivePath(child_path(at.path, fl.name))) } else { m.act(comma_app_state::AppAction::PreviewFile(Some(id))) }
-  }, fn(t : view::View) {
+  plain_button(parent, fn() { fl.name }, press, fn(t : view::View) {
     let hand = comma_ui::eased_by(t, fn() { comma_ui::lit(t, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
     let _ = t.width(view::Live::Is(Some(comma_ui::tw(36.0)))).radius(view::Live::Is(comma_tokens::radius_xl)).clips(view::Live::Is(true))
     comma_ui::face(t, fn() { comma_tokens::radius_xl }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_secondary_hover, hand.shown(t), c.bg_primary) }, edge=fn() { (if selected() { 2.0 } else { comma_tokens::border_width_default }, if selected() { comma_ui::colors().border_brand } else { comma_ui::colors().border_primary }) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
     let _ = t.box(fn(cover : view::View) -> Unit {
       let _ = cover.height(view::Live::Is(Some(comma_ui::tw(24.0)))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
-      if fl.kind == comma_app_state::FileKind::KindImage {
+      if fl.kind == comma_app_state::FileKind::KindImage && !fl.folder {
         let _ = cover.box(fn(img : view::View) -> Unit {
           // (over the whole cover: the cover centres what it holds)
           let _ = img.over(view::Live::Is(true))
@@ -429,7 +919,7 @@ fn file_tile(parent : view::View, m : comma_app_state::AppModel, fl : comma_app_
     let _ = t.box(fn(cap : view::View) -> Unit {
       let _ = cap.gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
       let _ = words_node(cap, fn() { fl.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
-      let _ = words_node(cap, fn() { if fl.folder { msg("drive_folder_items", args=[("count", "\{comma_app_state::drive_folder_count(m.files.get(), fl.space, child_path(at.path, fl.name))}")]) } else { comma_app_state::size_label(fl.size) } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+      let _ = words_node(cap, fn() { if fl.folder { msg("drive_folder_items", args=[("count", "\{items}")]) } else { comma_app_state::drive_size_label(fl.size) } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
     })
   })
 }
@@ -444,64 +934,406 @@ fn listed_files(files : Array[comma_app_state::DriveFile]) -> Array[comma_app_st
   out
 }
 
-fn file_pane(parent : view::View, m : comma_app_state::AppModel, checked : signals::Signal[Array[String]]) -> Unit {
-  parent.switch_by(fn() { (m.drive.get().space, m.drive.get().path, m.drive.get().view, listed_files(m.files.get()), m.ui.drive_filter.get()) }, fn(v : view::View, key : (String, Array[String], comma_app_state::DriveView, Array[comma_app_state::DriveFile], comma_app_state::DriveFilter)) -> Unit {
+// (`row` at the middle of `area`, its scroller's node, where most of it is out of sight)
+fn bring_to_middle(scroll : view::Scroll, area : view::View, row : view::View, always~ : Bool = false) -> Unit {
+  if !area.alive() || !row.alive() {
+    return
+  }
+  let (_, top, _, room) = area.rect()
+  let (_, y, _, h) = row.rect()
+  let mid = y + h / 2.0
+  if always || mid < top || mid > top + room {
+    let to = scroll.at(area.tree) + mid - (top + room / 2.0)
+    let most = scroll.reach()
+    scroll.put(if to < 0.0 { 0.0 } else if to > most { most } else { to })
+  }
+}
+
+///|
+/// How many thumbnails are read at once (DriveRoute's thumbnail queue: two in flight).
+pub let drive_thumbnails_at_once : Int = 2
+
+///|
+/// The pictures whose thumbnails to ask for now (`wanted` in the order the list shows them, those in sight; `asked`
+/// already asked and not yet here): as many as leave `drive_thumbnails_at_once` in flight.
+pub fn thumbnails_next(wanted : Array[String], asked : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  let mut room = drive_thumbnails_at_once - asked.length()
+  for id in wanted {
+    if room <= 0 {
+      break
+    }
+    if !asked.contains(id) {
+      out.push(id)
+      room -= 1
+    }
+  }
+  out
+}
+
+// (the thumbnails of the image rows in sight asked for, two at a time, again as the list scrolls and as bytes come:
+// a row out of sight (or not made: the list makes only those in sight) asks nothing; none without a host that reads
+// them)
+fn thumbnails_follow(v : view::View, m : comma_app_state::AppModel, scroll : view::Scroll, area : view::View, places : Map[String, view::View], images : () -> Array[String]) -> Unit {
+  let asked : Array[String] = []
+  // (asked again a frame on while the list is not laid out yet, a few times at most)
+  let again : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let tries = [0]
+  let pump = fn() {
+    let ask = match file_asker.v { Some(a) => a; None => return }
+    if !area.alive() {
+      return
+    }
+    let all = signals::untracked(images)
+    if all.length() == 0 {
+      return
+    }
+    let (_, _, _, laid) = area.rect()
+    if laid <= 0.0 {
+      if tries[0] < 8 {
+        tries[0] = tries[0] + 1
+        let _ = ui::after(v, 16.0, fn() { (again.v)() })
+      }
+      return
+    }
+    // (in flight: asked, its bytes not come yet)
+    let still : Array[String] = []
+    for id in asked {
+      if file_bytes(id) is None {
+        still.push(id)
+      }
+    }
+    asked.clear()
+    for id in still {
+      asked.push(id)
+    }
+    let (_, top, _, room) = area.rect()
+    let wanted : Array[String] = []
+    for id in all {
+      match places.get(id) {
+        Some(row) =>
+          if row.alive() && file_bytes(id) is None {
+            let (_, y, _, h) = row.rect()
+            if y + h > top && y < top + room {
+              wanted.push(id)
+            }
+          }
+        None => ()
+      }
+    }
+    for id in thumbnails_next(wanted, asked) {
+      asked.push(id)
+      ask(id)
+    }
+  }
+  again.v = pump
+  v.reacts(fn() { (scroll.drawn_now(), m.ui.reads.get()) }, fn(_k : (Double, Int)) -> Unit {
+    let _ = ui::after(v, 1.0, pump)
+  }, at_start=false)
+  // (once the list is laid out)
+  let _ = ui::after(v, 1.0, pump)
+}
+
+///|
+/// A row of Drive's list: its head (the breadcrumb and the columns' header, the first block of what scrolls), a folder
+/// (its files under it), a file, or the note that the listing was cut short.
+enum ListRow {
+  RowHead
+  RowFolder(comma_app_state::DriveFolderRow)
+  RowFile(comma_app_state::DriveFile)
+  RowTruncated
+}
+
+///|
+/// The height a row of the list is laid out at before it is measured (DriveFileList's probe: `max(24px, 1.5rem,
+/// var(--text-sm--line-height)) + var(--spacing-md) * 2`).
+pub let drive_row_height : Double = comma_tokens::space_3xl + 2.0 * comma_tokens::space_md
+
+///|
+/// Where a pane lists from: Drive's spaces or System Files (`system`). `files` every file it lists (its spaces'), the
+/// space open and the folder in it, the space's name for the breadcrumb, what going to a folder and opening a file do,
+/// the file open (the preview's), whether the space takes files, and its listing's state with what retries it.
+struct PaneSource {
+  system : Bool
+  files : () -> Array[comma_app_state::DriveFile]
+  space : () -> String
+  path : () -> Array[String]
+  space_name : () -> String
+  go : (Array[String]) -> Unit
+  open : (comma_app_state::DriveFile) -> Unit
+  opened : () -> Option[String]
+  writable : () -> Bool
+  load : () -> comma_app_state::DriveLoad
+  retry : () -> Unit
+}
+
+// (what a pane shows now: 0 its list, 1 its listing being read, 2 why it could not be read, 3 an empty folder, 4 a
+// folder that holds files, none of the kind the filter keeps)
+fn pane_state(src : PaneSource, filter : comma_app_state::DriveFilter) -> Int {
+  let space = src.space()
+  let path = src.path()
+  let mut any = false
+  let mut kept = filter == comma_app_state::DriveFilter::FilterAll
+  for f in src.files() {
+    if f.space == space && comma_app_state::path_under(f.path, path) {
+      // (an entry here, or a file deeper: the folder holds something)
+      if f.path.length() == path.length() || !f.folder {
+        any = true
+        if !kept {
+          // (what the folder lists: its own entries, and the folders made from what lies deeper)
+          kept = if f.path.length() == path.length() { filter.keeps(f) } else { filter == comma_app_state::DriveFilter::FilterFolders }
+        }
+        if kept {
+          break
+        }
+      }
+    }
+  }
+  if any {
+    return if kept { 0 } else { 4 }
+  }
+  let load = src.load()
+  if load.error != "" { 2 } else if load.loading { 1 } else { 3 }
+}
+
+// (the words for why a listing could not be read: the API error's code (router.ex `drive_error`) said)
+fn drive_load_words(code : String) -> String {
+  if code == "drive_unavailable" {
+    en_zh("Drive isn't set up for this workspace yet.", "此工作区尚未配置 Drive。")
+  } else if code == "drive_unreachable" || code == "network" || code == "timeout" {
+    en_zh("Drive could not be reached. Check your connection and try again.", "无法连接 Drive。请检查网络后重试。")
+  } else if code == "forbidden" || code == "unauthorized" || code == "signed_out" {
+    en_zh("You don't have access to this Drive.", "你无权访问此 Drive。")
+  } else {
+    en_zh("Something went wrong while reading Drive", "读取 Drive 时出错") + " (" + code + ")."
+  }
+}
+
+// (DriveNodeState / DriveEmptyFolder's frame: `flex-1 items-center justify-center p-xl`, a `w-[295px] max-w-full`
+// column `gap-md text-center`)
+fn pane_middle(v : view::View, body : (view::View) -> Unit) -> Unit {
+  let _ = v.box(fn(mid : view::View) -> Unit {
+    let _ = mid.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+    let _ = mid.box(fn(col : view::View) -> Unit {
+      let _ = col.width(view::Live::Is(Some(295.0))).max_width(view::Live::Is(Some(295.0))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+      body(col)
+    })
+  })
+}
+
+// (a line of words centred in the column, `max-w-[277px] text-sm`)
+fn middle_words(col : view::View, words : () -> String, ink : () -> Int64) -> Unit {
+  let _ = col.box(fn(w : view::View) -> Unit {
+    let _ = w.width(view::Live::Is(Some(277.0))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    let _ = w.words(view::Live::By(words), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).words_centered(view::Live::Is(true)).ink(view::Live::By(ink))
+  })
+}
+
+// (the pane while its listing is read (PageLoading), why it could not be with Try again (DriveNodeState's error), an
+// empty folder (DriveEmptyFolder: FolderOpen, the title `text-primary`, the description `text-quaternary`, Upload files
+// as the primary button), or a filter that keeps none of what the folder holds)
+fn pane_note(v : view::View, m : comma_app_state::AppModel, src : PaneSource, state : Int, filter : comma_app_state::DriveFilter) -> Unit {
+  pane_middle(v, fn(col : view::View) {
+    match state {
+      1 => {
+        let _ = col.says(view::Live::Is(Some(view::said(view::Role::Status, label=en_zh("Loading Drive…", "正在载入 Drive…")))))
+        let _ = col.box(fn(spin : view::View) -> Unit {
+          let _ = spin.shrink(view::Live::Is(0.0))
+          let ring = comma_ui::icon_node(spin, ic("LoadingCircleIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().text_quaternary })
+          let _ = ring.turn(view::Live::By(fn() { 2.0 * 3.141592653589793 * ring.cycle(comma_tokens::ms_task_status_spin) }))
+        })
+        middle_words(col, fn() { en_zh("Loading Drive…", "正在载入 Drive…") }, fn() { comma_ui::colors().text_quaternary })
+      }
+      2 => {
+        let _ = comma_ui::icon_node(col, ic("ExclamationTriangleIcon"), comma_ui::tw(5.0), fn() { comma_ui::colors().fg_error_primary })
+        middle_words(col, fn() { if src.system { en_zh("System Files couldn't be loaded", "无法载入系统文件") } else { en_zh("Drive couldn't be loaded", "无法载入 Drive") } }, fn() { comma_ui::colors().text_primary })
+        middle_words(col, fn() { drive_load_words(src.load().error) }, fn() { comma_ui::colors().text_quaternary })
+        let _ = drive_button(col, msg("drive_node_retry"), true, src.retry, role=comma_tokens::type_small)
+      }
+      3 => {
+        let _ = comma_ui::icon_node(col, ic("FolderOpenIcon"), comma_ui::tw(5.0), fn() { comma_ui::colors().text_quaternary })
+        middle_words(col, fn() { msg("drive_empty_folder_title") }, fn() { comma_ui::colors().text_primary })
+        middle_words(col, fn() { msg("drive_empty_folder_description") }, fn() { comma_ui::colors().text_quaternary })
+        if !src.system {
+          let _ = drive_button(col, msg("drive_empty_folder_upload"), true, lead="CloudSimpleUploadIcon", fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPick(comma_app_state::PickFor::PickUpload))) }, disabled=fn() { !(src.writable)() }, role=comma_tokens::type_small)
+        }
+      }
+      _ => {
+        // (the folder holds files, none of the kind chosen: the filter named, and All to go back)
+        middle_words(col, fn() { en_zh("No ", "没有") + drive_filter_label(filter) + en_zh(" here", "") }, fn() { comma_ui::colors().text_tertiary })
+        let _ = drive_button(col, drive_filter_label(comma_app_state::DriveFilter::FilterAll), false, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SetDriveFilter(comma_app_state::DriveFilter::FilterAll))) })
+      }
+    }
+  })
+}
+
+///|
+/// The note at the list's end where the server cut the listing short (`tree.truncated`).
+pub fn drive_truncated_words() -> String {
+  en_zh("Not every file is listed here: this folder holds more than Drive can show at once.", "此处未列出全部文件：该文件夹的文件超过 Drive 一次能显示的数量。")
+}
+
+fn file_pane(parent : view::View, f : Frame, checked : signals::Signal[Array[String]], acts : RowActs, src : PaneSource, sort : signals::Signal[comma_app_state::DriveSort], list_width : () -> Double) -> Unit {
+  let m = f.model
+  let view_now = fn() { if src.system { comma_app_state::DriveView::DriveList } else { m.drive.get().view } }
+  let filter_now = fn() { if src.system { comma_app_state::DriveFilter::FilterAll } else { m.ui.drive_filter.get() } }
+  // (laid out anew at once where its width steps: the rail folding or the preview taking its room)
+  let _ = parent.lays_anew(view::Live::By(fn() { list_width() }))
+  parent.switch_by(fn() { (src.space(), src.path(), view_now(), filter_now(), pane_state(src, filter_now())) }, fn(v : view::View, key : (String, Array[String], comma_app_state::DriveView, comma_app_state::DriveFilter, Int)) -> Unit {
     let _ = v.fill()
-    let at = signals::untracked(fn() { m.drive.get() })
-    let (_, _, view_now, files, filter) = key
-    let listing = comma_app_state::drive_listing_filtered(files, at.space, at.path, filter)
-    let filtered_out = filter != comma_app_state::DriveFilter::FilterAll && listing.length() == 0 && comma_app_state::drive_listing(files, at.space, at.path).length() > 0
-    // (the columns' widths from the list's width, read once here for every row)
-    let now_cols = fn() { (column_width(m, 0), column_width(m, 1), column_width(m, 2)) }
+    let (space, path, view_mode, filter, state) = key
+    if state != 0 {
+      pane_note(v, m, src, state, filter)
+      return
+    }
+    // (the columns' widths from the list's width, told to the rows as it changes)
+    let now_cols = fn() { drive_columns(list_width()) }
     let cols : signals::Signal[(Double, Double, Double)] = signals::signal(signals::untracked(now_cols))
     v.reacts(now_cols, fn(c : (Double, Double, Double)) -> Unit { cols.set(c) })
-    // (each row's share of the list's state, told to it alone: the file previewed, the entries checked, the columns)
-    let rows = ListedRow::{
-      open: v.selected(fn() { m.drive.get().preview }),
+    let room = fn() { drive_name_room(list_width(), cols.get()) }
+    let set = signals::computed_ref(fn(_was : Option[Map[String, Bool]]) { id_set(checked.get()) })
+    // (what the folder lists, made in one pass over the files as they or the sort change: its rows by key (a row made
+    // again only as what it shows changes), every file it holds, its pictures)
+    let listed = signals::computed_ref(fn(_was : Option[(Array[String], Map[String, ListRow], Array[String], Array[String])]) {
+      let rows = comma_app_state::drive_rows(src.files(), space, path, sort.get())
+      let keys : Array[String] = []
+      let at : Map[String, ListRow] = Map::new()
+      let images : Array[String] = []
+      // (the head a block of the list like its rows: laid out with them, frame by frame, as the list's width moves)
+      keys.push("~head")
+      at.set("~head", ListRow::RowHead)
+      for fr in rows.folders {
+        if filter.keeps(fr.file) {
+          let k = "d:" + fr.file.name + "|\{fr.under.length()}"
+          keys.push(k)
+          at.set(k, ListRow::RowFolder(fr))
+        }
+      }
+      for fl in rows.files {
+        if filter.keeps(fl) {
+          let k = "f:" + fl.id + "|\{fl.modified_ms}|\{fl.size}|\{fl.versions}"
+          keys.push(k)
+          at.set(k, ListRow::RowFile(fl))
+          if fl.kind == comma_app_state::FileKind::KindImage {
+            images.push(fl.id)
+          }
+        }
+      }
+      if src.load().truncated {
+        keys.push("~truncated")
+        at.set("~truncated", ListRow::RowTruncated)
+      }
+      (keys, at, rows.visible, images)
+    })
+    let ctx = RowCtx::{
+      open: v.selected(src.opened),
       checked: signals::keyed(),
+      cols,
       widths: v.keyed_by(fn() {
         let c = cols.get()
         let out : Array[(String, (Double, Double, Double))] = []
-        for f in listing {
-          out.push((f.id, c))
+        for k in listed.get().0 {
+          match signals::untracked(fn() { listed.get().1 }).get(k) {
+            Some(ListRow::RowFolder(fr)) => out.push((fr.file.id, c))
+            Some(ListRow::RowFile(fl)) => out.push((fl.id, c))
+            _ => ()
+          }
         }
         out
       }, fn(p : (String, (Double, Double, Double))) { p.0 }),
-      all: cols,
+      room,
     }
-    v.reacts(fn() { checked.get() }, fn(c : Array[String]) -> Unit { rows.checked.set(c) })
-    let _ = comma_ui::scroll_area_node(v, fn(s : view::View) {
-      let _ = s.gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg)))
-      breadcrumb(s, m, at)
-      if filtered_out {
-        // (the folder holds files, none of the kind chosen: the filter named, and All to go back)
-        let _ = s.box(fn(e : view::View) -> Unit {
-          let _ = e.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((0.0, comma_tokens::space_7xl, 0.0, 0.0)))
-          let _ = words_node(e, fn() { en_zh("No ", "没有") + drive_filter_label(filter) + en_zh(" here", "") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
-          let _ = drive_button(e, drive_filter_label(comma_app_state::DriveFilter::FilterAll), false, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SetDriveFilter(comma_app_state::DriveFilter::FilterAll))) })
-        })
-      } else if listing.length() == 0 {
-        let _ = s.box(fn(e : view::View) -> Unit {
-          let _ = e.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((0.0, comma_tokens::space_7xl, 0.0, 0.0)))
-          let _ = words_node(e, fn() { msg("drive_empty_folder_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
-          let _ = drive_button(e, msg("drive_empty_folder_upload"), false, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPick(comma_app_state::PickFor::PickUpload))) })
-        })
-      } else if view_now == comma_app_state::DriveView::DriveList {
-        list_header(s, cols, { let out : Array[String] = []; for x in listing { out.push(x.id) }; out }, checked)
-        for fl in listing {
-          file_row(s, m, fl, at, rows, checked)
-        }
-      } else {
+    v.reacts(fn() { checked.get() }, fn(c : Array[String]) -> Unit { ctx.checked.set(c) })
+    let places : Map[String, view::View] = Map::new()
+    let scroll = view::Scroll::list()
+    let open_folder = fn(name : String) { (src.go)(child_path(path, name)) }
+    let area = if view_mode == comma_app_state::DriveView::DriveList {
+      v.box(fn(lane : view::View) -> Unit {
+        let _ = lane.fill().clips(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::ScrollArea, label=msg("drive_files")))))
+        // (its ends fading as Comma's scroll area's do, `3xl` at most)
+        let _ = lane.fades(view::Live::By(fn() {
+          let at = scroll.drawn(lane.tree)
+          let reach = scroll.reach()
+          let top = if at < 0.0 { 0.0 } else if at > comma_tokens::space_3xl { comma_tokens::space_3xl } else { at }
+          let rest = reach - at
+          let foot = if rest < 0.0 { 0.0 } else if rest > comma_tokens::space_3xl { comma_tokens::space_3xl } else { rest }
+          (0.0, top, 0.0, foot)
+        }))
+        // (the list (DriveFileList's windowed rows, `@tanstack/react-virtual`): only the rows in sight made, as the list
+        // scrolls; the breadcrumb and the columns' header its first block; `px-md py-lg gap-xxs`)
+        let _ = lane.scrolls_window(scroll, fn() { listed.get().0 }, fn(row : view::View, k : String) -> Unit {
+          let _ = row.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0))).min_width(view::Live::Is(Some(0.0)))
+          match signals::untracked(fn() { listed.get().1 }).get(k) {
+            Some(ListRow::RowHead) => {
+              let _ = row.gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md, 0.0)))
+              breadcrumb(row, src.space_name, path, src.go)
+              list_header(row, cols, fn() { listed.get().2 }, checked, fn() { set.get() }, sort)
+            }
+            Some(ListRow::RowFolder(fr)) => places.set(fr.file.id, folder_row(row, fr.file, fr.under, checked, fn() { set.get() }, fn() { ctx.cols_of(fr.file.id) }, fn() { open_folder(fr.file.name) }))
+            Some(ListRow::RowFile(fl)) => places.set(fl.id, file_row(row, m, fl, ctx, acts, src.open))
+            Some(ListRow::RowTruncated) => {
+              let _ = row.box(fn(n : view::View) -> Unit {
+                let _ = n.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md))).lines_up(view::Live::Is(Some(view::Along::Middle))).says(view::Live::Is(Some(view::said(view::Role::Status, label="drive-truncated"))))
+                let _ = n.words(view::Live::By(drive_truncated_words), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).words_centered(view::Live::Is(true)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
+              })
+            }
+            None => ()
+          }
+        }, est=drive_row_height, gap=comma_tokens::space_xxs, at_once=true, slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), end_room=fn() { comma_tokens::space_lg })
+      })
+    } else {
+      comma_ui::scroll_area_node(v, fn(s : view::View) {
+        let _ = s.gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg)))
+        breadcrumb(s, src.space_name, path, src.go)
         let _ = s.box(fn(g : view::View) -> Unit {
           let _ = g.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_lg))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm, 0.0)))
-          for fl in listing {
-            file_tile(g, m, fl, at, rows.open)
+          let (keys, at, _, _) = signals::untracked(fn() { listed.get() })
+          for k in keys {
+            match at.get(k) {
+              Some(ListRow::RowFolder(fr)) => places.set(fr.file.id, file_tile(g, m, fr.file, fr.under.length(), ctx.open, fn() { open_folder(fr.file.name) }))
+              Some(ListRow::RowFile(fl)) => places.set(fl.id, file_tile(g, m, fl, 0, ctx.open, fn() { (src.open)(fl) }))
+              _ => ()
+            }
           }
         })
+      }, label=msg("drive_files"), scroll~)
+    }
+    thumbnails_follow(v, m, scroll, area, places, fn() { listed.get().3 })
+    // (a file chosen out of sight, one a link locates, brought to the middle (useDriveFileReveal: `scrollIntoView({ block:
+    // "center" })`) once the list is laid out; a row pressed is in sight and stays where it is)
+    v.reacts(src.opened, fn(id : Option[String]) -> Unit {
+      match id {
+        Some(x) => {
+          let _ = ui::after(v, 1.0, fn() {
+            match places.get(x) {
+              Some(row) if row.alive() => bring_to_middle(scroll, area, row)
+              _ => {
+                // (its row not made, out of sight: the list scrolled to where it is, then to its middle)
+                let (keys, at, _, _) = signals::untracked(fn() { listed.get() })
+                let mut i = 0
+                while i < keys.length() {
+                  match at.get(keys[i]) {
+                    Some(ListRow::RowFile(fl)) if fl.id == x => {
+                      let (_, _, _, h) = area.rect()
+                      let to = i.to_double() * (drive_row_height + comma_tokens::space_xxs) - h / 2.0
+                      scroll.put(if to < 0.0 { 0.0 } else { to })
+                      let _ = ui::after(v, 1.0, fn() { match places.get(x) { Some(row) => bring_to_middle(scroll, area, row, always=true); None => () } })
+                      break
+                    }
+                    _ => ()
+                  }
+                  i += 1
+                }
+              }
+            }
+          })
+        }
+        None => ()
       }
-    }, label=msg("drive_files"))
+    })
   })
 }
+
 
 // (DrivePreviewMetaRow: `items-baseline gap-3xl`, the label `w-[60px] text-sm font-medium text-quaternary`, the value
 // `text-sm text-primary` at the end, one line)
@@ -543,6 +1375,20 @@ pub fn preview_of(fl : comma_app_state::DriveFile) -> comma_app_state::PreviewAs
 pub let text_preview_max : Int = 262144
 
 ///|
+/// The most of a notebook its preview reads: all of what the core reads of a file (10 MB), since a notebook cut short
+/// is no notebook.
+pub let notebook_text_max : Int = 10485760
+
+// (code as its preview shows it: a JSON document laid out with its nesting indented, the rest as written)
+fn code_text(name : String, text : String) -> String {
+  if ascii_lower(extension(name)) == "json" {
+    json_pretty(text).unwrap_or(text)
+  } else {
+    text
+  }
+}
+
+///|
 /// The height a PDF fills in Drive's preview: the panel's, less its tab bar and toolbar (`h-11` each), the panel the
 /// content panel's height (the window less the window bar and the window's foot inset).
 pub fn drive_document_height(m : comma_app_state::AppModel) -> Double {
@@ -564,10 +1410,10 @@ pub fn file_preview_body(parent : view::View, fl : comma_app_state::DriveFile, m
     }
     comma_app_state::PreviewAs::AsCode =>
       if fl.kind == comma_app_state::FileKind::KindCode {
-        let _ = code_block_node(parent, extension(fl.name), fl.body, corner=comma_tokens::radius_xl, collapsible=false)
+        let _ = code_block_node(parent, extension(fl.name), code_text(fl.name, fl.body), corner=comma_tokens::radius_xl, collapsible=false)
       } else {
         text_preview(parent, m, fl, fn(slot : view::View, text : String) {
-          let _ = code_block_node(slot, extension(fl.name), text, corner=comma_tokens::radius_xl, collapsible=false)
+          let _ = code_block_node(slot, extension(fl.name), code_text(fl.name, text), corner=comma_tokens::radius_xl, collapsible=false)
         })
       }
     comma_app_state::PreviewAs::AsText =>
@@ -595,9 +1441,20 @@ pub fn file_preview_body(parent : view::View, fl : comma_app_state::DriveFile, m
           let _ = words_node(slot, fn() { msg("file_preview_sheet_cut", args=[("rows", "\{sheet_rows_max}"), ("columns", "\{sheet_cols_max}")]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
         }
       })
+    comma_app_state::PreviewAs::AsNotebook =>
+      // (the whole notebook, its outputs too: `notebook_text_max`)
+      text_preview(parent, m, fl, fn(slot : view::View, text : String) { notebook_node(slot, fl.name, text) }, most=notebook_text_max)
+    comma_app_state::PreviewAs::AsArchive =>
+      parent.switch_by(fn() { bytes_state(m, fl.id) }, fn(slot : view::View, st : Int) -> Unit {
+        match (st, signals::untracked(fn() { file_bytes(fl.id) })) {
+          (1, Some(Ok(b))) => archive_node(slot, fl.name, b)
+          (2, Some(Err(why))) => office_node(slot, comma_app_state_failed(why))
+          _ => preview_loading(slot)
+        }
+      })
     comma_app_state::PreviewAs::AsSvg => svg_preview(parent, m, fl)
     comma_app_state::PreviewAs::AsImage => {
-      image_preview(parent, m, fl)
+      image_preview(parent, m, fl, layer)
       preview_state_words(parent, m, fl)
     }
     comma_app_state::PreviewAs::AsAudio | comma_app_state::PreviewAs::AsVideo => media_preview(parent, m, fl, layer)
@@ -605,7 +1462,7 @@ pub fn file_preview_body(parent : view::View, fl : comma_app_state::DriveFile, m
       // (read natively: office_preview.pion)
       parent.switch_by(fn() { bytes_state(m, fl.id) }, fn(slot : view::View, st : Int) -> Unit {
         match (st, signals::untracked(fn() { file_bytes(fl.id) })) {
-          (1, Some(Ok(b))) => office_node(slot, read_office(fl.name, b))
+          (1, Some(Ok(b))) => office_file_node(slot, fl.name, b)
           (2, Some(Err(why))) => office_node(slot, comma_app_state_failed(why))
           _ => preview_loading(slot)
         }
@@ -630,6 +1487,29 @@ pub fn file_preview_body(parent : view::View, fl : comma_app_state::DriveFile, m
   }
 }
 
+///|
+/// What is sent for a request about an area of the PDF `name` (pdfRegionEdit.ts `pdfRegionEditMessage`): the person's
+/// words, then the area for the agent, which the chat does not show.
+pub fn pdf_ask_message(name : String, a : PdfAsk) -> String {
+  let pt = fn(v : Double) -> String {
+    let tenths = (v * 10.0).round().to_int()
+    if tenths % 10 == 0 { "\{tenths / 10}" } else { "\{tenths / 10}.\{tenths % 10}" }
+  }
+  let (x, y, w, h) = a.region
+  [
+    a.prompt,
+    "",
+    "<user-reminder>",
+    "<pdf_region_context>",
+    "File: " + name,
+    "Page: \{a.page} of \{a.page_count}",
+    "Page size: " + pt(a.page_size.0) + " x " + pt(a.page_size.1) + " pt",
+    "Selected area (pt, from the page's top-left corner): x=" + pt(x) + ", y=" + pt(y) + ", width=" + pt(w) + ", height=" + pt(h),
+    "</pdf_region_context>",
+    "</user-reminder>",
+  ].join("\n")
+}
+
 // (what shows while a file's bytes are read)
 fn preview_loading(slot : view::View) -> Unit {
   let _ = slot.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, comma_tokens::space_3xl, 0.0, comma_tokens::space_3xl))).gap(view::Live::Is(comma_tokens::space_md))
@@ -639,10 +1519,10 @@ fn preview_loading(slot : view::View) -> Unit {
 
 // (a text file's words as its bytes are read: `draw` given them (its first `text_preview_max` bytes), or why they could
 // not be read; the loading glyph meanwhile)
-fn text_preview(parent : view::View, m : comma_app_state::AppModel, fl : comma_app_state::DriveFile, draw : (view::View, String) -> Unit) -> Unit {
+fn text_preview(parent : view::View, m : comma_app_state::AppModel, fl : comma_app_state::DriveFile, draw : (view::View, String) -> Unit, most~ : Int = text_preview_max) -> Unit {
   parent.switch_by(fn() { bytes_state(m, fl.id) }, fn(slot : view::View, st : Int) -> Unit {
     match (st, signals::untracked(fn() { file_bytes(fl.id) })) {
-      (1, Some(Ok(b))) => draw(slot, (if b.length() > text_preview_max { b.slice(0, text_preview_max) } else { b }).to_string())
+      (1, Some(Ok(b))) => draw(slot, (if b.length() > most { b.slice(0, most) } else { b }).to_string())
       (2, Some(Err(why))) => office_node(slot, comma_app_state_failed(why))
       _ => preview_loading(slot)
     }
@@ -806,7 +1686,7 @@ fn image_waiting(slot : view::View) -> Unit {
 
 // (the picture across the preview's width at its own ratio (FilePreviewContent's ImagePreview: `w-full h-auto`), its
 // whole shown, on bg-secondary)
-fn image_preview(parent : view::View, m : comma_app_state::AppModel, fl : comma_app_state::DriveFile) -> Unit {
+fn image_preview(parent : view::View, m : comma_app_state::AppModel, fl : comma_app_state::DriveFile, layer : Option[comma_ui::Layer]) -> Unit {
   parent.switch_by(fn() { bytes_state(m, fl.id) }, fn(slot : view::View, st : Int) -> Unit {
     match (st, signals::untracked(fn() { file_bytes(fl.id) })) {
       (1, Some(Ok(b))) => {
@@ -818,11 +1698,44 @@ fn image_preview(parent : view::View, m : comma_app_state::AppModel, fl : comma_
         }
         let _ = slot.box(fn(img : view::View) -> Unit {
           let _ = img.aspect(view::Live::Is(ratio)).radius(view::Live::Is(comma_tokens::radius_lg)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary })).image(view::Live::Is(Some((key, "", 0)))).image_contains(view::Live::Is(true)).image_fades(view::Live::Is(false)).says(view::Live::Is(Some(view::said(view::Role::Group, label=fl.name))))
+          match layer {
+            Some(l) => media_menu(img, l, m, fl, Some(b))
+            None => ()
+          }
         })
       }
       _ => image_waiting(slot)
     }
   })
+}
+
+///|
+/// What a picture's or a video's menu in a preview does (MediaContextMenu.tsx): "add-to-context" attaches the file to
+/// Home's composer (Ask Comma Agent's way), "copy" puts the picture on the clipboard, "save" downloads it.
+pub fn drive_media_act(m : comma_app_state::AppModel, fl : comma_app_state::DriveFile, picture : Option[Bytes], id : String) -> Unit {
+  match id {
+    "add-to-context" => { let _ = drive_ask_comma(m, [fl]) }
+    "copy" =>
+      match picture {
+        Some(b) => {
+          let ok = ui::clipboard_set_image(b)
+          m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg(if ok { "drive_preview_copied_title" } else { "drive_preview_copy_failed_title" }), "", if ok { comma_app_state::NoticeTone::NoticeDone } else { comma_app_state::NoticeTone::NoticeFailed })))
+        }
+        None => ()
+      }
+    "save" => m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFile(fl.id)))
+    _ => ()
+  }
+}
+
+// (a picture's or a video's secondary press in a preview: Add to Context, Copy image (a picture's), Save)
+fn media_menu(anchor : view::View, layer : comma_ui::Layer, m : comma_app_state::AppModel, fl : comma_app_state::DriveFile, picture : Option[Bytes]) -> Unit {
+  let cm = comma_ui::ContextMenu::new()
+  let _ = comma_ui::context_menu_on(anchor, cm)
+  let image = picture is Some(_)
+  comma_ui::context_menu_node(layer, anchor, cm, fn() {
+    comma_ui::media_menu_entries(fn(id : String) { drive_media_act(m, fl, picture, id) }, can_copy=image, add_to_context=msg("image_context_add"), copy=msg("drive_preview_copy_image"), save=if image { msg("image_context_save") } else { msg("video_context_save") })
+  }, label=msg(if image { "image_context_menu" } else { "video_context_menu" }))
 }
 
 // (a media type for the player by the name's extension (driveStore.ts `mediaTypeByExtension`))
@@ -852,6 +1765,9 @@ fn media_preview(parent : view::View, m : comma_app_state::AppModel, fl : comma_
         let media = player::Media::new(key="comma-drive-media/" + fl.id)
         media.open(bytes_track(fl.name, media_mime(fl.name), b, audio), play=false)
         let _ = comma_ui::media_player_node(slot, l, media, kind=if audio { comma_ui::MediaKind::Audio } else { comma_ui::MediaKind::Video }, label=fl.name, pip=signals::signal(false))
+        if !audio {
+          media_menu(slot, l, m, fl, None)
+        }
       }
       (2, Some(Err(why)), _) => office_node(slot, comma_app_state_failed(why))
       _ => file_chip(slot, fl.name, if audio { "AudioIcon" } else { "VideoIcon" }, if st == 1 { msg("file_preview_unavailable") } else { msg("file_preview_loading") })
@@ -886,7 +1802,7 @@ fn extension(name : String) -> String {
 fn preview_panel(parent : view::View, m : comma_app_state::AppModel, id : String, layer : Option[comma_ui::Layer]) -> Unit {
   let fl = match comma_app_state::find_file(signals::untracked(fn() { m.files.get() }), id) { Some(x) => x; None => return }
   let _ = parent.box(fn(p : view::View) -> Unit {
-    let _ = p.fill().width(view::Live::Is(Some(comma_app_state::chat_sidebar_default_width))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg })).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("drive_preview_sidebar")))))
+    let _ = p.fill().ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg })).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("drive_preview_sidebar")))))
     let fid = fl.id
     // (where the document is drawn: its scroller and its Markdown's node, for the outline to scroll to a heading)
     let page_at = DocPage::{ scroll: view::Scroll::new(), area: [], doc: [] }
@@ -901,7 +1817,10 @@ fn preview_panel(parent : view::View, m : comma_app_state::AppModel, id : String
     let _ = p.box(fn(head : view::View) -> Unit {
       let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).height(view::Live::Is(Some(comma_ui::tw(11.0)))).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0))).shrink(view::Live::Is(0.0))
       .says(view::Live::Is(Some(view::said(view::Role::TabList, label=msg("drive_preview_sidebar")))))
-      sidebar_tab_chip(head, fl.name, true, true, fn() { () }, close=fn() { m.act(comma_app_state::AppAction::PreviewFile(None)) })
+      let _ = head.box(fn(tab : view::View) -> Unit {
+        let _ = tab.width(view::Live::By(fn() { Some(sidebar_tab_most(fl.name)) })).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(sidebar_tab_min_width)))
+        sidebar_tab_chip(tab, fn() { fl.name }, fn(p : view::View, _ink : () -> Int64) { let _ = file_type_icon_node(p, fl.name, size=comma_tokens::space_2xl) }, fn() { true }, fn(_keys : Bool) { m.act(comma_app_state::AppAction::PreviewFile(None)) })
+      })
       sidebar_add_tab(head, fn() {
         m.act(comma_app_state::AppAction::PreviewFile(None))
         if !signals::untracked(fn() { m.right_sidebar_open.get() }) {
@@ -962,11 +1881,13 @@ fn preview_panel(parent : view::View, m : comma_app_state::AppModel, id : String
             let open = signals::signal(false)
             let db = comma_ui::shell_icon_button_node(acts, ic("DownloadIcon"), fn() { msg("drive_preview_download", args=[("fileName", fl.name)]) }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) })
             comma_ui::menu_node(l, db, open, fn() {
-              [
-                comma_ui::menu_item(msg("ui_file_download"), download, icon=ic("DownloadIcon")),
-                comma_ui::menu_item(msg("file_download_reveal_in_finder"), fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Reveal(fid)))) }, icon=ic("FolderOpenIcon")),
-                comma_ui::menu_item(en_zh("Open in new window", "在新窗口中打开"), fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenWindow(fid)))) }, icon=ic("WindowAppIcon")),
-              ]
+              let rows = [comma_ui::menu_item(msg("ui_file_download"), download, icon=ic("DownloadIcon"))]
+              for r in open_in_rows(fl) {
+                rows.push(r)
+              }
+              rows.push(comma_ui::menu_item(msg("file_download_reveal_in_finder"), fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Reveal(fid)))) }, icon=ic("FolderOpenIcon")))
+              rows.push(comma_ui::menu_item(en_zh("Open in new window", "在新窗口中打开"), fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenWindow(fid)))) }, icon=ic("WindowAppIcon")))
+              rows
             }, label=msg("drive_preview_download", args=[("fileName", fl.name)]), width=comma_ui::tw(60.0))
           }
           None => {
@@ -1012,8 +1933,8 @@ fn preview_panel(parent : view::View, m : comma_app_state::AppModel, id : String
           }
           meta_row_by(dl, msg("drive_preview_meta_space"), fn() { space_label(m, space_id) })
           meta_row(dl, msg("drive_preview_meta_path"), path + fl.name)
-          meta_row(dl, msg("drive_preview_meta_size"), comma_app_state::size_label(fl.size))
-          meta_row(dl, msg("drive_preview_meta_modified"), comma_app_state::stamp(fl.modified_ms))
+          meta_row(dl, msg("drive_preview_meta_size"), comma_app_state::drive_size_label(fl.size))
+          meta_row(dl, msg("drive_preview_meta_modified"), comma_app_state::drive_stamp(fl.modified_ms, zh_now()))
         })
       }, label=msg("drive_preview_sidebar"), scroll=page_at.scroll)
       page_at.area.push(area)
@@ -1022,6 +1943,28 @@ fn preview_panel(parent : view::View, m : comma_app_state::AppModel, id : String
       let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
     })
   })
+}
+
+///|
+/// The Download menu's Open in group (FilePreviewPanel.tsx FileActionsMenu: `ui_file_open_in`'s heading, then the apps
+/// that open the file): its heading, then each app the host lists for the file, or that none does; without a host
+/// that lists the system's apps (`set_open_with`), the heading alone (Reveal and a window of its own follow it).
+pub fn open_in_rows(fl : comma_app_state::DriveFile) -> Array[comma_ui::MenuRow] {
+  let rows = [comma_ui::menu_item(msg("ui_file_open_in"), fn() { () }, divided=true, disabled=true)]
+  match open_with_port.v {
+    Some(o) => {
+      let apps = (o.apps)(fl.name)
+      if apps.length() == 0 {
+        rows.push(comma_ui::menu_item(msg("ui_file_open_in_unavailable"), fn() { () }, disabled=true))
+      }
+      for app in apps {
+        let (app_id, name) = app
+        rows.push(comma_ui::menu_item(name, fn() { (o.open)(fl.id, app_id) }, icon=ic("WindowAppIcon")))
+      }
+    }
+    None => ()
+  }
+  rows
 }
 
 ///|
@@ -1096,51 +2039,389 @@ fn document_headings(body : String) -> Array[DocHeading] {
 }
 
 ///|
+/// Ask Comma Agent with `files` (DriveRoute.tsx `askCommaAgent`): those within the attachment limits read and attached
+/// to Home's composer (its words kept), then Home; how many were left out said. None within the limits: said, and
+/// the page stays. Whether any went.
+pub fn drive_ask_comma(m : comma_app_state::AppModel, files : Array[comma_app_state::DriveFile]) -> Bool {
+  let (admitted, skipped) = comma_app_state::drive_ask_admit(files)
+  if skipped > 0 {
+    m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("drive_ask_comma_skipped", args=[("count", "\{skipped}")]), "", comma_app_state::NoticeTone::NoticeFailed)))
+  }
+  if admitted.length() == 0 {
+    return false
+  }
+  for fl in admitted {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AttachDriveFile("home", fl.id, fl.name))))
+  }
+  if signals::untracked(fn() { m.floating_router_on() }) {
+    m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+  } else {
+    m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  }
+  true
+}
+
+///|
+/// The space System Files are listed under (driveStore.ts `driveSystemSpaceId`).
+pub let drive_system_space : String = "comma-system-files"
+
+///|
+/// System Files as Drive lists them (the core's System Files space, drive/system-files.ts): each file by its path, its
+/// folders the path's own (`/memory/scoped/a.md` in `memory` › `scoped`), its id `sys:` and its path.
+pub fn system_drive_files(rows : Array[comma_app_state::SystemFileRow]) -> Array[comma_app_state::DriveFile] {
+  let out : Array[comma_app_state::DriveFile] = []
+  for r in rows {
+    let parts : Array[String] = []
+    for p in r.path.split("/") {
+      let s = p.to_string()
+      if s != "" {
+        parts.push(s)
+      }
+    }
+    if parts.length() == 0 {
+      continue
+    }
+    let name = parts[parts.length() - 1]
+    let _ = parts.pop()
+    out.push(comma_app_state::DriveFile::{ id: "sys:" + r.path, space: drive_system_space, path: parts, name, folder: false, size: r.size, modified_ms: 0L, versions: 1, kind: comma_app_state::kind_of_name(name), body: "" })
+  }
+  out
+}
+
+///|
+/// A System File's path from its id in the list (`system_drive_files`).
+pub fn system_path_of(id : String) -> String {
+  if id.starts_with("sys:") { id.slice(4, id.length()) } else { id }
+}
+
+///|
+/// A System File's name: what follows its path's last "/".
+pub fn system_file_name(path : String) -> String {
+  let mut i = path.length() - 1
+  while i >= 0 {
+    if path.code_unit_at(i) == 0x2F {
+      return path.slice(i + 1, path.length())
+    }
+    i -= 1
+  }
+  path
+}
+
+///|
+/// Whether a System File may be deleted: one the server writes (`Comma.SystemFiles.writable_path`), never the
+/// instructions (replaced, not deleted).
+pub fn system_file_deletable(path : String) -> Bool {
+  path != comma_app_state::system_instructions_path && comma_app_state::system_file_writable(path)
+}
+
+let drive_system_shown : signals::Ref[Option[signals::Signal[Bool]]] = signals::ref_new(None)
+
+///|
+/// Whether files let go on the window now go into Drive (DriveRoute.tsx `useDriveDropZone(onDroppedFiles,
+/// selectedSpaceWritable)`): Drive shown, a space open that takes files (never System Files): they go into the folder
+/// the list shows, the drop overlay naming it while they are held over it.
+pub fn drive_takes_drops(m : comma_app_state::AppModel) -> Bool {
+  let shown = signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Place(comma_app_state::Nav::Drive)
+  let system = match drive_system_shown.v { Some(s) => signals::untracked(fn() { s.get() }); None => false }
+  shown && !system && signals::untracked(fn() { comma_app_state::drive_space_writable(m.drive_spaces.get(), m.drive.get().space) })
+}
+
+///|
 /// Drive in `parent`.
 pub fn drive_page(parent : view::View, f : Frame) -> Unit {
   let m = f.model
-  // (the entries checked into a selection (a row's checkbox, select all), by id: the page's own, none as it is made)
+  // (the files checked into a selection (a row's checkbox, a folder's, select all), by id: the page's own, none as it
+  // is made; each space shows its own (`drive_selection`), so another space's wait for it; System Files' their own)
   let checked : signals::Signal[Array[String]] = signals::signal([])
+  let sys_checked : signals::Signal[Array[String]] = signals::signal([])
+  let system = signals::signal(false)
+  drive_system_shown.v = Some(system)
+  // (where System Files' list is, the one open beside it, and the list's sort: DriveFileList's own state)
+  let sys_path : signals::Signal[Array[String]] = signals::signal([])
+  let sys_open : signals::Signal[Option[String]] = signals::signal(None)
+  let sort = signals::signal(comma_app_state::drive_sort_default)
+  let writable = fn() { comma_app_state::drive_space_writable(m.drive_spaces.get(), m.drive.get().space) }
+  // (the files asked to be deleted, waiting on the dialog; none: closed)
+  let deleting : signals::Signal[Array[comma_app_state::DriveFile]] = signals::signal([])
+  let delete_open = signals::signal(false)
+  let sys_deleting : signals::Signal[Array[comma_app_state::DriveFile]] = signals::signal([])
+  let sys_delete_open = signals::signal(false)
+  // (System Files deleted and not yet gone from the listing: said once they are)
+  let sys_going : signals::Signal[Array[comma_app_state::DriveFile]] = signals::signal([])
+  let clear = fn() { comma_ui::cause(fn() { checked.set([]) }) }
+  // (System Files as last listed: a listing read again shows the one before till it comes)
+  let sys_last : signals::Signal[Array[comma_app_state::DriveFile]] = signals::signal([])
+  let _ = parent.reacts(fn() { let x = m.more.system_files.get(); (x.files, x.loading) }, fn(k : (Array[comma_app_state::SystemFileRow], Bool)) -> Unit {
+    if !k.1 {
+      sys_last.set(system_drive_files(k.0))
+    }
+  })
+  let sys_files = fn() { sys_last.get() }
+  let selected = fn() { comma_app_state::drive_selection(m.files.get(), m.drive.get().space, checked.get()) }
+  let sys_selected = fn() { comma_app_state::drive_selection(sys_files(), drive_system_space, sys_checked.get()) }
+  let acts = RowActs::{
+    layer: f.layer,
+    checked,
+    writable,
+    ask: fn(files : Array[comma_app_state::DriveFile]) { if drive_ask_comma(m, files) { clear() } },
+    download: fn(files : Array[comma_app_state::DriveFile]) {
+      if files.length() == 1 {
+        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFile(files[0].id)))
+      } else {
+        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFiles(ids_of(files))))
+      }
+    },
+    delete: fn(files : Array[comma_app_state::DriveFile]) {
+      comma_ui::cause(fn() {
+        deleting.set(files)
+        delete_open.set(true)
+      })
+    },
+    selected,
+    system: false,
+    deletable: fn(_f : comma_app_state::DriveFile) { signals::untracked(writable) && drive_writer.v is Some(_) },
+  }
+  let sys_acts = RowActs::{
+    ..acts,
+    checked: sys_checked,
+    writable: fn() { false },
+    delete: fn(files : Array[comma_app_state::DriveFile]) {
+      let these : Array[comma_app_state::DriveFile] = []
+      for x in files {
+        if system_file_deletable(system_path_of(x.id)) {
+          these.push(x)
+        }
+      }
+      if these.length() > 0 {
+        comma_ui::cause(fn() {
+          sys_deleting.set(these)
+          sys_delete_open.set(true)
+        })
+      }
+    },
+    selected: sys_selected,
+    system: true,
+    deletable: fn(x : comma_app_state::DriveFile) { system_file_deletable(system_path_of(x.id)) },
+  }
+  // (a file the listing no longer has leaves the selection)
+  let _ = parent.reacts(fn() { m.files.get() }, fn(files : Array[comma_app_state::DriveFile]) -> Unit {
+    let now = signals::untracked(fn() { checked.get() })
+    if now.length() == 0 {
+      return
+    }
+    let have = id_set(ids_of(files))
+    let keep : Array[String] = []
+    for id in now {
+      if have.contains(id) {
+        keep.push(id)
+      }
+    }
+    if keep.length() != now.length() {
+      checked.set(keep)
+    }
+  })
+  // (the System Files deleted, once the listing no longer has them: said, their preview closed, out of the selection
+  // (DriveRoute.tsx `confirmDelete`'s success))
+  let _ = parent.reacts(fn() { sys_last.get() }, fn(files : Array[comma_app_state::DriveFile]) -> Unit {
+    let going = signals::untracked(fn() { sys_going.get() })
+    if going.length() == 0 {
+      return
+    }
+    let have = id_set(ids_of(files))
+    let gone : Array[comma_app_state::DriveFile] = []
+    let still : Array[comma_app_state::DriveFile] = []
+    for x in going {
+      if have.contains(x.id) { still.push(x) } else { gone.push(x) }
+    }
+    if gone.length() == 0 {
+      return
+    }
+    sys_going.set(still)
+    match signals::untracked(fn() { sys_open.get() }) {
+      Some(p) => { for x in gone { if system_path_of(x.id) == p { comma_ui::cause(fn() { sys_open.set(None) }) } } }
+      None => ()
+    }
+    sys_checked.set(with_ids(signals::untracked(fn() { sys_checked.get() }), ids_of(gone), false))
+    m.say("", said="drive_delete_done_title", detail=if gone.length() == 1 { msg("drive_delete_done_one", args=[("name", gone[0].name)]) } else { msg("drive_delete_done_many", args=[("count", "\{gone.length()}")]) }, tone=comma_app_state::NoticeTone::NoticeDone, key="comma-drive-delete")
+  })
+  // (Drive read again as the window comes back to the front (driveBackend.ts `useDriveRefreshOnFocus`): what changed
+  // behind the app shows, the list where it was scrolled to, the selection as it was)
+  let _ = parent.reacts(fn() { ui::this_window_focused() }, fn(front : Bool) -> Unit {
+    if front {
+      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RefreshDrive))
+      if signals::untracked(fn() { system.get() }) {
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ListSystemFiles("/"))))
+      }
+    }
+  }, at_start=false)
+  // (the spaces rail: its width dragged and kept, folded while a selection's bar needs the room)
+  let dragging : signals::Signal[Option[Double]] = signals::signal(None)
+  let rail_w = fn() { match dragging.get() { Some(w) => w; None => drive_rail_width(m) } }
+  let count_now = fn() { if system.get() { sys_selected().length() } else { selected().length() } }
+  let preview_open = fn() { if system.get() { sys_open.get() != None } else { m.drive.get().preview != None } }
+  let folded = fn() {
+    let n = count_now()
+    n > 0 && drive_selection_bar_width(n, if system.get() { true } else { writable() && drive_writer.v is Some(_) }, system.get()) > m.route_width() - (if preview_open() { m.clamped_sidebar_width() } else { 0.0 }) - rail_w()
+  }
+  let fold = RailFold::{ width: rail_w, folded, dragging }
+  let list_width = fn() { drive_list_width_beside(m, if folded() { 0.0 } else { rail_w() }, preview_open()) }
+  // (the listing as the list reads it, told on only where what the list draws changed: a file's text read for its
+  // preview leaves it as it was, nothing sorted again)
+  let drive_files = signals::computed(fn(_was : Option[Array[comma_app_state::DriveFile]]) { listed_files(m.files.get()) }, loc="drive.pion:drive_files")
+  let drive_src = PaneSource::{
+    system: false,
+    files: fn() { drive_files.get() },
+    space: fn() { m.drive.get().space },
+    path: fn() { m.drive.get().path },
+    space_name: fn() { space_label(m, m.drive.get().space) },
+    go: fn(p : Array[String]) { m.act(comma_app_state::AppAction::OpenDrivePath(p)) },
+    open: fn(fl : comma_app_state::DriveFile) { m.act(comma_app_state::AppAction::PreviewFile(Some(fl.id))) },
+    opened: fn() { m.drive.get().preview },
+    writable,
+    load: fn() { m.ui.drive_load.get() },
+    retry: fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RefreshDrive)) },
+  }
+  let sys_src = PaneSource::{
+    system: true,
+    files: sys_files,
+    space: fn() { drive_system_space },
+    path: fn() { sys_path.get() },
+    space_name: fn() { msg("drive_system_files_space") },
+    go: fn(p : Array[String]) { comma_ui::cause(fn() { sys_path.set(p) }) },
+    open: fn(fl : comma_app_state::DriveFile) {
+      let p = system_path_of(fl.id)
+      comma_ui::cause(fn() { sys_open.set(Some(p)) })
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadSystemFile(p))))
+    },
+    opened: fn() { match sys_open.get() { Some(p) => Some("sys:" + p); None => None } },
+    writable: fn() { false },
+    load: fn() {
+      let x = m.more.system_files.get()
+      comma_app_state::DriveLoad::{ loading: x.loading, error: x.load_failed, truncated: false }
+    },
+    retry: fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ListSystemFiles("/")))) },
+  }
   let _ = parent.box(fn(page : view::View) -> Unit {
     let _ = page.fill().row(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg })).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("drive_region")))))
     let _ = page.box(fn(main : view::View) -> Unit {
       let _ = main.fill()
-      drive_toolbar(main, f)
+      // (System Files take no file from Add files: their own Create file makes one)
+      drive_toolbar(main, f, fn() { writable() && !system.get() })
       let _ = main.box(fn(body : view::View) -> Unit {
         let _ = body.fill().row(view::Live::Is(true))
-        let system = signals::signal(false)
-        space_rail(body, m, system~)
+        space_rail(body, f, writable, system, fold)
         let _ = body.box(fn(pane : view::View) -> Unit {
           let _ = pane.fill()
-          pane.show(fn() { system.get() }, fn(sp : view::View) -> Unit { let _ = sp.fill(); system_files_pane(sp, f) })
-          pane.show(fn() { !system.get() }, fn(fp : view::View) -> Unit { let _ = fp.fill(); file_pane(fp, m, checked) })
-          drive_selection_bar(pane, m, checked)
-          pane.show(fn() { m.ui.transfers_open.get() }, fn(tp : view::View) -> Unit {
-            let _ = tp.over(view::Live::Is(true), edges=(None, None, Some(comma_tokens::space_xl), Some(comma_tokens::space_xl)))
-            transfers_panel(tp, m)
+          pane.show(fn() { system.get() }, fn(sp : view::View) -> Unit {
+            let _ = sp.fill()
+            system_files_tools(sp, m, sys_path, sys_open)
+            let _ = sp.box(fn(lp : view::View) -> Unit {
+              let _ = lp.fill()
+              file_pane(lp, f, sys_checked, sys_acts, sys_src, sort, list_width)
+            })
+          })
+          pane.show(fn() { !system.get() }, fn(fp : view::View) -> Unit { let _ = fp.fill(); file_pane(fp, f, checked, acts, drive_src, sort, list_width) })
+          drive_selection_bar(pane, checked, acts, fn() { !system.get() })
+          system_selection_bar(pane, sys_checked, sys_acts, fn() { system.get() })
+          // (the composer's drop overlay over the list (AiInputDropOverlay): while files are held over a space that takes
+          // them, naming the folder they will land in)
+          // (made only while they are held, so its words never lie over the list's)
+          let dropping = fn() { m.files_held.get() is Some(_) && !system.get() && writable() }
+          pane.show(dropping, fn(o : view::View) -> Unit {
+            let _ = o.over(view::Live::Is(true)).points(view::Live::Is(false))
+            let _ = comma_ui::drop_overlay_node(o, dropping, fn() { msg("drive_drop_title") }, fn() {
+              let at = m.drive.get()
+              msg("drive_drop_hint", args=[("name", if at.path.length() > 0 { at.path[at.path.length() - 1] } else { space_label(m, at.space) })])
+            })
           })
         })
       })
     })
     // (the preview slides in from the page's edge as a file is chosen and out as it is closed, the Chat Sidebar's way
     // (FilePreviewPanel in the right sidebar: RightSidebar.tsx); the file it shows kept while it slides out)
-    let shown : signals::Signal[Option[String]] = signals::signal(None)
-    page.reacts(fn() { m.drive.get().preview }, fn(p : Option[String]) { if p != None { shown.set(p) } })
+    let shown : signals::Signal[Option[(Bool, String)]] = signals::signal(None)
+    page.reacts(fn() { if system.get() { match sys_open.get() { Some(p) => Some((true, p)); None => None } } else { match m.drive.get().preview { Some(i) => Some((false, i)); None => None } } }, fn(p : Option[(Bool, String)]) { if p != None { shown.set(p) } })
     comma_ui::side_panel_node(
       page,
-      fn() { m.drive.get().preview != None },
+      preview_open,
       fn() { m.clamped_sidebar_width() },
       fn(side : view::View) {
-        side.switch_by(fn() { shown.get() }, fn(pv : view::View, id : Option[String]) -> Unit {
+        side.switch_by(fn() { shown.get() }, fn(pv : view::View, id : Option[(Bool, String)]) -> Unit {
           let _ = pv.fill()
           match id {
-            Some(i) => preview_panel(pv, m, i, Some(f.layer))
+            Some((false, i)) => preview_panel(pv, m, i, Some(f.layer))
+            Some((true, p)) => system_preview_panel(pv, f, p, sys_open, fn() {
+              match comma_app_state::find_file(signals::untracked(sys_files), "sys:" + p) {
+                Some(x) => (sys_acts.delete)([x])
+                None => ()
+              }
+            })
             None => ()
           }
         })
       },
       resize=fn(w : Double) { m.act(comma_app_state::AppAction::ResizeSidebar(w)) },
+      tip=(f.layer, fn() { msg("shell_sidebar_drag_to_resize") }),
     )
+    // (DriveTransferPanel: `fixed right-3xl bottom-3xl`, floating over the window in the root's layer (never faded with
+    // the page as it comes in), stepping left of the preview where it is open (`--comma-toast-obstruction-right`); the
+    // window's own inset at its edge kept)
+    let corner = f.layer.holder(page)
+    let _ = corner.points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::End))).lies_along(view::Live::Is(view::Lies::End))
+    .padding(view::Live::By(fn() { (0.0, 0.0, comma_tokens::space_3xl + comma_tokens::space_xs + (if preview_open() { m.clamped_sidebar_width() } else { 0.0 }), comma_tokens::space_3xl + comma_tokens::space_xs) }))
+    transfers_panel(corner, m)
+  })
+  // (DriveDeleteDialog: the files named, Delete in the destructive tone; the host deletes them)
+  comma_ui::dialog_node(f.layer, delete_open, fn() {
+    let xs = deleting.get()
+    if xs.length() == 1 { msg("drive_delete_title_one", args=[("name", xs[0].name)]) } else { msg("drive_delete_title_many", args=[("count", "\{xs.length()}")]) }
+  }, description=fn() {
+    let xs = deleting.get()
+    if xs.length() == 1 { msg("drive_delete_description_one", args=[("name", xs[0].name)]) } else { msg("drive_delete_description_many", args=[("count", "\{xs.length()}")]) }
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("drive_delete_cancel") }, fn() { comma_ui::cause(fn() { delete_open.set(false) }) })
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("drive_delete_confirm") }, fn() {
+      let xs = signals::untracked(fn() { deleting.get() })
+      match drive_writer.v {
+        Some(w) => (w.delete)(ids_of(xs))
+        None => ()
+      }
+      comma_ui::cause(fn() {
+        delete_open.set(false)
+        checked.set(with_ids(signals::untracked(fn() { checked.get() }), ids_of(xs), false))
+      })
+    }, hierarchy=comma_ui::Hierarchy::Destructive)
+  })
+  // (System Files' Delete (DriveRoute.tsx `setDeleteTarget` → DriveDeleteDialog): confirmed first, each deleted under
+  // the hash it was listed with; said once the listing no longer has it)
+  comma_ui::dialog_node(f.layer, sys_delete_open, fn() {
+    let xs = sys_deleting.get()
+    if xs.length() == 1 { msg("drive_delete_title_one", args=[("name", xs[0].name)]) } else { msg("drive_delete_title_many", args=[("count", "\{xs.length()}")]) }
+  }, description=fn() {
+    let xs = sys_deleting.get()
+    if xs.length() == 1 { msg("drive_delete_description_one", args=[("name", xs[0].name)]) } else { msg("drive_delete_description_many", args=[("count", "\{xs.length()}")]) }
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("drive_delete_cancel") }, fn() { comma_ui::cause(fn() { sys_delete_open.set(false) }) })
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("drive_delete_confirm") }, fn() {
+      let xs = signals::untracked(fn() { sys_deleting.get() })
+      let rows = signals::untracked(fn() { m.more.system_files.get().files })
+      for x in xs {
+        let p = system_path_of(x.id)
+        let mut hash = ""
+        for r in rows {
+          if r.path == p {
+            hash = r.hash
+          }
+        }
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DeleteSystemFile(p, hash))))
+      }
+      let going = signals::untracked(fn() { sys_going.get() }).copy()
+      for x in xs {
+        going.push(x)
+      }
+      sys_going.set(going)
+      comma_ui::cause(fn() { sys_delete_open.set(false) })
+    }, hierarchy=comma_ui::Hierarchy::Destructive)
   })
 }
 
@@ -1157,101 +2438,284 @@ fn toggled_id(xs : Array[String], x : String) -> Array[String] {
   out
 }
 
-// (DriveSelectionBar while entries are checked: "n selected", Ask Comma Agent (the entries put to Home's composer),
-// Download all (each file saved), clear; no Delete: this Drive takes no change from a client)
-fn drive_selection_bar(parent : view::View, m : comma_app_state::AppModel, checked : signals::Signal[Array[String]]) -> Unit {
-  comma_ui::selection_bar_node(parent, fn() { checked.get().length() > 0 }, fn() { msg("drive_selected_count", args=[("count", "\{checked.get().length()}")]) }, fn() { comma_ui::cause(fn() { checked.set([]) }) }, actions=fn(a : view::View) {
-    let checked_files = fn() {
-      let out : Array[comma_app_state::DriveFile] = []
-      for fl in m.files.get() {
-        if checked.get().contains(fl.id) {
-          out.push(fl)
-        }
-      }
-      out
-    }
-    let _ = comma_ui::selection_bar_button_node(a, fn() { msg("drive_ask_comma_agent") }, fn() {
-      let words = StringBuilder::new()
-      for fl in signals::untracked(checked_files) {
-        words.write_string("@" + fl.name + " ")
-      }
-      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TryPluginInChat(words.to_string())))
-      comma_ui::cause(fn() { checked.set([]) })
-    }, icon=ic("Cursor1Icon"))
+///|
+/// How wide the selection bar is with `n` files selected (SelectionBar: `py-sm pl-xl pr-lg gap-md`, the count, Ask
+/// Comma Agent and Download all, Delete where `deletes`, then its close; System Files' bar the count, Delete and its
+/// close): what folds the spaces rail away where the pane is narrower (DriveRoute.tsx `spaceRailCollapsed`).
+pub fn drive_selection_bar_width(n : Int, deletes : Bool, system : Bool) -> Double {
+  let look = comma_ui::words_in(comma_tokens::type_small)
+  let pill_look = comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium)
+  let words = fn(s : String, l : view::WordsLook) { let (w, _) = ui::host_words_measure(s, l, -1.0, 1.0); w }
+  // (a pill: `px-md py-xs gap-xs`, its 16 glyph, its words, its 1px border)
+  let pill = fn(s : String) { 2.0 * comma_tokens::space_md + comma_ui::tw(4.0) + comma_tokens::space_xs + words(s, pill_look) + 2.0 * comma_tokens::border_width_default }
+  let parts : Array[Double] = [words(msg("drive_selected_count", args=[("count", "\{n}")]), look)]
+  if !system {
+    parts.push(pill(msg("drive_ask_comma_agent")))
+    parts.push(pill(msg("drive_download_all")))
+  }
+  if deletes {
+    parts.push(pill(msg("drive_delete_selected")))
+  }
+  parts.push(comma_ui::tw(6.0))
+  let mut w = comma_tokens::space_xl + comma_tokens::space_lg + comma_tokens::space_md * (parts.length() - 1).to_double()
+  for p in parts {
+    w += p
+  }
+  w
+}
+
+// (DriveSelectionBar while files of the space open are checked: "n selected", Ask Comma Agent (the files attached to
+// Home's composer), Download all (each saved, the transfers shown), Delete where the space takes it, clear)
+fn drive_selection_bar(parent : view::View, checked : signals::Signal[Array[String]], acts : RowActs, here : () -> Bool) -> Unit {
+  let count = fn() { if here() { (acts.selected)().length() } else { 0 } }
+  let clear = fn() { comma_ui::cause(fn() { checked.set([]) }) }
+  comma_ui::selection_bar_node(parent, fn() { count() > 0 }, fn() { msg("drive_selected_count", args=[("count", "\{count()}")]) }, clear, actions=fn(a : view::View) {
+    let _ = comma_ui::selection_bar_button_node(a, fn() { msg("drive_ask_comma_agent") }, fn() { (acts.ask)(signals::untracked(acts.selected)) }, icon=ic("Cursor1Icon"))
     let _ = comma_ui::selection_bar_button_node(a, fn() { msg("drive_download_all") }, fn() {
-      for fl in signals::untracked(checked_files) {
-        if !fl.folder {
-          m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFile(fl.id)))
-        }
+      let files = signals::untracked(acts.selected)
+      if files.length() == 0 {
+        return
       }
-      comma_ui::cause(fn() { checked.set([]) })
+      // (downloadSelected: the rows land in the panel, opened for the batch; the selection has done its job)
+      (acts.download)(files)
+      clear()
     }, icon=ic("DownloadIcon"))
+    a.show(fn() { (acts.writable)() && drive_writer.v is Some(_) }, fn(d : view::View) -> Unit {
+      let _ = comma_ui::selection_bar_button_node(d, fn() { msg("drive_delete_selected") }, fn() { (acts.delete)(signals::untracked(acts.selected)) }, icon=ic("TrashCanIcon"))
+    })
+  }, label=msg("drive_selection_toolbar"), clear_label=msg("drive_clear_selection"))
+}
+
+// (System Files' selection bar: "n selected", Delete (those the server takes a delete of), clear)
+fn system_selection_bar(parent : view::View, checked : signals::Signal[Array[String]], acts : RowActs, here : () -> Bool) -> Unit {
+  let count = fn() { if here() { (acts.selected)().length() } else { 0 } }
+  let clear = fn() { comma_ui::cause(fn() { checked.set([]) }) }
+  comma_ui::selection_bar_node(parent, fn() { count() > 0 }, fn() { msg("drive_selected_count", args=[("count", "\{count()}")]) }, clear, actions=fn(a : view::View) {
+    a.show(fn() { let mut any = false; for x in (acts.selected)() { if (acts.deletable)(x) { any = true } }; any }, fn(d : view::View) -> Unit {
+      let _ = comma_ui::selection_bar_button_node(d, fn() { msg("drive_delete_selected") }, fn() { (acts.delete)(signals::untracked(acts.selected)) }, icon=ic("TrashCanIcon"))
+    })
   }, label=msg("drive_selection_toolbar"), clear_label=msg("drive_clear_selection"))
 }
 
 ///|
-/// The Transfers panel (DriveTransferPanel: `w-[360px] rounded-xl border-0.5 border-primary bg-primary shadow-lg`; its
-/// head "Transfers" with Clear and Close, then a row per transfer: its way's glyph, the name, its size and where it is).
-pub fn transfers_panel(parent : view::View, m : comma_app_state::AppModel) -> Unit {
-  let _ = parent.box(fn(p : view::View) -> Unit {
-    let _ = p.width(view::Live::Is(Some(comma_ui::tw(90.0)))).clips(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Dialog, label=msg("drive_transfers_title")))))
-    comma_ui::face(p, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
-    let _ = p.box(fn(h : view::View) -> Unit {
-      let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
-      let _ = words_node(h, fn() { msg("drive_transfers_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-      let _ = words_node(h, fn() {
-        let ts = m.ui.transfers.get()
-        let mut up = 0
-        let mut up_done = 0
-        let mut down = 0
-        let mut down_done = 0
-        for t in ts {
-          let done = match t.stage { comma_app_state::TransferStage::Moving => 0; _ => 1 }
-          if t.way == comma_app_state::TransferWay::Upload { up += 1; up_done += done } else { down += 1; down_done += done }
+/// The Transfers panel's tallest (DriveTransferPanel `panelMaxHeightPx`): past it the list scrolls under its tabs.
+pub let drive_transfers_max_height : Double = 500.0
+
+// (`p-xl` top and bottom, the 28px tabs row, `gap-xl` under it: what the panel holds beside its list)
+fn transfers_chrome() -> Double {
+  2.0 * comma_tokens::space_xl + comma_tokens::type_small.line + 2.0 * comma_tokens::space_xs + comma_tokens::space_xl
+}
+
+// (a transfer row's height: `p-sm`, a 1px border, the name over its second line, a failed one's Retry (`py-xxs text-xs`
+// and its border) the taller second line; never less than its `size-9` glyph)
+fn transfer_row_height(t : comma_app_state::Transfer) -> Double {
+  let second = match t.stage {
+    comma_app_state::TransferStage::Refused(_) => {
+      let b = comma_tokens::type_mini.line + 2.0 * comma_tokens::space_xxs + 2.0 * comma_tokens::border_width_default
+      if b > comma_tokens::type_small.line { b } else { comma_tokens::type_small.line }
+    }
+    _ => comma_tokens::type_small.line
+  }
+  let inner = comma_tokens::type_small.line + second
+  let glyph = comma_ui::tw(9.0)
+  2.0 * comma_tokens::space_sm + 2.0 * comma_tokens::border_width_default + (if inner > glyph { inner } else { glyph })
+}
+
+///|
+/// How tall a tab of the Transfers panel's list is as it lays out (DriveTransferPane): its rows `gap-md` apart, or the
+/// empty note's `h-[118px]`.
+pub fn transfers_pane_height(ts : Array[comma_app_state::Transfer]) -> Double {
+  if ts.length() == 0 {
+    return 118.0
+  }
+  let mut h = comma_tokens::space_md * (ts.length() - 1).to_double()
+  for t in ts {
+    h += transfer_row_height(t)
+  }
+  h
+}
+
+// (the Figma transfer rows' file detail: the extension upper-cased, "File" where there is none (driveFileTypeLabel))
+fn transfer_type_label(name : String) -> String {
+  let ext = extension(name)
+  let dot = name.length() - ext.length() - 1
+  if ext == "" || dot <= 0 { "File" } else { ascii_upper(ext) }
+}
+
+fn ascii_upper(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 0x61 && c <= 0x7A {
+      sb.write_string("ABCDEFGHIJKLMNOPQRSTUVWXYZ".slice(c - 0x61, c - 0x60))
+    } else {
+      sb.write_string(s.slice(i, i + 1))
+    }
+  }
+  sb.to_string()
+}
+
+// (a transfer's row (DriveTransferRow: `gap-sm rounded-md border border-primary p-sm`): its glyph in a `size-9
+// rounded-xs bg-quaternary` box (the spinning ring while under way, else Download or File), its name over its type
+// (`text-sm`), or over why it failed with Retry; a finished one's check, with the folder that shows it in the file
+// manager where the host says where it landed; a failed one's warning)
+fn transfer_row(parent : view::View, m : comma_app_state::AppModel, t : comma_app_state::Transfer) -> Unit {
+  let _ = parent.box(fn(r : view::View) -> Unit {
+    let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_md))
+    .edge(view::Live::By(fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }))
+    .says(view::Live::Is(Some(view::said(view::Role::Group, label="drive-transfer:" + t.name))))
+    let _ = r.box(fn(g : view::View) -> Unit {
+      let _ = g.width(view::Live::Is(Some(comma_ui::tw(9.0)))).height(view::Live::Is(Some(comma_ui::tw(9.0)))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_xs)).clips(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
+      match t.stage {
+        comma_app_state::TransferStage::Moving => {
+          let ring = comma_ui::icon_node(g, ic("LoadingCircleIcon"), comma_ui::tw(7.0), fn() { comma_ui::colors().text_quaternary })
+          let _ = ring.turn(view::Live::By(fn() { 2.0 * 3.141592653589793 * ring.cycle(comma_tokens::ms_task_status_spin) }))
         }
-        msg("drive_transfers_upload_tab", args=[("done", "\{up_done}"), ("total", "\{up}")]) + " · " + msg("drive_transfers_download_tab", args=[("done", "\{down_done}"), ("total", "\{down}")])
-      }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary })
-      let _ = spring_node(h)
-      let _ = comma_ui::icon_button_node(h, ic("TrashCanIcon"), fn() { en_zh("Clear finished", "清除已完成") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::ClearTransfers)) }, size=comma_ui::Size::Xs)
-      let _ = comma_ui::icon_button_node(h, ic("XIcon"), fn() { msg("drive_transfers_close") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::ToggleTransfers)) }, size=comma_ui::Size::Xs)
-    })
-    let _ = p.box(fn(rule : view::View) -> Unit {
-      let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
-    })
-    p.switch_by(fn() { m.ui.transfers.get() }, fn(list : view::View, ts : Array[comma_app_state::Transfer]) -> Unit {
-      let _ = list.padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs))).max_height(view::Live::Is(Some(comma_ui::tw(80.0)))).clips(view::Live::Is(true))
-      if ts.length() == 0 {
-        let _ = list.box(fn(e : view::View) -> Unit {
-          let _ = e.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, comma_tokens::space_xl, 0.0, comma_tokens::space_xl)))
-          let _ = words_node(e, fn() { msg("drive_transfers_empty_download") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
-        })
+        _ => { let _ = comma_ui::icon_node(g, ic(if t.way == comma_app_state::TransferWay::Download { "DownloadIcon" } else { "FileIcon" }), comma_ui::tw(5.0), fn() { comma_ui::colors().text_quaternary }) }
       }
-      for t in ts {
-        let _ = list.box(fn(r : view::View) -> Unit {
-          let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_lg))
-          let (glyph, ink) = match t.stage {
-            comma_app_state::TransferStage::Moving => (if t.way == comma_app_state::TransferWay::Upload { "CloudUploadIcon" } else { "DownloadIcon" }, fn() { comma_ui::colors().text_brand_secondary })
-            comma_app_state::TransferStage::Moved(_) => ("CircleCheckIcon", fn() { comma_ui::colors().text_success_primary })
-            comma_app_state::TransferStage::Refused(_) => ("ExclamationTriangleIcon", fn() { comma_ui::colors().text_error_primary })
-          }
-          let _ = comma_ui::icon_node(r, ic(glyph), comma_tokens::space_xl, ink)
-          let _ = r.box(fn(w : view::View) -> Unit {
-            let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
-            let _ = words_node(w, fn() { t.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
-            let said = match t.stage {
-              comma_app_state::TransferStage::Moving => if t.way == comma_app_state::TransferWay::Upload { en_zh("Uploading…", "上传中…") } else { en_zh("Downloading…", "下载中…") }
-              comma_app_state::TransferStage::Moved(at) => if at == "" { en_zh("Done", "完成") } else { at }
-              comma_app_state::TransferStage::Refused(why) => why
-            }
-            let _ = words_node(w, fn() { comma_app_state::size_label(t.size) + " · " + said }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, wrap=true, max_lines=2)
+    })
+    let _ = r.box(fn(w : view::View) -> Unit {
+      let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+      let _ = words_node(w, fn() { t.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+      match t.stage {
+        comma_app_state::TransferStage::Refused(_) => {
+          let _ = w.box(fn(e : view::View) -> Unit {
+            let _ = e.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).min_width(view::Live::Is(Some(0.0)))
+            let _ = e.box(fn(x : view::View) -> Unit {
+              let _ = x.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+              let _ = words_node(x, fn() { if t.way == comma_app_state::TransferWay::Download { msg("file_download_failed_title") } else { msg("drive_upload_failed_publish") } }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, max_lines=1)
+            })
+            // (`rounded-md border px-xs py-xxs text-xs font-medium shadow-xs hover:bg-secondary`)
+            let _ = plain_button(e, fn() { msg("drive_transfer_retry") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RetryTransfer(t.id))) }, fn(b : view::View) {
+              let _ = b.shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xxs, comma_tokens::space_xs, comma_tokens::space_xxs)))
+              comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() { let c = comma_ui::colors(); if comma_ui::lit(b, fn() { true }) { c.bg_secondary } else { c.button_secondary_bg } }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().button_secondary_border) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+              let _ = b.box(fn(p : view::View) -> Unit {
+                let _ = p.padding(view::Live::Is((comma_tokens::space_xxs, 0.0, comma_tokens::space_xxs, 0.0)))
+                let _ = words_node(p, fn() { msg("drive_transfer_retry") }, comma_tokens::type_mini, fn() { comma_ui::colors().button_secondary_fg }, weight=comma_tokens::weight_medium)
+              })
+            })
           })
+        }
+        _ => { let _ = words_node(w, fn() { transfer_type_label(t.name) }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1) }
+      }
+    })
+    match t.stage {
+      comma_app_state::TransferStage::Moved(at) => {
+        let _ = r.box(fn(e : view::View) -> Unit {
+          let _ = e.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(0.0)).fills_across(view::Live::Is(true))
+          let _ = comma_ui::icon_node(e, ic("CircleCheckFilledIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_success_primary })
+          if at != "" {
+            let _ = plain_button(e, fn() { msg("file_download_reveal_in_finder") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RevealPath(at)))) }, fn(b : view::View) {
+              let _ = b.width(view::Live::Is(Some(comma_ui::tw(4.0)))).height(view::Live::Is(Some(comma_ui::tw(4.0)))).radius(view::Live::Is(comma_tokens::radius_sm))
+              let _ = comma_ui::icon_node(b, ic("Folder1Icon"), comma_ui::tw(4.0), fn() { let c = comma_ui::colors(); if comma_ui::lit(b, fn() { true }) { c.text_secondary } else { c.text_quaternary } })
+            }, hover_ground=false)
+          }
         })
       }
+      comma_app_state::TransferStage::Refused(_) => {
+        let _ = r.box(fn(e : view::View) -> Unit {
+          let _ = e.shrink(view::Live::Is(0.0)).fills_across(view::Live::Is(true))
+          let _ = comma_ui::icon_node(e, ic("ExclamationTriangleIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_error_primary })
+        })
+      }
+      _ => ()
+    }
+  })
+}
+
+///|
+/// The Transfers panel (DriveTransferPanel: `w-toast-single max-h-[500px] gap-xl rounded-xl border-0.5 border-primary
+/// bg-popup-secondary p-xl shadow-md`): Upload and Download tabs ("Upload {done}/{total}", the one under way chosen as
+/// it opens) and Close, then the tab's rows, the list as tall as the taller tab and no taller than the panel leaves it
+/// (`panelMaxHeightPx`), scrolling past that. It comes in over `panel-enter` (from 8px lower, faded) and leaves over
+/// `panel-exit` before it is let go.
+pub fn transfers_panel(parent : view::View, m : comma_app_state::AppModel) -> Unit {
+  let open = fn() { m.ui.transfers_open.get() }
+  parent.show(open, leave=comma_tokens::ms_panel_exit, fn(p : view::View) -> Unit {
+    let e = comma_ui::opening(p, open, comma_tokens::ms_panel_enter, comma_tokens::ms_panel_exit, in_ease=comma_tokens::ease_smooth_out, out_ease=comma_tokens::ease_smooth_out)
+    // (the tab under way as it opens: uploads, unless only downloads are there)
+    let first = signals::untracked(fn() { m.ui.transfers.get() })
+    let mut ups = 0
+    let mut downs = 0
+    for t in first {
+      if t.way == comma_app_state::TransferWay::Upload { ups += 1 } else { downs += 1 }
+    }
+    let uploads_tab = signals::signal(!(ups == 0 && downs > 0))
+    let way_of = fn(up : Bool) {
+      let out : Array[comma_app_state::Transfer] = []
+      for t in m.ui.transfers.get() {
+        if (t.way == comma_app_state::TransferWay::Upload) == up {
+          out.push(t)
+        }
+      }
+      out
+    }
+    let done = fn(ts : Array[comma_app_state::Transfer]) { let mut n = 0; for t in ts { match t.stage { comma_app_state::TransferStage::Moved(_) => n += 1; _ => () } }; n }
+    let _ = p.width(view::Live::Is(Some(comma_tokens::toast_width_single))).max_height(view::Live::Is(Some(drive_transfers_max_height))).shrink(view::Live::Is(1.0)).gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+    .points(view::Live::By(open)).on_press(fn() { () })
+    .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=msg("drive_transfers_title")))))
+    // (its ground before its words, so the list under it never shows through them: `ground_share`, `words_share`)
+    .alpha(view::Live::By(fn() { comma_ui::ground_share(e.shown(p)) }))
+    .offset(view::Live::By(fn() { (0.0, comma_tokens::space_md * (1.0 - e.shown(p))) }))
+    let words_seen = fn() { comma_ui::words_share(e.shown(p)) }
+    comma_ui::face(p, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_md, comma_tokens::shadow_dark_md) })
+    let _ = p.box(fn(h : view::View) -> Unit {
+      let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0)).alpha(view::Live::By(words_seen))
+      let _ = h.box(fn(tabs : view::View) -> Unit {
+        let _ = tabs.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+        for up in [true, false] {
+          let label = fn() {
+            let ts = way_of(up)
+            msg(if up { "drive_transfers_upload_tab" } else { "drive_transfers_download_tab" }, args=[("done", "\{done(ts)}"), ("total", "\{ts.length()}")])
+          }
+          let on = fn() { uploads_tab.get() == up }
+          // (panelTabButton: `rounded-md px-md py-xs text-sm font-medium`, the chosen one `bg-quaternary text-primary`,
+          // else `text-button-tertiary-fg hover:text-primary`)
+          let _ = tabs.box(fn(b : view::View) -> Unit {
+            let _ = b.shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_md))
+            .ground(view::Live::By(fn() { if on() { comma_ui::colors().bg_quaternary } else { 0L } }))
+            .says(view::Live::By(fn() { Some(view::said(view::Role::Tab, label=label(), selected=on())) }))
+            .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+            .on_press(fn() { comma_ui::cause(fn() { uploads_tab.set(up) }) })
+            let _ = words_node(b, label, comma_tokens::type_small, fn() { let c = comma_ui::colors(); if on() || comma_ui::lit(b, fn() { true }) { c.text_primary } else { c.button_tertiary_fg } }, weight=comma_tokens::weight_medium)
+          })
+        }
+      })
+      let _ = comma_ui::shell_icon_button_node(h, ic("XIcon"), fn() { msg("drive_transfers_close") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DismissTransfers)) })
+    })
+    // (the list as tall as the taller tab, no taller than the panel leaves it: past that it scrolls, running out to the
+    // panel's edge (`-mr-xl`, the rows `pr-xl`))
+    let _ = p.box(fn(body : view::View) -> Unit {
+      let _ = body.height(view::Live::By(fn() {
+        let a = transfers_pane_height(way_of(true))
+        let b = transfers_pane_height(way_of(false))
+        let natural = if a > b { a } else { b }
+        let most = drive_transfers_max_height - transfers_chrome()
+        Some(if natural > most { most } else { natural })
+      })).shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, 0.0, -comma_tokens::space_xl, 0.0))).alpha(view::Live::By(words_seen))
+      let _ = comma_ui::scroll_area_node(body, fn(s : view::View) {
+        let _ = s.padding(view::Live::Is((0.0, 0.0, comma_tokens::space_xl, 0.0)))
+        s.switch_by(fn() { (uploads_tab.get(), way_of(uploads_tab.get())) }, fn(list : view::View, key : (Bool, Array[comma_app_state::Transfer])) -> Unit {
+          let (up, ts) = key
+          let _ = list.gap(view::Live::Is(comma_tokens::space_md))
+          if ts.length() == 0 {
+            let _ = list.box(fn(e : view::View) -> Unit {
+              let _ = e.height(view::Live::Is(Some(118.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_md))
+              let _ = comma_ui::icon_node(e, ic(if up { "CloudSimpleUploadIcon" } else { "DownloadIcon" }), comma_ui::tw(5.0), fn() { comma_ui::colors().text_quaternary })
+              let _ = words_node(e, fn() { msg(if up { "drive_transfers_empty_upload" } else { "drive_transfers_empty_download" }) }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary })
+            })
+            return
+          }
+          for t in ts {
+            transfer_row(list, m, t)
+          }
+        })
+      }, label=msg("drive_transfers_title"))
     })
   })
 }
 
-// --- System Files: listed, opened, written under the hash read, made, deleted ---------------------------------------------
+// --- System Files: listed as a space, opened beside the list, edited, made, deleted ------------------------------------
 
 ///|
 /// The path typed for a new System File, as the server names it: trimmed, absolute ("" none typed).
@@ -1266,163 +2730,219 @@ pub fn system_path_typed(typed : String) -> String {
   }
 }
 
-// (the System Files' pane: the folders and their files on the left (each root the server lists, the skills, the
-// instructions), or why they could not be read with a retry; the one open in its editor with Save and Delete where the
-// server takes a write, read-only otherwise; a new memory file by its path, made only where none is: a file already
-// there is opened, never replaced; a write the server refused because the file changed since it was read says so and
-// offers a reload)
-fn system_files_pane(parent : view::View, f : Frame) -> Unit {
-  let m = f.model
-  let more = fn(c : comma_app_state::MoreCmd) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c))) }
-  // (the path typed that the server would not write ("" none))
+///|
+/// The example a new System File's path shows (one the server writes: `SalixAgent.Tools.Memory.allowed_write_path?`).
+pub let system_path_example : String = "memory/scoped/notes.md"
+
+// (over System Files' list: a new memory file by its path, then Create; made only where none is (a file already there
+// is opened, never replaced); a path the server would not write said, with what it takes)
+fn system_files_tools(parent : view::View, m : comma_app_state::AppModel, sys_path : signals::Signal[Array[String]], sys_open : signals::Signal[Option[String]]) -> Unit {
   let create_refused = signals::signal("")
-  let _ = parent.box(fn(page : view::View) -> Unit {
-    let _ = page.fill().row(view::Live::Is(true))
-    let _ = page.box(fn(list : view::View) -> Unit {
-      let _ = list.width(view::Live::Is(Some(comma_ui::tw(64.0)))).shrink(view::Live::Is(0.0)).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
-      // (a new file: its path, then Create)
-      let path_field = ui::Field::new()
-      let _ = list.box(fn(r : view::View) -> Unit {
-        let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
-        // (the field takes what the row leaves: its own box grows and shrinks, the field fills it)
-        let _ = r.box(fn(grow_slot : view::View) -> Unit {
-          let _ = grow_slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-          let _ = comma_ui::input_node(grow_slot, path_field, placeholder="memory/todo.md", label=en_zh("New file path", "新文件路径"), size=comma_ui::ControlSize::ControlSm, invalid=fn() { create_refused.get() != "" })
-        })
-        let _ = comma_ui::icon_button_node(r, ic("PlusIcon"), fn() { en_zh("Create file", "新建文件") }, fn() {
-          let p = system_path_typed(path_field.text())
-          if p == "" {
-            return
-          }
-          if p == comma_app_state::system_instructions_path || !comma_app_state::system_file_writable(p) {
-            comma_ui::cause(fn() { create_refused.set(p) })
-            return
-          }
-          comma_ui::cause(fn() { create_refused.set("") })
-          // (never a write: the core reads the path first, and a file there is opened, not replaced)
-          more(comma_app_state::MoreCmd::CreateSystemFile(p))
-          path_field.set("")
-        }, size=comma_ui::Size::Sm)
+  let path_field = ui::Field::new()
+  let _ = parent.box(fn(t : view::View) -> Unit {
+    let _ = t.shrink(view::Live::Is(0.0)).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, 0.0)))
+    let _ = t.box(fn(r : view::View) -> Unit {
+      let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let _ = r.box(fn(grow_slot : view::View) -> Unit {
+        let _ = grow_slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).max_width(view::Live::Is(Some(comma_ui::tw(80.0))))
+        let _ = comma_ui::input_node(grow_slot, path_field, placeholder=system_path_example, label=en_zh("New file path", "新文件路径"), size=comma_ui::ControlSize::ControlSm, invalid=fn() { create_refused.get() != "" })
       })
-      list.show(fn() { create_refused.get() != "" }, fn(c : view::View) -> Unit {
-        let _ = words_node(c, fn() { en_zh("Only a memory file can be made here, such as memory/index.md, memory/scoped/<name>.md or memory/episodes/YYYY-MM-DD.md.", "这里只能新建记忆文件，例如 memory/index.md、memory/scoped/<名称>.md 或 memory/episodes/YYYY-MM-DD.md。") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
-      })
-      let _ = comma_ui::scroll_area_node(list, fn(s : view::View) {
-        s.switch_by(fn() { let x = m.more.system_files.get(); (x.files, x.loading, x.load_failed) }, fn(l : view::View, key : (Array[comma_app_state::SystemFileRow], Bool, String)) -> Unit {
-          let (files, loading, failed) = key
-          let _ = l.gap(view::Live::Is(comma_tokens::space_xxs))
-          if failed != "" {
-            // (never an empty folder for what could not be read)
-            let _ = words_node(l, fn() { en_zh("System Files could not be loaded: ", "无法载入系统文件：") + failed }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
-            let _ = comma_ui::button_node(l, fn() { en_zh("Try again", "重试") }, fn() { more(comma_app_state::MoreCmd::ListSystemFiles("/")) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
-            return
-          }
-          if loading && files.length() == 0 {
-            let _ = words_node(l, fn() { en_zh("Loading…", "载入中…") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
-            return
-          }
-          let row = fn(path : String, name : String, size : Int64, icon : String) {
-            let _ = plain_button(l, fn() { path }, fn() { more(comma_app_state::MoreCmd::ReadSystemFile(path)) }, fn(r : view::View) {
-              let open = fn() { match m.more.system_files.get().open { Some(o) => o.0 == path; None => false } }
-              let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_lg))
-              .ground(view::Live::By(fn() { if open() { comma_ui::colors().sidebar_bg_item } else { 0L } }))
-              let _ = comma_ui::icon_node(r, ic(icon), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary })
-              let _ = r.box(fn(w : view::View) -> Unit {
-                let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                let _ = words_node(w, fn() { name }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, max_lines=1)
-              })
-              if size > 0L {
-                let _ = words_node(r, fn() { comma_app_state::size_label(size) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary })
-              }
-            })
-          }
-          // (each folder with what is in it, an empty one said so; then the instructions)
-          for root in comma_app_state::system_file_roots {
-            let folder = root.slice(1, root.length())
-            let _ = l.box(fn(h : view::View) -> Unit {
-              let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
-              let _ = comma_ui::icon_node(h, ic("Folder1Icon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary })
-              let _ = words_node(h, fn() { folder }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
-            })
-            let mut n = 0
-            for x in files {
-              if x.path.starts_with(root) {
-                row(x.path, x.path.slice(root.length(), x.path.length()), x.size, "FileTextIcon")
-                n = n + 1
-              }
-            }
-            if n == 0 && !loading {
-              let _ = l.box(fn(e : view::View) -> Unit {
-                let _ = e.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xxs, comma_tokens::space_md, comma_tokens::space_xxs)))
-                let _ = words_node(e, fn() { msg("drive_empty_folder_title") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
-              })
-            }
-          }
-          for x in files {
-            if x.path == comma_app_state::system_instructions_path {
-              row(x.path, x.path.slice(1, x.path.length()), x.size, "FileTextIcon")
-            }
-          }
-        })
-      }, label=msg("drive_system_files_space"))
-    })
-    let _ = page.box(fn(rule : view::View) -> Unit {
-      let _ = rule.width(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
-    })
-    let _ = page.box(fn(ed : view::View) -> Unit {
-      let _ = ed.fill()
-      ed.switch_by(fn() { match m.more.system_files.get().open { Some(o) => (o.0, o.2); None => ("", "") } }, fn(e : view::View, key : (String, String)) -> Unit {
-        let (path, hash) = key
-        let _ = e.fill().gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg)))
-        if path == "" {
-          let _ = e.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-          let _ = words_node(e, fn() {
-            let failed = m.more.system_files.get().read_failed
-            if failed != "" { en_zh("The file could not be opened: ", "无法打开该文件：") + failed } else { en_zh("Choose a file to read or edit it", "选择一个文件以查看或编辑") }
-          }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+      let _ = comma_ui::button_node(r, fn() { en_zh("Create file", "新建文件") }, fn() {
+        let p = system_path_typed(path_field.text())
+        if p == "" {
           return
         }
-        let writable = comma_app_state::system_file_writable(path)
-        let text = match signals::untracked(fn() { m.more.system_files.get().open }) { Some(o) => o.1; None => "" }
-        let field = ui::Field::new(text~)
-        let _ = e.box(fn(h : view::View) -> Unit {
-          let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
-          let _ = words_node(h, fn() { path.slice(1, path.length()) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
-          let _ = spring_node(h)
-          if !writable {
-            let _ = words_node(h, fn() { en_zh("Read-only", "只读") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary })
-            return
-          }
-          let saving = fn() { m.more.system_files.get().saving }
-          // (the instructions are replaced, never deleted)
-          if path != comma_app_state::system_instructions_path {
-            let _ = comma_ui::button_node(h, fn() { msg("drive_file_menu_delete") }, fn() { more(comma_app_state::MoreCmd::DeleteSystemFile(path, hash)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, leading=ic("TrashCanIcon"), disabled=saving)
-          }
-          let _ = comma_ui::button_node(h, fn() { if saving() { en_zh("Saving…", "保存中…") } else { msg("settings_profile_save") } }, fn() { more(comma_app_state::MoreCmd::WriteSystemFile(path, field.text(), hash)) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, disabled=saving)
-        })
-        // (the path asked to be made was already there: this is that file, as it is)
-        e.show(fn() { m.more.system_files.get().existed }, fn(c : view::View) -> Unit {
-          let _ = words_node(c, fn() { en_zh("This file already exists, so it was opened instead of being replaced.", "文件已存在，已打开。") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_warning_primary }, wrap=true)
-        })
-        // (a write refused: the file changed since it was read)
-        e.show(fn() { m.more.system_files.get().conflict }, fn(c : view::View) -> Unit {
-          let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
-          let _ = words_node(c, fn() { en_zh("This file changed since you opened it. Reload it to see the newer version.", "此文件在你打开后已被修改。重新载入以查看新版本。") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_warning_primary }, wrap=true)
-          let _ = comma_ui::button_node(c, fn() { en_zh("Reload", "重新载入") }, fn() { more(comma_app_state::MoreCmd::ReadSystemFile(path)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
-        })
-        e.show(fn() { let s = m.more.system_files.get(); s.failed != "" && !s.conflict }, fn(c : view::View) -> Unit {
-          let _ = words_node(c, fn() { en_zh("The change could not be saved: ", "无法保存更改：") + m.more.system_files.get().failed }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
-        })
-        if writable {
-          let input = comma_ui::input_node(e, field, label=path, lines=18)
-          let _ = input.grow(view::Live::Is(1.0))
-        } else {
-          let body = comma_ui::scroll_area_node(e, fn(sc : view::View) {
-            let _ = words_node(sc, fn() { text }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
-          }, label=path)
-          let _ = body.grow(view::Live::Is(1.0))
+        if !system_file_deletable(p) {
+          comma_ui::cause(fn() { create_refused.set(p) })
+          return
         }
-      })
+        comma_ui::cause(fn() {
+          create_refused.set("")
+          // (the list at the new file's folder, the file open beside it: listed as soon as the server has it)
+          let parts : Array[String] = []
+          for s in p.split("/") {
+            let x = s.to_string()
+            if x != "" {
+              parts.push(x)
+            }
+          }
+          let _ = parts.pop()
+          sys_path.set(parts)
+          sys_open.set(Some(p))
+        })
+        // (never a write: the core reads the path first, and a file there is opened, not replaced)
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CreateSystemFile(p))))
+        path_field.set("")
+      }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("PlusIcon"))
+    })
+    t.show(fn() { create_refused.get() != "" }, fn(c : view::View) -> Unit {
+      let _ = words_node(c, fn() { en_zh("Only a memory file can be made here, such as memory/index.md, memory/scoped/<name>.md or memory/episodes/YYYY-MM-DD.md.", "这里只能新建记忆文件，例如 memory/index.md、memory/scoped/<名称>.md 或 memory/episodes/YYYY-MM-DD.md。") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
     })
   })
 }
+
+// (a System File open beside the list, as Drive's preview is (DrivePreviewPanel over FilePreviewPanel): its tab with
+// Close; its toolbar, the name then Edit (one the server writes, once its text is here) and Delete (one it deletes);
+// its text drawn (Markdown as the chat draws it, the rest as written). Edit makes the toolbar Cancel and Save
+// (DriveFileEditor: Save only once the text changed) over the whole text in one field; saved, the preview is
+// back with the new text. A file changed since it was opened, one already there, or a write refused said over it.)
+fn system_preview_panel(parent : view::View, f : Frame, path : String, sys_open : signals::Signal[Option[String]], ask_delete : () -> Unit) -> Unit {
+  let m = f.model
+  let name = system_file_name(path)
+  let writable = comma_app_state::system_file_writable(path)
+  let deletable = system_file_deletable(path)
+  let more = fn(c : comma_app_state::MoreCmd) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c))) }
+  // (the text open now, its hash: the feed's while it is this file's)
+  let open_now = fn() { match m.more.system_files.get().open { Some(o) if o.0 == path => Some((o.1, o.2)); _ => None } }
+  // (the editor: the text it opened with and its field; None: the preview)
+  let editing : signals::Signal[Option[(String, String)]] = signals::signal(None)
+  let saving_seen : signals::Ref[Bool] = signals::ref_new(false)
+  // (the editor's field, made as Edit is pressed: before either the toolbar or the body reads it)
+  let editor_now : signals::Ref[Option[ui::Field]] = signals::ref_new(None)
+  let rule_under = fn(bar : view::View) {
+    let _ = bar.box(fn(rule : view::View) -> Unit {
+      let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+    })
+  }
+  let _ = parent.box(fn(p : view::View) -> Unit {
+    let _ = p.fill().ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg })).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("drive_preview_sidebar")))))
+    // (a save under way that ended well: the preview back, said)
+    let _ = p.reacts(fn() { let s = m.more.system_files.get(); (s.saving, s.failed, s.conflict) }, fn(k : (Bool, String, Bool)) -> Unit {
+      let (saving, failed, conflict) = k
+      if saving {
+        saving_seen.v = true
+        return
+      }
+      if !saving_seen.v {
+        return
+      }
+      saving_seen.v = false
+      if failed == "" && !conflict && signals::untracked(fn() { editing.get() }) != None {
+        comma_ui::cause(fn() { editing.set(None) })
+        m.say("", said="drive_editor_saved_title", detail=msg("drive_editor_saved_description", args=[("name", name)]), tone=comma_app_state::NoticeTone::NoticeDone, key="comma-drive-editor")
+      } else if failed != "" || conflict {
+        m.say("", said="drive_editor_save_failed_title", detail=if conflict { msg("drive_editor_changed_description", args=[("name", name)]) } else { msg("drive_editor_save_failed_description", args=[("name", name)]) }, tone=comma_app_state::NoticeTone::NoticeFailed, key="comma-drive-editor")
+      }
+    })
+    let _ = p.box(fn(head : view::View) -> Unit {
+      let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).height(view::Live::Is(Some(comma_ui::tw(11.0)))).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0))).shrink(view::Live::Is(0.0))
+      .says(view::Live::Is(Some(view::said(view::Role::TabList, label=msg("drive_preview_sidebar")))))
+      let _ = head.box(fn(tab : view::View) -> Unit {
+        let _ = tab.width(view::Live::By(fn() { Some(sidebar_tab_most(name)) })).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(sidebar_tab_min_width)))
+        sidebar_tab_chip(tab, fn() { name }, fn(pv : view::View, _ink : () -> Int64) { let _ = file_type_icon_node(pv, name, size=comma_tokens::space_2xl) }, fn() { true }, fn(_keys : Bool) { comma_ui::cause(fn() { sys_open.set(None) }) })
+      })
+      rule_under(head)
+    })
+    let _ = p.box(fn(bar : view::View) -> Unit {
+      let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).min_height(view::Live::Is(Some(comma_ui::tw(11.0)))).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xs, comma_ui::tw(2.5), comma_tokens::space_xs))).shrink(view::Live::Is(0.0))
+      let _ = bar.box(fn(w : view::View) -> Unit {
+        let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+        let _ = words_node(w, fn() { name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+      })
+      bar.switch_by(fn() { editing.get() != None }, fn(acts : view::View, is_editing : Bool) -> Unit {
+        let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
+        if !is_editing {
+          if writable {
+            let _ = comma_ui::shell_icon_button_node(acts, ic("EditBigIcon"), fn() { msg("drive_editor_edit") }, fn() {
+              match signals::untracked(open_now) {
+                Some((text, hash)) => {
+                  editor_now.v = Some(ui::Field::new(text~))
+                  comma_ui::cause(fn() { editing.set(Some((text, hash))) })
+                }
+                None => ()
+              }
+            }, disabled=fn() { open_now() == None })
+          }
+          if deletable {
+            let _ = comma_ui::shell_icon_button_node(acts, ic("TrashCanIcon"), fn() { msg("drive_file_menu_delete") }, ask_delete, danger=true)
+          }
+          return
+        }
+        let (start, hash) = signals::untracked(fn() { editing.get() }).unwrap_or(("", ""))
+        let saving = fn() { m.more.system_files.get().saving }
+        let _ = comma_ui::button_node(acts, fn() { msg("drive_editor_cancel") }, fn() { comma_ui::cause(fn() { editing.set(None) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, disabled=saving)
+        let _ = comma_ui::button_node(acts, fn() { msg("drive_editor_save") }, fn() {
+          match editor_now.v {
+            Some(cf) => more(comma_app_state::MoreCmd::WriteSystemFile(path, cf.text(), hash))
+            None => ()
+          }
+        }, size=comma_ui::Size::Xs, disabled=fn() { saving() || (match editor_now.v { Some(cf) => cf.text() == start; None => true }) })
+      })
+      rule_under(bar)
+    })
+    // (what the server said of the file over its text: it was already there, it changed since it was opened, a write
+    // refused)
+    let _ = p.box(fn(notes : view::View) -> Unit {
+      let _ = notes.shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+      notes.show(fn() { m.more.system_files.get().existed && open_now() != None }, fn(c : view::View) -> Unit {
+        let _ = c.padding(view::Live::Is((0.0, comma_tokens::space_md, 0.0, 0.0)))
+        let _ = words_node(c, fn() { en_zh("This file already exists, so it was opened instead of being replaced.", "文件已存在，已打开。") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_warning_primary }, wrap=true)
+      })
+      notes.show(fn() { m.more.system_files.get().conflict && open_now() != None }, fn(c : view::View) -> Unit {
+        let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((0.0, comma_tokens::space_md, 0.0, 0.0)))
+        let _ = words_node(c, fn() { en_zh("This file changed since you opened it. Reload it to see the newer version.", "此文件在你打开后已被修改。重新载入以查看新版本。") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_warning_primary }, wrap=true)
+        let _ = comma_ui::button_node(c, fn() { en_zh("Reload", "重新载入") }, fn() { comma_ui::cause(fn() { editing.set(None) }); more(comma_app_state::MoreCmd::ReadSystemFile(path)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+      })
+    })
+    let _ = p.box(fn(body : view::View) -> Unit {
+      let _ = body.fill()
+      body.switch_by(fn() { (editing.get(), open_now(), m.more.system_files.get().read_failed) }, fn(b : view::View, key : (Option[(String, String)], Option[(String, String)], String)) -> Unit {
+        let _ = b.fill()
+        let (ed, now, failed) = key
+        match ed {
+          Some((start, _)) => {
+            // (DriveFileEditor's textarea: the whole text, `p-xl font-mono text-sm text-primary`, no border, no ground)
+            let cf = match editor_now.v { Some(x) => x; None => { let x = ui::Field::new(text=start); editor_now.v = Some(x); x } }
+            let _ = b.box(fn(wrap : view::View) -> Unit {
+              let _ = wrap.fill().padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl))).says(view::Live::Is(Some(view::said(view::Role::Group, label="drive-file-editor"))))
+              let input = ui::field(
+                wrap,
+                cf,
+                label=msg("drive_editor_text", args=[("fileName", name)]),
+                min_lines=18,
+                max_lines=72,
+                enter_sends=false,
+                mono=true,
+                size_by=fn() { comma_tokens::type_small.size },
+                line=comma_tokens::type_small.line,
+                colors_by=fn() {
+                  let c = comma_ui::colors()
+                  (c.text_primary, c.text_placeholder, c.fg_brand_primary)
+                },
+              )
+              let _ = input.grow(view::Live::Is(1.0)).cursor(view::Live::Is(Some(view::Cursor::IBeam)))
+            })
+            return
+          }
+          None => ()
+        }
+        match now {
+          None => {
+            pane_middle(b, fn(col : view::View) {
+              if failed != "" {
+                middle_words(col, fn() { en_zh("The file could not be opened: ", "无法打开该文件：") + failed }, fn() { comma_ui::colors().text_tertiary })
+              } else {
+                middle_words(col, fn() { msg("file_preview_loading") }, fn() { comma_ui::colors().text_tertiary })
+              }
+            })
+          }
+          Some((text, _)) => {
+            let _ = comma_ui::scroll_area_node(b, fn(s : view::View) {
+              let _ = s.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl))).gap(view::Live::Is(comma_tokens::space_md))
+              let _ = ui::words_picked(s)
+              if comma_app_state::kind_of_name(name) == comma_app_state::FileKind::KindMarkdown {
+                let _ = comma_ui::markdown_block_node(s, text, loc=locale())
+              } else {
+                let _ = words_node(s, fn() { text }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+              }
+            }, label=path)
+          }
+        }
+      })
+    })
+    let _ = p.box(fn(rule : view::View) -> Unit {
+      let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+    })
+  })
+}
+

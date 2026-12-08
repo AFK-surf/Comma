@@ -7,8 +7,7 @@
 //   notification open; not Settings, Drive, Plugins or a dialog over them) reads the clipboard for a picture or files
 //   to attach (comma_host's ClipboardHost); the field still pastes the words itself.
 //
-// Then the bridge's own shortcuts, as comma_bridge `install_keys` hands them to the model (the same steps: the key as
-// the model takes it, taken where the model changed).
+// Then the bridge's own shortcuts, as comma_bridge `install_keys` hands them to the model.
 
 import "comma_app_state"
 import "comma_bridge"
@@ -64,25 +63,6 @@ pub fn desktop_key_down(bridge : comma_bridge::Bridge, code : Int, mods : Int, p
 pub fn install_desktop_keys(root : view::View, bridge : comma_bridge::Bridge, primary : Int, quick? : QuickChat, clip? : comma_host::ClipboardHost) -> Unit {
   ui::set_window_key_handler(fn(code : Int, mods : Int) -> Bool {
     desktop_key_down(bridge, code, mods, primary, quick?=quick, clip?=clip)
-    bridge_key(root, bridge, code, mods)
+    comma_bridge::handle_window_key(root, bridge, code, mods)
   })
-}
-
-// (comma_bridge render.pion `handle_window_key`'s steps)
-fn bridge_key(root : view::View, b : comma_bridge::Bridge, code : Int, mods : Int) -> Bool {
-  if comma_bridge::escape_left_to_settings(b.model, code, mods) {
-    return false
-  }
-  match comma_bridge::key_press_of(code, mods) {
-    None => false
-    Some(k) => {
-      let (r0, p0, n0, s0) = signals::untracked(fn() { (b.model.route.get(), b.model.palette.get(), b.model.new_task.get(), b.model.settings.get()) })
-      let (l0, rs0, k0) = signals::untracked(fn() { (b.model.left_rail_open.get(), b.model.right_sidebar_open.get(), b.model.keys.get()) })
-      let typing = ui::focused_editor_in_node(root)
-      b.act(comma_app_state::AppAction::Key(k, hostapi::now(), typing))
-      let (r1, p1, n1, s1) = signals::untracked(fn() { (b.model.route.get(), b.model.palette.get(), b.model.new_task.get(), b.model.settings.get()) })
-      let (l1, rs1, k1) = signals::untracked(fn() { (b.model.left_rail_open.get(), b.model.right_sidebar_open.get(), b.model.keys.get()) })
-      r0 != r1 || p0 != p1 || n0 != n1 || s0 != s1 || l0 != l1 || rs0 != rs1 || k0 != k1
-    }
-  }
 }

@@ -683,9 +683,15 @@ defmodule SalixStore.Keys do
   # inbound whitelist through one connect (`SalixIM.LarkSuiteWhitelistRequests`).
   # The slot is `whitelist_request_slot/2`; a card press names it.
   def ctl_im_whitelist_request(group_id, slot),
-    do: "ctl/im_whitelist_requests/#{group_id}/#{slot}.json"
+    do: ctl_im_whitelist_requests_prefix(group_id) <> "#{slot}.json"
+
+  def ctl_im_whitelist_requests_prefix(group_id), do: "ctl/im_whitelist_requests/#{group_id}/"
 
   def whitelist_request_slot(connect_id, open_id), do: Crypto.hex(connect_id <> ":" <> open_id)
+
+  # The recent events a `"standard"` or `"cxo"` Group's Feishu and Lark inbound
+  # gate refused or only observed, metadata only (`SalixIM.LarkSuiteInboundBlocks`).
+  def ctl_im_inbound_blocks(group_id), do: "ctl/im_inbound_blocks/#{group_id}/recent.json"
 
   # The Worker and Task one Feishu or Lark chat of a `privacy` Group's connect
   # talks to (`SalixStore.PrivacyCftBindings`).

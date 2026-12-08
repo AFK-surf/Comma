@@ -383,22 +383,138 @@ struct ShareCardImage {
                 CGRect(x: plateRight - qrPlatePad - qrSide, y: y, width: qrSide, height: qrSide))
     }
 
-    /// The card for `slice`, `scale` pixels to a unit: 1,320 pixels wide at 3.
+    /// Maximum pixel height for a rendered card bitmap so extreme multi-line selections stay safely inside Metal's
+    /// 16,384 px texture limit while normal cards (up to ~4,000 pt tall) render at full 3× scale.
+    static let maxPixelHeight: CGFloat = 12_000
+    /// Minimum pixel width for each Version 7 (45 × 45) store QR code so Core Image and camera scanners read both
+    /// addresses reliably even on extreme multi-line cards scaled below 2×.
+    private static let minQRCodePixels: CGFloat = 150
+
+    private struct FooterLayout {
+        let chrome: CGFloat
+        let plateRect: CGRect
+        let iosCode: CGRect
+        let androidCode: CGRect
+        let titleTop: CGFloat
+        let lockupTop: CGFloat
+    }
+
+    private static func boundedScale(for height: CGFloat, preferred: CGFloat) -> CGFloat {
+        if height * preferred <= maxPixelHeight {
+            return preferred
+        }
+        let integer = floor(maxPixelHeight / height)
+        if integer >= 2 {
+            return integer
+        }
+        // Use the full pixel budget without letting IEEE-754 rounding push ceil(height * scale) to maxPixelHeight + 1.
+        var continuous = maxPixelHeight / height
+        while ceil(height * continuous) > maxPixelHeight {
+            continuous = continuous.nextDown
+        }
+        return continuous
+    }
+
+    private static func footerLayout(
+        height: CGFloat,
+        effectiveScale: CGFloat,
+        titleLineCount: Int
+    ) -> FooterLayout {
+        let lockupHeight: CGFloat = 16
+        if qrSide * effectiveScale >= 136 {
+            let footerTop = height - footerChrome + footerGap
+            let codes = codeRects(height: height)
+            return FooterLayout(
+                chrome: footerChrome,
+                plateRect: CGRect(x: plateX, y: footerTop, width: plateWidth, height: plateHeight),
+                iosCode: codes.ios,
+                androidCode: codes.android,
+                titleTop: footerTop + 12,
+                lockupTop: codes.ios.maxY - lockupHeight
+            )
+        }
+
+        // Preserve >= 150 px per QR code and >= 10 px white quiet zone when the bitmap scale drops below 2×.
+        let pad = max(qrPlatePad, ceil(10 / effectiveScale))
+        let gap = max(qrGap, ceil(10 / effectiveScale))
+        let maxSingleQR = max(qrSide, floor(contentWidth - pad * 2))
+        let side = min(maxSingleQR, max(qrSide, ceil(minQRCodePixels / effectiveScale)))
+        let sideBySideWidth = side * 2 + gap + pad * 2
+        let stackVertically = sideBySideWidth > contentWidth
+        let plateW = stackVertically ? (side + pad * 2) : sideBySideWidth
+        let plateH = stackVertically ? (side * 2 + gap + pad * 2) : (side + pad * 2)
+
+        let titleHeight: CGFloat = titleLineCount > 0 ? CGFloat(titleLineCount) * 17 + 10 : 0
+        let headerBlock = titleHeight + lockupHeight + 14
+        let chrome = footerGap + headerBlock + plateH + margin
+        let footerTop = height - chrome + footerGap
+        let titleTop = footerTop + 12
+        let lockupTop = footerTop + titleHeight
+        let plateOriginX = margin + floor((contentWidth - plateW) * 0.5)
+        let plateOriginY = footerTop + headerBlock
+        let plateRect = CGRect(x: plateOriginX, y: plateOriginY, width: plateW, height: plateH)
+
+        let iosCode = CGRect(x: plateOriginX + pad, y: plateOriginY + pad, width: side, height: side)
+        let androidCode = stackVertically
+            ? CGRect(x: plateOriginX + pad, y: iosCode.maxY + gap, width: side, height: side)
+            : CGRect(x: iosCode.maxX + gap, y: plateOriginY + pad, width: side, height: side)
+
+        return FooterLayout(
+            chrome: chrome,
+            plateRect: plateRect,
+            iosCode: iosCode,
+            androidCode: androidCode,
+            titleTop: titleTop,
+            lockupTop: lockupTop
+        )
+    }
+
+    /// The card for `slice`, `scale` pixels to a unit: 1,320 pixels wide at 3 (automatically scaled down only if an
+    /// extreme line count would exceed `maxPixelHeight`, while keeping both store QR codes decodable).
     static func render(_ slice: ShareCardSlice, title: String, date: Date, scale: CGFloat = 3) -> ShareCardImage {
         let type = bodyType(slice)
         let bodyFont = UIFont.systemFont(ofSize: type.fontSize, weight: .regular)
         let rows = lines(slice, font: bodyFont, maxWidth: contentWidth)
+        let titleFont = UIFont.systemFont(ofSize: 12, weight: .medium)
 
         let bodyTop = headerBaseline + 4 + (slice.beforeContext.isEmpty ? 42 : 34)
         let bodyHeight = rows.reduce(CGFloat(0)) { $0 + type.lineHeight + ($1.paragraphEnd ? type.paragraphGap : 0) }
-        let naturalHeight = bodyTop + bodyHeight + 36 + footerChrome
-        let height = ceil(max(minPageHeight, naturalHeight))
+        let titleLinesCompact = wrap(title, font: titleFont, maxWidth: column * 2 + gutter, maxLines: 2)
+        let titleLinesWide = wrap(title, font: titleFont, maxWidth: contentWidth, maxLines: 2)
+
+        // Converge card height, bounded pixel scale, and expanded QR footer height together (converges in <= 2 passes).
+        var chrome = footerChrome
+        var height = ceil(max(minPageHeight, bodyTop + bodyHeight + 36 + chrome))
+        var effectiveScale = boundedScale(for: height, preferred: scale)
+        var footer = footerLayout(
+            height: height,
+            effectiveScale: effectiveScale,
+            titleLineCount: effectiveScale >= 2 ? titleLinesCompact.count : titleLinesWide.count
+        )
+        for _ in 0..<3 {
+            let nextHeight = ceil(max(minPageHeight, bodyTop + bodyHeight + 36 + footer.chrome))
+            let nextScale = boundedScale(for: nextHeight, preferred: scale)
+            let nextFooter = footerLayout(
+                height: nextHeight,
+                effectiveScale: nextScale,
+                titleLineCount: nextScale >= 2 ? titleLinesCompact.count : titleLinesWide.count
+            )
+            chrome = nextFooter.chrome
+            height = nextHeight
+            effectiveScale = nextScale
+            footer = nextFooter
+            if abs(nextHeight - ceil(max(minPageHeight, bodyTop + bodyHeight + 36 + nextFooter.chrome))) < 0.5 {
+                break
+            }
+        }
+
+        let naturalHeight = bodyTop + bodyHeight + 36 + chrome
         // A short passage sits just above the optical centre of the free space.
         let bodyShift = (height - naturalHeight) * 0.42
-        let codes = codeRects(height: height)
+        let titleRows = effectiveScale >= 2 ? titleLinesCompact : titleLinesWide
 
         let format = UIGraphicsImageRendererFormat()
-        format.scale = scale
+        format.scale = effectiveScale
         format.opaque = true
         format.preferredRange = .standard
         let size = CGSize(width: pageWidth, height: height)
@@ -440,13 +556,12 @@ struct ShareCardImage {
                 draw(line(row, font: bodyFont), at: CGPoint(x: margin, y: tops[index] + baselineOffset), context: fill, in: context)
             }
 
-            // Footer, on the same paper with no rule. The Task's title top left, the lockup bottom left; the store
-            // codes on columns 3 and 4.
-            let footerTop = height - footerChrome + footerGap
-            let titleFont = UIFont.systemFont(ofSize: 12, weight: .medium)
+            // Footer, on the same paper with no rule. Standard cards place the Task's title and lockup beside the
+            // raised QR plate; extreme multi-line cards scaled below 2× expand the QR plate so both store codes stay
+            // pixel-decodable.
             context.setFillColor(ink.cgColor)
-            var titleBaseline = footerTop + 12
-            for row in wrap(title, font: titleFont, maxWidth: column * 2 + gutter, maxLines: 2) {
+            var titleBaseline = footer.titleTop
+            for row in titleRows {
                 draw(line(row, font: titleFont), at: CGPoint(x: margin, y: titleBaseline), in: context)
                 titleBaseline += 17
             }
@@ -454,15 +569,14 @@ struct ShareCardImage {
             let lockupHeight: CGFloat = 16
             let lockupScale = lockupHeight / ShareCardArt.lockupSize.height
             context.saveGState()
-            context.translateBy(x: margin, y: codes.ios.maxY - lockupHeight)
+            context.translateBy(x: margin, y: footer.lockupTop)
             context.scaleBy(x: lockupScale, y: lockupScale)
             context.addPath(ShareCardPath.path(ShareCardArt.lockup))
             context.fillPath()
             context.restoreGState()
 
             // The store codes share one raised plate.
-            let plate = CGPath(roundedRect: CGRect(x: plateX, y: footerTop, width: plateWidth, height: plateHeight),
-                               cornerWidth: 6, cornerHeight: 6, transform: nil)
+            let plate = CGPath(roundedRect: footer.plateRect, cornerWidth: 6, cornerHeight: 6, transform: nil)
             context.addPath(plate)
             context.setFillColor(UIColor.white.cgColor)
             context.fillPath()
@@ -471,11 +585,12 @@ struct ShareCardImage {
             context.setLineWidth(0.5)
             context.strokePath()
 
-            ShareCardCode(bits: ShareCardArt.iosQR, size: ShareCardArt.qrSize)?.draw(in: codes.ios, mark: .apple, color: ink, context: context)
+            ShareCardCode(bits: ShareCardArt.iosQR, size: ShareCardArt.qrSize)?
+                .draw(in: footer.iosCode, mark: .apple, color: ink, context: context)
             ShareCardCode(bits: ShareCardArt.androidQR, size: ShareCardArt.qrSize)?
-                .draw(in: codes.android, mark: .android, color: ink, context: context)
+                .draw(in: footer.androidCode, mark: .android, color: ink, context: context)
         }
-        return ShareCardImage(image: image, size: size, iosCode: codes.ios, androidCode: codes.android)
+        return ShareCardImage(image: image, size: size, iosCode: footer.iosCode, androidCode: footer.androidCode)
     }
 
     /// `2026.11.27`, in the device's time zone.

@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { installBrowserTestSession } from "../../../e2e/helpers/browser-auth";
+import { openFloatingRouter } from "../../../e2e/helpers/floating-router";
 import { startChatSmokeStub } from "../../../e2e/p0/chat-stub";
 
 test("replying to a message gathers its thread and sends into it", async ({
@@ -16,7 +17,7 @@ test("replying to a message gathers its thread and sends into it", async ({
       token: "comma_sess_reply_thread",
     });
     await page.goto("/");
-    const content = page.getByRole("region", { name: "Content" });
+    const content = await openFloatingRouter(page);
     const composer = content.getByRole("textbox", { name: "AI prompt" });
     await composer.fill("Draft the launch email");
     await content.getByRole("button", { name: "Send", exact: true }).click();

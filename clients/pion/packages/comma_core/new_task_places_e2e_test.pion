@@ -1,0 +1,136 @@
+// The New task window's places through `FakeHost`, request by request: a coding session's repositories (the
+// server's order kept, the next page after a full one, each once), a repository's branches, what runs the sandbox
+// and `coding.start`'s body with it, and the account's machines (enrolled stations, its own computers' stations, the
+// computers that need their station installed or updated). Made-up data (`example/repo`, lin@example.com).
+
+import "comma_protocol"
+
+fn np_repo(owner : String, name : String) -> String {
+  "{\"owner\":\"" + owner + "\",\"name\":\"" + name + "\",\"default_branch\":\"main\",\"private\":false,\"pushed_at\":\"2026-12-01T00:00:00Z\"}"
+}
+
+fn np_page(rows : Array[String]) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("{\"repos\":[")
+  for i, r in rows {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(r)
+  }
+  sb.write_string("]}")
+  sb.to_string()
+}
+
+test "New task places: repositories come in the server's order, the next page after a full one, each once" {
+  let h = nw_host()
+  h.cmd(CoreCmd::ReadCodingRepos)
+  debug_assert(h.core.coding_repos().repos is None, "nothing until the first page answers")
+  let first : Array[String] = [np_repo("example", "repo"), np_repo("example", "older")]
+  for i in 0..<98 {
+    first.push(np_repo("example", "r" + i.to_string()))
+  }
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/coding/repos?page=1", 200, np_page(first)), "page 1 asked")
+  let v = h.core.coding_repos()
+  match v.repos {
+    Some(xs) => debug_assert(xs.length() == 100 && xs[0].owner == "example" && xs[0].name == "repo" && xs[0].default_branch == "main" && xs[1].name == "older", "recently pushed first, as sent")
+    None => debug_assert(false, "page 1 kept")
+  }
+  debug_assert(v.more && !v.loading_more, "a full page: another may follow")
+  h.cmd(CoreCmd::MoreCodingRepos)
+  h.cmd(CoreCmd::MoreCodingRepos)
+  debug_assert(h.core.coding_repos().loading_more, "page 2 on its way")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/coding/repos?page=2", 200, np_page([np_repo("Example", "Repo"), np_repo("example", "newer")])), "page 2 asked")
+  debug_assert(!h.has_request("GET", "/v1/comma/workspaces/ws_1/coding/repos?page=2"), "once, though asked twice")
+  let after = h.core.coding_repos()
+  match after.repos {
+    Some(xs) => debug_assert(xs.length() == 101 && xs[100].name == "newer", "page 2 after page 1, a repository already listed (any case) not again")
+    None => debug_assert(false, "kept")
+  }
+  debug_assert(!after.more, "a short page: the last")
+  h.cmd(CoreCmd::MoreCodingRepos)
+  debug_assert(!h.has_request("GET", "/v1/comma/workspaces/ws_1/coding/repos?page=3"), "no page after the last")
+}
+
+test "New task places: GitHub not connected is kept as the refusal's code" {
+  let h = nw_host()
+  h.cmd(CoreCmd::ReadCodingRepos)
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/coding/repos?page=1", 409, "{\"error\":\"github_not_connected\"}"), "asked")
+  match h.core.coding_repos().error {
+    Some((code, _)) => debug_assert(code == "github_not_connected", "the code: \{code}")
+    None => debug_assert(false, "refused")
+  }
+}
+
+test "New task places: a repository's branches are read once; another repository's late answer is dropped" {
+  let h = nw_host()
+  h.cmd(CoreCmd::ReadCodingBranches("example", "repo"))
+  h.cmd(CoreCmd::ReadCodingBranches("example", "repo"))
+  debug_assert(h.core.coding_branches("example", "repo") is None, "while read")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/coding/repos/example/repo/branches?page=1", 200, "{\"branches\":[\"main\",\"dev\"]}"), "asked")
+  debug_assert(!h.has_request("GET", "/v1/comma/workspaces/ws_1/coding/repos/example/repo/branches"), "once")
+  debug_assert(h.core.coding_branches("example", "repo") == Some(["main", "dev"]), "its branches")
+  h.cmd(CoreCmd::ReadCodingBranches("example", "older"))
+  h.cmd(CoreCmd::ReadCodingBranches("example", "site"))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/coding/repos/example/older/branches", 200, "{\"branches\":[\"stale\"]}"), "the first asked")
+  debug_assert(h.core.coding_branches("example", "older") is None && h.core.coding_branches("example", "site") is None, "the other repository's answer is not this one's")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/coding/repos/example/site/branches", 404, "{\"error\":\"not_found\"}"), "refused")
+  debug_assert(h.core.coding_branches("example", "site") == Some([]), "refused: none to choose")
+}
+
+let np_catalog : String = "{\"sources\":{\"claude\":{\"name\":\"Claude\",\"kind\":\"subscription\"},\"codex\":{\"name\":\"ChatGPT\",\"kind\":\"subscription\"}},\"models\":[" +
+  "{\"id\":\"claude-opus-5-5\",\"name\":\"Opus 5.5\",\"family\":\"Opus\",\"vendor\":\"anthropic\",\"efforts\":[],\"routes\":{\"claude\":{\"model\":\"claude-opus-5-5\",\"protocol\":\"anthropic\"}}}," +
+  "{\"id\":\"gpt-6-1\",\"name\":\"GPT-6.1\",\"vendor\":\"openai\",\"efforts\":[],\"routes\":{\"codex\":{\"model\":\"gpt-6.1\",\"protocol\":\"responses\"}}}]}"
+
+test "New task places: what runs a sandbox follows from the subscriptions and what the workspace lends; coding.start carries it" {
+  let h = nw_host()
+  let unread = h.core.sandbox_runs().runs
+  debug_assert(unread.length() == 2 && unread[0].runtime == "codex" && unread[1].runtime == "claude" && unread[0].account_id == "", "unread: each runtime alone")
+  h.cmd(CoreCmd::ReadTaskModels)
+  debug_assert(h.respond("GET", "/v1/comma/model-catalog", 200, np_catalog), "catalog")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/subscription-accounts?view=profiles&after=", 200, "{\"accounts\":[{\"id\":\"pf_cl\",\"name\":\"Lin's Claude\",\"credential_kind\":\"subscription_oauth\",\"source\":\"claude\",\"disabled\":false,\"status\":\"active\",\"version\":\"1\"},{\"id\":\"pf_cx\",\"credential_kind\":\"subscription_oauth\",\"source\":\"codex\",\"disabled\":false,\"status\":\"expired\",\"version\":\"1\"}],\"next\":\"\"}"), "profiles")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/agent-models", 200, "{\"workspace_id\":\"ws_1\",\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"name\":\"Comma\",\"role\":\"router\"}},\"task_model\":{\"selection\":{\"kind\":\"builtin\"}},\"task_place\":{\"place\":{\"kind\":\"salix\"},\"sandbox_runtimes\":[\"claude\"]}}"), "agents")
+  let v = h.core.sandbox_runs()
+  debug_assert(v.known && v.runs.length() == 2, "Codex not lent and signed out: Claude Code on Lin's Claude: \{v.runs.length()}")
+  debug_assert(v.runs[0].runtime == "claude" && v.runs[0].account_id == "pf_cl" && v.runs[0].account_name == "Lin's Claude" && v.runs[0].model == "", "its default model first")
+  debug_assert(v.runs[1].model == "claude-opus-5-5" && v.runs[1].model_name == "Opus 5.5" && v.runs[1].model_family == "Opus", "then each model it serves")
+  h.cmd(CoreCmd::StartTaskAt("key_sandbox_run", "", "Fix the footer", comma_protocol::TaskPlace::SandboxPlace("example", "repo", "main", "claude", "claude-opus-5-5", "pf_cl")))
+  let body = match h.find("POST", "/v1/comma/workspaces/ws_1/coding/sessions") { Some(r) => r.req.body.unwrap_or(""); None => "" }
+  debug_assert(body.contains("\"text\":\"Fix the footer\",\"repo\":{\"owner\":\"example\",\"name\":\"repo\",\"base_ref\":\"main\"},\"model\":{\"provider\":\"claude\",\"model\":\"claude-opus-5-5\"},\"account_id\":\"pf_cl\""), "coding.start's body: \{body}")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/coding/sessions", 201, "{\"task_id\":\"t1\",\"group_id\":\"g_1\"}"), "made")
+  h.cmd(CoreCmd::StartTaskAt("key_sandbox_bare", "", "Fix it", comma_protocol::TaskPlace::SandboxPlace("example", "repo", "", "codex", "", "")))
+  let bare = match h.find("POST", "/v1/comma/workspaces/ws_1/coding/sessions") { Some(r) => r.req.body.unwrap_or(""); None => "" }
+  debug_assert(bare.contains("\"repo\":{\"owner\":\"example\",\"name\":\"repo\"},\"model\":{\"provider\":\"codex\"}}"), "the runtime alone: \{bare}")
+  h.cmd(CoreCmd::StartTaskAt("key_sandbox_bad", "", "Fix it", comma_protocol::TaskPlace::SandboxPlace("example", "repo", "", "pi", "", "")))
+  match h.core.started_task("key_sandbox_bad") {
+    Some(StartState::StartFailed(code, _)) => debug_assert(code == "invalid", "a runtime a sandbox does not run is refused here")
+    _ => debug_assert(false, "refused")
+  }
+}
+
+test "New task places: the account's machines are its enrolled stations, its computers' stations and the computers that need one" {
+  let h = nw_host()
+  h.cmd(CoreCmd::ReadTaskMachines)
+  h.cmd(CoreCmd::ReadTaskMachines)
+  debug_assert(!h.core.task_machines().known, "while read")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/stations", 200, "{\"stations\":[{\"id\":\"st_lab\",\"name\":\"Lab Mac\",\"version\":\"1.2.0\",\"online\":true,\"enrolled_at\":1720000000,\"enrolled_by\":\"u_1\"},{\"id\":\"st_off\",\"name\":\"Old Mac\",\"version\":null,\"online\":false,\"enrolled_at\":1720000000,\"enrolled_by\":\"u_1\"}]}"), "the roster")
+  let devices = "{\"devices\":[" +
+    "{\"device_id\":\"dev_mini\",\"name\":\"mac-mini\",\"alias\":\"Mini\",\"status\":\"connected\",\"station_id\":\"st_mini\",\"tasks_readiness\":\"ready\"}," +
+    "{\"device_id\":\"dev_air\",\"name\":\"Air\",\"status\":\"connected\",\"station_id\":null,\"tasks_readiness\":\"device_needs_station\"}," +
+    "{\"device_id\":\"dev_old\",\"name\":\"Lab Mac\",\"status\":\"connected\",\"station_id\":\"st_old\",\"tasks_readiness\":\"station_outdated\"}," +
+    "{\"device_id\":\"dev_sf\",\"name\":\"Monoid\",\"status\":\"connected\",\"station_id\":\"st_sf\",\"device_kind\":\"stillfail\",\"tasks_readiness\":\"device_needs_station\"}," +
+    "{\"device_id\":\"dev_gone\",\"name\":\"Gone\",\"status\":\"disconnected\",\"tasks_readiness\":\"offline\"}," +
+    "{\"name\":\"no id\"}]}"
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices?limit=50", 200, devices), "the Devices list")
+  debug_assert(!h.has_request("GET", "/v1/comma/workspaces/ws_1/stations") && !h.has_request("GET", "/v1/comma/workspaces/ws_1/devices"), "each once, though asked twice")
+  let v = h.core.task_machines()
+  debug_assert(v.known, "both read")
+  let ids : Array[String] = []
+  for s in v.stations {
+    ids.push(s.id)
+  }
+  debug_assert(ids == ["st_lab", "st_off", "st_mini"], "enrolled first, then a computer's own station; an outdated one and a still.fail station not: \{ids.length()}")
+  debug_assert(v.stations[0].online && !v.stations[1].online && v.stations[2].name == "Mini" && v.stations[2].online, "online as said; a computer by its alias")
+  debug_assert(v.installs.length() == 2 && v.installs[0].device_id == "dev_air" && !v.installs[0].outdated && v.installs[1].device_id == "dev_old" && v.installs[1].outdated && v.installs[1].name == "Lab Mac", "the computers that need their station: \{v.installs.length()}")
+  debug_assert(comma_protocol::device_short_id("dev_a1b2c3d4") == "ID c3d4" && comma_protocol::device_short_id("abc") == "ID abc", "deviceShortId")
+}

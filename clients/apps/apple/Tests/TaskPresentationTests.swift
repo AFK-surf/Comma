@@ -81,4 +81,33 @@ final class TaskPresentationTests: XCTestCase {
                        "Task status is unavailable; refresh to try again")
         XCTAssertEqual(reason(ArchiveAvailability(allowed: false)), "Task status is unavailable; refresh to try again")
     }
+
+    /// `HomeTaskPager` derives the strip's top edge from its resting position minus the live scroll offset so a
+    /// recycled header never pins the strip at a stale offset, and mounts a tap on the old status before sliding.
+    @MainActor func testHomeTaskPagerTracksScrollOffsetAndStartsTapOnOldStatus() {
+        let pager = HomeTaskPager()
+        pager.updateScrollOffset(0)
+        pager.updateRowsTop(320)
+        XCTAssertEqual(pager.rowsTopAtRest, 320)
+        XCTAssertEqual(pager.liveRowsTop, 0, "Idle scrolling does not publish liveRowsTop")
+
+        // Header scrolls off screen after 500pt of scroll without reporting updateRowsTop again.
+        pager.updateScrollOffset(500)
+        XCTAssertEqual(pager.rowsTopAtRest, 320)
+
+        XCTAssertTrue(pager.turn(from: .inProgress, to: .needsReview))
+        XCTAssertTrue(pager.moving)
+        XCTAssertEqual(pager.pending, .needsReview)
+        XCTAssertEqual(pager.displayed, .inProgress, "The strip mounts showing the old status without a blank frame")
+        XCTAssertEqual(pager.liveRowsTop, -180, accuracy: 0.5)
+
+        // Scrolling back to the top while moving brings `liveRowsTop` smoothly back to rest.
+        pager.updateScrollOffset(100)
+        XCTAssertEqual(pager.liveRowsTop, 220, accuracy: 0.5)
+        pager.updateScrollOffset(0)
+        XCTAssertEqual(pager.liveRowsTop, 320, accuracy: 0.5)
+
+        pager.turn()
+        XCTAssertEqual(pager.displayed, .needsReview)
+    }
 }

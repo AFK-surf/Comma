@@ -81,6 +81,17 @@ defmodule SalixStore.StationsTest do
 
       assert roster_ids(@other_group) == [id(1)]
     end
+
+    test "remove_cloud_station removes only cloud_vm rows and is idempotent" do
+      {:ok, _device, nil} = Stations.admit(@tenant, @group, id(1), %{enrolled_by: "u1"})
+      {:ok, _vm, nil} = Stations.place_cloud_station(@tenant, @group, id(2), nil, "1.0")
+
+      assert :not_found = Stations.remove_cloud_station(@tenant, @group, id(1))
+      assert :removed = Stations.remove_cloud_station(@tenant, @group, id(2))
+      assert :not_found = Stations.remove_cloud_station(@tenant, @group, id(2))
+      assert roster_ids() == [id(1)]
+      assert {:error, :station_removed} = Stations.active_station(id(2))
+    end
   end
 
   test "rename, presence and the state frame" do

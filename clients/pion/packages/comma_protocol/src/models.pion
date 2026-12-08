@@ -320,6 +320,8 @@ pub struct TaskConversation {
   pub origin : Option[String]
   pub labels : Array[String]
   pub requested_by : Option[String]
+  // The sender's User id, to tell apart two senders with one name (`requested_by_id`).
+  pub requested_by_id : Option[String]
   pub review_version : Option[Int64]
   pub parent_message_id : Option[String]
   pub created_at : Option[Double]
@@ -335,6 +337,132 @@ pub struct TaskConversation {
   pub latest_agent_text : Option[String]
   // A Task together: the User ids of the people it was started with (`together`, api-schemas.ts:434; none: not one).
   pub together : Array[String]
+  // A Task together: how many people it has now, its host included (`together_count`; `together` names the first 8).
+  pub together_count : Option[Int]
+  // A Loop Task's Loop as `taskLoop` reads it (comma/task-loop.ts:52); one this client cannot read is none.
+  pub task_loop : Option[TaskLoop]
+  // A coding Task's pull request (`taskPullRequestSchema`, comma/schemas.ts:309); one unreadable is none.
+  pub pull_request : Option[TaskPullRequest]
+  // The Monoid (`still.fail`) station's workspace a Comma-initiated Task runs on (`taskRunsOnSchema`,
+  // comma/schemas.ts:327): Some("") where the station is not named, None where it runs on none.
+  pub runs_on : Option[String]
+  // Station-hosted Task metadata (`station-tasks.ts:270-276`): present only for rows from `/station-tasks`
+  // whose conversation lives on a user computer Station rather than in Salix.
+  pub station_host : Option[StationTaskHost]
+}
+
+// Host metadata for a Station-hosted Task (`station-tasks.ts:270-276`).
+#derive(Eq, Debug)
+pub struct StationTaskHost {
+  pub station_id : String
+  pub device_id : Option[String]
+  pub thread : String
+  pub runtime : Option[String]
+  pub model : Option[String]
+  pub rev : Option[Int64]
+}
+
+// What wakes a Loop (`cadenceSchema`, comma/task-loop.ts:16): every so many minutes, a cron (its five fields, its
+// time zone) or the events it waits for; `NoCadence` none said, or one this client does not know yet.
+#derive(Eq, Debug)
+pub enum TaskCadence {
+  NoCadence
+  EveryMinutes(Int)
+  Cron(String, String)
+  Events(String)
+}
+
+// A Loop Task's Loop (`loopSchema`, comma/task-loop.ts:34; the server's `put_public_task_loop`,
+// comma_core conversations.ex:4127).
+#derive(Eq, Debug)
+pub struct TaskLoop {
+  // pending | active | paused | ended
+  pub state : String
+  // Why it is paused (waiting | budget | exited | failed | quota | undeliverable) or ended (completed | cancelled |
+  // failed | max_runs | ends_at); "" none, or one this client does not know.
+  pub reason : String
+  pub cadence : TaskCadence
+  // When it runs next (Unix ms): an active Loop on a schedule alone says it.
+  pub next_run_at : Option[Int64]
+}
+
+// (`instant`: a whole number not below 0; Ok(None) where the key is not there, Err where it is anything else)
+fn opt_instant(v : json::Json, key : String) -> Result[Option[Int64], Unit] {
+  match v.get(key) {
+    None => Ok(None)
+    Some(_) =>
+      match v.get_i64(key) {
+        Some(n) if n >= 0L => Ok(Some(n))
+        _ => Err(())
+      }
+  }
+}
+
+fn decode_cadence(c : json::Json) -> TaskCadence {
+  match c.get_i64("every_minutes") {
+    Some(n) if n > 0L => return TaskCadence::EveryMinutes(n.to_int())
+    _ => ()
+  }
+  match (c.get_str("cron"), c.get_str("timezone")) {
+    (Some(cron), Some(zone)) if cron != "" && cron.length() <= 256 && zone != "" && zone.length() <= 256 => return TaskCadence::Cron(cron, zone)
+    _ => ()
+  }
+  match c.get_str("events") {
+    Some(e) if e != "" && e.length() <= 2048 => TaskCadence::Events(e)
+    _ => TaskCadence::NoCadence
+  }
+}
+
+// `taskLoop` (comma/task-loop.ts:52): none where the Task has no Loop or this client cannot read it. The schema's
+// `started_at` and `wake_count` are asked for as it asks; a cadence or a reason not known leaves only itself unsaid.
+pub fn decode_task_loop(v : json::Json) -> Option[TaskLoop] {
+  let state = v.get_str("state")?
+  if !["pending", "active", "paused", "ended"].contains(state) {
+    return None
+  }
+  match (opt_instant(v, "started_at"), opt_instant(v, "wake_count")) {
+    (Ok(Some(_)), Ok(Some(_))) => ()
+    _ => return None
+  }
+  let next_run_at = match opt_instant(v, "next_run_at") {
+    Ok(n) => n
+    Err(_) => return None
+  }
+  let known = if state == "paused" {
+    ["waiting", "budget", "exited", "failed", "quota", "undeliverable"]
+  } else if state == "ended" {
+    ["completed", "cancelled", "failed", "max_runs", "ends_at"]
+  } else {
+    []
+  }
+  let reason = match v.get_str("reason") {
+    Some(r) if known.contains(r) => r
+    _ => ""
+  }
+  let cadence = match v.get("cadence") {
+    Some(c) => decode_cadence(c)
+    None => TaskCadence::NoCadence
+  }
+  Some(TaskLoop::{ state, reason, cadence, next_run_at })
+}
+
+// `taskPullRequestSchema` (comma/schemas.ts:309): its number, its state (open | draft | merged | closed) and the
+// GitHub page it opens (`https://` only: it opens outside the app).
+#derive(Eq, Debug)
+pub struct TaskPullRequest {
+  pub number : Int
+  pub state : String
+  pub url : String
+}
+
+fn decode_task_pull_request(v : json::Json) -> Option[TaskPullRequest] {
+  let number = v.get_i64("number")?
+  let state = v.get_str("state")?
+  let url = v.get_str("url")?
+  if number <= 0L || !["open", "draft", "merged", "closed"].contains(state) || !url.starts_with("https://") || url.length() <= 8 || url.length() > 2048 || url.contains(" ") {
+    return None
+  }
+  Some(TaskPullRequest::{ number: number.to_int(), state, url })
 }
 
 pub fn decode_task(v : json::Json, path : String) -> Result[TaskConversation, DecodeError] {
@@ -342,6 +470,22 @@ pub fn decode_task(v : json::Json, path : String) -> Result[TaskConversation, De
   let loop_state = match v.get("loop") {
     Some(l) => l.get_str("state")
     None => None
+  }
+  let task_loop = match v.get("loop") {
+    Some(l) => decode_task_loop(l)
+    None => None
+  }
+  let pull_request = match v.get("pull_request") {
+    Some(p) => decode_task_pull_request(p)
+    None => None
+  }
+  let runs_on = match v.get("runs_on") {
+    Some(r) if r.get_str("kind") == Some("stillfail") => Some(r.get_str("workspace").unwrap_or(""))
+    _ => None
+  }
+  let together_count = match v.get_i64("together_count") {
+    Some(n) if n >= 0L => Some(n.to_int())
+    _ => None
   }
   let (last_message_role, last_message_text) = match v.get("last_message") {
     Some(lm) => (lm.get_str("role"), lm.get_str("content"))
@@ -371,6 +515,7 @@ pub fn decode_task(v : json::Json, path : String) -> Result[TaskConversation, De
     origin: opt_str(v, "origin", path)?,
     labels: opt_str_array(v, "labels", path)?.unwrap_or([]),
     requested_by: opt_str(v, "requested_by", path)?,
+    requested_by_id: opt_str(v, "requested_by_id", path)?,
     review_version: nullish_int(v, "review_version", path)?,
     parent_message_id: opt_str(v, "parent_message_id", path)?,
     created_at: opt_num(v, "created_at", path)?,
@@ -381,6 +526,11 @@ pub fn decode_task(v : json::Json, path : String) -> Result[TaskConversation, De
     last_message_text,
     latest_agent_text,
     together: opt_str_array(v, "together", path)?.unwrap_or([]),
+    together_count,
+    task_loop,
+    pull_request,
+    runs_on,
+    station_host: None,
   })
 }
 
@@ -388,17 +538,194 @@ pub fn decode_task(v : json::Json, path : String) -> Result[TaskConversation, De
 pub enum ConversationListEvent {
   ResyncRequired(String, String)
   Invalidated(String, String)
+  StationTasksInvalidated(String)
 }
 
 pub fn decode_list_event(v : json::Json, path : String) -> Result[ConversationListEvent, DecodeError] {
-  let ty = req_enum(v, "type", path, ["conversation_list_resync_required", "conversation_list_invalidated"])?
+  let ty = req_enum(v, "type", path, ["conversation_list_resync_required", "conversation_list_invalidated", "station_tasks_invalidated"])?
   let group = req_str_bounded(v, "group_id", path, 1, 1000000)?
+  if ty == "station_tasks_invalidated" {
+    return Ok(ConversationListEvent::StationTasksInvalidated(group))
+  }
   let _ = req_enum(v, "kind", path, ["agent_task"])?
   let version = req_str_bounded(v, "version", path, 1, 128)?
   if ty == "conversation_list_invalidated" {
     Ok(ConversationListEvent::Invalidated(group, version))
   } else {
     Ok(ConversationListEvent::ResyncRequired(group, version))
+  }
+}
+
+// One row of `GET /v1/comma/groups/:group_id/station-tasks` (`stationTasksSchema`, comma/schemas.ts:670-698;
+// Elixir `Comma.Conversations.public_station_task/1`, conversations.ex:471-475).
+pub struct StationTaskRow {
+  pub station_id : String
+  pub device_id : Option[String]
+  pub thread : String
+  pub task : Option[String]
+  pub title : Option[String]
+  pub status : String
+  pub created_by : Option[String]
+  pub created_at : Option[Int64]
+  pub last_activity_at : Option[Int64]
+  pub runtime : Option[String]
+  pub model : Option[String]
+  pub labels : Array[String]
+  pub url : Option[String]
+  pub rev : Option[Int64]
+  pub asking : Option[Bool]
+}
+
+pub fn decode_station_tasks(v : json::Json, path : String) -> Result[Array[StationTaskRow], DecodeError] {
+  let _ = obj_of(v, path)?
+  let arr = req_array(v, "tasks", path)?
+  let out : Array[StationTaskRow] = []
+  let max_rows = if arr.length() < 500 { arr.length() } else { 500 }
+  for i in 0..<max_rows {
+    let item = arr[i]
+    let p = path + ".tasks[" + i.to_string() + "]"
+    let _ = obj_of(item, p)?
+    let labels : Array[String] = []
+    match item.get("labels") {
+      Some(json::Json::Array(ls)) => {
+        let cap = if ls.length() < 20 { ls.length() } else { 20 }
+        for j in 0..<cap {
+          match ls[j] {
+            json::Json::Str(s) => labels.push(s)
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    out.push(StationTaskRow::{
+      station_id: req_str_bounded(item, "station_id", p, 1, 256)?,
+      device_id: nullish_str(item, "device_id", p)?,
+      thread: req_str_bounded(item, "thread", p, 1, 256)?,
+      task: nullish_str(item, "task", p)?,
+      title: nullish_str(item, "title", p)?,
+      status: req_str_bounded(item, "status", p, 0, 128)?,
+      created_by: nullish_str(item, "created_by", p)?,
+      created_at: nullish_int(item, "created_at", p)?,
+      last_activity_at: nullish_int(item, "last_activity_at", p)?,
+      runtime: nullish_str(item, "runtime", p)?,
+      model: nullish_str(item, "model", p)?,
+      labels,
+      url: nullish_str(item, "url", p)?,
+      rev: nullish_int(item, "rev", p)?,
+      asking: match item.get("asking") {
+        Some(json::Json::Bool(b)) => Some(b)
+        _ => None
+      },
+    })
+  }
+  Ok(out)
+}
+
+// Legacy reverse-synced still.fail rows (`station-tasks.ts:470-475`) are filtered out; user computer Stations are kept.
+pub fn is_legacy_stillfail_station_task(row : StationTaskRow) -> Bool {
+  if row.station_id.starts_with("stillfail-") {
+    return true
+  }
+  match row.url {
+    Some(u) => u.trim().length() > 0
+    None => false
+  }
+}
+
+// Returns true when `id` is a synthetic Station-hosted Task id (`station:<station_id>:<thread>`,
+// `station-tasks.ts:40-46` `hostedChat`), which has no Salix conversation on the server.
+pub fn is_station_hosted_task_id(id : String) -> Bool {
+  if !id.starts_with("station:") {
+    return false
+  }
+  let rest = id.slice(8, id.length())
+  let mut sep = -1
+  let mut i = 0
+  while i < rest.length() {
+    if rest.code_unit_at(i) == 58 {
+      sep = i
+      break
+    }
+    i += 1
+  }
+  sep > 0 && sep + 1 < rest.length()
+}
+
+// Station task status mapped to Comma Task status (`station-tasks.ts:53-65` `taskStatusOf`):
+// `needs_review` with `asking == Some(false)` maps to `ready_for_review`; otherwise `escalated`.
+pub fn station_task_status(status : String, asking : Option[Bool]) -> String {
+  match status {
+    "needs_review" =>
+      match asking {
+        Some(false) => "ready_for_review"
+        _ => "escalated"
+      }
+    "ready_for_review" => "ready_for_review"
+    "asking" => "escalated"
+    "done" => "completed"
+    "cancelled" => "cancelled"
+    "archived" => "archived"
+    _ => "active"
+  }
+}
+
+// Converts a Station-hosted Task row into a `TaskConversation` (`station-tasks.ts:248-277`).
+pub fn station_task_to_conversation(group_id : String, row : StationTaskRow) -> TaskConversation {
+  let updated = match row.last_activity_at {
+    Some(ms) => Some(ms.to_double())
+    None => match row.created_at { Some(ms) => Some(ms.to_double()); None => None }
+  }
+  let created = match row.created_at {
+    Some(ms) => Some(ms.to_double())
+    None => None
+  }
+  let status = station_task_status(row.status, row.asking)
+  let review_version = match row.rev {
+    Some(r) => Some(r)
+    None =>
+      if status == "ready_for_review" {
+        match row.last_activity_at {
+          Some(ms) => Some(ms)
+          None => match row.created_at { Some(ms) => Some(ms); None => Some(1L) }
+        }
+      } else {
+        None
+      }
+  }
+  TaskConversation::{
+    group_id,
+    id: "station:" + row.station_id + ":" + row.thread,
+    kind: "agent_task",
+    status,
+    title: row.title.unwrap_or(""),
+    activity_status: None,
+    origin: Some("station"),
+    labels: row.labels,
+    requested_by: None,
+    requested_by_id: None,
+    review_version,
+    parent_message_id: None,
+    created_at: created,
+    updated_at: updated,
+    loop_state: None,
+    client_platform: None,
+    last_message_role: None,
+    last_message_text: None,
+    latest_agent_text: None,
+    together: [],
+    together_count: None,
+    task_loop: None,
+    pull_request: None,
+    runs_on: Some(row.station_id),
+    station_host: Some(StationTaskHost::{
+      station_id: row.station_id,
+      device_id: row.device_id,
+      thread: row.thread,
+      runtime: row.runtime,
+      model: row.model,
+      rev: row.rev,
+    }),
   }
 }
 
@@ -416,6 +743,32 @@ pub struct ParticipantStatus {
   pub issue_profile_name : String
   // Epoch ms (0 when absent).
   pub issue_reset_at_ms : Int64
+  // A team workspace's funding stop (`issue_detail.exhaustion_scope`: team_member_cap | team_pool_exhausted; "").
+  pub issue_scope : String
+  // While active (conversationChannel.ts participantStatusValue): a loop's own wake (no one's input), waiting (on a
+  // delegated Task), the canonical tool its running call is ("" none) and when that wait or call began (epoch ms, 0
+  // none), and the other conversations whose input it answers.
+  pub loop_wake : Bool
+  pub waiting : Bool
+  pub wait_tool : String
+  pub wait_started_at : Int64
+  pub working_conversation_ids : Array[String]
+}
+
+// An Activity frame (`type: "activity"`, conversationChannel.ts applyActivity / activityPayloadValue): what the
+// participant does in this round, for the reader's words. `summary_class` none | generic | public; `phase` thinking |
+// messaging | execution | idle; `status` running | failed | idle. Public prose (summary, goal, target, tool_name) only
+// with a public class; a frame that breaks that contract is dropped.
+#derive(Eq, Debug)
+pub struct ChatActivity {
+  pub response_key : String
+  pub phase : String
+  pub status : String
+  pub summary_class : String
+  pub summary : String
+  pub goal : String
+  pub target : String
+  pub tool_name : String
 }
 
 // `commaConversationEventSchema` (api-schemas.ts:495): the fields the chat runtime reads.
@@ -440,6 +793,7 @@ pub struct ConversationEvent {
   pub after_seq : Option[Int64]
   pub participant_draft : Option[DraftFrame]
   pub participant_status : Option[ParticipantStatus]
+  pub activity : Option[ChatActivity]
   pub raw : json::Json
 }
 
@@ -496,7 +850,58 @@ pub fn decode_conversation_event(v : json::Json, path : String) -> Result[Conver
     after_seq: opt_int(v, "after_seq", path)?,
     participant_draft,
     participant_status,
+    activity: if ty == "activity" { decode_activity(v) } else { None },
     raw: v,
+  })
+}
+
+// (public prose: a non-empty string of at most 200 code points (`PUBLIC_ACTIVITY_PROSE_MAX_CODEPOINTS`); absent ""; one
+// that breaks the bound fails the frame)
+fn activity_prose(d : json::Json, key : String) -> Option[String] {
+  match d.get(key) {
+    None | Some(json::Json::Null) => Some("")
+    Some(json::Json::Str(s)) => {
+      let mut points = 0
+      for i in 0..<s.length() {
+        let c = s.code_unit_at(i)
+        if c < 0xDC00 || c > 0xDFFF {
+          points += 1
+        }
+      }
+      if s.trim(" \t\r\n").to_string() == "" || points > 200 { None } else { Some(s) }
+    }
+    _ => None
+  }
+}
+
+fn decode_activity(d : json::Json) -> Option[ChatActivity] {
+  let response_key = d.get_str("response_key")?
+  let class = d.get_str("summary_class")?
+  let phase = d.get_str("phase").unwrap_or("")
+  let status = d.get_str("status").unwrap_or("")
+  let ok = match class {
+    "generic" => (phase == "thinking" && status == "failed") || (status == "running" && (phase == "thinking" || phase == "messaging"))
+    "public" => (phase == "thinking" && status == "running") || (phase == "execution" && (status == "running" || status == "failed"))
+    "none" => phase == "idle" && status == "idle"
+    _ => false
+  }
+  if response_key == "" || !ok {
+    return None
+  }
+  let public = class == "public"
+  let summary = if public { activity_prose(d, "summary")? } else { "" }
+  if public && summary == "" {
+    return None
+  }
+  Some(ChatActivity::{
+    response_key,
+    phase,
+    status,
+    summary_class: class,
+    summary,
+    goal: if public { activity_prose(d, "goal")? } else { "" },
+    target: if public { activity_prose(d, "target")? } else { "" },
+    tool_name: if public { activity_prose(d, "tool_name")? } else { "" },
   })
 }
 
@@ -513,6 +918,36 @@ fn decode_participant_status(d : json::Json) -> Option[ParticipantStatus] {
     _ => 0L
   }
   let issue = d.get_str("issue").unwrap_or("")
+  let issue_scope = match d.get("issue_detail") {
+    Some(idet) => idet.get_str("exhaustion_scope").unwrap_or(idet.get_str("exhaustionScope").unwrap_or(""))
+    None => ""
+  }
+  let active = state == "active"
+  let waiting = active && d.get_bool("waiting").unwrap_or(false)
+  let wait_tool = if active { d.get_str("wait_tool").unwrap_or("") } else { "" }
+  let wait_started_at = if waiting || wait_tool != "" {
+    match d.get("wait_started_at") {
+      Some(json::Json::Int(n)) => n
+      Some(json::Json::Float(n)) => n.to_int64()
+      _ => 0L
+    }
+  } else {
+    0L
+  }
+  let working_conversation_ids : Array[String] = []
+  if active {
+    match d.get_array("working_conversation_ids") {
+      Some(xs) => {
+        for x in xs {
+          match x {
+            json::Json::Str(id) => if id != "" { working_conversation_ids.push(id) }
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
   let (issue_trigger, issue_source, issue_profile_name, issue_reset_at_ms) = match d.get("issue_detail") {
     Some(idet) =>
       match idet {
@@ -545,6 +980,12 @@ fn decode_participant_status(d : json::Json) -> Option[ParticipantStatus] {
     issue_source,
     issue_profile_name,
     issue_reset_at_ms,
+    issue_scope,
+    loop_wake: active && d.get_bool("loop_wake").unwrap_or(false),
+    waiting,
+    wait_tool,
+    wait_started_at,
+    working_conversation_ids,
   })
 }
 

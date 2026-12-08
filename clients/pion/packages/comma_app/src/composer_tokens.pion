@@ -1,0 +1,363 @@
+// The composer's mentions as tokens (AiInput's rich editor: rich-editor/trigger-menu, tokens/tokenElement.ts,
+// dom/editing.ts, dom/caret.ts; upstream #6691 and #6714) over Invar's plain field: the field holds each token's label
+// and the one space after it (its trailing spacer, a space in the words as React's reads as one), the composer keeps
+// what each label stands for (what the Agent reads, mentionSerialization.ts) beside the words, and the words are sent
+// with each label put back as that. A token is one thing to the keys: Backspace after it (or after its spacer) and
+// Delete before it take it whole with its spacer, ← and → step over it and its spacer together, and a caret put inside
+// it goes to its nearer edge (past the spacer at its end). An edit that reaches into a token's label leaves its words
+// as plain words. What a token stands for is also read back from words written as the Agent reads them (a kept draft,
+// a follow-up taken in: mentionProjection.ts), the comma: links among them.
+//
+// Unlike React's DOM token (an inline button with its 16px icon, `px-xs` and a pill when chosen), the field draws a
+// token as its label alone, in the link's ink and medium weight (`text-markdown-text-link font-medium`).
+
+import "ui"
+import "utf16"
+
+// (the words are counted as the field counts them: UTF-16 units, as its selection and its stretches are)
+fn u_len(s : String) -> Int {
+  utf16::len(s)
+}
+
+fn u_at(s : String, i : Int) -> Int {
+  utf16::code_unit_at(s, i)
+}
+
+fn u_slice(s : String, a : Int, b : Int) -> String {
+  utf16::slice(s, a, b)
+}
+
+///|
+/// A token in the composer's words: where its label is (UTF-16, `from` up to `to`), what it stands for (`wire`), and
+/// the card the pointer resting on it shows (its title and line; none without a line).
+#derive(Eq, Debug)
+pub struct ComposerToken {
+  pub from : Int
+  pub to : Int
+  pub label : String
+  pub wire : String
+  pub detail : String
+}
+
+///|
+/// The tokens after an edit from `was` to `now`: those before the edit as they were, those after it moved by what it
+/// added or took, those it reached into gone (their words stay plain words).
+pub fn tokens_after_edit(toks : Array[ComposerToken], was : String, now : String) -> Array[ComposerToken] {
+  if was == now || toks.length() == 0 {
+    return toks
+  }
+  let a = u_len(was)
+  let b = u_len(now)
+  let mut pre = 0
+  while pre < a && pre < b && u_at(was, pre) == u_at(now, pre) {
+    pre += 1
+  }
+  let mut post = 0
+  while post < a - pre && post < b - pre && u_at(was, a - 1 - post) == u_at(now, b - 1 - post) {
+    post += 1
+  }
+  let cut_end = a - post
+  let delta = b - a
+  let out : Array[ComposerToken] = []
+  for t in toks {
+    if t.to <= pre {
+      out.push(t)
+    } else if t.from >= cut_end {
+      out.push(ComposerToken::{ ..t, from: t.from + delta, to: t.to + delta })
+    }
+  }
+  out
+}
+
+///|
+/// The words as sent: each token's label put back as what it stands for.
+pub fn wire_words(text : String, toks : Array[ComposerToken]) -> String {
+  if toks.length() == 0 {
+    return text
+  }
+  let b = StringBuilder::new()
+  let mut at = 0
+  for t in sorted_tokens(toks) {
+    if t.from < at || t.to > u_len(text) {
+      continue
+    }
+    b.write_string(u_slice(text, at, t.from))
+    b.write_string(t.wire)
+    at = t.to
+  }
+  b.write_string(u_slice(text, at, u_len(text)))
+  b.to_string()
+}
+
+fn sorted_tokens(toks : Array[ComposerToken]) -> Array[ComposerToken] {
+  let out : Array[ComposerToken] = []
+  for t in toks {
+    out.push(t)
+    let mut i = out.length() - 1
+    while i > 0 && out[i - 1].from > out[i].from {
+      let x = out[i - 1]
+      out[i - 1] = out[i]
+      out[i] = x
+      i -= 1
+    }
+  }
+  out
+}
+
+///|
+/// Words written as the Agent reads them made tokens again where they name a Task, a model, a person to work with or a
+/// person's Comma (`[label](comma:task/…)`, `comma:model/`, `comma:share/`, `comma:request/`): the words shown and their
+/// tokens.
+pub fn project_tokens(wire : String) -> (String, Array[ComposerToken]) {
+  let b = StringBuilder::new()
+  let toks : Array[ComposerToken] = []
+  let n = u_len(wire)
+  let mut i = 0
+  let mut shown = 0
+  while i < n {
+    if u_at(wire, i) == 0x5B {
+      match link_at(wire, i) {
+        Some((label, end)) => {
+          let whole = u_slice(wire, i, end)
+          b.write_string(label)
+          toks.push(ComposerToken::{ from: shown, to: shown + u_len(label), label, wire: whole, detail: "" })
+          shown += u_len(label)
+          i = end
+          continue
+        }
+        None => ()
+      }
+    }
+    // (a pair of surrogates is one character: copied whole)
+    let step = if u_at(wire, i) >= 0xD800 && u_at(wire, i) <= 0xDBFF && i + 1 < n { 2 } else { 1 }
+    b.write_string(u_slice(wire, i, i + step))
+    shown += step
+    i += step
+  }
+  (b.to_string(), toks)
+}
+
+// (a `[label](comma:<kind>/…)` link starting at `i`: its label and where it ends; labels hold no brackets, as
+// mentionSerialization's never do)
+fn link_at(s : String, i : Int) -> Option[(String, Int)] {
+  let n = u_len(s)
+  let mut j = i + 1
+  while j < n && u_at(s, j) != 0x5D {
+    let c = u_at(s, j)
+    if c == 0x5B || c == 0x0A {
+      return None
+    }
+    j += 1
+  }
+  if j + 1 >= n || u_at(s, j + 1) != 0x28 || j == i + 1 {
+    return None
+  }
+  let target_at = j + 2
+  let mut k = target_at
+  while k < n && u_at(s, k) != 0x29 {
+    let c = u_at(s, k)
+    if c == 0x20 || c == 0x0A {
+      return None
+    }
+    k += 1
+  }
+  if k >= n {
+    return None
+  }
+  let target = u_slice(s, target_at, k)
+  for kind in ["comma:task/", "comma:model/", "comma:share/", "comma:request/"] {
+    if target.starts_with(kind) && u_len(target) > u_len(kind) {
+      return Some((u_slice(s, i + 1, j), k + 1))
+    }
+  }
+  None
+}
+
+// (richText.ts `findAiInputMenuMatch`'s boundary before `@`: white space, Han, kana or punctuation other than
+// `._%+\/@＠／-`; before `/` white space only)
+fn opens_trigger(prev : Int, at_sign : Bool) -> Bool {
+  if prev == 0x20 || prev == 0x0A || prev == 0x09 || prev == 0x0D || prev == 0x3000 || prev == 0xA0 {
+    return true
+  }
+  if !at_sign {
+    return false
+  }
+  if prev == 0x2E || prev == 0x5F || prev == 0x25 || prev == 0x2B || prev == 0x5C || prev == 0x2F || prev == 0x40 || prev == 0xFF20 || prev == 0xFF0F || prev == 0x2D {
+    return false
+  }
+  // (Han, Hiragana, Katakana, CJK and full-width punctuation)
+  (prev >= 0x4E00 && prev <= 0x9FFF) || (prev >= 0x3400 && prev <= 0x4DBF) || (prev >= 0x3040 && prev <= 0x30FF) || (prev >= 0x3000 && prev <= 0x303F) || (prev >= 0xFF00 && prev <= 0xFF65) || (prev >= 0x21 && prev <= 0x2F) || (prev >= 0x3A && prev <= 0x40) || (prev >= 0x5B && prev <= 0x60) || (prev >= 0x7B && prev <= 0x7E)
+}
+
+fn is_space(c : Int) -> Bool {
+  c == 0x20 || c == 0x0A || c == 0x09 || c == 0x0D || c == 0x3000 || c == 0xA0
+}
+
+///|
+/// The menu's trigger the caret at `caret` is in (richText.ts `findAiInputMenuMatch`, menuTrigger.ts
+/// `findSelectionTrigger`): where its `@` or `/` (or `＠`, `／`) is, its kind (`@` or `/`) and what is typed after it up
+/// to the caret; the one nearest the caret, none inside a token, none with white space typed after it.
+pub fn trigger_at(text : String, caret : Int, toks~ : Array[ComposerToken] = []) -> Option[(Int, String, String)] {
+  let c = if caret > u_len(text) { u_len(text) } else { caret }
+  let mut i = c - 1
+  while i >= 0 {
+    let u = u_at(text, i)
+    if is_space(u) {
+      return None
+    }
+    let at_sign = u == 0x40 || u == 0xFF20
+    let slash = u == 0x2F || u == 0xFF0F
+    if (at_sign || slash) && (i == 0 || opens_trigger(u_at(text, i - 1), at_sign)) {
+      for t in toks {
+        if i >= t.from && i < t.to {
+          return None
+        }
+      }
+      return Some((i, if at_sign { "@" } else { "/" }, u_slice(text, i + 1, c)))
+    }
+    i -= 1
+  }
+  None
+}
+
+///|
+/// A pick put in place of the trigger from `start` up to `caret`: the label (and its trailing spacer, unless a space
+/// already follows) where it was, what follows the caret kept; the words, the tokens (the new one among them, those
+/// after it moved), and the caret after the spacer. An empty `wire` puts the label in as plain words (an Agent
+/// command's text).
+pub fn take_trigger(text : String, toks : Array[ComposerToken], start : Int, caret : Int, label : String, wire : String, detail~ : String = "") -> (String, Array[ComposerToken], Int) {
+  let c = if caret > u_len(text) { u_len(text) } else { caret }
+  let rest = u_slice(text, c, u_len(text))
+  let spacer = if label == "" || wire == "" || (u_len(rest) > 0 && is_space(u_at(rest, 0))) { "" } else { " " }
+  let next = u_slice(text, 0, start) + label + spacer + rest
+  let moved = tokens_after_edit(toks, text, u_slice(text, 0, start) + rest)
+  let out : Array[ComposerToken] = []
+  let grow = u_len(label) + spacer.length()
+  for t in moved {
+    out.push(if t.from >= start { ComposerToken::{ ..t, from: t.from + grow, to: t.to + grow } } else { t })
+  }
+  if wire != "" && label != "" {
+    out.push(ComposerToken::{ from: start, to: start + u_len(label), label, wire, detail })
+  }
+  (next, sorted_tokens(out), start + grow + (if label != "" && wire != "" && spacer == "" && u_len(rest) > 0 { 1 } else { 0 }))
+}
+
+///|
+/// A key's work on the tokens with the caret at `caret` (nothing picked): Backspace right after a token or its spacer,
+/// Delete right before one (dom/editing.ts `deleteAdjacentToken`): the words without it and its spacer, a space left
+/// between words collapsed to one (none before `,.;:!?)`), its leading space kept where another token stands before it
+/// (#6691); ← from after a token's spacer or its end goes before it, → from before one past its spacer (dom/caret.ts
+/// `stepArrowAcrossTokenSpacer`, #6714). None: the key is the field's.
+pub fn token_key(text : String, toks : Array[ComposerToken], caret : Int, code : Int) -> Option[(String, Array[ComposerToken], Int)] {
+  let spaced = fn(t : ComposerToken) { t.to < u_len(text) && u_at(text, t.to) == 0x20 }
+  for t in toks {
+    let end = if spaced(t) { t.to + 1 } else { t.to }
+    if code == ui::key_code_backspace && (caret == end || caret == t.to) {
+      return Some(remove_token(text, toks, t, end))
+    }
+    if code == ui::key_code_delete && caret == t.from {
+      return Some(remove_token(text, toks, t, end))
+    }
+    if code == ui::key_code_left && (caret == end || caret == t.to) && caret > t.from {
+      return Some((text, toks, t.from))
+    }
+    if code == ui::key_code_right && caret == t.from {
+      return Some((text, toks, end))
+    }
+  }
+  None
+}
+
+fn remove_token(text : String, toks : Array[ComposerToken], t : ComposerToken, end : Int) -> (String, Array[ComposerToken], Int) {
+  let mut from = t.from
+  let after = u_slice(text, end, u_len(text))
+  // (a space before it and none needed after it: one of the two goes, the leading one, unless a token ends there)
+  if from > 0 && u_at(text, from - 1) == 0x20 {
+    let next = if u_len(after) > 0 { u_at(after, 0) } else { -1 }
+    let closes = next == -1 || next == 0x20 || next == 0x0A || next == 0x2C || next == 0x2E || next == 0x3B || next == 0x3A || next == 0x21 || next == 0x3F || next == 0x29
+    let mut token_before = false
+    for o in toks {
+      if o.to == from - 1 {
+        token_before = true
+      }
+    }
+    if closes && !token_before {
+      from -= 1
+    }
+  }
+  let now = u_slice(text, 0, from) + after
+  let kept : Array[ComposerToken] = []
+  for o in toks {
+    if o != t {
+      kept.push(o)
+    }
+  }
+  (now, tokens_after_edit(kept, text, now), from)
+}
+
+///|
+/// A caret put inside a token's label (the pointer's, a selection's end): at the token's nearer edge, past its spacer
+/// at its end (#6714 `snapCaretPastTrailingTokenSpacer`). None: where it is is fine.
+pub fn caret_snapped(text : String, toks : Array[ComposerToken], caret : Int) -> Option[Int] {
+  for t in toks {
+    let end = if t.to < u_len(text) && u_at(text, t.to) == 0x20 { t.to + 1 } else { t.to }
+    if caret > t.from && caret < end {
+      return Some(if caret - t.from < t.to - caret { t.from } else { end })
+    }
+  }
+  None
+}
+
+///|
+/// How the field sets its tokens: each label in the link's ink, medium.
+pub fn token_sets(toks : Array[ComposerToken], ink : Int64, weight : Int) -> Array[ui::WordsSet] {
+  let out : Array[ui::WordsSet] = []
+  for t in sorted_tokens(toks) {
+    out.push(ui::WordsSet::{ from: t.from, to: t.to, weight, style: 0, color: ink, ground: 0L, strike: false, leads: false })
+  }
+  out
+}
+
+///|
+/// The skills named in words as the Agent reads them (mentions.ts `deriveMentionedSkills`: `/<id>` after white space or
+/// at the start), each once, at most 10: what the `/` menu no longer offers.
+pub fn mentioned_skill_ids(wire : String) -> Array[String] {
+  let out : Array[String] = []
+  let n = u_len(wire)
+  for i in 0..<n {
+    if u_at(wire, i) == 0x2F && (i == 0 || is_space(u_at(wire, i - 1))) {
+      let mut j = i + 1
+      while j < n {
+        let c = u_at(wire, j)
+        let ok = (c >= 0x61 && c <= 0x7A) || (c >= 0x41 && c <= 0x5A) || (c >= 0x30 && c <= 0x39) || ((c == 0x5F || c == 0x2D) && j > i + 1)
+        if !ok {
+          break
+        }
+        j += 1
+      }
+      if j > i + 1 && out.length() < 10 {
+        let id = lower_ascii(u_slice(wire, i + 1, j))
+        if !out.contains(id) {
+          out.push(id)
+        }
+      }
+    }
+  }
+  out
+}
+
+///|
+/// Dictation's words put in at `caret` (model/dictation.ts `insertDictationText`): trimmed, a space between them and a
+/// letter or digit of plain ASCII each side touches, none otherwise; the words and the caret after them.
+pub fn insert_dictation(text : String, caret : Int, words : String) -> (String, Int) {
+  let w = words.trim(" \t\r\n").to_string()
+  let c = if caret < 0 || caret > u_len(text) { u_len(text) } else { caret }
+  if w == "" {
+    return (text, c)
+  }
+  let alnum = fn(u : Int) { (u >= 0x30 && u <= 0x39) || (u >= 0x41 && u <= 0x5A) || (u >= 0x61 && u <= 0x7A) }
+  let before = if c > 0 && alnum(u_at(text, c - 1)) && alnum(u_at(w, 0)) { " " } else { "" }
+  let after = if c < u_len(text) && alnum(u_at(text, c)) && alnum(u_at(w, u_len(w) - 1)) { " " } else { "" }
+  let put = before + w + after
+  (u_slice(text, 0, c) + put + u_slice(text, c, u_len(text)), c + before.length() + u_len(w))
+}

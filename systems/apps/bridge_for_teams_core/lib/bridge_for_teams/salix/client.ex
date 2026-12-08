@@ -1142,8 +1142,27 @@ defmodule BridgeForTeams.Salix.Client do
               connect_id :: String.t(),
               departments :: [map()]
             ) :: result()
+  @callback patch_group_inbound_whitelist(
+              group_id :: String.t(),
+              tenant_id :: String.t(),
+              patch :: attrs()
+            ) :: result()
 
-  @optional_callbacks data_policy_departments: 3, data_policy_department_members: 4
+  # The Group's recent refused or only observed Feishu and Lark events,
+  # metadata only (`SalixIM.LarkSuiteInboundBlocks`).
+  @callback data_policy_recent_blocks(tenant_id :: String.t(), group_id :: String.t()) ::
+              result()
+
+  # The Group's whitelist requests still waiting for a lead, with their grade
+  # (`SalixIM.LarkSuiteWhitelistRequests.pending/1`).
+  @callback data_policy_pending_requests(tenant_id :: String.t(), group_id :: String.t()) ::
+              result()
+
+  @optional_callbacks data_policy_departments: 3,
+                      data_policy_department_members: 4,
+                      data_policy_recent_blocks: 2,
+                      data_policy_pending_requests: 2,
+                      patch_group_inbound_whitelist: 3
 
   @optional_callbacks data_policy_people: 4, data_policy_describe_people: 4
 

@@ -1,0 +1,56 @@
+// Wave E-20C R3 regression tests: onboarding Apps OAuth completion polling (P1-7) and first-time recommendations.start (P2-2).
+
+import "comma_core"
+import "comma_app_state"
+
+fn r2_onboarding() -> PcbRun {
+  let h = comma_core::FakeHost::new(test_info())
+  let s = comma_core::CoreSignals::new(h.core)
+  let opened : Array[String] = []
+  let held : Array[Bridge] = []
+  let settle = fn() {
+    let _ = s.apply(h.core)
+    for b in held {
+      b.sync()
+    }
+  }
+  let b = Bridge::new(BridgePorts::{
+    core: h.core,
+    signals: s,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      h.cmd(c)
+      let _ = s.apply(h.core)
+    },
+    open_url: fn(u : String) { opened.push(u) },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: false,
+  })
+  held.push(b)
+  h.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"tok_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}")
+  settle()
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"W\",\"status\":\"ready\"},{\"id\":\"ws_2\",\"group_id\":\"g_2\",\"name\":\"V\",\"status\":\"ready\"}]}")
+  let _ = h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"W\"}}")
+  settle()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBegin(true, true)))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
+  settle()
+  PcbRun::{ h, b, opened, settle }
+}
+
+test "R2 onboarding apps verifies the provider after opening its authorization page" {
+  let r = r2_onboarding()
+  r.answer("GET", PCB_AT, 200, pcb_catalog(false, true))
+  r.b.act(comma_app_state::AppAction::SetPlugin("github", true))
+  r.answer("POST", PCB_AT + "/github/install", 200, "{\"plugin\":" + pcb_plugin("github", false) + ",\"authorization\":{\"authorizationUrl\":\"https://github.example/auth\",\"state\":\"st_1\"}}")
+  debug_assert(r.opened == ["https://github.example/auth"] && r.status("github") == Some(comma_app_state::PluginStatus::NeedsSetup), "its page opened; waited on")
+  r.wait(2000L)
+  debug_assert(r.asks("POST", PCB_AT + "/github/install") == 2, "install requests after 2s on onboarding: " + r.asks("POST", PCB_AT + "/github/install").to_string())
+}

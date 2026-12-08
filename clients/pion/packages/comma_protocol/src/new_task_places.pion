@@ -1,0 +1,405 @@
+// The New task window's places beyond the cloud (NewStationTaskDialog.tsx), as the wire says them:
+//
+// - a coding session's repository and base branch (core coding.ts `coding.repos`, `coding.branches`; CommaWeb.Coding
+//   .Endpoints `repos`, `branches`): one page of 100 of what the workspace's GitHub account reaches, recently pushed
+//   first (the server asks GitHub `sort=pushed`; the order is kept as it comes), the next page after it while a page
+//   was full; a repository's first 100 branches;
+// - what runs a coding session (model-view.ts `sandboxTaskRuns`): each runtime (Codex, then Claude Code) on the
+//   workspace's signed-in subscriptions, its own default model and each catalog model that subscription serves, or
+//   the runtime alone where none is signed in (and the workspace lends it: `task_place.sandbox_runtimes`); and
+//   `coding.start`'s body with it (`model {provider, model?}`, `account_id`);
+// - the machines the person's account has in the workspace (#6674, #6696): the stations it enrolled
+//   (`GET /v1/comma/workspaces/:ws/stations`, each with whether the control plane says it is online) and the
+//   computers its Devices list names (`GET /v1/comma/workspaces/:ws/devices`: their station and `tasks_readiness`).
+//   A computer whose Connector runs without a ready station (`device_needs_station`, `station_outdated`) is offered as
+//   a row that opens Settings › Devices to install or update it.
+
+import "json"
+
+// --- Repositories and branches ---------------------------------------------------------------------------------------
+
+///|
+/// How many repositories (or branches) a page holds: a full page says another may follow (`list.length === 100`).
+pub let CODING_PAGE : Int = 100
+
+///|
+/// `coding.repos`: `GET /v1/comma/workspaces/:workspace/coding/repos?page=n`.
+pub fn coding_repos_path(workspace : String, page : Int) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/coding/repos?page=" + page.to_string()
+}
+
+///|
+/// `coding.branches` (its first page): `GET /v1/comma/workspaces/:workspace/coding/repos/:owner/:name/branches?page=1`.
+pub fn coding_branches_path(workspace : String, owner : String, name : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/coding/repos/" + enc(owner) + "/" + enc(name) + "/branches?page=1"
+}
+
+///|
+/// A repository the workspace's GitHub account reaches (`CodingRepo`): its owner, name, default branch ("" not said)
+/// and whether it is private.
+#derive(Eq, Debug)
+pub struct CodingRepo {
+  pub owner : String
+  pub name : String
+  pub default_branch : String
+  pub private : Bool
+}
+
+///|
+/// `owner/name`, the repository's key (`codingRepoKey`).
+pub fn coding_repo_key(r : CodingRepo) -> String {
+  r.owner + "/" + r.name
+}
+
+///|
+/// `{repos: [...]}` (at most a page).
+pub fn decode_coding_repos(v : json::Json, path : String) -> Result[Array[CodingRepo], DecodeError] {
+  let _ = obj_of(v, path)?
+  let rows = req_array(v, "repos", path)?
+  if rows.length() > CODING_PAGE {
+    return Err(DecodeError::new(path + ".repos", "too many"))
+  }
+  let out : Array[CodingRepo] = []
+  for i, r in rows {
+    let rp = path + ".repos[" + i.to_string() + "]"
+    let _ = obj_of(r, rp)?
+    out.push(CodingRepo::{
+      owner: req_str(r, "owner", rp)?,
+      name: req_str(r, "name", rp)?,
+      default_branch: nullish_str(r, "default_branch", rp)?.unwrap_or(""),
+      private: opt_bool(r, "private", rp)?.unwrap_or(false),
+    })
+  }
+  Ok(out)
+}
+
+///|
+/// `{branches: [...]}` (at most a page).
+pub fn decode_coding_branches(v : json::Json, path : String) -> Result[Array[String], DecodeError] {
+  let _ = obj_of(v, path)?
+  let rows = req_array(v, "branches", path)?
+  if rows.length() > CODING_PAGE {
+    return Err(DecodeError::new(path + ".branches", "too many"))
+  }
+  let out : Array[String] = []
+  for i, b in rows {
+    match b {
+      json::Json::Str(s) => out.push(s)
+      _ => return Err(DecodeError::new(path + ".branches[" + i.to_string() + "]", "expected string"))
+    }
+  }
+  Ok(out)
+}
+
+///|
+/// `page` after `have`, each repository once whatever its case (`loadMoreRepos`'s merge): `have`'s order, then the
+/// page's new ones in its order.
+pub fn merge_coding_repos(have : Array[CodingRepo], page : Array[CodingRepo]) -> Array[CodingRepo] {
+  let seen : Map[String, Bool] = Map::new()
+  let out : Array[CodingRepo] = []
+  for r in have {
+    let k = ascii_lower(coding_repo_key(r))
+    if !seen.contains(k) {
+      seen.set(k, true)
+      out.push(r)
+    }
+  }
+  for r in page {
+    let k = ascii_lower(coding_repo_key(r))
+    if !seen.contains(k) {
+      seen.set(k, true)
+      out.push(r)
+    }
+  }
+  out
+}
+
+// --- What runs a coding session -----------------------------------------------------------------------------------
+
+///|
+/// The runtimes a sandbox runs, in the picker's order (`SANDBOX_TASK_RUNTIMES`).
+pub let SANDBOX_TASK_RUNTIMES : Array[String] = ["codex", "claude"]
+
+///|
+/// One choice of what runs a coding session (`SandboxTaskRun`): its runtime, the subscription it runs on ("" none:
+/// the runtime alone) and that account's name, and a catalog model with its name and line ("" the runtime's own
+/// default model).
+#derive(Eq, Debug)
+pub struct SandboxRun {
+  pub runtime : String
+  pub account_id : String
+  pub account_name : String
+  pub model : String
+  pub model_name : String
+  pub model_family : String
+}
+
+///|
+/// A run's key (`sandboxRunKey`: runtime, account and model, tab-separated).
+pub fn sandbox_run_key(r : SandboxRun) -> String {
+  r.runtime + "\t" + r.account_id + "\t" + r.model
+}
+
+///|
+/// The runtimes the workspace lends a new sandbox (`task_place.sandbox_runtimes` of its Agents' read); None where
+/// the server does not say (every runtime then).
+pub fn decode_sandbox_runtimes(agents : json::Json) -> Option[Array[String]] {
+  match agents.get("task_place") {
+    Some(tp) =>
+      match tp.get("sandbox_runtimes") {
+        Some(json::Json::Array(xs)) => {
+          let out : Array[String] = []
+          for x in xs {
+            match x {
+              json::Json::Str(s) => if s != "" && s.length() <= 64 { out.push(s) } else { return None }
+              _ => return None
+            }
+          }
+          if out.length() > 16 { None } else { Some(out) }
+        }
+        _ => None
+      }
+    None => None
+  }
+}
+
+///|
+/// The runs a new sandbox offers, in their order (`sandboxTaskRuns`): for each runtime its usable signed-in
+/// subscriptions, each first alone (the runtime's default model) then with each model it serves; a runtime with no
+/// such subscription alone, unless the workspace lends a list that leaves it out. Without the catalog read, no model
+/// is known to be served.
+pub fn sandbox_task_runs(catalog : Option[ModelCatalog], profiles : Array[ModelProfile], lent : Option[Array[String]]) -> Array[SandboxRun] {
+  let out : Array[SandboxRun] = []
+  let models = match catalog {
+    Some(c) => choosable(c, profiles)
+    None => []
+  }
+  for runtime in SANDBOX_TASK_RUNTIMES {
+    let accounts : Array[ModelProfile] = []
+    for p in profiles {
+      if p.subscription && profile_usable(p) && p.source == runtime {
+        accounts.push(p)
+      }
+    }
+    if accounts.length() == 0 {
+      let lends = match lent {
+        Some(xs) => xs.contains(runtime)
+        None => true
+      }
+      if lends {
+        out.push(SandboxRun::{ runtime, account_id: "", account_name: "", model: "", model_name: "", model_family: "" })
+      }
+      continue
+    }
+    for a in accounts {
+      let run = SandboxRun::{ runtime, account_id: a.id, account_name: a.name, model: "", model_name: "", model_family: "" }
+      out.push(run)
+      match catalog {
+        Some(c) => {
+          for m in models {
+            if !a.disabled_models.contains(m.id) && servable(m, a, c) {
+              out.push(SandboxRun::{ ..run, model: m.id, model_name: m.name, model_family: m.family })
+            }
+          }
+        }
+        None => ()
+      }
+    }
+  }
+  out
+}
+
+// --- The machines of the person's account ---------------------------------------------------------------------------
+
+///|
+/// The workspace's enrolled stations: `GET /v1/comma/workspaces/:workspace/stations`.
+pub fn workspace_stations_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/stations"
+}
+
+///|
+/// The person's own computers in the workspace, one page of at most 50 (the server's bound):
+/// `GET /v1/comma/workspaces/:workspace/devices?limit=50`.
+pub fn workspace_computers_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/devices?limit=50"
+}
+
+///|
+/// An enrolled station (StationEndpoints `view`): its id, name ("" none), and whether the control plane says it is
+/// online.
+#derive(Eq, Debug)
+pub struct EnrolledStation {
+  pub id : String
+  pub name : String
+  pub online : Bool
+}
+
+pub fn decode_enrolled_stations(v : json::Json, path : String) -> Result[Array[EnrolledStation], DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[EnrolledStation] = []
+  for i, s in req_array(v, "stations", path)? {
+    let sp = path + ".stations[" + i.to_string() + "]"
+    let _ = obj_of(s, sp)?
+    out.push(EnrolledStation::{ id: req_str(s, "id", sp)?, name: nullish_str(s, "name", sp)?.unwrap_or(""), online: opt_bool(s, "online", sp)?.unwrap_or(false) })
+  }
+  Ok(out)
+}
+
+///|
+/// A computer of the person's Devices list (`deviceSchema`'s fields the New task window reads): its device id, name
+/// and alias ("" none), status (`connected`, `disconnected`), its station ("" none), its kind (`stillfail` for a
+/// still.fail station) and whether it can take Tasks (`tasks_readiness`: `ready`, `device_needs_station`,
+/// `station_outdated`, `offline`, ...).
+#derive(Eq, Debug)
+pub struct WorkspaceComputer {
+  pub device_id : String
+  pub name : String
+  pub alias : String
+  pub status : String
+  pub station_id : String
+  pub device_kind : String
+  pub tasks_readiness : String
+}
+
+///|
+/// `{devices: [...]}`: a row it cannot read is left out rather than failing the page (devices.ts `pageSchema`).
+pub fn decode_workspace_computers(v : json::Json, path : String) -> Result[Array[WorkspaceComputer], DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[WorkspaceComputer] = []
+  for d in req_array(v, "devices", path)? {
+    match decode_workspace_computer(d, path + ".devices[]") {
+      Ok(c) => out.push(c)
+      Err(_) => ()
+    }
+  }
+  Ok(out)
+}
+
+fn decode_workspace_computer(d : json::Json, path : String) -> Result[WorkspaceComputer, DecodeError] {
+  let _ = obj_of(d, path)?
+  let id = req_str(d, "device_id", path)?
+  if id == "" {
+    return Err(DecodeError::new(path, "device_id"))
+  }
+  Ok(WorkspaceComputer::{
+    device_id: id,
+    name: nullish_str(d, "name", path)?.unwrap_or(""),
+    alias: nullish_str(d, "alias", path)?.unwrap_or(""),
+    status: nullish_str(d, "status", path)?.unwrap_or(""),
+    station_id: nullish_str(d, "station_id", path)?.unwrap_or(""),
+    device_kind: nullish_str(d, "device_kind", path)?.unwrap_or(""),
+    tasks_readiness: nullish_str(d, "tasks_readiness", path)?.unwrap_or(""),
+  })
+}
+
+///|
+/// A station a new Task could run on, as the machine picker lists it under Your devices: its id, its name, whether it
+/// is online, and the computer it is of ("" an enrolled station no computer of the list names).
+#derive(Eq, Debug)
+pub struct TaskMachine {
+  pub id : String
+  pub name : String
+  pub online : Bool
+  pub device_id : String
+}
+
+///|
+/// A computer whose Connector runs without a station ready for Tasks: its device id, its name, and whether its station
+/// is there but too old (`station_outdated`; else `device_needs_station`).
+#derive(Eq, Debug)
+pub struct TaskInstall {
+  pub device_id : String
+  pub name : String
+  pub outdated : Bool
+}
+
+fn needs_station(c : WorkspaceComputer) -> Bool {
+  c.tasks_readiness == "device_needs_station" || c.tasks_readiness == "station_outdated"
+}
+
+///|
+/// The machine picker's Your devices (NewStationTaskDialog `stations`, `connectorOnlyDevices`): the enrolled stations
+/// first, then the stations of the person's own computers not among them (stations/index.ts `#readOwnComputers`: a
+/// still.fail station's left out, one per station, a connected one first; its alias or name), except a computer that
+/// needs its station installed or updated; then each connected computer that needs one and whose station is not
+/// listed, as a row that opens Settings › Devices.
+pub fn task_machines(stations : Array[EnrolledStation], computers : Array[WorkspaceComputer]) -> (Array[TaskMachine], Array[TaskInstall]) {
+  let listed : Array[TaskMachine] = []
+  let ids : Array[String] = []
+  for s in stations {
+    if !ids.contains(s.id) {
+      ids.push(s.id)
+      listed.push(TaskMachine::{ id: s.id, name: if s.name != "" { s.name } else { s.id }, online: s.online, device_id: "" })
+    }
+  }
+  // (the person's own computers, by station: a connected one over one that is not)
+  let own : Array[(String, String, String, Bool)] = []
+  for c in computers {
+    if c.station_id == "" || c.device_kind == "stillfail" {
+      continue
+    }
+    let connected = c.status == "" || c.status == "connected"
+    let alias = c.alias.trim(" ").to_string()
+    let name = if alias != "" { alias } else { c.name.trim(" ").to_string() }
+    let mut at = -1
+    for i, o in own {
+      if o.0 == c.station_id {
+        at = i
+      }
+    }
+    if at < 0 {
+      own.push((c.station_id, name, c.device_id, connected))
+    } else if !own[at].3 && connected {
+      own[at] = (c.station_id, name, c.device_id, connected)
+    }
+  }
+  for o in own {
+    let (station, name, device, connected) = o
+    if ids.contains(station) {
+      continue
+    }
+    let mut computer : Option[WorkspaceComputer] = None
+    for c in computers {
+      if computer is None && device != "" && c.device_id == device {
+        computer = Some(c)
+      }
+    }
+    if computer is None {
+      for c in computers {
+        if computer is None && c.station_id == station {
+          computer = Some(c)
+        }
+      }
+    }
+    match computer {
+      Some(c) => if needs_station(c) { continue }
+      None => ()
+    }
+    ids.push(station)
+    let shown = if name != "" { name } else { match computer { Some(c) => if c.name != "" { c.name } else { station }; None => station } }
+    listed.push(TaskMachine::{ id: station, name: shown, online: connected, device_id: device })
+  }
+  let installs : Array[TaskInstall] = []
+  for c in computers {
+    if c.device_kind != "stillfail" && c.status == "connected" && needs_station(c) && (c.station_id == "" || !ids.contains(c.station_id)) {
+      installs.push(TaskInstall::{ device_id: c.device_id, name: if c.name != "" { c.name } else { c.device_id }, outdated: c.tasks_readiness == "station_outdated" })
+    }
+  }
+  (listed, installs)
+}
+
+///|
+/// A device's id in a few characters, beside its name where another device has the same name (`deviceShortId`:
+/// `ID ` and the last four of its id, a lowercase prefix and `_` left out).
+pub fn device_short_id(id : String) -> String {
+  let mut start = 0
+  let mut i = 0
+  while i < id.length() && id.code_unit_at(i) >= 0x61 && id.code_unit_at(i) <= 0x7A {
+    i = i + 1
+  }
+  if i > 0 && i < id.length() && id.code_unit_at(i) == 0x5F {
+    start = i + 1
+  }
+  let rest = id.slice(start, id.length())
+  "ID " + (if rest.length() > 4 { rest.slice(rest.length() - 4, rest.length()) } else { rest })
+}

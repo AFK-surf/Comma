@@ -14,7 +14,10 @@ defmodule SalixAgent.SessionHistory.Supervisor do
     Supervisor.init(
       [
         {SalixStore.SessionHistoryRepo, opts},
-        {Finch, name: SalixAgent.SessionHistory.HTTP, pools: %{default: [size: 2, count: 1]}},
+        {Finch, name: SalixAgent.SessionHistory.HTTP, pools: %{default: [size: 8, count: 1]}},
+        {Finch,
+         name: SalixAgent.SessionHistory.TransferHTTP,
+         pools: %{default: [size: SalixAgent.SessionHistory.Scheduler.limit(), count: 1]}},
         SalixAgent.SessionHistory.Scheduler,
         SalixAgent.SessionHistory.Worker
       ],

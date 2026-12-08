@@ -4,6 +4,7 @@
 import "comma_app_state"
 import "comma_i18n"
 import "comma_ui"
+import "signals"
 import "ui"
 import "view"
 
@@ -19,7 +20,7 @@ fn w12_custom_task(id : String, title : String, state : comma_app_state::TaskSta
   }
 }
 
-test "Home Desk journey: live ChatLoaded empty->thread, live TasksLoaded deck & running bar, undo/snooze wake" {
+test "Home Desk journey: live ChatLoaded empty->thread, live TasksLoaded in the dock & running bar, the deck folding" {
   let m = comma_app_state::AppModel::new()
   let fx = effects_of(m)
   let t = page(m)
@@ -56,27 +57,17 @@ test "Home Desk journey: live ChatLoaded empty->thread, live TasksLoaded deck & 
   next_tasks.push(w12_custom_task("t-run-new", "Build nightly package", comma_app_state::TaskState::InProgress, comma_app_state::fixture_now_ms + 2000L))
   m.act(comma_app_state::AppAction::TasksLoaded(next_tasks))
   t.run_shown(250.0)
-  debug_assert(shows(t, "Approve release notes") && shows(t, "3 running") && shows(t, "冒烟任务（已更新）"), "To Decide, task panel running count, and inline task chips/cards react to live TasksLoaded")
-  // Mark as done hides card from To decide; Undo restores it
-  m.act(surface(comma_app_state::SurfaceAct::MarkReviewDone("t-rev-new")))
-  t.run_shown(350.0)
-  debug_assert(!shows(t, "Report for Approve release notes") && m.review_tasks().length() == 1, "marked done hides decision")
-  m.act(surface(comma_app_state::SurfaceAct::UndoReviewDone("t-rev-new")))
-  t.run_shown(350.0)
-  debug_assert(shows(t, "Report for Approve release notes") && m.review_tasks().length() == 2, "undo restores decision")
-  // Snooze hides decision until clock advances past wake time
-  let wake = comma_app_state::fixture_now_ms + 3600000L
-  m.act(surface(comma_app_state::SurfaceAct::SnoozeReview("t-rev-new", wake)))
-  t.run_shown(350.0)
-  debug_assert(!shows(t, "Report for Approve release notes") && m.review_tasks().length() == 1, "snoozed decision hidden before wake time")
-  m.act(comma_app_state::AppAction::Clock(wake + 1000L))
-  t.run_shown(350.0)
-  debug_assert(shows(t, "Report for Approve release notes") && m.review_tasks().length() == 2, "snoozed decision wakes when clock passes target")
+  debug_assert(shows(t, "Approve release notes") && shows(t, "1 running") && shows(t, "冒烟任务（已更新）"), "To Decide, task panel running count (the Task the chat made: a new one it did not make is no part of it), and inline task chips/cards react to live TasksLoaded")
+  // (the Tasks waiting for review wait in the dock, never in To decide (RouteScreens.tsx): its +N names them all; their
+  // Mark as done, Undo and snooze are their cards', tested with `task_cards_page`)
+  let all = signals::untracked(fn() { m.review_tasks().length() })
+  let says_all = t.query(view::Role::Button, label=msg("chat_dock_attention_more_aria", args=[("formattedCount", "\{all}")])) is Some(_)
+  debug_assert(all >= 2 && says_all && !shows(t, "Report for Approve release notes"), "review Tasks in the dock, not the deck: \{joined(drawn_words(t))}")
   // Narrow viewport (< 681) folds deck and keeps reactive running bar count
   m.act(comma_app_state::AppAction::Resized(640.0, 800.0, 400.0))
   t.resize(640.0, 800.0)
   t.run_shown(250.0)
-  debug_assert(!shows(t, "To decide") && shows(t, "3 running"), "narrow viewport folds deck and keeps reactive running bar: \{joined(drawn_words(t))}")
+  debug_assert(!shows(t, "To decide") && shows(t, "1 running"), "narrow viewport folds deck and keeps reactive running bar: \{joined(drawn_words(t))}")
   t.dispose()
 }
 

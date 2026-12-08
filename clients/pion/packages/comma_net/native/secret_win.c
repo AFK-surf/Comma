@@ -174,4 +174,52 @@ int32_t comma_keychain_here(void) { return 0; }
 int32_t comma_keychain_set(const char *service, const char *account, const char *data) { (void)service; (void)account; (void)data; return -4; }
 void *comma_keychain_get(const char *service, const char *account, int64_t *out_len) { (void)service; (void)account; if (out_len) *out_len = -2; return NULL; }
 int32_t comma_keychain_delete(const char *service, const char *account) { (void)service; (void)account; return -4; }
+
+// The freedesktop Secret Service is Linux's (secret_posix.c): not here (the sealed file is the store).
+int32_t comma_secret_service_here(void) { return 0; }
+int32_t comma_secret_service_set(const char *profile, const char *account, const char *data) { (void)profile; (void)account; (void)data; return -4; }
+void *comma_secret_service_get(const char *profile, const char *account, int64_t *out_len) { (void)profile; (void)account; *out_len = -2; return NULL; }
+int32_t comma_secret_service_delete(const char *profile, const char *account) { (void)profile; (void)account; return -4; }
+
+// The signed-in user's proxy settings (Internet Options, WinHttpGetIEProxyConfigForCurrentUser; winhttp.dll loaded
+// when asked, so nothing more is linked): "proxy\t<ProxyServer>\nbypass\t<ProxyOverride>\n", UTF-8, malloc'ed;
+// *out_len -1 when no proxy is set (or the settings cannot be read). An automatic configuration script (PAC) is not
+// read here.
+typedef struct {
+    BOOL fAutoDetect;
+    LPWSTR lpszAutoConfigUrl;
+    LPWSTR lpszProxy;
+    LPWSTR lpszProxyBypass;
+} comma_ie_proxy_config;
+typedef BOOL(WINAPI *comma_ie_proxy_fn)(comma_ie_proxy_config *);
+
+void *comma_system_proxy(int64_t *out_len) {
+    *out_len = -1;
+    HMODULE lib = LoadLibraryW(L"winhttp.dll");
+    if (!lib) return NULL;
+    comma_ie_proxy_fn get = (comma_ie_proxy_fn)(void *)GetProcAddress(lib, "WinHttpGetIEProxyConfigForCurrentUser");
+    comma_ie_proxy_config c;
+    memset(&c, 0, sizeof c);
+    char *out = NULL;
+    if (get && get(&c) && c.lpszProxy && c.lpszProxy[0]) {
+        int64_t pl = 0, bl = 0;
+        char *proxy = narrow(c.lpszProxy, &pl);
+        char *bypass = c.lpszProxyBypass ? narrow(c.lpszProxyBypass, &bl) : NULL;
+        if (proxy) {
+            size_t cap = (size_t)pl + (size_t)bl + 32;
+            out = (char *)malloc(cap);
+            if (out) {
+                int n = snprintf(out, cap, "proxy\t%s\nbypass\t%s\n", proxy, bypass ? bypass : "");
+                if (n > 0) *out_len = (int64_t)n; else { free(out); out = NULL; }
+            }
+        }
+        free(proxy);
+        free(bypass);
+    }
+    if (c.lpszAutoConfigUrl) GlobalFree(c.lpszAutoConfigUrl);
+    if (c.lpszProxy) GlobalFree(c.lpszProxy);
+    if (c.lpszProxyBypass) GlobalFree(c.lpszProxyBypass);
+    FreeLibrary(lib);
+    return out;
+}
 #endif

@@ -148,6 +148,53 @@ defmodule CommaWeb.ProactivePeriodicRetryTest do
     assert {:snooze, _} = ProactiveCheck.job_error_disposition(transient, 1)
     assert {:cancel, ^transient} = ProactiveCheck.job_error_disposition(transient, 7)
 
+    # Cancel error classifiers separate billing denials, provider failures, and source errors,
+    # and never treat empty/manual cancel error lists as failures.
+    refute ProactiveSourceError.billing_cancel_errors?([])
+    refute ProactiveSourceError.provider_cancel_errors?([])
+    refute ProactiveSourceError.source_cancel_errors?([])
+
+    billing_err = [
+      %{
+        "error" =>
+          "** (Oban.PerformError) failed with {:cancel, {:provider_unavailable, \"insufficient_credits\", nil}}"
+      }
+    ]
+
+    assert ProactiveSourceError.billing_cancel_errors?(billing_err)
+    refute ProactiveSourceError.provider_cancel_errors?(billing_err)
+    refute ProactiveSourceError.source_cancel_errors?(billing_err)
+
+    provider_err = [
+      %{
+        "error" =>
+          "** (Oban.PerformError) failed with {:cancel, {:model_error, \"permanent_provider_error\"}}"
+      }
+    ]
+
+    assert ProactiveSourceError.provider_cancel_errors?(provider_err)
+    refute ProactiveSourceError.billing_cancel_errors?(provider_err)
+
+    transport_err = [
+      %{
+        "error" =>
+          "** (Oban.PerformError) failed with {:error, {:model_error, \"transport_error\"}}"
+      }
+    ]
+
+    assert ProactiveSourceError.provider_cancel_errors?(transport_err)
+
+    source_err = [
+      %{
+        "error" =>
+          "** (Oban.PerformError) failed with {:cancel, {:member_provider_error, \"missing_scope\"}}"
+      }
+    ]
+
+    assert ProactiveSourceError.source_cancel_errors?(source_err)
+    refute ProactiveSourceError.billing_cancel_errors?(source_err)
+    refute ProactiveSourceError.provider_cancel_errors?(source_err)
+
     # billing_cancel_errors? accepts billing denials and rejects manual/non-billing cancels.
     assert ProactiveSourceError.billing_cancel_errors?([
              %{"error" => "... failed with {:cancel, :insufficient_credits}"}

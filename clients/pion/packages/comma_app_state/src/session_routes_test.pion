@@ -37,6 +37,10 @@ test "login validation & code normalization: rejects whitespace/control chars an
   debug_assert(m.dispatch(AppAction::TypeCode("ab-12 cd")) == [Effect::VerifyCode("lin@example.com", "AB12CD")], "6 chars verifies")
   let _ = m.dispatch(AppAction::LoginRefused(LoginTrouble::CodeRejected("wrong")))
   debug_assert(m.dispatch(AppAction::RetryCode) == [Effect::VerifyCode("lin@example.com", "AB12CD")], "retry re-verifies 6-char code")
+  // (while it is checked the code step holds: Use a different email waits for the answer)
+  let _ = m.dispatch(AppAction::UseDifferentEmail)
+  debug_assert(m.login.get() == LoginStage::Code("lin@example.com", "AB12CD"), "held while checked")
+  let _ = m.dispatch(AppAction::LoginRefused(LoginTrouble::CodeRejected("wrong")))
   let _ = m.dispatch(AppAction::UseDifferentEmail)
   debug_assert(m.login.get() == LoginStage::Email && m.trouble.get() == LoginTrouble::NoTrouble, "back to email")
 
@@ -52,7 +56,7 @@ test "sign-out session isolation: clears all previous account state across model
   let _ = m.dispatch(AppAction::TypeEmail("lin@example.com"))
   let _ = m.dispatch(AppAction::AccountLoaded(Account::{ name: "Lin", email: "lin@example.com", workspace: "Work A" }))
   let _ = m.dispatch(AppAction::ChatLoaded("home", [Message::{ id: "m1", from: "", at_ms: 1L, parts: [Part::Said("secret")] }]))
-  let _ = m.dispatch(AppAction::InboxLoaded(InboxFeed::{ rows: fixture_tasks(), unread: ["t-smoke"], has_more: true, loading_more: false }))
+  let _ = m.dispatch(AppAction::InboxLoaded(InboxFeed::{ rows: fixture_tasks(), unread: ["t-smoke"], has_more: true, loading_more: false, more_error: "" }))
   let _ = m.dispatch(AppAction::RouterUnread(4L))
   let _ = m.dispatch(AppAction::OpenPalette)
   let _ = m.dispatch(AppAction::OpenSettings(SettingsTab::Privacy))
@@ -66,7 +70,7 @@ test "sign-out session isolation: clears all previous account state across model
   let _ = m.dispatch(AppAction::OpenPerson(Some("p-kai")))
   let _ = m.dispatch(AppAction::CardPick("q-1", "opt-a"))
   let _ = m.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, Some("t-smoke"))))
-  let _ = m.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded([WorkspaceRef::{ id: "ws_a", name: "Work A" }], "ws_a")))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded([WorkspaceRef::{ id: "ws_a", name: "Work A", kind: "standard", org_name: "", icon_hash: "" }], "ws_a")))
   let _ = m.dispatch(AppAction::Surface(SurfaceAct::Picked(PickFor::PickAttach, [PickedFile::{ name: "secret.txt", size: 12L }])))
   let _ = m.dispatch(AppAction::Surface(SurfaceAct::OpenBrowserTab("https://private.example.com")))
   let _ = m.dispatch(AppAction::Surface(SurfaceAct::MarkReviewDone("t-smoke")))
@@ -96,7 +100,7 @@ test "sign-out session isolation: clears all previous account state across model
   debug_assert(m.account.get() == Account::{ name: "", email: "", workspace: "" }, "account cleared")
   debug_assert(m.tasks.get().length() == 0 && m.chat.get().length() == 0 && m.threads.get().length() == 0, "tasks and chats cleared")
   debug_assert(m.inbox_feed.get().is_none() && m.inbox_unread.get().length() == 0 && m.router_unread.get() == 0L, "inbox and router unread cleared")
-  debug_assert(m.inbox_filter.get().is_none() && !m.inbox_unread_only.get(), "inbox filters cleared")
+  debug_assert(!m.inbox_narrowed(), "inbox filters cleared")
   debug_assert(m.keys.get() == keys_idle, "pending key sequence cleared")
   debug_assert(m.cards.get().length() == 0 && m.palette.get().is_none() && m.new_task.get().is_none(), "cards, palette, new_task cleared")
   debug_assert(m.settings.get().is_none() && m.settings_dialog.get() == SettingsDialog::NoDialog && m.settings_query.get() == "", "settings overlays cleared")
@@ -145,16 +149,17 @@ test "history, recent tasks cap, and defaultHomeView landing vs explicit navigat
   debug_assert(rec2.length() == recent_tasks_kept && rec2[0].id == "t-3" && rec2[1].id == "t-9", "promoted without duplicate")
 
   // defaultHomeView landing (index.test.tsx): applied once while still landing, skipped after explicit navigation.
+  // Under D10 (floating layout on by default), saved "inbox" resolves to Home while "tasks" lands on Tasks.
   let d1 = AppModel::new(route=Route::Login)
   let _ = d1.dispatch(AppAction::SignedIn)
   debug_assert(d1.route.get() == Route::Home, "lands at Home before prefs arrive")
-  let _ = d1.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([("defaultHomeView", "inbox")])))
-  debug_assert(d1.route.get() == Route::Place(Nav::Inbox), "moves to saved defaultHomeView while landing")
+  let _ = d1.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([("defaultHomeView", "tasks")])))
+  debug_assert(d1.route.get() == Route::Tasks(TasksView::Inbox, None, None), "moves to saved defaultHomeView while landing (Split default with floating layout on)")
 
   let d2 = AppModel::new(route=Route::Login)
   let _ = d2.dispatch(AppAction::SignedIn)
   let _ = d2.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
-  let _ = d2.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([("defaultHomeView", "inbox")])))
+  let _ = d2.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([("defaultHomeView", "tasks")])))
   debug_assert(d2.route.get() == Route::Place(Nav::Drive), "explicit navigation preserved when prefs arrive")
 }
 

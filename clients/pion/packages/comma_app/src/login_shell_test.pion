@@ -27,6 +27,8 @@ test "Login journey: email validation & trim, Google pending dedup, OTP normaliz
   m.act(comma_app_state::AppAction::SubmitEmail)
   t.run_shown(200.0)
   debug_assert(fx.contains(comma_app_state::Effect::RequestCode("lin@example.com")), "trimmed email sent")
+  // (the server refuses it: the page takes input again)
+  m.act(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::Refused("Too many attempts")))
   // Google sign-in deduplicates repeated clicks while GooglePending
   t.click(view::Role::Button, label=msg("auth_sign_in_google"))
   t.run_shown(200.0)
@@ -70,6 +72,8 @@ test "Login journey: email validation & trim, Google pending dedup, OTP normaliz
   t.type_text("654321")
   t.run_shown(250.0)
   debug_assert(fx.contains(comma_app_state::Effect::VerifyCode("lin@example.com", "654321")), "retyped 6-digit OTP verified after field sync")
+  // (refused again: Use a different email is free once the check has its answer)
+  m.act(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::CodeRejected("Code expired")))
   // Use a different email returns to address step
   t.click(view::Role::Button, label=msg("auth_use_different_email"))
   t.run_shown(250.0)
@@ -85,8 +89,8 @@ test "Shell & WindowBar: search pill opens palette, Back/Forward reactivity, wor
   let m = comma_app_state::AppModel::new()
   let fx = effects_of(m)
   m.act(surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
-    comma_app_state::WorkspaceRef::{ id: "ws-smoke", name: "Smoke Workspace" },
-    comma_app_state::WorkspaceRef::{ id: "ws-design", name: "Design Studio" },
+    comma_app_state::WorkspaceRef::{ id: "ws-smoke", name: "Smoke Workspace", kind: "standard", org_name: "", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws-design", name: "Design Studio", kind: "standard", org_name: "", icon_hash: "" },
   ], "ws-smoke")))
   m.act(comma_app_state::AppAction::RouterUnread(2L))
   let t = page(m)
@@ -130,18 +134,19 @@ test "Shell & WindowBar: search pill opens palette, Back/Forward reactivity, wor
   t.run_shown(200.0)
   let rail_en = shows(t, msg("nav_tasks"))
   debug_assert(rail_zh && rail_en && zh_tasks != "Tasks", "LeftRail updates live across EN <-> ZH")
-  // Narrow viewport on Home hides rail column (rail_shown = false) and folds deck; ToggleLeftRail toggles left_rail_open
-  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
-  m.act(comma_app_state::AppAction::Resized(480.0, 760.0, 100.0))
-  t.resize(480.0, 760.0)
-  t.run_shown(250.0)
-  debug_assert(!m.rail_shown() && m.folds.get().tasks, "narrow viewport hides rail and folds deck")
+  // Wide viewport: ToggleLeftRail toggles left_rail_open off and back on
   m.act(comma_app_state::AppAction::ToggleLeftRail)
   t.run_shown(200.0)
   debug_assert(!m.left_rail_open.get(), "ToggleLeftRail toggles left_rail_open off")
   m.act(comma_app_state::AppAction::ToggleLeftRail)
   t.run_shown(200.0)
   debug_assert(m.left_rail_open.get(), "ToggleLeftRail toggles left_rail_open back on")
+  // Narrow viewport on Home hides rail column (rail_shown = false) and folds deck
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  m.act(comma_app_state::AppAction::Resized(480.0, 760.0, 100.0))
+  t.resize(480.0, 760.0)
+  t.run_shown(250.0)
+  debug_assert(!m.rail_shown() && m.folds.get().tasks, "narrow viewport hides rail and folds deck")
   t.dispose()
 }
 

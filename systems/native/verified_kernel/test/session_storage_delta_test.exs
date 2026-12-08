@@ -31,7 +31,7 @@ defmodule SalixVerifiedKernel.SessionStorageDeltaTest do
           "do_not_send_to_llm" => %{"context_provider_states" => providers}
         }
       ])
-      |> Session.commit_revision_delta({2, %{}})
+      |> Session.commit_revision_delta(2)
 
     {live, 2, false} = Session.revision_view(committed)
     {:ok, stored} = live |> Session.persist() |> Session.admit()
@@ -169,5 +169,111 @@ defmodule SalixVerifiedKernel.SessionStorageDeltaTest do
 
     assert pending["capability_request_id"] == "request"
     assert pending["capability_retry_at_ms"] == 100
+  end
+
+  test "archive_advance populates archives_add in update delta" do
+    existing = [[1, 1, 1, 64]]
+    next_catalog = [[1, 1, 1, 64], [2, 2, 1, 64]]
+
+    delta =
+      session(%{
+        archived_through: 1,
+        compacted_seq: 2,
+        last_seq: 2,
+        segment_catalog: existing
+      })
+      |> Session.start_revision(5)
+      |> write([
+        %{
+          "type" => "archive_advance",
+          "archived_through" => 2,
+          "segments" => next_catalog
+        }
+      ])
+      |> delta()
+
+    assert delta["archives_add"] == [[2, 2, 1, 64]]
+  end
+
+  test "queuePuts matches the first previous entry when duplicate queue_ids exist" do
+    first = %{
+      "queue_id" => 1,
+      "kind" => "user_message",
+      "dedupe_key" => "k1",
+      "wake" => true,
+      "payload" => %{"content" => "A"}
+    }
+
+    second = %{
+      "queue_id" => 1,
+      "kind" => "user_message",
+      "dedupe_key" => "k1",
+      "wake" => true,
+      "payload" => %{"content" => "B"}
+    }
+
+    delta =
+      session(%{input_queue: [first, second], next_queue_id: 2})
+      |> Session.start_revision(1)
+      |> write([%{"type" => "session_update", "name" => "keep"}])
+      |> delta()
+
+    assert Enum.map(delta["inputs_put"], & &1["payload"]["content"]) == ["B"]
+  end
+
+  test "update revision_delta stays O(1) from 1k to 10k archive segments" do
+    build_cursor = fn count ->
+      catalog = Enum.map(1..count, fn i -> [i, i, 1, 64] end)
+
+      session(%{
+        archived_through: count,
+        compacted_seq: count,
+        last_seq: count,
+        segment_catalog: catalog
+      })
+      |> Session.start_revision(1)
+      |> write([
+        %{"type" => "status", "session_id" => "ses1_0000000000000000001", "status" => "active"}
+      ])
+    end
+
+    batch_once = fn cursor, iters ->
+      started = :erlang.monotonic_time()
+
+      for _ <- 1..iters do
+        d = delta(cursor)
+        assert d["archives_add"] == []
+      end
+
+      :erlang.monotonic_time() - started
+    end
+
+    median = fn values ->
+      sorted = Enum.sort(values)
+      Enum.at(sorted, div(length(sorted), 2))
+    end
+
+    cursor_1k = build_cursor.(1_000)
+    cursor_10k = build_cursor.(10_000)
+
+    for _ <- 1..5 do
+      _ = delta(cursor_1k)
+      _ = delta(cursor_10k)
+    end
+
+    batches =
+      for _ <- 1..9 do
+        t1 = batch_once.(cursor_1k, 20)
+        t10 = batch_once.(cursor_10k, 20)
+        {t1, t10}
+      end
+
+    to_us = &System.convert_time_unit(&1, :native, :microsecond)
+    t_1k = batches |> Enum.map(&elem(&1, 0)) |> median.() |> to_us.()
+    t_10k = batches |> Enum.map(&elem(&1, 1)) |> median.() |> to_us.()
+    ratio = t_10k / max(t_1k, 1)
+
+    assert ratio < 3.0,
+           "expected O(1) revision_delta median ratio < 3.0, got #{Float.round(ratio, 2)} (1k=#{t_1k}us, 10k=#{t_10k}us)"
   end
 end

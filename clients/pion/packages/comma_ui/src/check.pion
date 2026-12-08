@@ -304,9 +304,17 @@ pub fn toggle_node(
     }
     v.reacts(fn() { let (l, r) = edges(); (on(), l, r) }, fn(now : (Bool, Double, Double)) -> Unit {
       let (selected, l, r) = now
-      // (the leading edge first, the trailing one `lag` later)
-      left.go(v, l, comma_tokens::ms_feedback_in, comma_tokens::ease_surface_smooth_out, delay=if selected { lag } else { 0.0 })
-      right.go(v, r, comma_tokens::ms_feedback_in, comma_tokens::ease_surface_smooth_out, delay=if selected { 0.0 } else { lag })
+      // (the leading edge first; the trailing one there `lag` later, gathering its speed over that while: set out `lag`
+      // late at full speed, the knob's stretch would stop dead in one frame)
+      let lead = fn(e : Eased, to : Double) { e.go(v, to, comma_tokens::ms_feedback_in, comma_tokens::ease_surface_smooth_out) }
+      let trail = fn(e : Eased, to : Double) { e.go(v, to, comma_tokens::ms_feedback_in + lag, comma_tokens::ease_soft_in_out) }
+      if selected {
+        lead(right, r)
+        trail(left, l)
+      } else {
+        lead(left, l)
+        trail(right, r)
+      }
     })
     // (slim: the track's `ring-1 ring-inset ring-primary` and the knob's `border border-primary`, both hidden by colour
     // alone while selected or under the pointer)

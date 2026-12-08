@@ -34,10 +34,13 @@ struct MoreLink {
   // The files the composers hold, let go as they are; the keys of the pictures among them last given the model.
   mut kept : Array[KeptFile]
   mut pictures_seen : Array[String]
+  // The dictation whose transcription the model waits on ("" none), and how many were sent (dictation.pion).
+  mut dictating : String
+  mut dictations : Int
 }
 
 fn MoreLink::new() -> MoreLink {
-  MoreLink::{ opened: [], conn_ver: -1, lost: comma_app_state::LostWorkspace::Clear, ws_seen: "", attachments: comma_app_state::ThreadAttachments::new(), kept: [], pictures_seen: [] }
+  MoreLink::{ opened: [], conn_ver: -1, lost: comma_app_state::LostWorkspace::Clear, ws_seen: "", attachments: comma_app_state::ThreadAttachments::new(), kept: [], pictures_seen: [], dictating: "", dictations: 0 }
 }
 
 // Another account (or none): nothing of the one before is kept.
@@ -49,6 +52,7 @@ fn MoreLink::forget(self : MoreLink) -> Unit {
   self.attachments = comma_app_state::ThreadAttachments::new()
   self.kept = []
   self.pictures_seen = []
+  self.dictating = ""
 }
 
 ///|
@@ -106,6 +110,7 @@ fn Bridge::more_from_core(self : Bridge) -> Unit {
   }
   self.attachments_from_core()
   self.keep_files()
+  self.dictation_from_core()
 }
 
 // The core's lost workspace as the notice: the workspace offered instead the person's own, else the first left.
@@ -323,7 +328,11 @@ pub fn Bridge::clear_attachments(self : Bridge) -> Unit {
 pub struct DemoMore {
   // The Inbound API's keys made (id, name, status).
   keys : Array[(String, String, String)]
-  mut imessage_pending : Bool
+  // When each code under way ends (Unix ms, 0 none).
+  mut imessage_until : Int64
+  mut line_until : Int64
+  mut wechat_until : Int64
+  mut signal_until : Int64
   mut tailnet_on : Bool
   mut shared : Bool
   // A Team Workspace made in the demo (`CreateTeam`) and not left since: the account's list names it.
@@ -332,7 +341,7 @@ pub struct DemoMore {
 }
 
 pub fn DemoMore::new() -> DemoMore {
-  DemoMore::{ keys: [("rk_demo", "Zapier", "active")], imessage_pending: false, tailnet_on: false, shared: false, team_joined: false, next: 1 }
+  DemoMore::{ keys: [("rk_demo", "Zapier", "active")], imessage_until: 0L, line_until: 0L, wechat_until: 0L, signal_until: 0L, tailnet_on: false, shared: false, team_joined: false, next: 1 }
 }
 
 fn demo_key(k : (String, String, String)) -> String {
@@ -348,12 +357,28 @@ fn DemoMore::keys_json(self : DemoMore) -> String {
 }
 
 fn DemoMore::imessage_json(self : DemoMore) -> String {
-  let pending = if self.imessage_pending {
-    "{\"code\":\"CM-4821\",\"expires_at\":4102444800,\"transport\":\"photon\",\"sender_handle\":\"+15550100\",\"line_handle\":\"+15550199\"}"
+  let pending = if self.imessage_until > 0L {
+    "{\"code\":\"CM-4821\",\"expires_at\":" + (self.imessage_until / 1000L).to_string() + ",\"transport\":\"photon\",\"sender_handle\":\"+15550100\",\"line_handle\":\"+15550199\"}"
   } else {
     "null"
   }
   "{\"photon_configured\":true,\"connection_active\":false,\"photon_online\":true,\"pending_claim\":" + pending + ",\"link\":null}"
+}
+
+fn DemoMore::line_json(self : DemoMore) -> String {
+  let pending = if self.line_until > 0L { "{\"code\":\"LN-77\",\"expires_at\":" + (self.line_until / 1000L).to_string() + ",\"message_url\":\"https://line.example.com/msg?text=link%20LN-77\"}" } else { "null" }
+  "{\"configured\":true,\"basic_id\":\"@comma-demo\",\"add_friend_url\":\"https://line.example.com/add\",\"connection_active\":false,\"pending_claim\":" + pending + ",\"link\":null}"
+}
+
+fn DemoMore::wechat_json(self : DemoMore) -> String {
+  "{\"connect_id\":\"wx_demo\",\"status\":\"pending\",\"login_status\":\"wait\",\"connection_active\":false,\"qrcode_url\":\"https://wechat.example.com/q/demo\",\"expires_at\":" + (self.wechat_until / 1000L).to_string() + "}"
+}
+
+fn DemoMore::signal_json(self : DemoMore, made~ : Bool = false) -> String {
+  let ends = self.signal_until.to_string()
+  let claims = if self.signal_until > 0L { "{\"claim_id\":\"cl_demo\",\"expires_at\":" + ends + "}" } else { "" }
+  let claim = if made { ",\"claim\":{\"claim_id\":\"cl_demo\",\"code\":\"DEMO\",\"command\":\"comma connect DEMO\",\"number\":\"+15550111\",\"expires_at\":" + ends + "}" } else { "" }
+  "{\"account\":{\"e164\":\"+15550111\"},\"bindings\":[],\"pending_claims\":[" + claims + "]" + claim + "}"
 }
 
 fn DemoMore::tailnet_json(self : DemoMore) -> String {
@@ -389,19 +414,57 @@ pub fn DemoMore::settle(self : DemoMore, h : comma_core::FakeHost, g : String, w
       }
     }
   }
-  // Channels: iMessage waits for its code; LINE, Telegram and Linear are set up but not linked.
+  // Channels: none is linked; each code asked for waits ten minutes, until it is cancelled.
+  let until = h.now() + 600000L
+  // (Linear's paths begin with LINE's: Linear's first)
+  answer("GET", ws + "/integrations/linear", "{\"configured\":true,\"installation\":null,\"member\":null,\"completion_state_policies\":[\"unchanged\",\"in_review\",\"done\"],\"workspace_id\":\"ws_demo\",\"workspace_name\":\"Smoke Workspace\"}")
+  answer("DELETE", ws + "/integrations/linear", "{\"disconnected\":true}")
+  if h.find("POST", ws + "/integrations/line/connect").is_some() {
+    self.line_until = until
+    answer("POST", ws + "/integrations/line/connect", "{}")
+  }
+  if h.find("DELETE", ws + "/integrations/line").is_some() {
+    self.line_until = 0L
+    answer("DELETE", ws + "/integrations/line", "{\"cancelled\":true}")
+  }
+  // (a check's path begins with a start's: the check first)
+  answer("POST", ws + "/integrations/wechat/connect/poll", self.wechat_json())
+  if h.find("POST", ws + "/integrations/wechat/connect").is_some() {
+    self.wechat_until = until
+    answer("POST", ws + "/integrations/wechat/connect", self.wechat_json())
+  }
+  if h.find("DELETE", ws + "/integrations/wechat").is_some() {
+    self.wechat_until = 0L
+    answer("DELETE", ws + "/integrations/wechat", "{\"cancelled\":true}")
+  }
+  answer("GET", ws + "/integrations/wechat", "{\"connection\":null,\"pending\":" + (if self.wechat_until > 0L { self.wechat_json() } else { "null" }) + "}")
+  if h.find("POST", ws + "/integrations/signal/claims").is_some() {
+    self.signal_until = until
+    answer("POST", ws + "/integrations/signal/claims", self.signal_json(made=true))
+  }
+  if h.find("DELETE", ws + "/integrations/signal/").is_some() {
+    self.signal_until = 0L
+    answer("DELETE", ws + "/integrations/signal/", self.signal_json())
+  }
+  answer("GET", ws + "/integrations/signal/number", "{\"override\":null,\"platform\":{\"e164\":\"+15550111\"},\"effective\":{\"e164\":\"+15550111\"}}")
+  // (exactly its path, not the number's)
+  for x in h.waiting() {
+    if x.req.method == "GET" && x.req.path == ws + "/integrations/signal" {
+      h.answer_id(x.id, 200, [], self.signal_json().to_bytes())
+      moved[0] = true
+    }
+  }
   if h.find("POST", ws + "/integrations/imessage/connect").is_some() {
-    self.imessage_pending = true
+    self.imessage_until = until
     answer("POST", ws + "/integrations/imessage/connect", "{}")
   }
   if h.find("DELETE", ws + "/integrations/imessage").is_some() {
-    self.imessage_pending = false
+    self.imessage_until = 0L
     answer("DELETE", ws + "/integrations/imessage", "{\"cancelled\":true}")
   }
   answer("GET", ws + "/integrations/imessage", self.imessage_json())
-  answer("GET", ws + "/integrations/line", "{\"configured\":true,\"basic_id\":\"@comma-demo\",\"add_friend_url\":\"https://line.example.com/add\",\"connection_active\":false,\"pending_claim\":null,\"link\":null}")
+  answer("GET", ws + "/integrations/line", self.line_json())
   answer("GET", ws + "/integrations/telegram", "{\"bot_url\":\"https://t.example.com/comma_demo_bot\",\"bot_username\":\"comma_demo_bot\",\"configured\":true,\"link\":null,\"official_login_available\":true,\"workspace_id\":\"ws_demo\",\"workspace_name\":\"Smoke Workspace\"}")
-  answer("GET", ws + "/integrations/linear", "{\"configured\":true,\"installation\":null,\"member\":null,\"completion_state_policies\":[\"unchanged\",\"in_review\",\"done\"],\"workspace_id\":\"ws_demo\",\"workspace_name\":\"Smoke Workspace\"}")
   answer("DELETE", ws + "/integrations/telegram/connect", "{\"cancelled\":true}")
   answer("POST", ws + "/integrations/telegram/connect", "{\"authorization_url\":\"https://login.example.com/telegram?state=tg-demo\",\"expires_in_seconds\":600,\"workspace_id\":\"ws_demo\"}")
   answer("POST", ws + "/integrations/linear/connect", "{\"authorization_url\":\"https://linear.example.com/oauth?state=ln-demo\",\"expires_at\":\"2030-01-01T00:00:00Z\"}")
@@ -461,6 +524,9 @@ pub fn DemoMore::settle(self : DemoMore, h : comma_core::FakeHost, g : String, w
   answer("GET", ws + "/team-admin/members", DEMO_MEMBERS)
   answer("PATCH", ws + "/team-admin/", "{}")
   answer("POST", ws + "/team-admin/members", "{}")
+  answer("DELETE", ws + "/team-admin/members/", "{}")
+  answer("GET", ws + "/coding/sandbox/keepalive", "{\"active\":false,\"until\":null,\"task_count\":0,\"task_ids\":[],\"eligible\":true,\"quota\":{\"limit\":2,\"occupied\":0},\"member_cap_credits\":null,\"member_remaining_credits\":null}")
+  answer("POST", ws + "/coding/sandbox/keepalive/release", "{\"active\":false,\"until\":null,\"task_count\":0,\"task_ids\":[],\"eligible\":true,\"quota\":{\"limit\":2,\"occupied\":0},\"released\":2}")
   answer("GET", ws + "/coding/tasks/", "{\"active\":false,\"keepalive_until\":null,\"sandbox_kind\":\"coding_sandbox\",\"eligible\":true,\"quota\":{\"limit\":2,\"occupied\":0}}")
   answer("PUT", ws + "/coding/tasks/", "{\"keepalive_until\":\"2030-01-08T00:00:00Z\",\"quota\":{\"limit\":2,\"occupied\":1}}")
   answer("DELETE", ws + "/coding/tasks/", "{\"keepalive_until\":null,\"quota\":{\"limit\":2,\"occupied\":0}}")

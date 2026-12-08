@@ -251,7 +251,7 @@ test "reveal: shown once its save lands; a refused save shows nothing, now or fo
   let shown : Array[String] = []
   let h = MoreHost::new(b, reveal=fn(p : String) { shown.push(p); true })
   let f = comma_app_state::DriveFile::{ id: "f-notes", space: "s1", path: [], name: "notes.md", folder: false, size: 8L, modified_ms: 0L, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "" }
-  let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded([comma_app_state::DriveSpace::{ id: "s1", name: "Drive", remote: true, synced: true }], [f]))
+  let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded([comma_app_state::DriveSpace::{ id: "s1", name: "Drive", remote: true, synced: true, writable: true }], [f]))
   let surf = fn(a : comma_app_state::SurfaceAct) { let _ = m.dispatch(comma_app_state::AppAction::Surface(a)) }
   // (Reveal asked: the save that follows it is the one shown; here it is refused)
   h.reveals.push(("f-notes", h.last_transfer(), 0))

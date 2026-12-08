@@ -162,18 +162,19 @@ pub let routines_none : RoutinesFeed = RoutinesFeed::{
 }
 
 ///|
-/// What Tasks narrows its list to besides the status: labels, origins (the filter menu's "platform") and client
-/// platforms; an empty set narrows nothing.
+/// What Tasks narrows its list to (TasksRoute.tsx FilterEdits, TaskWorkspace's selected statuses): for each section
+/// that narrows (`task_by_status` … `task_by_client_platform`, task_filter.pion), the choices it lets through; and for
+/// each date (`created`, `updated`) the window it must lie in (useTaskDateFilter.tsx TaskDateSelection). A section not
+/// listed, and a date not listed, lets every Task through.
 #derive(Eq, Debug)
 pub struct TaskFacetChoice {
-  labels : Array[String]
-  origins : Array[String]
-  client_platforms : Array[String]
+  narrowed : Array[(String, Array[String])]
+  dates : Array[(String, String)]
 }
 
 ///|
-/// No facet chosen.
-pub let task_facets_none : TaskFacetChoice = TaskFacetChoice::{ labels: [], origins: [], client_platforms: [] }
+/// Nothing narrowed.
+pub let task_facets_none : TaskFacetChoice = TaskFacetChoice::{ narrowed: [], dates: [] }
 
 ///|
 /// What the Tasks filter offers (comma_core `task_facet_options`): each label, origin and client platform of the
@@ -216,13 +217,16 @@ pub struct TaskPaging {
 }
 
 ///|
-/// Where a new Task runs: Comma's cloud; a still.fail device's station (device, station: "" the device's own); or a
-/// repository checked out in a coding sandbox (owner, name, base ref: "" the default branch).
+/// Where a new Task runs: Comma's cloud; a still.fail device's station (device, station: "" the device's own); a
+/// repository checked out in a coding sandbox (owner, name, base ref: "" the default branch); or one of the account's
+/// own Comma Stations by its id (an enrolled station or a computer's, under Your devices: reached only over the
+/// device mesh, which this app has not, so a Task cannot be made there from it).
 #derive(Eq, Debug)
 pub enum NewTaskTarget {
   TargetCloud
   TargetStation(String, String)
   TargetRepo(String, String, String)
+  TargetComputer(String)
 }
 
 ///|
@@ -422,6 +426,7 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
       self.recommendations.set(self.without_hidden(f))
       none
     }
+    AppAction::StartRecommendations => [Effect::StartRecommendations]
     AppAction::RefreshRecommendations => {
       let f = signals::untracked(fn() { self.recommendations.get() })
       if f.refreshing {
@@ -491,7 +496,18 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
           } else {
             none
           }
-        None => none
+        None =>
+          if signals::untracked(fn() { self.split.inline_stage.get() }) != NewTaskStage::NewTaskStarting {
+            match t {
+              NewTaskTarget::TargetStation(device, station) => self.remember_station(device, station)
+              _ => ()
+            }
+            self.split.inline_target.set(t)
+            self.split.inline_stage.set(NewTaskStage::NewTaskEditing)
+            [Effect::KeepNewTaskChoice(new_task_place_code(t), new_task_model_code(signals::untracked(fn() { self.split.inline_model.get() })))]
+          } else {
+            none
+          }
       }
     AppAction::NewTaskDevicesLoaded(ds) => {
       self.new_task_devices.set(ds)
@@ -2078,66 +2094,3 @@ pub fn is_plain_prose(p : Prose) -> Bool {
   }
 }
 
-// (a dotted IPv4 address's four parts, None when the host is not one)
-fn ipv4_parts(host : String) -> Option[Array[Int]] {
-  let parts : Array[Int] = []
-  let mut v = 0
-  let mut digits = 0
-  for i in 0..<(host.length() + 1) {
-    if i == host.length() || host.code_unit_at(i) == 0x2E {
-      if digits == 0 || v > 255 {
-        return None
-      }
-      parts.push(v)
-      v = 0
-      digits = 0
-    } else {
-      let c = host.code_unit_at(i)
-      if c < 0x30 || c > 0x39 || digits >= 3 {
-        return None
-      }
-      v = v * 10 + (c - 0x30)
-      digits += 1
-    }
-  }
-  if parts.length() == 4 { Some(parts) } else { None }
-}
-
-///|
-/// Whether a media row's picture may be fetched for its thumbnail (P2-040, over the contract's credential-free
-/// `https`): https only, no user in its address, and no host of this machine or its network (localhost, a `.local`,
-/// `.internal` or `.lan` name, a name without a dot, a loopback, private, link-local or carrier-grade IPv4 address, an
-/// IPv6 literal).
-pub fn safe_thumbnail_url(u : String) -> Bool {
-  if !starts_with_ci(u, 0, "https://") {
-    return false
-  }
-  let rest = u.slice(8, u.length())
-  let mut end = 0
-  while end < rest.length() {
-    let c = rest.code_unit_at(end)
-    if c == 0x2F || c == 0x3F || c == 0x23 || c == 0x5C {
-      break
-    }
-    end += 1
-  }
-  let authority = rest.slice(0, end)
-  if authority == "" || authority.contains("@") || authority.starts_with("[") {
-    return false
-  }
-  let mut colon = -1
-  for i in 0..<authority.length() {
-    if authority.code_unit_at(i) == 0x3A {
-      colon = i
-    }
-  }
-  let named = ascii_lower_of(if colon >= 0 { authority.slice(0, colon) } else { authority })
-  let host = if named.ends_with(".") { named.slice(0, named.length() - 1) } else { named }
-  if host == "" || !host.contains(".") || host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".internal") || host.ends_with(".lan") {
-    return false
-  }
-  match ipv4_parts(host) {
-    Some(p) => !(p[0] == 0 || p[0] == 10 || p[0] == 127 || (p[0] == 169 && p[1] == 254) || (p[0] == 172 && p[1] >= 16 && p[1] <= 31) || (p[0] == 192 && p[1] == 168) || (p[0] == 100 && p[1] >= 64 && p[1] <= 127))
-    None => true
-  }
-}

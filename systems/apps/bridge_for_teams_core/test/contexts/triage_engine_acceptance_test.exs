@@ -149,8 +149,13 @@ defmodule BridgeForTeams.TriageEngineAcceptanceTest do
 
     defp product_decision(messages, opts) do
       silence =
-        opts["response_format"]["schema"]["properties"]["communication"]["anyOf"]
-        |> Enum.find(&(get_in(&1, ["properties", "kind", "enum"]) == ["silence"]))
+        case opts["response_format"]["schema"]["properties"]["communication"] do
+          %{"anyOf" => variants} ->
+            Enum.find(variants, &(get_in(&1, ["properties", "kind", "enum"]) == ["silence"]))
+
+          %{} = direct ->
+            direct
+        end
 
       snapshot =
         messages |> Enum.find(&(&1.role == "user")) |> Map.fetch!(:content) |> Jason.decode!()
@@ -158,12 +163,19 @@ defmodule BridgeForTeams.TriageEngineAcceptanceTest do
       source = List.last(snapshot["slack_context"]["messages"])["source_ref"]
       assert source in silence["properties"]["source_refs"]["items"]["enum"]
 
+      reason =
+        silence
+        |> get_in(["properties", "reason", "enum"])
+        |> List.wrap()
+        |> List.first()
+        |> Kernel.||("no_actionable_request")
+
       {:final,
        Jason.encode!(%{
          "schema" => "comma.triage-product-decision.v2",
          "communication" => %{
            "kind" => "silence",
-           "reason" => "no_actionable_request",
+           "reason" => reason,
            "source_refs" => [source]
          },
          "companion_reaction" => nil,
@@ -420,26 +432,17 @@ defmodule BridgeForTeams.TriageEngineAcceptanceTest do
     assert Triage.ledger_records(fresh) == [run]
     assert {:ok, ^run} = Triage.replay(fresh, run["run_id"])
 
-    ## 3. Authorized meeting facts keep ordinary names, links, and paths.
+    ## 3. Ordinary intake skips unused enrichment (meetings, trajectory,
+    ##    sourced context) while preserving project, members, Worker, and
+    ##    any bounded retained context.
 
-    projected_bytes = run["input_snapshot"]["canonical_snapshot_bytes"]
-    ledger_bytes = Jason.encode!(run)
     raw_memory = raw_product_memory!(fence)
-    raw_memory_text = Enum.map_join(raw_memory["facts"], "\n", & &1["text"])
 
-    # Check source presence as well as the resulting model input.
-    assert raw_memory_text =~ Fixture.raw_meeting_url()
-    assert raw_memory_text =~ Fixture.raw_meeting_path()
-    assert Enum.any?(raw_memory["facts"], &(&1["text"] =~ Fixture.raw_meeting_email()))
+    assert Enum.map(raw_memory["facts"], & &1["kind"]) == ["available_investigation_worker"]
+    assert Enum.filter(raw_memory["source_refs"], &String.starts_with?(&1, "meeting://")) == []
 
-    for literal <- Fixture.raw_meeting_literals() do
-      assert projected_bytes =~ literal
-      assert ledger_bytes =~ literal
-    end
-
-    ## 4. The B3 agreement: the freeze's own memory source_refs are exactly what
-    ##    the verifier rebuilds from the facts, despite the in-progress,
-    ##    scheduled, and blank-summary meetings in the same group.
+    ## 4. The B3 agreement: the freeze's own memory source_refs match what
+    ##    the verifier rebuilds from the facts.
 
     assert raw_memory["source_refs"] ==
              IdentityContract.raw_memory_source_refs(
@@ -451,31 +454,11 @@ defmodule BridgeForTeams.TriageEngineAcceptanceTest do
     assert IdentityContract.valid_raw_memory?(raw_memory, %{"project_status" => "active"})
     assert length(raw_memory["members"]) == 3
 
-    # The one place this chain correlates a product member with the people in
-    # the thread: every action-item owner named in a meeting summary resolved to
-    # a real membership row, and travels into the model as that member's alias
-    # rather than as a name.
     projected_memory = get_in(run, ["input_snapshot", "snapshot", "team_project_memory"])
-    member_refs = Enum.map(projected_memory["members"], & &1["entity_ref"])
-    assert length(member_refs) == 3
+    assert length(projected_memory["members"]) == 3
+    assert Enum.map(projected_memory["facts"], & &1["kind"]) == ["available_investigation_worker"]
 
-    owner_refs =
-      projected_memory["facts"]
-      |> Enum.map(& &1["owner_ref"])
-      |> Enum.reject(&is_nil/1)
-      |> Enum.uniq()
-
-    assert length(owner_refs) == 3
-    assert Enum.all?(owner_refs, &(&1 in member_refs))
-
-    ## 5. Only the six fact-bearing meetings contributed a ref; the six that
-    ##    produced no fact contributed none, and none of them cost the run.
-
-    meeting_refs = Enum.filter(raw_memory["source_refs"], &String.starts_with?(&1, "meeting://"))
-    assert length(meeting_refs) == 6
-    assert Enum.uniq(meeting_refs) == meeting_refs
-
-    ## 6. Zero external effects.
+    ## 5. Zero external effects.
 
     # The only Slack method this whole chain reached is the authorized read.
     assert Fixture.collected_source_reads() |> Enum.map(&elem(&1, 0)) == [
@@ -511,6 +494,158 @@ defmodule BridgeForTeams.TriageEngineAcceptanceTest do
     SystemsRuntime.Proc.sleep(200)
     assert Fixture.collected_source_reads() == []
     assert Triage.ledger_records(server) == [run]
+  end
+
+  test "non-intake evaluator run freezes authorized meeting facts and resolves member owner aliases",
+       ctx do
+    %{authority: authority, project: project} = ctx
+
+    assert {:ok, meetings} = Meetings.list_triage_meetings(project, limit: 25)
+    assert length(meetings) == 12
+
+    namespace = "triage-non-intake-meetings-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    server =
+      start_engine!(
+        namespace,
+        [debounce_ms: 20],
+        LaterEvidenceProvider,
+        %{"expected_evidence" => hd(Fixture.raw_meeting_literals())}
+      )
+
+    other_directed_text = "<@U_PENG> 谁在跟进 Atlas 登录事故？"
+
+    Fixture.put_thread([
+      Fixture.mirrored_message(Fixture.root_ts(), "U_LIN", "Atlas 登录事故还需要确认处理人"),
+      Fixture.mirrored_message(ts(2), "U_LIN", other_directed_text)
+    ])
+
+    Fixture.admit_reply!(server, authority, "Ev-other-directed", ts(2), other_directed_text)
+
+    run = Fixture.await_run!(server)
+    assert run["authoritative"] == true
+    assert run["status"] == "evaluated"
+    assert run["evaluator"]["request_count"] == 1
+    assert_received {:stub_provider_called, _tools}
+
+    fence = load_fence!(namespace, scope(authority), run["generation"])
+    projected_bytes = run["input_snapshot"]["canonical_snapshot_bytes"]
+    ledger_bytes = Jason.encode!(run)
+    raw_memory = raw_product_memory!(fence)
+    raw_memory_text = Enum.map_join(raw_memory["facts"], "\n", & &1["text"])
+
+    assert raw_memory_text =~ Fixture.raw_meeting_url()
+    assert raw_memory_text =~ Fixture.raw_meeting_path()
+    assert Enum.any?(raw_memory["facts"], &(&1["text"] =~ Fixture.raw_meeting_email()))
+
+    for literal <- Fixture.raw_meeting_literals() do
+      assert projected_bytes =~ literal
+      assert ledger_bytes =~ literal
+    end
+
+    assert raw_memory["source_refs"] ==
+             IdentityContract.raw_memory_source_refs(
+               get_in(raw_memory, ["project", "source_ref"]),
+               Enum.map(raw_memory["members"], & &1["source_ref"]),
+               raw_memory["facts"]
+             )
+
+    assert IdentityContract.valid_raw_memory?(raw_memory, %{"project_status" => "active"})
+
+    projected_memory = get_in(run, ["input_snapshot", "snapshot", "team_project_memory"])
+    member_refs = Enum.map(projected_memory["members"], & &1["entity_ref"])
+    assert length(member_refs) == 3
+
+    owner_refs =
+      projected_memory["facts"]
+      |> Enum.map(& &1["owner_ref"])
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+
+    assert length(owner_refs) == 3
+    assert Enum.all?(owner_refs, &(&1 in member_refs))
+
+    meeting_refs = Enum.filter(raw_memory["source_refs"], &String.starts_with?(&1, "meeting://"))
+    assert length(meeting_refs) == 6
+    assert Enum.uniq(meeting_refs) == meeting_refs
+  end
+
+  @tag :worker_context_completion
+  test "ordinary intake preserves retained follow-up context for Worker read_context and follow-up updates",
+       %{authority: authority, project: project} do
+    first_namespace = "intake-follow-up-create-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    first = start_engine!(first_namespace, debounce_ms: 20)
+
+    first_text = "明天提醒我跟进 Atlas 登录事故"
+    Fixture.put_thread([Fixture.mirrored_message(Fixture.root_ts(), "U_LIN", first_text)])
+    Fixture.admit_root!(first, authority, "Ev-followup-create", first_text)
+    first_run = Fixture.await_run!(first)
+
+    complete_worker_context!(first_namespace, first_run, authority, %{
+      "kind" => "follow_up",
+      "subject" => "Atlas 登录事故跟进",
+      "value" => "明天跟进 Atlas 登录事故",
+      "confidence" => "explicit",
+      "recheck_after_hours" => 12,
+      "follow_up_basis" => "reminder_confirmed"
+    })
+
+    assert {:ok, [created]} = TriageProductRuntime.list_context(project.id)
+    assert created.state == :active
+    original_schedule_id = created.payload["schedule_id"]
+    assert is_binary(original_schedule_id) and original_schedule_id != ""
+    context_ref = "triage-context://" <> created.entry_id
+
+    second_namespace =
+      "intake-follow-up-update-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    second = start_engine!(second_namespace, debounce_ms: 20)
+
+    second_text = "Atlas 登录事故改为后天再跟进"
+
+    Fixture.put_thread([
+      Fixture.mirrored_message(Fixture.root_ts(), "U_LIN", first_text),
+      Fixture.mirrored_message(ts(2), "U_LIN", second_text)
+    ])
+
+    Fixture.admit_reply!(second, authority, "Ev-followup-update", ts(2), second_text)
+    second_run = Fixture.await_run!(second)
+
+    second_fence = load_fence!(second_namespace, scope(authority), second_run["generation"])
+    second_raw_memory = raw_product_memory!(second_fence)
+
+    assert Enum.filter(second_raw_memory["source_refs"], &String.starts_with?(&1, "meeting://")) ==
+             []
+
+    assert Enum.any?(second_raw_memory["facts"], fn fact ->
+             fact["kind"] == "retained_follow_up" and fact["source_ref"] == context_ref
+           end)
+
+    entries =
+      complete_worker_context!(second_namespace, second_run, authority, fn read_entries ->
+        assert Enum.any?(read_entries, &(&1["source_ref"] == context_ref))
+
+        [
+          %{
+            "kind" => "follow_up",
+            "subject" => "Atlas 登录事故跟进",
+            "value" => "后天跟进 Atlas 登录事故",
+            "confidence" => "explicit",
+            "recheck_after_hours" => 48,
+            "follow_up_action" => "update",
+            "follow_up_ref" => context_ref,
+            "follow_up_basis" => "reminder_confirmed"
+          }
+        ]
+      end)
+
+    assert Enum.any?(entries, &(&1["source_ref"] == context_ref))
+
+    assert {:ok, [updated]} = TriageProductRuntime.list_context(project.id)
+    assert updated.entry_id == created.entry_id
+    assert updated.state == :active
+    assert updated.payload["schedule_id"] == original_schedule_id
+    assert updated.payload["value"] == "后天跟进 Atlas 登录事故"
   end
 
   @tag :worker_context_completion
@@ -813,6 +948,11 @@ defmodule BridgeForTeams.TriageEngineAcceptanceTest do
       Enum.map(context["entries"], & &1["source_ref"]) ++
         [List.last(source["messages"])["source_ref"]]
 
+    candidates =
+      if is_function(candidate, 1),
+        do: candidate.(context["entries"]),
+        else: List.wrap(candidate)
+
     assert {:ok, %{"accepted" => true}} =
              call.("internal.triage.complete", %{
                "source_snapshot" => source["source_snapshot"],
@@ -820,8 +960,7 @@ defmodule BridgeForTeams.TriageEngineAcceptanceTest do
                  "kind" => "silence",
                  "reason" => "The evidence only changes retained context.",
                  "source_refs" => [],
-                 "context_candidates" =>
-                   Enum.map(List.wrap(candidate), &Map.put(&1, "source_refs", refs))
+                 "context_candidates" => Enum.map(candidates, &Map.put(&1, "source_refs", refs))
                }
              })
 
@@ -834,6 +973,7 @@ defmodule BridgeForTeams.TriageEngineAcceptanceTest do
              end)
 
     refute_receive {:slack_reply_posted, _}
+    context["entries"]
   end
 
   test "Stage-1 intake gate silences ambient chatter without creating a Worker Task or waking CMFT Router, and fails open on error",

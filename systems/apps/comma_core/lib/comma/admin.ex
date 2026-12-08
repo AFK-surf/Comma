@@ -512,6 +512,12 @@ defmodule Comma.Admin do
 
   def delete_user(_actor_user, _user_id), do: {:error, :not_found}
 
+  @doc """
+  Read-only projection of a user's deletion eligibility, 4-stage async erasure
+  progress, required manual checks, and sanitized summary-only GDPR reply drafts.
+  """
+  def get_user_deletion(user_id), do: Comma.Admin.AccountDeletionStatus.get(user_id)
+
   defp delete_user_in_tx(user_id) do
     case Comma.AccountDeletion.delete_now_in_tx(user_id) do
       {:ok, effects} ->

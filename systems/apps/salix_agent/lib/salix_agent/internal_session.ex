@@ -187,6 +187,17 @@ defmodule SalixAgent.InternalSession do
   defdelegate commit_revision_delta(cursor, revision), to: Kernel
 
   @doc false
+  defdelegate rebase_archive_commit(
+                cursor,
+                revision,
+                expected_through,
+                new_through,
+                added_catalog,
+                added_refs
+              ),
+              to: Kernel
+
+  @doc false
   defdelegate add_input_hits(cursor, hits), to: Kernel
 
   @doc false

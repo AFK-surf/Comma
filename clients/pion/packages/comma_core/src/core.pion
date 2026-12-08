@@ -27,12 +27,19 @@ enum Pending {
   GoogleComplete(Int)
   LinkVerify(Int)
   Revoke(String)
+  CookieSignOut(Int)
+  GuestAvailability
+  GuestChallenge(Int, Int)
+  GuestCreate(Int, Int)
+  GuestHandoff(Int)
+  GuestImport(Int)
   Profile(Int)
   Workspaces(Int)
   Bootstrap(Int)
   Messages(Int, String, Bool)
   SendMsg(Int, String, String)
   TaskList(Int, String)
+  StationTaskList(Int, String, Int)
   // The requests of this wave's areas (live.pion).
   Live(Int, LiveReq)
   // Mini Apps' requests (miniapps.pion).
@@ -47,6 +54,12 @@ enum Pending {
   Public(Int, PublicReq)
   // Sharing, Team Workspaces, a Task's sandbox and System Files (team.pion): (generation, epoch, request).
   Team(Int, Int, TeamReq)
+  // The Task Feed (task_feed.pion): (generation, request).
+  Feed(Int, FeedReq)
+  // A Task's details and the sidebar's tabs (task_work.pion): (generation, request).
+  Work(Int, WorkReq)
+  // Onboarding Router assistant rename (onboarding_guest.pion).
+  Rename(Int, RenameReq)
 }
 
 enum VaultPending {
@@ -60,6 +73,11 @@ enum VaultPending {
   Revoked
   Release
   DrainRead
+  // The accounts kept signed in: the active one set aside (`keep`), a kept one made active (its email), a kept one
+  // signed out of this device (its email).
+  KeepChange(Int)
+  ActivateChange(Int, String)
+  ForgetChange(String)
 }
 
 enum Timer {
@@ -76,11 +94,22 @@ enum Timer {
   DraftFlush
   // The command palette's words stayed typed long enough to be asked (`search.ts` DEBOUNCE_MS); (the search state's epoch, its query's turn).
   PaletteSearch(Int, Int)
+  // A watched pull request's status read again (task_work.pion): (generation, Task).
+  PullWatch(Int, String)
+  // Session history live SSE stream reconnect (session_history.pion): (lease_gen, history_gen).
+  HistoryReconnect(Int, Int)
+  // Cooperative non-blocking Web Guest PoW batch: (epoch, round, challenge, next_nonce).
+  GuestPowStep(Int, Int, comma_protocol::GuestPowChallenge, Int)
+  // Subscription OAuth device-code poll (workspace_extra.pion): (extra_epoch, sign_in_gen, attempt_id).
+  SignInPoll(Int, Int, String)
+  // Chat credit warning periodic poll (`useCreditWarning.ts`, 60s): (lease_gen, workspace_id).
+  CreditWarningPoll(Int, String)
 }
 
 enum AttemptKind {
   Email
   Google
+  Guest
 }
 
 struct Attempt {
@@ -133,6 +162,9 @@ pub struct ChatState {
   mut reply_to : Option[String]
   reply_for : Map[String, String]
   mut participant_status : Option[comma_protocol::ParticipantStatus]
+  // The round's live Activity frame (conversationChannel.ts `activity`): set by a running or failed frame, gone with
+  // the round's idle frame, its reply landing, or the stream opened again.
+  mut activity : Option[comma_protocol::ChatActivity]
 }
 
 pub enum BootstrapStatus {
@@ -143,6 +175,10 @@ pub enum BootstrapStatus {
 
 pub struct TasksState {
   mut items : Array[comma_protocol::TaskConversation]
+  mut station_items : Array[comma_protocol::TaskConversation]
+  mut station_loading : Bool
+  mut station_dirty : Bool
+  mut station_ws_gen : Int
   mut loading : Bool
   mut error : Option[String]
   mut stream_id : Option[Int]
@@ -181,8 +217,21 @@ pub struct Core {
   mut epoch : Int
   mut attempt : Option[Attempt]
   mut active_ref : Option[String]
+  // The accounts the store keeps signed in beside the active one, as it last said (multi-account).
+  mut kept_accounts : Array[BearerCredential]
+  // What the last account change said, counted so each is told once: (its turn, what: switched | add_failed |
+  // switch_failed | sign_out_failed, the email it is about).
+  mut account_note : (Int, String, String)
   mut gate_open : Bool
   mut last_auth_error : Option[String]
+  // Moves on every sign-in error told (the same code twice is two refusals) and every code asked for or gone back to.
+  mut auth_error_rev : Int
+  mut challenge_rev : Int
+  // An address the server said to wait on (429 `retry-after`) and until when, on the core's clock (lifecycle.ts
+  // `#cooldown`).
+  mut email_cooldown : Option[(String, Int64)]
+  // The language the pages speak (a BCP 47 tag): the Google sign-in's browser return page is in it.
+  mut page_locale : String
   mut issued_unresolved : Array[String]
   mut draining : Bool
   mut drain_pass : Int
@@ -238,15 +287,31 @@ pub struct Core {
   mut sug : SugState
   mut rec : RecState
   mut devices : DevicesState
+  // A Task's details changed by hand, its run and Worker sessions (task_places.pion).
+  mut task_edits : TaskEditsState
   // Channels and MCP servers (connectors.pion).
   mut conn : ConnState
   // The chat's files, search, mentions and Tasks together (chat_more.pion).
   mut chatx : ChatXState
   // Sharing, Team Workspaces, a Task's sandbox and System Files (team.pion).
   mut team : TeamState
+  // The Task Feed (task_feed.pion).
+  mut feed : TaskFeedState
+  // A Task's details and the sidebar's tabs (task_work.pion).
+  mut work : TaskWorkState
   // Each listed workspace's kind and organization, and the workspace worked in lost (workspace_lost.pion).
-  mut ws_meta : Map[String, (String, String)]
+  mut ws_meta : Map[String, (String, String, String)]
   mut lost_ws : Option[LostWorkspaceInfo]
+  // Onboarding Router rename (onboarding_guest.pion).
+  mut rename : RenameCoreState
+  // Web Guest mode (P2-207) & Web Cookie lifecycle serialization.
+  mut guest_available : Bool
+  mut guest_imports : Int
+  mut guest_import_in_flight : Bool
+  mut guest_handoff_in_flight : Bool
+  mut guest_handoff_uncertain : Bool
+  mut web_cookie_auth_in_flight : Int
+  mut web_cookie_reconcile_in_flight : Bool
 }
 
 pub fn default_settings() -> Settings {
@@ -260,6 +325,10 @@ pub fn Core::now_ms(self : Core) -> Int64 {
 fn new_tasks_state() -> TasksState {
   TasksState::{
     items: [],
+    station_items: [],
+    station_loading: false,
+    station_dirty: false,
+    station_ws_gen: 0,
     loading: false,
     error: None,
     stream_id: None,
@@ -301,8 +370,14 @@ pub fn Core::new(info : HostInfo) -> Core {
     epoch: 0,
     attempt: None,
     active_ref: None,
+    kept_accounts: [],
+    account_note: (0, "", ""),
     gate_open: false,
     last_auth_error: None,
+    auth_error_rev: 0,
+    challenge_rev: 0,
+    email_cooldown: None,
+    page_locale: "en",
     issued_unresolved: [],
     draining: false,
     drain_pass: 0,
@@ -344,11 +419,22 @@ pub fn Core::new(info : HostInfo) -> Core {
     sug: new_sug_state(),
     rec: new_rec_state(),
     devices: new_devices_state(),
+    task_edits: new_task_edits(),
     conn: new_conn_state(),
     chatx: new_chatx_state(),
     team: new_team_state(),
+    feed: new_task_feed(),
+    work: new_task_work(),
     ws_meta: Map::new(),
     lost_ws: None,
+    rename: RenameCoreState::new(),
+    guest_available: false,
+    guest_imports: 0,
+    guest_import_in_flight: false,
+    guest_handoff_in_flight: false,
+    guest_handoff_uncertain: false,
+    web_cookie_auth_in_flight: 0,
+    web_cookie_reconcile_in_flight: false,
   }
   core.snapshot = comma_protocol::SessionSnapshot::{ ..core.snapshot, authority_instance_id: core.random_id("auth") }
   core
@@ -412,15 +498,30 @@ fn Core::cancel_timer(self : Core, id : Int) -> Unit {
   }
 }
 
+fn Core::push_web_cookie_headers(self : Core, headers : Array[(String, String)], expected : String) -> Unit {
+  if !self.is_web_cookie() {
+    return
+  }
+  headers.push((comma_protocol::SESSION_TRANSPORT_HEADER, comma_protocol::SESSION_TRANSPORT_COOKIE))
+  headers.push((comma_protocol::SESSION_LIFECYCLE_VERSION_HEADER, comma_protocol::SESSION_LIFECYCLE_VERSION_VALUE))
+  headers.push((comma_protocol::EXPECTED_AUTH_SESSION_HEADER, expected))
+}
+
 fn Core::base_headers(self : Core) -> Array[(String, String)] {
   let h : Array[(String, String)] = [("accept", "application/json")]
   for x in comma_protocol::client_headers(Some(self.info.client)) {
     h.push(x)
   }
+  if self.is_web_cookie() {
+    match self.lease() {
+      Some(l) => self.push_web_cookie_headers(h, l.session_id)
+      None => ()
+    }
+  }
   h
 }
 
-// An auth request (no lease): `#request` of electron-lifecycle.ts.
+// An auth request (no lease): `#request` of electron-lifecycle.ts (or Cookie transport on Web).
 fn Core::auth_request(
   self : Core,
   method : String,
@@ -428,12 +529,32 @@ fn Core::auth_request(
   body : Option[json::Json],
   credential : Option[String],
   p : Pending,
+  expected_session~ : Option[String] = None,
 ) -> Int {
   let id = self.fresh_id()
-  let headers : Array[(String, String)] = [
-    ("accept", "application/json"),
-    (comma_protocol::SESSION_TRANSPORT_HEADER, comma_protocol::SESSION_TRANSPORT_BEARER),
-  ]
+  let headers : Array[(String, String)] = [("accept", "application/json")]
+  if self.is_web_cookie() {
+    let expected = match expected_session {
+      Some(s) => s
+      None =>
+        if path == comma_protocol::AUTH_SESSION_PATH {
+          match self.lease() {
+            Some(l) => l.session_id
+            None => comma_protocol::EXPECTED_SESSION_UNKNOWN
+          }
+        } else {
+          comma_protocol::EXPECTED_SESSION_NONE
+        }
+    }
+    self.push_web_cookie_headers(headers, expected)
+    match p {
+      Pending::EmailVerify(_) | Pending::LinkVerify(_) | Pending::GoogleComplete(_) | Pending::GuestCreate(_, _) =>
+        self.web_cookie_auth_in_flight = self.web_cookie_auth_in_flight + 1
+      _ => ()
+    }
+  } else {
+    headers.push((comma_protocol::SESSION_TRANSPORT_HEADER, comma_protocol::SESSION_TRANSPORT_BEARER))
+  }
   let b = match body {
     Some(j) => {
       headers.push(("content-type", "application/json"))
@@ -467,7 +588,7 @@ fn Core::api_request_within(
     Some(lease) => {
       let id = self.fresh_id()
       let headers = self.base_headers()
-      if path.starts_with(comma_protocol::AUTH_PATH_PREFIX) {
+      if path.starts_with(comma_protocol::AUTH_PATH_PREFIX) && !self.is_web_cookie() {
         headers.push((comma_protocol::SESSION_TRANSPORT_HEADER, comma_protocol::SESSION_TRANSPORT_BEARER))
       }
       let b = match body {
@@ -495,6 +616,7 @@ fn Core::open_stream(self : Core, path : String) -> Option[Int] {
       for x in comma_protocol::client_headers(Some(self.info.client)) {
         headers.push(x)
       }
+      self.push_web_cookie_headers(headers, lease.session_id)
       self.emit(Effect::OpenStream(id, HttpRequest::{ method: "GET", path, headers, body: None, lease: Some(lease), credential: None }))
       Some(id)
     }
@@ -543,6 +665,8 @@ pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
   }
   // (the shown suggestions follow their conversation's tail and busy state, whatever moved it)
   self.observe_suggestions()
+  // (the shown Task Feed follows the workspace's Tasks)
+  self.observe_task_feed()
   let out = self.out
   self.out = []
   out
@@ -550,13 +674,19 @@ pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
 
 fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
   match cmd {
-    CoreCmd::RequestEmailCode(email) => self.request_email_code(email)
+    CoreCmd::RequestEmailCode(email) => self.request_email_code(email, false)
+    CoreCmd::ResendEmailCode(email) => self.request_email_code(email, true)
+    CoreCmd::SetPageLocale(tag) => self.page_locale = tag
     CoreCmd::VerifyEmailCode(code) => self.verify_code(code, false)
     CoreCmd::SignInWithGoogle => self.sign_in_with_google()
     CoreCmd::VerifyGoogleLink(code) => self.verify_code(code, true)
     CoreCmd::CancelSignIn => self.cancel_sign_in()
     CoreCmd::SignOut => self.sign_out()
     CoreCmd::RetrySession => self.retry_session()
+    CoreCmd::RenameRouter(name) => self.rename_router(name)
+    CoreCmd::CheckGuestAvailability => self.check_guest_availability()
+    CoreCmd::StartGuestSession => self.start_guest_session()
+    CoreCmd::BeginGuestSignUp => self.begin_guest_sign_up()
     CoreCmd::SelectWorkspace(id) => self.select_workspace(id)
     CoreCmd::OpenChat(group, conv) => self.open_chat(group, conv)
     CoreCmd::CloseChat(conv) => self.close_chat(conv)
@@ -564,6 +694,7 @@ fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::SetComposer(conv, text) => self.set_composer(conv, text)
     CoreCmd::Send(conv) => self.send(conv)
     CoreCmd::RetrySend(conv, crid) => self.retry_send(conv, crid)
+    CoreCmd::DiscardSend(conv, crid) => self.discard_send(conv, crid)
     CoreCmd::StopReply(conv) => self.stop_reply(conv)
     CoreCmd::SetTaskFilter(b) => {
       self.task_filter = b
@@ -581,6 +712,10 @@ fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::Connector(x) => self.on_conn_cmd(x)
     CoreCmd::ChatMore(x) => self.on_chatx_cmd(x)
     CoreCmd::Team(x) => self.on_team_cmd(x)
+    CoreCmd::TaskFeed(x) => self.on_task_feed_cmd(x)
+    CoreCmd::TaskWork(x) => self.on_task_work_cmd(x)
+    CoreCmd::ReadWorkspaceKeepalive(ws) => self.read_workspace_keepalive(ws)
+    CoreCmd::ReleaseWorkspaceKeepalive(ws) => self.release_workspace_keepalive(ws)
     _ => self.on_live_cmd(cmd)
   }
 }
@@ -613,6 +748,11 @@ fn Core::on_timer(self : Core, id : Int) -> Unit {
     Timer::ImClaimRetry(gen, attempt) => self.on_im_claim_retry(gen, attempt)
     Timer::DraftFlush => self.flush_drafts()
     Timer::PaletteSearch(epoch, gen) => self.on_palette_wait(epoch, gen)
+    Timer::PullWatch(gen, task) => self.on_pull_watch(gen, task)
+    Timer::HistoryReconnect(gen, hgen) => self.on_history_reconnect(gen, hgen)
+    Timer::GuestPowStep(epoch, round, pow, next_nonce) => self.on_guest_pow_step(epoch, round, pow, next_nonce)
+    Timer::SignInPoll(epoch, gen, id) => self.on_sign_in_poll(epoch, gen, id)
+    Timer::CreditWarningPoll(gen, ws) => self.on_credit_warning_poll(gen, ws)
   }
 }
 
@@ -647,16 +787,23 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
     Pending::GoogleComplete(epoch) =>
     match self.guard_answer(epoch, r) {
       GuardStep::Pass(r) => self.on_google_complete(epoch, auth_answer(r))
-      GuardStep::Held => ()
+      GuardStep::Held => self.finish_web_cookie_auth_flight()
       GuardStep::Fail(e) => self.on_google_complete(epoch, Err(comma_protocol::remote_of(e)))
     }
     Pending::Revoke(ref_) => self.on_revoke(ref_, r)
+    Pending::CookieSignOut(epoch) => self.on_cookie_sign_out(epoch, r)
+    Pending::GuestAvailability => self.on_guest_availability(r)
+    Pending::GuestChallenge(epoch, round) => self.on_guest_challenge(epoch, round, r)
+    Pending::GuestCreate(epoch, round) => self.on_guest_create(epoch, round, r)
+    Pending::GuestHandoff(epoch) => self.on_guest_handoff(epoch, r)
+    Pending::GuestImport(gen) => self.on_guest_import(gen, r)
     Pending::Profile(gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_profile(v) }, fn(_e : comma_protocol::ApiError) { () })
     Pending::Workspaces(gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_workspaces(v) }, fn(e : comma_protocol::ApiError) { self.on_workspaces_error(e) })
     Pending::Bootstrap(gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_bootstrap(v) }, fn(e : comma_protocol::ApiError) { self.on_bootstrap_error(e) })
     Pending::Messages(gen, conv, older) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_messages(conv, older, v) }, fn(e : comma_protocol::ApiError) { self.on_messages_error(conv, older, e) })
-    Pending::SendMsg(gen, conv, crid) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_sent(conv, crid, v) }, fn(e : comma_protocol::ApiError) { self.on_send_error(conv, crid, e) })
+    Pending::SendMsg(gen, conv, crid) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_sent(conv, crid, v) }, fn(e : comma_protocol::ApiError) { self.on_send_error(conv, crid, e, send_refusal(r)) })
     Pending::TaskList(gen, ws) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_task_list(ws, v) }, fn(e : comma_protocol::ApiError) { self.on_task_list_error(ws, e) })
+    Pending::StationTaskList(gen, ws, ws_gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_station_task_list(ws, ws_gen, v) }, fn(_e : comma_protocol::ApiError) { self.on_station_task_list_error(ws, ws_gen) })
     Pending::Live(gen, req) => self.on_live_http(gen, req, r, timed_out)
     Pending::Mini(gen, req) => self.on_mini_http(gen, req, r, timed_out)
     Pending::Extra(gen, req) => self.on_extra_http(gen, req, r, timed_out)
@@ -664,6 +811,9 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
     Pending::ChatX(gen, epoch, req) => self.on_chatx_http(gen, epoch, req, r, timed_out)
     Pending::Public(gen, req) => self.on_public_http(gen, req, r, timed_out)
     Pending::Team(gen, epoch, req) => self.on_team_http(gen, epoch, req, r, timed_out)
+    Pending::Feed(gen, req) => self.on_feed_http(gen, req, r, timed_out)
+    Pending::Work(gen, req) => self.on_work_http(gen, req, r, timed_out)
+    Pending::Rename(gen, req) => self.on_rename_http(gen, req, r, timed_out)
   }
 }
 
@@ -799,6 +949,8 @@ fn Core::on_start(self : Core, entries : Array[(String, String)]) -> Unit {
     if e.0 == SETTINGS_KEY {
       self.settings = settings_from(e.1)
       self.ver_settings = self.ver_settings + 1
+    } else if e.0.starts_with(comma_protocol::GUEST_IMPORT_MARKER_PREFIX) {
+      self.kept.set(e.0, e.1)
     }
   }
   self.config = comma_protocol::config_with_api_override(self.info.channel, self.settings.dev_api)

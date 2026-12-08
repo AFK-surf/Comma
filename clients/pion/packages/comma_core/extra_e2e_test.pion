@@ -28,9 +28,9 @@ fn wx_body(h : FakeHost, method : String, prefix : String) -> String {
   }
 }
 
-let WX_NO_CATALOG : comma_protocol::LabelCatalog = comma_protocol::LabelCatalog::{ auto: false, labels: [], colors: [], pending: -1, updated_at: None }
+let WX_NO_CATALOG : comma_protocol::LabelCatalog = comma_protocol::LabelCatalog::{ auto: false, labels: [], colors: [], pending: -1, updated_at: None, proposals: [] }
 
-let WX_NO_SUMMARY : comma_protocol::BillingSummary = comma_protocol::BillingSummary::{ current_credits: -1L, non_llm_credits: 0L, workspace_kind: None, org_name: None, managed_by_org: false, subscription: None }
+let WX_NO_SUMMARY : comma_protocol::BillingSummary = comma_protocol::BillingSummary::{ billing_account_id: "", current_credits: -1L, non_llm_credits: 0L, non_llm_expires_at: "", workspace_kind: None, org_name: None, managed_by_org: false, team_pool_status: "", team_pool_remaining: None, team_member_remaining: None, subscription: None, grants: [] }
 
 let WX_NO_BRIEFING : comma_protocol::BriefingSettings = comma_protocol::BriefingSettings::{ member_mode: false, auto_sources: false, schedule_on: false, hour: -1, minute: -1, timezone: "", sources: [] }
 
@@ -176,21 +176,25 @@ test "settings e2e: Briefing and Model & API save what was chosen; preferences a
   debug_assert(v.prefs.length() == 1, "the device's preferences stay")
 }
 
-test "settings e2e: the email changes in three steps, each under the challenge the step before answered" {
+test "settings e2e: the email changes step by step, each under the challenge the step before answered" {
   let h = wx_host()
-  h.cmd(wx(ExtraCmd::SendNewEmailCode("new@example.com", "123456")))
+  h.cmd(wx(ExtraCmd::SendNewEmailCode("new@example.com")))
   debug_assert(!h.has_request("POST", "/v1/comma/me/email-change/new-email-code"), "nothing before the first code")
   h.cmd(wx(ExtraCmd::RequestEmailCode))
   debug_assert(wx_body(h, "POST", "/v1/comma/me/email-change/code") == "{}", "first code")
   debug_assert(h.respond("POST", "/v1/comma/me/email-change/code", 200, "{\"challenge_id\":\"em_1\"}"), "mailed")
-  debug_assert(h.core.extra().email_step == 1, "step 1")
-  h.cmd(wx(ExtraCmd::SendNewEmailCode(" new@example.com ", "123456")))
+  debug_assert(h.core.extra().email_step == 1, "current-code")
+  // (EmailChangeDialog.tsx `current-code`: Continue asks nothing; the code goes with the new address)
+  h.cmd(wx(ExtraCmd::EmailHeldCode("123456")))
+  debug_assert(h.core.extra().email_step == 2 && !h.has_request("POST", "/v1/comma/me/email-change/new-email-code"), "new-email, nothing asked")
+  h.cmd(wx(ExtraCmd::SendNewEmailCode(" new@example.com ")))
   debug_assert(wx_body(h, "POST", "/v1/comma/me/email-change/new-email-code") == "{\"email\":\"new@example.com\",\"challenge_id\":\"em_1\",\"code\":\"123456\"}", "new address body")
   debug_assert(h.respond("POST", "/v1/comma/me/email-change/new-email-code", 200, "{\"challenge_id\":\"em_2\"}"), "second code")
+  debug_assert(h.core.extra().email_step == 3, "new-code")
   h.cmd(wx(ExtraCmd::ConfirmEmail("654321")))
   debug_assert(wx_body(h, "POST", "/v1/comma/me/email-change") == "{\"challenge_id\":\"em_2\",\"code\":\"654321\"}", "confirm body")
   debug_assert(h.respond("POST", "/v1/comma/me/email-change", 200, "{\"user\":{\"id\":\"u_1\",\"email\":\"new@example.com\"}}"), "changed")
-  debug_assert(h.core.extra().email_step == 3 && h.has_request("GET", "/v1/comma/me/profile"), "done; the profile read again")
+  debug_assert(h.core.extra().email_step == 4 && h.has_request("GET", "/v1/comma/me/profile"), "done; the profile read again")
 }
 
 test "settings e2e: Condensed Workspace reads, toggles, adds/replaces/removes statements, and records write failures" {

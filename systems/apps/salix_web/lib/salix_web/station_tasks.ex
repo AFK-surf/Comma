@@ -1903,18 +1903,51 @@ defmodule SalixWeb.StationTasks do
   def notice(group, conversation, agent_id, key, text, kind \\ "sandbox_notice") do
     row = %{conversation_id: conversation, agent_id: agent_id}
 
-    with {:ok, participant_id} <- worker(group, row) do
-      conversations().append(group, conversation, agent_id, %{
-        "kind" => "message",
-        "actor_type" => "agent",
-        "agent_id" => agent_id,
-        "participant_id" => participant_id,
-        "content" => truncate(text),
-        "client_request_id" => "sandbox-notice:" <> digest([conversation, key]),
-        "metadata" => %{"kind" => kind}
-      })
+    with {:ok, participant_id} <- worker(group, row),
+         {:ok, appended} = written <-
+           conversations().append(group, conversation, agent_id, %{
+             "kind" => "message",
+             "actor_type" => "agent",
+             "agent_id" => agent_id,
+             "participant_id" => participant_id,
+             "content" => truncate(text),
+             "client_request_id" => "sandbox-notice:" <> digest([conversation, key]),
+             "metadata" => %{"kind" => kind}
+           }) do
+      if kind == "sandbox_notice" and new_message?(appended),
+        do: interrupted(:sandbox, sandbox_interruption(key))
+
+      written
     end
   end
+
+  # The notices that say a sandbox Task's work was cut, by the first part of
+  # their key (`SalixWeb.CodingSandboxes`); the others say something else.
+  @sandbox_interruptions %{
+    "failed" => :sandbox_failed,
+    "lost" => :sandbox_lost,
+    "remade" => :sandbox_remade,
+    "billing" => :billing,
+    "billing-error" => :billing_unavailable
+  }
+
+  defp sandbox_interruption(key),
+    do: @sandbox_interruptions[key |> String.split(":", parts: 2) |> hd()]
+
+  # Whether the append wrote a Message. The same `client_request_id` again
+  # answers the Message already there (`"inserted" => false`): a station's
+  # retry, or a notice that is said once per key.
+  defp new_message?(appended), do: appended["inserted"] != false
+
+  # `salix.tasks.interrupted.total` (`Salix.Telemetry`).
+  defp interrupted(_kind, nil), do: :ok
+
+  defp interrupted(kind, reason),
+    do:
+      SystemsRuntime.Telemetry.execute([:salix, :task, :interrupted], %{count: 1}, %{
+        kind: kind,
+        reason: reason
+      })
 
   @doc """
   The Task now runs elsewhere: the stations that took part leave it, those
@@ -5783,10 +5816,13 @@ defmodule SalixWeb.StationTasks do
       }
 
       with {:ok, _answered} <- answered([row], view.group_id, row.conversation_id, view.device_id),
-           {:ok, %{"seq" => seq}} <-
+           {:ok, %{"seq" => seq} = appended} <-
              conversations().append(view.group_id, row.conversation_id, row.agent_id, attrs) do
         # Appended, the Message is the station's work whether or not its turn ends well.
         station_activity(view.group_id, view.device_id)
+
+        if new_message?(appended),
+          do: interrupted(place_of(view.group_id, view.device_id), turn_interruption(params))
 
         with :ok <- ended_turn(view, row, declared, seq, answered_through_seq),
              do: {:ok, %{"seq" => seq}}
@@ -5810,6 +5846,26 @@ defmodule SalixWeb.StationTasks do
       })
 
   defp put_cannot_start(metadata, _cannot_start), do: metadata
+
+  # The station's word that its Session's turn ended without a result
+  # (`turn_failed`, why) or did not start: the Task's work was cut.
+  @turn_interruptions %{
+    "failed" => :turn_failed,
+    "exited" => :turn_exited,
+    "oom" => :turn_oom,
+    "auth" => :turn_auth,
+    "rate_limit" => :turn_rate_limit,
+    "no_result" => :no_result
+  }
+
+  defp turn_interruption(%{"cannot_start" => %{"error" => error}})
+       when is_binary(error) and error != "",
+       do: :cannot_start
+
+  defp turn_interruption(%{"turn_failed" => why}) when is_binary(why) and why != "",
+    do: Map.get(@turn_interruptions, why, :other)
+
+  defp turn_interruption(_params), do: nil
 
   # The files a post names (`index`, `name`, `size` each): at most
   # #{@max_post_files}, and #{@max_post_bytes} bytes together.

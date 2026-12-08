@@ -142,27 +142,35 @@ defmodule SalixStore.ComputeWorkloadDeletion do
         retire_empty_allocation(id)
 
       id ->
-        ComputeWorkloadUpdate.with_lock(id, fn ->
-          workload =
-            Repo.one!(from(w in Compute.Workload, where: w.id == ^id, lock: "FOR UPDATE"))
+        case ComputeWorkloadUpdate.with_lock(id, fn ->
+               workload =
+                 Repo.one!(from(w in Compute.Workload, where: w.id == ^id, lock: "FOR UPDATE"))
 
-          allocation =
-            Repo.one!(
-              from(a in Compute.Allocation,
-                where: a.id == ^workload.allocation_id,
-                lock: "FOR UPDATE"
-              )
-            )
+               allocation =
+                 Repo.one!(
+                   from(a in Compute.Allocation,
+                     where: a.id == ^workload.allocation_id,
+                     lock: "FOR UPDATE"
+                   )
+                 )
 
-          binding = Repo.get!(Compute.ProviderBinding, allocation.provider_binding_id)
-          registration = Repo.get!(SalixStore.AgentVMM.Registration, binding.provider_ref)
+               binding = Repo.get!(Compute.ProviderBinding, allocation.provider_binding_id)
+               registration = Repo.get!(SalixStore.AgentVMM.Registration, binding.provider_ref)
 
-          if registration.status == "revoked" do
-            cancel_undelivered_page!(allocation.id)
+               if registration.status == "revoked" do
+                 cancel_undelivered_page!(allocation.id)
 
-            retire_cloud!(allocation, workload, registration)
-          end
-        end)
+                 retire_cloud!(allocation, workload, registration)
+               else
+                 []
+               end
+             end) do
+          removed when is_list(removed) ->
+            Compute.notify_removed_cloud_stations(removed)
+
+          _ ->
+            :ok
+        end
     end)
 
     # Advance even past a busy owner; retry it on the next pass, without a hot loop.
@@ -364,6 +372,8 @@ defmodule SalixStore.ComputeWorkloadDeletion do
     if deletion != workload.deletion or workload.desired_state != "stopped" or
          update != workload.runtime_update,
        do: save(workload, deletion, desired_state: "stopped", runtime_update: update)
+
+    Compute.remove_allocation_cloud_stations(allocation)
   end
 
   def advance(allocation, workload) do

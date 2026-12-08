@@ -274,9 +274,6 @@
       "viewer_key": "replace-with-at-least-32-random-bytes",
       "template_repo": "AFK-surf/comma-app-template",
       "link_base_url": "https://app.comma.surf/a/"
-    },
-    "proactive": {
-      "web_radar_enabled": false
     }
   },
   "bridge_for_teams": {

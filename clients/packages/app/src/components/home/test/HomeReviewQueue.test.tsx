@@ -21,8 +21,11 @@ import {
   type HomeDeskBriefing,
   HomeFirstPrinciples,
 } from "../HomeFirstPrinciples";
-import { readHomeDeskEnabled, setHomeDeskEnabled } from "../homeDeskPreference";
-import { HomeReviewQueue } from "../HomeReviewQueue";
+import {
+  FLOATING_LAYOUT_STORAGE_KEY,
+  readFloatingLayoutEnabled,
+  setFloatingLayoutEnabled,
+} from "../floatingLayoutPreference";
 import {
   buildHomeReviewItems,
   buildReviewExecutePrompt,
@@ -250,102 +253,6 @@ describe("reviewSnooze & parseFieldDiffLines", () => {
       expect(built[0]!.body.summary).not.toContain("<mailto:");
       expect(built[0]!.body.summary).not.toContain("https://outlook.live.com");
     }
-  });
-});
-
-describe("HomeReviewQueue", () => {
-  it("edits a draft inline, executes in-place to a collapsed confirmation, and ticks the left index", async () => {
-    const user = userEvent.setup();
-    const onExecute = vi.fn();
-    const onDiscuss = vi.fn();
-    const onBack = vi.fn();
-    const items = sampleItems();
-
-    render(
-      <CommaI18nProvider>
-        <Toaster />
-        <HomeReviewQueue
-          items={items}
-          onBack={onBack}
-          onDiscuss={onDiscuss}
-          onExecute={onExecute}
-          workspaceId="ws-1"
-        />
-      </CommaI18nProvider>
-    );
-
-    const editor = screen.getByTestId("home-review-editor-routine:mail:northwind");
-    fireEvent.change(editor, {
-      target: {
-        value: "Hi Priya,\n\nYes, SSO is included on Business.\n\nBest,\nLin Chen",
-      },
-    });
-
-    await user.click(screen.getByTestId("home-review-primary-routine:mail:northwind"));
-    expect(onExecute).toHaveBeenCalledWith(
-      items[0],
-      "Hi Priya,\n\nYes, SSO is included on Business.\n\nBest,\nLin Chen"
-    );
-
-    const indexRow = screen.getByTestId("home-review-index-routine:mail:northwind");
-    await screen.findByText(/Sent:/);
-    expect(indexRow).toHaveAttribute("data-completed", "true");
-    const card = screen.getByTestId("home-review-card-routine:mail:northwind");
-    expect(card).toHaveAttribute("data-completed", "true");
-    expect(within(card).getByText(/Sent:/)).toBeVisible();
-
-    await user.click(within(card).getByRole("button", { name: "Undo" }));
-    expect(indexRow).not.toHaveAttribute("data-completed", "true");
-  });
-
-  it("snoozes an item into the later list and restores it on click", async () => {
-    const user = userEvent.setup();
-    render(
-      <CommaI18nProvider>
-        <Toaster />
-        <HomeReviewQueue
-          items={sampleItems()}
-          onBack={vi.fn()}
-          onDiscuss={vi.fn()}
-          onExecute={vi.fn()}
-          workspaceId="ws-1"
-        />
-      </CommaI18nProvider>
-    );
-
-    await user.click(screen.getByTestId("home-review-snooze-task:launch-diff"));
-    await user.click(screen.getByRole("menuitem", { name: /Later today/ }));
-
-    expect(screen.queryByTestId("home-review-card-task:launch-diff")).toBeNull();
-    const laterToggle = screen.getByTestId("home-review-later-toggle");
-    expect(laterToggle).toHaveTextContent("1 later");
-
-    await user.click(laterToggle);
-    const list = screen.getByTestId("home-review-snoozed-list");
-    await user.click(within(list).getByRole("button", { name: "Restore" }));
-    expect(screen.getByTestId("home-review-card-task:launch-diff")).toBeVisible();
-  });
-
-  it("exits review queue on Back button and Escape", async () => {
-    const user = userEvent.setup();
-    const onBack = vi.fn();
-    render(
-      <CommaI18nProvider>
-        <HomeReviewQueue
-          items={sampleItems()}
-          onBack={onBack}
-          onDiscuss={vi.fn()}
-          onExecute={vi.fn()}
-          workspaceId="ws-1"
-        />
-      </CommaI18nProvider>
-    );
-
-    await user.click(screen.getByTestId("home-review-back"));
-    expect(onBack).toHaveBeenCalledTimes(1);
-
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(onBack).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -709,12 +616,15 @@ describe("HomeFirstPrinciples (Two-Hemisphere Executive Desk)", () => {
     }
   });
 
-  it("defaults the two-hemisphere Home desk on and persists opt-out cleanly", () => {
-    expect(readHomeDeskEnabled()).toBe(true);
-    setHomeDeskEnabled(false);
-    expect(readHomeDeskEnabled()).toBe(false);
-    setHomeDeskEnabled(true);
-    expect(readHomeDeskEnabled()).toBe(true);
+  it("defaults the floating Router & split workspace flag on, ignores retired home desk storage, and persists opt-out", () => {
+    localStorage.setItem("comma.home.desk.v1", "0");
+    expect(readFloatingLayoutEnabled()).toBe(true);
+    setFloatingLayoutEnabled(false);
+    expect(readFloatingLayoutEnabled()).toBe(false);
+    expect(localStorage.getItem(FLOATING_LAYOUT_STORAGE_KEY)).toBe("0");
+    setFloatingLayoutEnabled(true);
+    expect(readFloatingLayoutEnabled()).toBe(true);
+    expect(localStorage.getItem(FLOATING_LAYOUT_STORAGE_KEY)).toBeNull();
   });
 
   it("includes the year when an origin timestamp is from a previous year", () => {
@@ -1014,29 +924,6 @@ describe("Editing a card's proposed text", () => {
     await user.click(reset);
     expect(field).toHaveValue("Hi Priya,\n\nSSO is included on Business.");
     expect(within(card).queryByRole("button", { name: "Reset" })).toBeNull();
-  });
-
-  it("leaves the field on Escape in the review queue without closing it", async () => {
-    const user = userEvent.setup();
-    const onBack = vi.fn();
-    render(
-      <CommaI18nProvider>
-        <HomeReviewQueue
-          items={[draftItem]}
-          onBack={onBack}
-          onDiscuss={vi.fn()}
-          onExecute={vi.fn()}
-          workspaceId="ws-edit"
-        />
-      </CommaI18nProvider>
-    );
-    const field = screen.getByTestId("home-review-editor-routine:mail:edit");
-    await user.type(field, " Best, Lin");
-    await user.keyboard("{Escape}");
-    expect(field).not.toHaveFocus();
-    expect(onBack).not.toHaveBeenCalled();
-    await user.click(screen.getByTestId("home-review-reset-routine:mail:edit"));
-    expect(field).toHaveValue("Hi Priya,\n\nSSO is included on Business.");
   });
 
   it("offers an empty comment as a quiet Add a note, folding back if left empty", async () => {
@@ -2146,9 +2033,8 @@ describe("An empty deck before the first briefing", () => {
     const onOpenUrl = vi.fn();
     render(
       <CommaI18nProvider>
-        <HomeReviewQueue
+        <HomeFirstPrinciples
           items={[draftItem]}
-          onBack={vi.fn()}
           onDiscuss={vi.fn()}
           onExecute={vi.fn()}
           onOpenSource={onOpenSource}
@@ -2158,7 +2044,7 @@ describe("An empty deck before the first briefing", () => {
       </CommaI18nProvider>
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Original email" }));
+    fireEvent.click(screen.getByTestId("fp-source-routine:gmail:draft-personal"));
     expect(onOpenSource).toHaveBeenCalledWith(draftItem);
     expect(onOpenUrl).not.toHaveBeenCalled();
   });

@@ -1,0 +1,490 @@
+// The chat thread's rows as the React thread draws them (MessageRow.tsx, AssistantResponseRow.tsx, UserMessageBubble.tsx,
+// MessageCopyAction.tsx, FailedDeliveryNotice.tsx, MessageReplyPreview.tsx, MessageReplyLines.tsx, chat-messages.css,
+// chat-notice.css): the person's bubble at most 500 wide and folded at 480, its words picked and copied, a Task named in
+// it wrapping with them; their files over it; a sender's run named once and faced once; another person's messages on
+// the left; Copy on hover; a failed send's notice; a reply's preview and its line; wide code and tables scrolled across;
+// a reply's 20 line; a card's room; the newest turn held at the top inset as a chat opens.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "markdown"
+import "ui"
+import "view"
+
+fn ctc_msg(id : String, from : String, at_s : Int64, parts : Array[comma_app_state::Part]) -> comma_app_state::Message {
+  comma_app_state::Message::{ id, from, at_ms: comma_app_state::fixture_now_ms + at_s * 1000L, parts }
+}
+
+fn ctc_said(id : String, at_s : Int64, words : String) -> comma_app_state::Message {
+  ctc_msg(id, "", at_s, [comma_app_state::Part::Said(words)])
+}
+
+fn ctc_reply(id : String, at_s : Int64, words : String, from~ : String = "Comma") -> comma_app_state::Message {
+  ctc_msg(id, from, at_s, [comma_app_state::Part::Markdown(words)])
+}
+
+fn ctc_fed(m : comma_app_state::AppModel, f : comma_app_state::MoreFeed) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f)))
+}
+
+fn ctc_sender(message : String, role : String, actor~ : String = "", root~ : String = "r") -> comma_app_state::ChatSender {
+  comma_app_state::ChatSender::{ message, role, actor, participant: "", name: "", platform: false, root }
+}
+
+// (a Task's thread open on the board)
+fn ctc_task(id : String, msgs : Array[comma_app_state::Message]) -> comma_app_state::AppModel {
+  let task = comma_app_state::TaskItem::{ id, title: "Write the report", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" }
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(id)), tasks=[task])
+  m.act(comma_app_state::AppAction::ChatLoaded(id, msgs))
+  m
+}
+
+// (the drawn boxes on `ground`, top to bottom)
+fn ctc_grounds(t : ui::Tester, ground : Int64, least_w~ : Double = 40.0) -> Array[view::Drawn] {
+  let out : Array[view::Drawn] = []
+  for d in t.drawn() {
+    if d.ground == ground && d.alpha > 0.5 && d.w >= least_w && d.h > 0.0 {
+      out.push(d)
+    }
+  }
+  // (top to bottom: insertion by y)
+  let n = out.length()
+  for i in 0..<n {
+    for j in 0..<(n - 1 - i) {
+      if out[j].y > out[j + 1].y {
+        let x = out[j]
+        out[j] = out[j + 1]
+        out[j + 1] = x
+      }
+    }
+  }
+  out
+}
+
+fn ctc_repeat(s : String, n : Int) -> String {
+  let b = StringBuilder::new()
+  for _ in 0..<n {
+    b.write_string(s)
+  }
+  b.to_string()
+}
+
+fn ctc_join(xs : Array[String]) -> String {
+  xs.join(",")
+}
+
+fn ctc_words(t : ui::Tester, needle : String) -> Option[view::Drawn] {
+  for d in t.drawn() {
+    if d.words.contains(needle) && d.alpha > 0.5 && d.w > 0.0 {
+      return Some(d)
+    }
+  }
+  None
+}
+
+fn ctc_count_words(t : ui::Tester, words : String) -> Int {
+  let mut n = 0
+  for d in t.drawn() {
+    if d.words == words && d.alpha > 0.5 {
+      n += 1
+    }
+  }
+  n
+}
+
+fn ctc_r(d : view::Drawn) -> String {
+  "(\{d.x}, \{d.y}, \{d.w}, \{d.h})"
+}
+
+test "Chat P1-006 P1-011: a long message with a Task in it wraps in a bubble at most 500 wide; past 480 it folds behind Show more and opens whole" {
+  let long = "Please read the launch plan and tell me what is missing before Friday. " + ctc_repeat("We need the rollout steps, the owners and the risks written down. ", 4)
+  let mention = comma_app_state::Part::TaskMention(long, "t-report", " and keep the notes short.")
+  let essay = ctc_repeat("The quarterly review covers every team. ", 60)
+  let msgs = [ctc_msg("u-1", "", 0L, [mention]), ctc_reply("a-1", 10L, "Noted."), ctc_said("u-2", 100L, essay)]
+  let m = comma_app_state::AppModel::new(chat=msgs, tasks=[])
+  let t = page(m, w=1440.0, h=1600.0)
+  t.run_shown(600.0)
+  let c = comma_ui::colors()
+  let bubbles = ctc_grounds(t, c.bg_brand_solid)
+  debug_assert(bubbles.length() >= 2, "two bubbles drawn: \{bubbles.length()}")
+  for b in bubbles {
+    debug_assert(b.w <= chat_user_bubble_max_width + 0.5, "at most 500 wide: \{ctc_r(b)}")
+  }
+  // (the Task's capsule and the words round it wrap inside the bubble)
+  let first = bubbles[0]
+  let words = match ctc_words(t, "Please read the launch plan") { Some(d) => d; None => { debug_assert(false, "mention words drawn"); return } }
+  debug_assert(words.x >= first.x - 0.5 && words.x + words.w <= first.x + first.w + 0.5 && words.y + words.h <= first.y + first.h + 0.5, "the words in the bubble: \{ctc_r(words)} in \{ctc_r(first)}")
+  debug_assert(words.h > comma_tokens::type_small.line * 3.0, "wrapped on several lines: \{ctc_r(words)}")
+  // (the long one folded at 480 under Show more)
+  let folded = bubbles[bubbles.length() - 1]
+  debug_assert((folded.w - chat_user_bubble_max_width).abs() <= 1.0, "500 wide: \{ctc_r(folded)}")
+  debug_assert((folded.h - 480.0).abs() <= 1.0, "folded at 480: \{ctc_r(folded)}")
+  let more = t.get(view::Role::Button, label=msg("chat_message_expand"))
+  debug_assert(more.rect.1 + more.rect.3 <= folded.y + folded.h + 0.5 && more.rect.1 >= folded.y + folded.h - 40.0, "Show more over its foot: \{more.rect.1}")
+  t.tap(more.rect.0 + more.rect.2 * 0.5, more.rect.1 + more.rect.3 * 0.5)
+  t.run_shown(600.0)
+  let opened = ctc_grounds(t, c.bg_brand_solid)
+  let whole = opened[opened.length() - 1]
+  let essay_words = match ctc_words(t, "The quarterly review") { Some(d) => d; None => { debug_assert(false, "essay drawn"); return } }
+  debug_assert(whole.h > 480.0 + 100.0 && whole.h >= essay_words.h + 20.0 - 0.5, "open, all of it: \{ctc_r(whole)} words \{ctc_r(essay_words)}")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_message_collapse")) is Some(_), "Show less under it")
+  t.dispose()
+}
+
+test "Chat P1-038: the person's words are dragged over and copied whole" {
+  let words = "Please check the release notes for the desktop build"
+  let m = comma_app_state::AppModel::new(chat=[ctc_said("u-1", 0L, words), ctc_reply("a-1", 5L, "On it.")], tasks=[])
+  let t = page(m)
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  t.run_shown(400.0)
+  let d = match ctc_words(t, "Please check the release") { Some(d) => d; None => { debug_assert(false, "drawn"); return } }
+  t.drag(d.x + 1.0, d.y + d.h * 0.5, d.x + d.w - 0.5, d.y + d.h * 0.5)
+  t.run_shown(50.0)
+  t.key(ui::key_code_copy, mods=ui::mod_cmd)
+  t.run_shown(50.0)
+  debug_assert(t.clipboard() == words, "copied: [\{t.clipboard()}]")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "Chat P1-007 P1-009 P1-205: a Task's run of one sender is named over its first and faced by its last, the Router by its name, a Worker by its model's maker" {
+  let msgs = [
+    ctc_said("u-1", 0L, "Start the report"),
+    ctc_reply("a-1", 5L, "Assigned the work.", from="delegator"),
+    ctc_reply("a-2", 6L, "The worker is on it.", from="delegator"),
+    ctc_said("u-2", 20L, "Thanks"),
+    ctc_reply("a-3", 25L, "Draft is ready.", from="worker"),
+  ]
+  let m = ctc_task("t-run", msgs)
+  ctc_fed(m, comma_app_state::MoreFeed::ChatSenders([
+    ctc_sender("u-1", "self", root="u-1"),
+    ctc_sender("a-1", "router", actor="ag-r", root="u-1"),
+    ctc_sender("a-2", "router", actor="ag-r", root="u-1"),
+    ctc_sender("u-2", "self", root="u-2"),
+    ctc_sender("a-3", "worker", actor="ag-w", root="u-2"),
+  ]))
+  let t = page(m)
+  t.run_shown(600.0)
+  let c = comma_ui::colors()
+  debug_assert(ctc_count_words(t, "delegator") == 0, "never the raw role")
+  debug_assert(ctc_count_words(t, comma_app_state::ASSISTANT_BRAND_NAME) == 1, "the Router named once, over its first")
+  debug_assert(ctc_count_words(t, msg("chat_actor_worker")) == 1, "the Worker named")
+  let mine = ctc_grounds(t, c.bg_brand_solid)
+  let theirs = ctc_grounds(t, c.markdown_bg_message)
+  debug_assert(mine.length() == 2 && theirs.length() == 3, "bubbles: \{mine.length()} \{theirs.length()}")
+  // (a→a sm, u→a md (to the Router's name over it), a→u 2xl)
+  let name = match ctc_words(t, comma_app_state::ASSISTANT_BRAND_NAME) { Some(d) => d; None => return }
+  debug_assert((theirs[1].y - (theirs[0].y + theirs[0].h) - comma_tokens::space_sm).abs() <= 0.5, "a→a 6: \{ctc_r(theirs[0])} \{ctc_r(theirs[1])}")
+  debug_assert((name.y - (mine[0].y + mine[0].h) - comma_tokens::space_md).abs() <= 0.5, "u→a 8: \{ctc_r(mine[0])} name \{ctc_r(name)}")
+  debug_assert((mine[1].y - (theirs[1].y + theirs[1].h) - comma_tokens::space_2xl).abs() <= 0.5, "a→u 20: \{ctc_r(theirs[1])} \{ctc_r(mine[1])}")
+  // (faces: 24 discs at the gutter's start, their foot at their message's foot: by a-2 and by a-3, none by a-1)
+  let faces = ctc_grounds(t, c.main_panel_item_bg, least_w=20.0)
+  let discs : Array[view::Drawn] = []
+  for f in faces {
+    if (f.w - comma_tokens::space_3xl).abs() < 0.5 && (f.h - comma_tokens::space_3xl).abs() < 0.5 {
+      discs.push(f)
+    }
+  }
+  debug_assert(discs.length() == 2, "two faces: \{discs.length()}")
+  for i, d in discs {
+    let b = theirs[i + 1]
+    debug_assert((d.x + chat_avatar_gutter - b.x).abs() <= 0.5, "in the gutter, at the column's start: \{ctc_r(d)} by \{ctc_r(b)}")
+    debug_assert((d.y + d.h - (b.y + b.h)).abs() <= 0.5, "at its message's foot: \{ctc_r(d)} by \{ctc_r(b)}")
+  }
+  t.dispose()
+}
+
+test "Chat P1-204: another person's message in a Task together stands on the left in markdown-bg-message under their name and by their face" {
+  let msgs = [ctc_said("u-1", 0L, "Can you add the numbers?"), ctc_said("u-2", 30L, "I added them to the sheet."), ctc_said("u-3", 31L, "Also the chart.")]
+  let m = ctc_task("t-together", msgs)
+  ctc_fed(m, comma_app_state::MoreFeed::Roster([comma_app_state::CollabMember::{ id: "user-kai", name: "Kai Chen", email: "kai@example.com", pending: false }]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatSenders([
+    ctc_sender("u-1", "self", actor="user-lin", root="u-1"),
+    ctc_sender("u-2", "member", actor="user-kai", root="u-2"),
+    ctc_sender("u-3", "member", actor="user-kai", root="u-3"),
+  ]))
+  let t = page(m)
+  t.run_shown(600.0)
+  let c = comma_ui::colors()
+  let mine = ctc_grounds(t, c.bg_brand_solid)
+  let around = fn(words : String) -> Option[view::Drawn] {
+    let w = match ctc_words(t, words) { Some(d) => d; None => return None }
+    let mut found = None
+    for g in ctc_grounds(t, c.markdown_bg_message) {
+      if g.x <= w.x && g.x + g.w >= w.x + w.w && g.y <= w.y && g.y + g.h >= w.y + w.h {
+        found = Some(g)
+      }
+    }
+    found
+  }
+  let theirs = match (around("I added them"), around("Also the chart")) {
+    (Some(a), Some(b)) => [a, b]
+    _ => { debug_assert(false, "Kai's words on markdown-bg-message"); return }
+  }
+  debug_assert(mine.length() == 1, "one bubble of mine: \{mine.length()}")
+  debug_assert(theirs[0].x + theirs[0].w < mine[0].x + mine[0].w - 50.0, "Kai's on the left: \{ctc_r(theirs[0])} mine \{ctc_r(mine[0])}")
+  debug_assert((theirs[0].x - theirs[1].x).abs() <= 0.5, "both at the column's start")
+  debug_assert(ctc_count_words(t, "Kai Chen") == 1, "named once, over the first")
+  debug_assert(ctc_count_words(t, "KC") == 1, "faced once, by the last")
+  t.dispose()
+}
+
+test "Chat P1-010: a person's message opens a timestamp a minute on; an agent's reply never does; an agent writing on its own after 5 quiet minutes does" {
+  let rows = thread_rows([
+    ctc_said("u-0", 0L, "a"),
+    ctc_reply("a-20", 20L, "b"),
+    ctc_said("u-90", 90L, "c"),
+    ctc_reply("a-100", 100L, "d"),
+    ctc_reply("a-500", 500L, "e"),
+  ])
+  debug_assert(thread_stamp_keys(rows) == ["id:u-0", "id:u-90", "id:a-500"], "stamps: \{ctc_join(thread_stamp_keys(rows))}")
+  // (asksRouter: an agent's message after the person's is its reply, however long after)
+  let reply = thread_rows([ctc_said("u-90", 90L, "c"), ctc_reply("a-600", 600L, "d")])
+  debug_assert(thread_stamp_keys(reply) == ["id:u-90"], "no second stamp: \{ctc_join(thread_stamp_keys(reply))}")
+  // (`xl` between a stamp and its message)
+  let m = comma_app_state::AppModel::new(chat=[ctc_said("u-0", 0L, "Morning"), ctc_reply("a-20", 20L, "Hi"), ctc_said("u-90", 90L, "Plan?")], tasks=[])
+  let t = page(m)
+  t.run_shown(400.0)
+  let stamps : Array[view::Drawn] = []
+  for d in t.drawn() {
+    if d.words.starts_with("Today") && d.alpha > 0.5 {
+      stamps.push(d)
+    }
+  }
+  debug_assert(stamps.length() == 2, "two stamps: \{stamps.length()}")
+  let bubbles = ctc_grounds(t, comma_ui::colors().bg_brand_solid)
+  for i, s in stamps {
+    debug_assert((bubbles[i].y - (s.y + s.h) - comma_tokens::space_xl).abs() <= 0.5, "16 under its stamp: \{ctc_r(s)} \{ctc_r(bubbles[i])}")
+  }
+  t.dispose()
+}
+
+test "Chat P1-012: the person's picture, then their file as a pill, then their bubble" {
+  let msgs = [ctc_said("u-1", 0L, "Here are the files"), ctc_reply("a-1", 5L, "Got them.")]
+  let m = comma_app_state::AppModel::new(chat=msgs, tasks=[])
+  ctc_fed(m, comma_app_state::MoreFeed::ChatFiles([
+    comma_app_state::ChatFile::{ message: "u-1", index: 0, name: "chart.png", mime: "image/png", kind: "image", path: "", size: 2048L, local: false },
+    comma_app_state::ChatFile::{ message: "u-1", index: 1, name: "plan.pdf", mime: "application/pdf", kind: "file", path: "", size: 40960L, local: false },
+  ]))
+  ctc_fed(m, comma_app_state::MoreFeed::Media("att:u-1:0", comma_app_state::MediaState::MediaHere(sample_png(), "image/png")))
+  let t = page(m)
+  t.run_shown(600.0)
+  let c = comma_ui::colors()
+  let bubble = ctc_grounds(t, c.bg_brand_solid)[0]
+  let pill = match ctc_words(t, "plan.pdf") { Some(d) => d; None => { debug_assert(false, "pill drawn"); return } }
+  let pills = ctc_grounds(t, c.bg_secondary, least_w=20.0)
+  let mut box_ = pill
+  for p in pills {
+    if p.x <= pill.x && p.x + p.w >= pill.x + pill.w && p.y <= pill.y && p.y + p.h >= pill.y + pill.h {
+      box_ = p
+    }
+  }
+  debug_assert(box_.w <= 280.0 + 0.5 && box_.h <= 32.5 && box_.h >= 27.5, "a compact pill: \{ctc_r(box_)}")
+  debug_assert(box_.y + box_.h < bubble.y, "the pill over the bubble: \{ctc_r(box_)} \{ctc_r(bubble)}")
+  let mut pic : Option[view::Drawn] = None
+  for d in t.drawn() {
+    if d.image is Some(_) && d.alpha > 0.5 && d.w > 40.0 && d.h > 40.0 {
+      pic = Some(d)
+    }
+  }
+  let pic = match pic { Some(d) => d; None => { debug_assert(false, "the picture drawn"); return } }
+  debug_assert(pic.y + pic.h < box_.y, "the picture over the pill: \{ctc_r(pic)} \{ctc_r(box_)}")
+  debug_assert(pic.x + pic.w <= bubble.x + bubble.w + 0.5 && pic.x + pic.w >= bubble.x + bubble.w - 0.5, "at the column's end with the bubble: \{ctc_r(pic)} \{ctc_r(bubble)}")
+  t.dispose()
+}
+
+test "Chat P1-037 P1-041: a long code line and a wide table scroll across, a table's columns at least 7rem, its head on one line" {
+  let code = "```ts\nconst line = \"" + ctc_repeat("x", 300) + "\";\n```"
+  let row = "| " + ctc_repeat("twenty characters ab | ", 8)
+  let head = "| " + ctc_repeat("Column | ", 8)
+  let rule = "|" + ctc_repeat(" --- |", 8)
+  let table = head + "\n" + rule + "\n" + row + "\n" + row
+  let codes : Array[view::Scroll] = []
+  let tables : Array[view::Scroll] = []
+  code_scroll_probe[0] = Some(fn(s : view::Scroll) { codes.push(s) })
+  table_scroll_probe[0] = Some(fn(s : view::Scroll) { tables.push(s) })
+  let m = comma_app_state::AppModel::new(chat=[ctc_said("u-1", 0L, "Show me"), ctc_msg("a-1", "Comma", 5L, [comma_app_state::Part::Markdown(code + "\n\n" + table)])], tasks=[])
+  let t = page(m, h=1200.0)
+  t.run_shown(600.0)
+  debug_assert(codes.length() >= 1 && codes[codes.length() - 1].most() > 0.0, "the code scrolls across: \{if codes.length() > 0 { codes[codes.length() - 1].most() } else { -1.0 }}")
+  debug_assert(tables.length() >= 1 && tables[tables.length() - 1].most() > 0.0, "the table scrolls across")
+  let c = comma_ui::colors()
+  let heads = ctc_grounds(t, c.markdown_bg_table, least_w=100.0)
+  debug_assert(heads.length() >= 1, "the head drawn")
+  // (the columns' starts along the first body row: each at least 7rem after the one before)
+  let mut first_y = -1.0
+  let xs : Array[Double] = []
+  for d in t.drawn() {
+    if d.words == "twenty characters ab" && d.alpha > 0.5 {
+      if first_y < 0.0 {
+        first_y = d.y
+      }
+      if (d.y - first_y).abs() < 0.5 {
+        xs.push(d.x)
+      }
+    }
+  }
+  debug_assert(xs.length() >= 3, "cells drawn in a row: \{xs.length()}")
+  for i in 1..<xs.length() {
+    // (the first column's words `xl` in, the others' `lg`)
+    let pad = if i == 1 { comma_tokens::space_xl - comma_tokens::space_lg } else { 0.0 }
+    debug_assert(xs[i] - xs[i - 1] + pad >= comma_ui::tw(28.0) - 0.5, "a column at least 7rem: \{xs[i] - xs[i - 1] + pad}")
+  }
+  for d in t.drawn() {
+    if d.words == "Column" && d.alpha > 0.5 {
+      debug_assert(d.h <= comma_tokens::type_small.line + 0.5, "the head on one line: \{ctc_r(d)}")
+    }
+  }
+  code_scroll_probe[0] = None
+  table_scroll_probe[0] = None
+  t.dispose()
+}
+
+test "Chat P1-039: Copy shows 140ms after the pointer comes on an agent's reply, md past it; pressed it copies the reply and checks for 800ms" {
+  let m = ctc_task("t-copy", [ctc_said("u-1", 0L, "Status?"), ctc_reply("a-1", 5L, "All checks passed.")])
+  let t = page(m)
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  t.run_shown(400.0)
+  let body = ctc_grounds(t, comma_ui::colors().markdown_bg_message)[0]
+  t.move_to(body.x + body.w * 0.5, body.y + body.h * 0.5)
+  t.run_shown(160.0)
+  let copy = match t.query(view::Role::Button, label=msg("chat_copy_reply")) {
+    Some(c) => c
+    None => {
+      let names : Array[String] = []
+      for b in t.all(view::Role::Button) {
+        names.push(b.label)
+      }
+      debug_assert(false, "Copy reply shown on hover: \{names.join(" | ")}")
+      return
+    }
+  }
+  let gap = copy.rect.0 - (body.x + body.w)
+  debug_assert(gap >= comma_tokens::space_md - 0.5 && gap <= comma_tokens::space_md + comma_tokens::space_xs + 0.5, "md past the reply: \{gap}")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_forward_collaboration")) is Some(_), "Send to collaboration beside it")
+  t.tap(copy.rect.0 + copy.rect.2 * 0.5, copy.rect.1 + copy.rect.3 * 0.5)
+  t.run_shown(100.0)
+  debug_assert(t.clipboard() == "All checks passed.", "copied: [\{t.clipboard()}]")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_copied")) is Some(_), "its check")
+  t.run_shown(900.0)
+  debug_assert(t.query(view::Role::Button, label=msg("chat_copy_reply")) is Some(_), "back to Copy after 800ms")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "Chat P1-093 P2-014: a send refused for credits is a 44 notice card saying why, with Add credits, Retry and Discard; Discard takes it out" {
+  let m = ctc_task("t-fail", [ctc_said("u-ok", 0L, "First"), ctc_said("cr-1", 10L, "Run the numbers")])
+  let fx = effects_of(m)
+  ctc_fed(m, comma_app_state::MoreFeed::Change("send:cr-1", "failed:billing_unavailable:insufficient_credits:"))
+  let t = page(m)
+  t.run_shown(400.0)
+  let alert = t.get(view::Role::Alert)
+  debug_assert(alert.rect.3 >= 44.0 - 0.5, "at least 44 high: \{alert.rect.3}")
+  debug_assert(ctc_words(t, msg("chat_send_failed_detail", args=[("detail", msg("chat_insufficient_credits"))])) is Some(_), "why it failed")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_add_credits")) is Some(_), "Add credits")
+  let retry = t.get(view::Role::Button, label=msg("common_retry"))
+  debug_assert((retry.rect.3 - 28.0).abs() <= 0.5, "Retry 28 high: \{retry.rect.3}")
+  t.click(view::Role::Button, label=msg("common_discard"))
+  t.run_shown(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::DiscardSend("t-fail", "cr-1"))), "Discard asked")
+  debug_assert(send_failure_detail("http_500") == "" && send_failure_detail("billing_unavailable:insufficient_credits:team_member_cap") == msg("billing_team_member_cap_detail"), "a code never words")
+  t.dispose()
+}
+
+test "Chat P2-010: a reply's paragraphs stand on the 20 line" {
+  let lines = "line one  \nline two  \nline three  \nline four  \nline five  \nline six  \nline seven  \nline eight  \nline nine  \nline ten"
+  let m = comma_app_state::AppModel::new(chat=[ctc_said("u-1", 0L, "Ten lines"), ctc_reply("a-1", 5L, lines)], tasks=[])
+  let t = page(m, h=1200.0)
+  t.run_shown(400.0)
+  let d = match ctc_words(t, "line one") { Some(d) => d; None => { debug_assert(false, "drawn"); return } }
+  debug_assert((d.h - 200.0).abs() <= 1.0, "ten lines 200 high: \{ctc_r(d)}")
+  t.dispose()
+}
+
+test "Chat P2-015 P2-016: a reply's line is 2.5 wide with round ends; a preview where none can reach is a 14-round two-line bubble, its face xs in the gutter" {
+  let msgs = [
+    ctc_said("u-1", 0L, "Question one"),
+    ctc_reply("a-1", 5L, "Answer one."),
+    ctc_said("u-2", 60L, "Question two"),
+    ctc_reply("a-2", 65L, "Answer to the first again, a long one that runs over the width of a preview so that it has to be cut short on its second line."),
+    ctc_reply("a-3", 70L, "About a message gone from the window."),
+  ]
+  let m = ctc_task("t-replies", msgs)
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplies([
+    comma_app_state::ReplyLink::{ message: "a-2", reply_to: "a-1", thread_root: "u-1" },
+    comma_app_state::ReplyLink::{ message: "a-3", reply_to: "m-gone", thread_root: "m-gone" },
+  ]))
+  let t = page(m)
+  t.run_shown(600.0)
+  let c = comma_ui::colors()
+  let mut line = false
+  let mut caps = 0
+  for d in t.drawn() {
+    for s in d.shapes {
+      if s.stroke == c.border_secondary && (s.width - 2.5).abs() < 0.01 {
+        line = true
+      }
+      if s.fill == c.border_secondary && s.outlines.length() == 2 {
+        caps += 1
+      }
+    }
+  }
+  debug_assert(line && caps >= 1, "a 2.5 line with its round ends: line=\{line} caps=\{caps}")
+  let preview = t.get(view::Role::Button, label=msg("chat_reply_view", args=[("message", msg("chat_reply_unavailable"))]))
+  let bubbles = ctc_grounds(t, c.markdown_bg_message)
+  let col_left = bubbles[0].x - chat_avatar_gutter
+  let mut face_x = -1.0
+  for d in t.drawn() {
+    if d.ground == c.bg_tertiary && (d.w - comma_tokens::space_xl).abs() < 0.5 && d.y >= preview.rect.1 - 1.0 && d.y <= preview.rect.1 + preview.rect.3 + 1.0 {
+      face_x = d.x + d.w * 0.5
+    }
+  }
+  debug_assert((face_x - (col_left + 12.0)).abs() <= 0.5, "its face's middle 12 in from the column: \{face_x} col \{col_left}")
+  debug_assert(preview.rect.3 >= 28.0 - 0.5, "at least 28 high: \{preview.rect.3}")
+  t.dispose()
+}
+
+test "Chat X1: a card keeps lg from the bubble over it, and lg less the consecutive gap under it" {
+  let card = comma_app_state::Card::Question("q-1", "Ship it?", [
+    comma_app_state::Choice::{ id: "now", label: "Now", detail: "", recommended: true },
+    comma_app_state::Choice::{ id: "later", label: "Later", detail: "", recommended: false },
+  ], comma_app_state::QuestionMeta::{ multi: false, allow_other: false, dismiss: false })
+  let m = comma_app_state::AppModel::new(chat=[ctc_said("u-1", 0L, "Ready?"), ctc_msg("a-1", "Comma", 5L, [comma_app_state::Part::Markdown("One thing first."), comma_app_state::Part::Card(card)])], tasks=[])
+  let t = page(m, h=1200.0)
+  t.run_shown(600.0)
+  let c = comma_ui::colors()
+  let bubble = ctc_grounds(t, c.markdown_bg_message)[0]
+  let cards = ctc_grounds(t, c.bg_popup_secondary, least_w=200.0)
+  let mut top = -1.0
+  for d in cards {
+    if d.y > bubble.y + bubble.h && (top < 0.0 || d.y < top) {
+      top = d.y
+    }
+  }
+  debug_assert((top - (bubble.y + bubble.h) - comma_tokens::space_lg).abs() <= 0.5, "lg under the bubble: \{top} bubble \{ctc_r(bubble)}")
+  t.dispose()
+}
+
+test "Chat X2: a Task whose newest turn is taller than the window opens with that turn's top at the top inset, Back to bottom shown" {
+  let long = "The plan in detail.\n\n" + ctc_repeat("Each step is checked and written down before the next starts.\n\n", 40)
+  let msgs = [ctc_said("u-1", 0L, "Earlier"), ctc_reply("a-1", 5L, "Earlier answer."), ctc_said("u-2", 100L, "Write the plan"), ctc_reply("a-2", 105L, long)]
+  let m = ctc_task("t-tall", msgs)
+  let t = page(m, w=960.0, h=720.0)
+  t.run_shown(800.0)
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  let asked = match ctc_words(t, "Write the plan") { Some(d) => d; None => { debug_assert(false, "the newest turn in sight"); return } }
+  let bubble = ctc_grounds(t, comma_ui::colors().bg_brand_solid)
+  let mut top = asked.y
+  for b in bubble {
+    if b.y <= asked.y && b.y + b.h >= asked.y + asked.h {
+      top = b.y
+    }
+  }
+  // (the turn opens with its timestamp: `xl` over the bubble)
+  let stamp = match ctc_words(t, "Today") { Some(d) => d; None => { debug_assert(false, "the turn's stamp in sight"); return } }
+  debug_assert((stamp.y - (area.1 + chat_thread_inset)).abs() <= 1.0, "the turn's top at the top inset: stamp \{ctc_r(stamp)} area \{area.1}")
+  debug_assert((top - (stamp.y + stamp.h + comma_tokens::space_xl)).abs() <= 1.0, "its bubble under its stamp: \{top}")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_back_to_bottom")) is Some(_), "Back to bottom shown")
+  t.dispose()
+}

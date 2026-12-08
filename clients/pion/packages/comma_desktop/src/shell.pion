@@ -49,6 +49,74 @@ import "view"
 /// the Mac; native-bridge `defaultOpenCommaShortcut`, open-comma-shortcut.ts `shortcutAccelerator`).
 pub let open_comma_hotkey : String = "Alt+,"
 
+///|
+/// Automatic update check cadence (`app-updates.ts`): immediate check on startup, then every 1 hour;
+/// failed checks retry after 5s and 30s before returning to the 1-hour interval.
+pub let update_every_ms : Int64 = 60L * 60L * 1000L
+
+pub let update_retry_1_ms : Int64 = 5_000L
+
+pub let update_retry_2_ms : Int64 = 30_000L
+
+///|
+/// Pure schedule state for desktop auto-update checks (`app-updates.ts`).
+pub struct UpdateSchedule {
+  mut due : Int64
+  mut failures : Int
+  mut wake_armed : Int64
+}
+
+pub fn UpdateSchedule::new() -> UpdateSchedule {
+  UpdateSchedule::{ due: 0L, failures: 0, wake_armed: -1L }
+}
+
+pub fn UpdateSchedule::is_due(self : UpdateSchedule, now_ms : Int64, update : comma_app_state::UpdateView) -> Bool {
+  match update {
+    comma_app_state::UpdateView::NoFeed
+    | comma_app_state::UpdateView::Checking
+    | comma_app_state::UpdateView::Downloading(_, _) => false
+    _ => now_ms >= self.due
+  }
+}
+
+pub fn UpdateSchedule::next_wake_ms(self : UpdateSchedule, now_ms : Int64) -> Option[Int64] {
+  if self.due > now_ms && self.due != self.wake_armed {
+    self.wake_armed = self.due
+    Some(self.due - now_ms)
+  } else {
+    None
+  }
+}
+
+pub fn UpdateSchedule::on_started(self : UpdateSchedule, now_ms : Int64) -> Unit {
+  self.due = now_ms + update_every_ms
+  self.wake_armed = -1L
+}
+
+pub fn UpdateSchedule::on_settled(self : UpdateSchedule, now_ms : Int64, ok : Bool) -> Unit {
+  if ok {
+    self.failures = 0
+    self.due = now_ms + update_every_ms
+  } else {
+    let pause = match self.failures {
+      0 => {
+        self.failures = 1
+        update_retry_1_ms
+      }
+      1 => {
+        self.failures = 2
+        update_retry_2_ms
+      }
+      _ => {
+        self.failures = 0
+        update_every_ms
+      }
+    }
+    self.due = now_ms + pause
+  }
+  self.wake_armed = -1L
+}
+
 let hotkey_channel : String = "mbui.hotkey"
 
 let hotkey_open : String = "open-comma"
@@ -168,13 +236,30 @@ pub struct Shell {
   mut audio : Option[AudioHost]
   // Where Downloads is (the last saved file is kept from it); "" none known.
   mut downloads : String
+  // Where the notification and request sounds are (the package's `sounds`; "" none).
+  mut sounds : String
+  // The global shortcuts as last registered (Open Comma's, Quick Chat's chord; "" none yet).
+  mut hotkeys : (String, String)
+  // Last observed window focus state (P1-8: re-poll notification permission when returning from OS settings).
+  mut focused_seen : Bool
+  // Automatic update check schedule (`app-updates.ts`).
+  update_sched : UpdateSchedule
 }
 
 ///|
 /// The app's menus as `hostapi::menu_setup` takes them: on the Mac the menu bar's App, Edit and Window menus; with
-/// `icon`, the menu bar's (tray's) icon and its menu. Its words in the app's language.
-pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], extras~ : Array[(String, String)] = [], quick_chat~ : Bool = false) -> String {
+/// `icon`, the menu bar's (tray's) icon and its menu. Its words in the app's language. `open_keys`: Open Comma's global
+/// shortcut, shown on its row while the system holds it for Comma (status-tray.ts `shortcut(openCommaAccelerator)`;
+/// "" none).
+pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], extras~ : Array[(String, String)] = [], quick_chat~ : Bool = false, open_keys~ : String = "", router_keys~ : String = "") -> String {
   let item = fn(title : String, what : String) { "{\"title\":" + quoted(title) + ",\"action\":" + quoted(what) + "}" }
+  let item_keys = fn(title : String, what : String, keys : String) {
+    if keys == "" {
+      item(title, what)
+    } else {
+      "{\"title\":" + quoted(title) + ",\"action\":" + quoted(what) + ",\"keys\":" + quoted(keys) + "}"
+    }
+  }
   let role = fn(title : String, r : String) { "{\"title\":" + quoted(title) + ",\"role\":" + quoted(r) + "}" }
   let sep = "{\"separator\":true}"
   let name = [("productName", "Comma")]
@@ -182,11 +267,13 @@ pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], extras
   if mac {
     menus.push("{\"title\":\"Comma\",\"items\":[" + role("About Comma", "about") + "," + sep + "," + item(comma_app::msg("electron_tray_settings"), "settings") + "," + item(comma_app::msg("electron_tray_check_updates"), "check_updates") + "," + sep + "," + item(comma_app::en_zh("Reset Comma…", "重置 Comma…"), "reset_app") + "," + sep + "," + role("Hide Comma", "hide") + "," + role("Hide Others", "hideOthers") + "," + role("Show All", "showAll") + "," + sep + "," + role(comma_app::msg("electron_tray_quit", args=name), "quit") + "]}")
     menus.push("{\"title\":\"Edit\",\"items\":[" + role("Undo", "undo") + "," + role("Redo", "redo") + "," + sep + "," + role("Cut", "cut") + "," + role("Copy", "copy") + "," + role("Paste", "paste") + "," + role("Select All", "selectAll") + "]}")
+    menus.push("{\"title\":\"View\",\"items\":[" + item(comma_app::msg("settings_toggle_left_sidebar"), "toggle_left_sidebar") + "," + item(comma_app::msg("settings_toggle_right_sidebar"), "toggle_right_sidebar") + "," + sep + "," + item_keys(comma_app::msg("settings_toggle_comma_chat"), "toggle_comma_chat", router_keys) + "," + item(comma_app::msg("nav_notifications"), "notifications") + "]}")
     menus.push("{\"title\":\"Window\",\"role\":\"window\",\"items\":[" + role("Minimize", "minimize") + "," + role("Zoom", "zoom") + "," + sep + "," + item(comma_app::en_zh("Open Preview in Window", "在窗口中打开预览"), "document_window") + "," + sep + "," + role("Bring All to Front", "front") + "]}")
   }
   if icon {
     // (Open and Quick Chat; the In progress Tasks, newest first; Settings and updates; the desk's items; Quit)
-    let rows : Array[String] = [role(comma_app::msg("electron_tray_open", args=name), "show")]
+    let open = "{\"title\":" + quoted(comma_app::msg("electron_tray_open", args=name)) + ",\"role\":\"show\"" + (if open_keys == "" { "" } else { ",\"keys\":" + quoted(open_keys) }) + "}"
+    let rows : Array[String] = [open]
     if quick_chat {
       rows.push(item(comma_app::msg("electron_tray_quick_chat"), "quick_chat"))
     }
@@ -212,6 +299,14 @@ pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], extras
   "[" + menus.join(",") + "]"
 }
 
+///|
+/// The keys the tray's Open Comma row shows (status-tray.ts `shortcut(openCommaAccelerator)`): Open Comma's global
+/// shortcut while the system holds it for Comma; none where it refused it (`openCommaShortcutStatus` `unavailable`) or
+/// none is kept.
+pub fn tray_open_keys(status : String, keys : String) -> String {
+  if status == "unavailable" { "" } else { keys }
+}
+
 // (the window out and in front: from the tray, a notification, the global shortcut)
 fn window_to_front() -> Unit {
   hostapi::window_set_visible(0, true)
@@ -220,11 +315,11 @@ fn window_to_front() -> Unit {
 
 ///|
 /// The shell installed for `bridge` before `ui::run`: what the system says, the shortcut, the menus, the preferences,
-/// and the model's shell effects.
-pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::CommaChannel, feed : String, updates : ui::Worker[UpdateCmd, UpdateEv], mini : comma_host::MiniAppHost) -> Shell {
-  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, feed, updates, fetching: "", menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], desk: None, quick: None, audio: None, downloads: "" }
+/// and the model's shell effects. `prefs` this device's as read before the window (an icon turned off never shows).
+pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::CommaChannel, feed : String, updates : ui::Worker[UpdateCmd, UpdateEv], mini : comma_host::MiniAppHost, prefs~ : DeskPrefs = default_desk_prefs()) -> Shell {
+  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, feed, updates, fetching: "", menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], desk: None, quick: None, audio: None, downloads: "", sounds: "", hotkeys: ("", ""), focused_seen: ui::this_window_focused(), update_sched: UpdateSchedule::new() }
   let m = bridge.model
-  let _ = m.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ launch_at_login: hostapi::auto_launch(), in_menu_bar: true, launch_at_login_requires_approval: false }))
+  let _ = m.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ launch_at_login: hostapi::auto_launch(), in_menu_bar: prefs.in_menu_bar, launch_at_login_requires_approval: false }))
   let _ = m.dispatch(comma_app_state::AppAction::UpdateState(if feed == "" { comma_app_state::UpdateView::NoFeed } else { comma_app_state::UpdateView::UpdateIdle }))
   bridge.on_shell(fn(e : comma_app_state::Effect) { sh.effect(e) })
   // (links, the menus' items)
@@ -241,13 +336,16 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
       }
     }
   })
-  // (the global shortcut)
-  if !hostapi::hotkey_set(hotkey_open, open_comma_hotkey) {
-    hostapi::log("shell: the global shortcut " + open_comma_hotkey + " is not this system's to give")
-  }
+  // (the global shortcut: Shell::follow_hotkeys registers the one this device keeps)
   ui::on_message(hotkey_channel, fn(json : String, _b : Option[Bytes]) {
     if json.contains("\"" + hotkey_open + "\"") {
       window_to_front()
+      // P1-9: when the system hotkey fires during desktop onboarding Shortcut practice, complete the step.
+      match signals::untracked(fn() { bridge.model.more.onboarding.get() }) {
+        Some(o) if o.phase == comma_app_state::OnboardingPhase::Shortcut =>
+          bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingShortcut))
+        _ => ()
+      }
     } else {
       // (the channel has one listener: Quick Chat's chord is handed on from here)
       match sh.quick {
@@ -258,7 +356,19 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
   })
   // (the updates' answers; a notification opened; the download's progress)
   updates.bind(fn(ev : UpdateEv) { sh.feed_said(ev) })
+  // (whether the system lets Comma show notifications: Settings › Notifications says a refusal; the global shortcuts
+  // as this device keeps them, followed each frame from then on)
+  sh.notice_permission_said()
+  sh.follow_hotkeys()
   let _ = ui::on_before_frame(fn() {
+    sh.follow_hotkeys()
+    let now_focused = ui::this_window_focused()
+    let woke_fg = now_focused && !sh.focused_seen
+    if woke_fg {
+      sh.notice_permission_said()
+    }
+    let _ = sh.auto_check_updates(bridge.ports.core.now_ms(), woke_fg)
+    sh.focused_seen = now_focused
     let opened = hostapi::notice_opened()
     if opened != "" {
       window_to_front()
@@ -285,8 +395,9 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
 ///|
 /// What the desktop adds once its parts are up: the desk (its windows, preferences, reset), Quick Chat, the
 /// microphone, and where Downloads is.
-pub fn Shell::attach(self : Shell, desk~ : DeskHost, quick? : QuickChat, audio? : AudioHost, downloads~ : String = "") -> Unit {
+pub fn Shell::attach(self : Shell, desk~ : DeskHost, quick? : QuickChat, audio? : AudioHost, downloads~ : String = "", sounds~ : String = "") -> Unit {
   self.desk = Some(desk)
+  self.sounds = sounds
   self.quick = quick
   self.audio = audio
   self.downloads = downloads
@@ -346,11 +457,18 @@ fn Shell::document_window_tree(self : Shell, root : view::View, what : String) -
 pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
   let m = self.bridge.model
   root.reacts(fn() { (m.desktop.get().in_menu_bar, comma_app::locale()) }, fn(_x : (Bool, comma_i18n::Locale)) { self.say_menus() }, at_start=false)
-  root.reacts(fn() { m.inbox_unread.get().length() }, fn(n : Int) { hostapi::set_badge(n) })
+  root.reacts(fn() { m.inbox_badge_count() }, fn(n : Int) { hostapi::set_badge(n) })
   // (the menu's Tasks and the desk's items as they change; what keeps the computer awake)
   root.reacts(fn() { tray_tasks(m.tasks.get()) }, fn(_t : Array[TrayTask]) { self.say_menus() }, at_start=false)
   match self.desk {
     Some(d) => {
+      // (the icon as this device keeps it: read by the desk, or back to its default by a reset)
+      root.reacts(fn() { d.prefs.get().in_menu_bar }, fn(on : Bool) {
+        let now = signals::untracked(fn() { m.desktop.get() })
+        if now.in_menu_bar != on {
+          let _ = m.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ ..now, in_menu_bar: on }))
+        }
+      })
       root.reacts(fn() { (d.prefs.get(), d.last_download.get()) }, fn(_x : (DeskPrefs, String)) { self.say_menus() }, at_start=false)
       let recording = match self.audio {
         Some(a) => fn() { a.phase.get() != RecPhase::RecIdle }
@@ -392,7 +510,20 @@ fn Shell::say_menus(self : Shell) -> Unit {
     }
     None => ()
   }
-  let json = menus_json(desktop_os() == DesktopOs::MacOS, signals::untracked(fn() { m.desktop.get().in_menu_bar }), tasks~, extras~, quick_chat=self.quick is Some(_) && signed_in)
+  let open_keys = signals::untracked(fn() { tray_open_keys(m.pref("openCommaShortcutStatus", ""), m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default)) })
+  let router_keys = match comma_app_state::binding_in(signals::untracked(fn() { m.shortcut_table() }), comma_app_state::Shortcut::ToggleCommaChat) {
+    comma_app_state::Binding::Chord(k) => {
+      let parts : Array[String] = []
+      if k.meta { parts.push("Cmd") }
+      if k.control { parts.push("Ctrl") }
+      if k.alt { parts.push("Alt") }
+      if k.shift { parts.push("Shift") }
+      parts.push(comma_app_state::code_cap(k.code))
+      parts.join("+")
+    }
+    _ => ""
+  }
+  let json = menus_json(desktop_os() == DesktopOs::MacOS, signals::untracked(fn() { m.desktop.get().in_menu_bar }), tasks~, extras~, quick_chat=self.quick is Some(_) && signed_in, open_keys~, router_keys~)
   if json != self.menus_said {
     self.menus_said = json
     hostapi::menu_setup(json)
@@ -441,10 +572,101 @@ fn Shell::menu(self : Shell, action : String) -> Unit {
   }
   if action == "settings" {
     self.bridge.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  } else if action == "notifications" {
+    if signals::untracked(fn() { self.bridge.model.notifications_popover_enabled() }) {
+      self.bridge.act(comma_app_state::AppAction::NotificationsPopover(comma_app_state::NotificationsPopoverAct::TogglePinned))
+    } else {
+      self.bridge.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+    }
   } else if action == "check_updates" {
     self.bridge.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::About))
-    self.bridge.act(comma_app_state::AppAction::CheckUpdates)
+    comma_app::check_updates(self.bridge.model)
+  } else if action == "toggle_left_sidebar" {
+    self.bridge.act(comma_app_state::AppAction::ToggleLeftRail)
+  } else if action == "toggle_right_sidebar" {
+    self.bridge.act(comma_app_state::AppAction::ToggleRightSidebar)
+  } else if action == "toggle_comma_chat" {
+    if signals::untracked(fn() { self.bridge.model.floating_router_on() }) {
+      self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
+    } else {
+      self.bridge.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+    }
   }
+}
+
+///|
+/// The global shortcuts this device keeps (Settings › Keyboard shortcuts), registered again when one changes: Open
+/// Comma's (`openCommaShortcut`, Alt+, by default) and Quick Chat's (a chord, or a double tap of a modifier:
+/// `QuickChat::rebind`); one the system refuses is said under its row (`…ShortcutStatus` `unavailable`).
+pub fn Shell::follow_hotkeys(self : Shell) -> Unit {
+  let m = self.bridge.model
+  let open = signals::untracked(fn() { m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default) })
+  let quick = signals::untracked(fn() { m.pref(comma_app_state::quick_chat_pref, "") })
+  if (open, quick) == self.hotkeys {
+    return
+  }
+  let status = fn(key : String, ok : Bool) {
+    let now = if ok { "" } else { "unavailable" }
+    if signals::untracked(fn() { m.pref(key, "") }) != now {
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(key, now))))
+    }
+  }
+  if open != self.hotkeys.0 {
+    hostapi::hotkey_clear(hotkey_open)
+    // (none kept: nothing held, nothing refused (open-comma-shortcut.ts `set(null)`))
+    let ok = open == "" || hostapi::hotkey_set(hotkey_open, open)
+    if !ok {
+      hostapi::log("shell: the global shortcut " + open + " is not this system's to give")
+    }
+    status("openCommaShortcutStatus", ok)
+  }
+  if quick != self.hotkeys.1 {
+    match self.quick {
+      // (a double tap of another modifier counts at once; a chord the system refuses is said; cleared, the default
+      // again, the chord held before let go)
+      Some(q) => status("quickChatShortcutStatus", q.rebind(parse_quick_chat_shortcut(quick, desktop_os() == DesktopOs::MacOS)))
+      None => ()
+    }
+  }
+  self.hotkeys = (open, quick)
+  // (the tray's Open Comma row shows the shortcut only while it is held)
+  self.say_menus()
+}
+
+///|
+/// One of the package's sounds (`notification`, `request`) played on the desk's thread; none where the package has
+/// none (a build run where it was made).
+pub fn Shell::play(self : Shell, name : String) -> Unit {
+  match self.desk {
+    Some(d) => if self.sounds != "" && (name == "notification" || name == "request") { d.play(self.sounds + "/" + name + ".wav") }
+    None => ()
+  }
+}
+
+///|
+/// What the system lets Comma show, as Settings › Notifications says it (`notificationPermission`: `denied` a refusal,
+/// else nothing to say).
+pub fn Shell::notice_permission_said(self : Shell) -> Unit {
+  let m = self.bridge.model
+  let raw = hostapi::notice_permission()
+  let now = if raw == "denied" { "denied" } else { "" }
+  if signals::untracked(fn() { m.pref("notificationPermission", "") }) != now {
+    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("notificationPermission", now))))
+  }
+  let cur_hp = signals::untracked(fn() { m.host_permissions.get() })
+  let notif_st = if raw == "granted" || raw == "authorized" {
+    comma_app_state::PermStatus::PermGranted
+  } else if raw == "denied" {
+    comma_app_state::PermStatus::PermDenied
+  } else {
+    comma_app_state::PermStatus::PermUnknown
+  }
+  let next_hp = comma_app_state::HostPermissions::{
+    ..cur_hp,
+    available: desktop_os() == DesktopOs::MacOS,
+    notifications: notif_st,
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::HostPermissionsLoaded(next_hp))
 }
 
 ///|
@@ -457,12 +679,24 @@ pub fn Shell::effect(self : Shell, e : comma_app_state::Effect) -> Unit {
       // (the system said no: the toggle shows what it has)
       let _ = m.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ ..signals::untracked(fn() { m.desktop.get() }), launch_at_login: hostapi::auto_launch() }))
     }
-    comma_app_state::Effect::MenuBarIcon(_) => self.say_menus()
-    comma_app_state::Effect::CheckUpdates =>
-    if self.feed == "" {
-      let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::NoFeed))
-    } else if !self.updates.send(UpdateCmd::CheckFeed(self.feed, hostapi::app_version())) {
-      let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpdateFailed("the update worker has ended")))
+    comma_app_state::Effect::MenuBarIcon(on) => {
+      match self.desk {
+        Some(d) => d.set_in_menu_bar(on)
+        None => ()
+      }
+      self.say_menus()
+    }
+    comma_app_state::Effect::CheckUpdates => {
+      let now_ms = self.bridge.ports.core.now_ms()
+      if self.feed == "" {
+        let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::NoFeed))
+      } else {
+        self.update_sched.on_started(now_ms)
+        if !self.updates.send(UpdateCmd::CheckFeed(self.feed, hostapi::app_version())) {
+          self.update_sched.on_settled(now_ms, false)
+          let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpdateFailed("the update worker has ended")))
+        }
+      }
     }
     comma_app_state::Effect::ApplyUpdate =>
     match signals::untracked(fn() { m.update.get() }) {
@@ -478,6 +712,10 @@ pub fn Shell::effect(self : Shell, e : comma_app_state::Effect) -> Unit {
     comma_app_state::Effect::NotifyRouter(words) =>
     if m.notices_allowed(true) && !ui::app_focused() {
       hostapi::notice_show(channel="Comma", tag=comma_app_state::ROUTER_NOTICE, title="Comma", body=words, opens=comma_app_state::ROUTER_NOTICE)
+      // (Comma's own sound with it while Notification sound is on: message-notifications.ts `playSound`)
+      if signals::untracked(fn() { m.pref_on("notificationSound", true) }) {
+        self.play("notification")
+      }
     }
     comma_app_state::Effect::Surface(fx) =>
     match (fx, self.audio) {
@@ -491,16 +729,88 @@ pub fn Shell::effect(self : Shell, e : comma_app_state::Effect) -> Unit {
     }
     // (the pages' asks of the host: more_host.pion)
     comma_app_state::Effect::More(c) => self.more_effect(c)
+    // (a sound: a sample in Settings › Notifications, or a request newly waiting)
+    comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::PlaySound(name)) => self.play(name)
+    // (Settings › Notifications: the system's settings of Comma's notifications, read again on the way back)
+    comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::OpenNotificationSettings) => {
+      let _ = hostapi::notice_settings()
+      self.notice_permission_said()
+    }
+    // (P1-8: Onboarding Permissions — open real OS settings pane and re-read notifications permission; never fabricate grant)
+    comma_app_state::Effect::RequestHostPermission(id) => {
+      if id == "notifications" {
+        let _ = hostapi::notice_settings()
+        self.notice_permission_said()
+      } else if id == "accessibility" && desktop_os() == DesktopOs::MacOS {
+        let _ = hostapi::open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+      } else if id == "screenRecording" && desktop_os() == DesktopOs::MacOS {
+        let _ = hostapi::open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+      }
+    }
     _ => ()
   }
 }
 
+///|
+/// Automatic update check scheduler (`app-updates.ts`): checks immediately at startup, then every 1 hour (including
+/// while `ReadyOnRestart` so a newer release can replace it), retrying failures after 5s and 30s. Arms `wake_after`
+/// only when `due` changes. Returns true if a check fired.
+pub fn Shell::auto_check_updates(self : Shell, now_ms : Int64, _woke_foreground : Bool) -> Bool {
+  if self.feed == "" {
+    return false
+  }
+  let m = self.bridge.model
+  let cur = signals::untracked(fn() { m.update.get() })
+  if !self.update_sched.is_due(now_ms, cur) {
+    match self.update_sched.next_wake_ms(now_ms) {
+      Some(left) => ui::wake_after(left.to_double())
+      None => ()
+    }
+    return false
+  }
+  self.update_sched.on_started(now_ms)
+  match cur {
+    comma_app_state::UpdateView::ReadyOnRestart(_) => ()
+    _ => { let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::Checking)) }
+  }
+  if !self.updates.send(UpdateCmd::CheckFeed(self.feed, hostapi::app_version())) {
+    self.update_sched.on_settled(now_ms, false)
+    match cur {
+      comma_app_state::UpdateView::ReadyOnRestart(_) => ()
+      _ => { let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpdateFailed("the update worker has ended"))) }
+    }
+    return false
+  }
+  true
+}
+
 fn Shell::feed_said(self : Shell, ev : UpdateEv) -> Unit {
   let m = self.bridge.model
+  let now_ms = self.bridge.ports.core.now_ms()
+  let cur = signals::untracked(fn() { m.update.get() })
   match ev {
-    UpdateEv::NotNewer => { let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpToDate)) }
-    UpdateEv::FeedFailed(e) => { let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpdateFailed(e))) }
+    UpdateEv::NotNewer => {
+      self.update_sched.on_settled(now_ms, true)
+      match cur {
+        comma_app_state::UpdateView::ReadyOnRestart(_) => ()
+        _ => { let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpToDate)) }
+      }
+    }
+    UpdateEv::FeedFailed(e) => {
+      self.update_sched.on_settled(now_ms, false)
+      match cur {
+        comma_app_state::UpdateView::ReadyOnRestart(_) => ()
+        _ => { let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpdateFailed(e))) }
+      }
+    }
     UpdateEv::Newer(version, url, sha, size, name, delta) => {
+      match cur {
+        comma_app_state::UpdateView::ReadyOnRestart(v) if v == version => {
+          self.update_sched.on_settled(now_ms, true)
+          return
+        }
+        _ => ()
+      }
       self.fetching = version
       hostapi::update_fetch(url, sha, size, name, true, delta)
       let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::Downloading(version, -1)))
@@ -512,20 +822,24 @@ fn Shell::feed_said(self : Shell, ev : UpdateEv) -> Unit {
 // (the download as the host says it, each frame while it goes; a frame asked for every half second meanwhile)
 fn Shell::download_state(self : Shell) -> Unit {
   let m = self.bridge.model
+  let now_ms = self.bridge.ports.core.now_ms()
   let raw = hostapi::update_state()
   let v = self.fetching
   let next = if raw == "" {
     self.fetching = ""
+    self.update_sched.on_settled(now_ms, false)
     comma_app_state::UpdateView::UpdateFailed("this build does not update itself")
   } else {
     let st = updater::parse_update_state(raw)
     match st.phase {
       updater::UpdatePhase::Ready => {
         self.fetching = ""
+        self.update_sched.on_settled(now_ms, true)
         comma_app_state::UpdateView::ReadyOnRestart(v)
       }
       updater::UpdatePhase::Failed => {
         self.fetching = ""
+        self.update_sched.on_settled(now_ms, false)
         comma_app_state::UpdateView::UpdateFailed(st.error)
       }
       _ => comma_app_state::UpdateView::Downloading(v, st.percent)
@@ -607,7 +921,7 @@ fn Shell::answer_documents(self : Shell) -> Unit {
     }
     match self.bridge.document(id) {
       Some(Ok((bytes, _media))) => {
-        let shown = comma_host::pdf_view(holder, bytes)
+        let shown = comma_host::pdf_view(holder, bytes, ask=fn(a : comma_app::PdfAsk) { ask_about_pdf(self.bridge, id, a) })
         if shown.pages <= 0 {
           let _ = holder.box(fn(slot : view::View) {
             let _ = slot.fill()

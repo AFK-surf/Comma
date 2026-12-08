@@ -7,14 +7,21 @@
 //   " (2)", " (3)"…), its row told the file's path once the system has it (looked at before each frame till then), so
 //   Reveal in Finder shows that file; a chat's file the same folder (`hostapi::save_file`).
 // - Voice: this build takes no microphone (Invar's host has no audio capture), said at once in a notice.
-// - The Chat Sidebar's browser: a web view of the app's own (`ui::NativeView::page`) framing the address in a
-//   sandboxed iframe (no access to the app, its scripts its own); a link that leaves it goes to the system's browser.
-//   A page that refuses to be framed shows the web view's own refusal, and the address bar's Open hands it to the
-//   system's browser. Only an http or https address is framed (comma_host's `browser_url`: no `javascript:`, `file:`,
-//   `data:`, nor a user name or password in the address); the frame may use the microphone or the camera only where the
-//   person allowed the page's origin (comma_host's `SitePermissions::frame_allow`, the frame's `allow`). What the page
-//   shows is grabbed as a PNG on asking (`grab_browser`: Invar's `NativeView::grab_frame`, the host's `view_still`),
-//   for the Agent or a preview.
+// - The Chat Sidebar's browser (comma_app's `BrowserPort`): each tab a web view of the open web
+//   (`ui::NativeView::browser`: the system's own web view at the top level, nothing of the app's in its page, so a site
+//   that refuses to be framed shows as in any browser). A tab keeps its view for as long as it is open in any
+//   conversation's sidebar: shown again where it was left (its form, scroll and history), closed once its tab is.
+//   Back, forward, reload and stop are the view's own; where it is and its title are the host's word
+//   (`NativeView::page_at`). Only an http or https address is opened (comma_host's `browser_url`: no `javascript:`,
+//   `file:`, `data:`, nor a user name or password in the address). Its cookies and storage are kept on the device in
+//   the partition the model names (comma_app_state `browser_partition_of`: a Team workspace's own, a Task's own under
+//   it where Settings says so), each named in this device's `browserPartitions` so that Settings › Browser's clear lets
+//   go of every one of the workspace's, and a Team workspace the account no longer has loses its own
+//   (`ui::browser_drop_partition`). What a site may use is kept by its origin (comma_host's `SitePermissions`, the
+//   desk's `site-permissions.json`), and its web view's asks are answered by it (browser_media.pion). The web view
+//   writes no download: its address is handed to the system's browser (`browser_downloads`).
+//   What the page shows is grabbed as a PNG on asking (`grab_browser`: Invar's `NativeView::grab_frame`), for the
+//   Agent or a preview.
 
 import "comma_app"
 import "comma_app_state"
@@ -22,29 +29,9 @@ import "comma_bridge"
 import "comma_host"
 import "comma_tokens"
 import "hostapi"
+import "signals"
 import "ui"
 import "view"
-
-///|
-/// The page framing `url` (its `"` and `<` escaped; the frame sandboxed with scripts, forms and popups to new windows).
-pub fn framed_page(url : String, allow~ : String = "") -> String {
-  let esc = StringBuilder()
-  for i in 0..<url.length() {
-    let c = url.code_unit_at(i)
-    if c == 0x22 {
-      esc.write_string("&quot;")
-    } else if c == 0x3C {
-      esc.write_string("&lt;")
-    } else if c == 0x26 {
-      esc.write_string("&amp;")
-    } else {
-      esc.write_string(url.slice(i, i + 1))
-    }
-  }
-  "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">" +
-  "<style>html,body{margin:0;height:100%;background:#fff}iframe{border:0;width:100%;height:100%}</style></head>" +
-  "<body><iframe src=\"" + esc.to_string() + "\"" + (if allow != "" { " allow=\"" + allow + "\"" } else { "" }) + " sandbox=\"allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox\" referrerpolicy=\"no-referrer\"></iframe></body></html>"
-}
 
 ///|
 /// `data` kept as `name` where the system keeps downloads (`hostapi::keep`), looked at as it goes: None where the host
@@ -163,25 +150,7 @@ pub fn install_surfaces(bridge : comma_bridge::Bridge, waits : Array[comma_host:
     }, keep~)
   })
   comma_host::follow_picks(bridge, waits)
-  comma_app::set_browser_view(Some(fn(slot : view::View, url : String) -> Bool {
-    let safe = match comma_host::browser_url(url) {
-      Ok(u) => u
-      Err(why) => {
-        hostapi::log("browser: an address refused (" + why + ")")
-        return false
-      }
-    }
-    let allow = if browser_sites.length() > 0 { browser_sites[0].frame_allow(safe) } else { "" }
-    let page = ui::NativeView::page(framed_page(safe, allow~))
-    if !page.here() {
-      page.close()
-      return false
-    }
-    browser_pages.clear()
-    browser_pages.push(page)
-    let _ = ui::native(slot, page, corners=fn() { (0.0, 0.0, comma_tokens::radius_md, comma_tokens::radius_md) }).fill().fills_across(view::Live::Is(true))
-    true
-  }))
+  install_browser(bridge)
 }
 
 ///|
@@ -190,26 +159,347 @@ pub fn surface_effect(bridge : comma_bridge::Bridge, waits : Array[comma_host::P
   comma_host::pick_effect(bridge, waits, fx, voice_why=comma_app::en_zh("This desktop build takes no microphone input; type the message instead.", "此桌面版本不使用麦克风输入，请直接输入文字。"))
 }
 
-// The browser's page now (one at a time), and the site permissions its frame follows (the desk's).
-let browser_pages : Array[ui::NativeView] = []
+// --- The Chat Sidebar's browser ---------------------------------------------------------------------------------------
+
+// A tab's web view: the tab, its view, the partition its data is kept in, and the title it had when the app last sent
+// it to an address (said as none until that load has been seen to run and end, or the title changes: the page left's
+// is not the next one's).
+struct BrowserView {
+  tab : Int
+  view : ui::NativeView
+  partition : String
+  mut title_before : Option[String]
+  mut load_seen : Bool
+}
+
+// The web views open, the tab shown last (0 none), the site permissions the desk keeps, and what is read again as a
+// view opens or closes (made with the port: its readers are the window's).
+let browser_views : Array[BrowserView] = []
+
+let browser_front : Array[Int] = [0]
 
 let browser_sites : Array[comma_host::SitePermissions] = []
 
+let browser_revs : Array[signals::Signal[Int]] = []
+
+// (the before-frame look of the install now: let go of as another takes its place, with the bridge it held)
+let browser_tidy_hook : Array[Int] = []
+
 ///|
-/// The site permissions the browser's frames follow from now on.
+/// The site permissions the browser keeps from now on.
 pub fn follow_site_permissions(sites : comma_host::SitePermissions) -> Unit {
   browser_sites.clear()
   browser_sites.push(sites)
 }
 
-///|
-/// What the browser's page shows, as a PNG at its view's size in device pixels: None while it is grabbed (ask again
-/// on a later frame), Some(empty) where there is no page or the host could not grab it.
-pub fn grab_browser() -> Option[Bytes] {
-  if browser_pages.length() == 0 {
-    return Some(Bytes::new(0))
+fn browser_view_of(tab : Int) -> Option[BrowserView] {
+  for v in browser_views {
+    if v.tab == tab {
+      return Some(v)
+    }
   }
-  let p = browser_pages[0]
+  None
+}
+
+fn browser_views_changed() -> Unit {
+  for r in browser_revs {
+    r.set(signals::untracked(fn() { r.get() }) + 1)
+  }
+}
+
+///|
+/// This device's `browserPartitions`: the partitions the browser keeps data under.
+pub let browser_partitions_pref : String = "browserPartitions"
+
+fn partitions_kept(bridge : comma_bridge::Bridge) -> Array[String] {
+  comma_app_state::browser_partitions_read(signals::untracked(fn() { bridge.model.pref(browser_partitions_pref, "") }))
+}
+
+fn partitions_keep(bridge : comma_bridge::Bridge, kept : Array[String]) -> Unit {
+  let text = comma_app_state::browser_partitions_text(kept)
+  if text != signals::untracked(fn() { bridge.model.pref(browser_partitions_pref, "") }) {
+    bridge.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(browser_partitions_pref, text))))
+  }
+}
+
+// (the web views of `partitions` loaded again: what they show is of data let go of)
+fn reload_views_of(partitions : Array[String]) -> Unit {
+  for v in browser_views {
+    if partitions.contains(v.partition) {
+      v.view.reload()
+    }
+  }
+}
+
+///|
+/// The data of `partitions` let go of (their cookies, storage and cache, on the device too), their names no longer
+/// kept, the pages open in them loaded again.
+pub fn drop_browser_partitions(bridge : comma_bridge::Bridge, partitions : Array[String]) -> Unit {
+  if partitions.length() == 0 {
+    return
+  }
+  for p in partitions {
+    ui::browser_drop_partition(p)
+  }
+  let keep : Array[String] = []
+  for p in partitions_kept(bridge) {
+    if !partitions.contains(p) {
+      keep.push(p)
+    }
+  }
+  partitions_keep(bridge, keep)
+  reload_views_of(partitions)
+}
+
+///|
+/// Settings › Browser's clear: every partition of the workspace shown now let go of, its Tasks' own too.
+pub fn clear_browser_logins(bridge : comma_bridge::Bridge) -> Bool {
+  let m = bridge.model
+  let base = signals::untracked(fn() { comma_app_state::browser_partition_of(m.ui.workspace_id.get(), m.settings_feed.get().team, false, "") })
+  drop_browser_partitions(bridge, comma_app_state::browser_partitions_under(partitions_kept(bridge), base))
+  true
+}
+
+// (a link out of the web: only mail and phone links a person's own click set off go to the system)
+fn browser_leaves(bridge : comma_bridge::Bridge, url : String, gesture : Bool) -> Unit {
+  let lower = comma_host::ascii_lower(url)
+  if gesture && (lower.starts_with("mailto:") || lower.starts_with("tel:")) {
+    (bridge.ports.open_url)(url)
+  } else {
+    hostapi::log("browser: a link out of the web not followed")
+  }
+}
+
+// (a download a page set off, cancelled by its web view: the system's browser takes it, an address it may not open said
+// in a notice. The host tells an http or https one alone: a `blob:` or `data:` one is cancelled and never told here)
+fn browser_downloads(bridge : comma_bridge::Bridge, url : String) -> Unit {
+  match comma_host::browser_url(url) {
+    Ok(safe) => (bridge.ports.open_url)(safe)
+    Err(_) => bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("This file can't be downloaded here", "无法在此下载该文件"), "", comma_app_state::NoticeTone::NoticeFailed)))
+  }
+}
+
+// (view `v` closed, what its page asked refused with it)
+fn browser_close(v : BrowserView) -> Unit {
+  v.view.close()
+  media_closed(v.tab)
+}
+
+///|
+/// What the sidebar's web views add to the system web view's User-Agent on `platform` (`hostapi::platform`), as the
+/// Electron app's sessions read as the browser they run (browser-sidebar `browserFacingUserAgent`): macOS's WKWebView
+/// says no browser at all, so sign-in pages (Google's) refuse it as an embedded view; with Safari's words it reads as
+/// Safari. WebView2 (Edge) and WebKitGTK (Safari's words already) are left as they are: "".
+pub fn browser_user_agent_app(platform : Int) -> String {
+  if platform == 0 { "Version/18.4 Safari/605.1.15" } else { "" }
+}
+
+///|
+/// The site's icon in tab `tab`'s web view (`NativeView::page_icon`: an http(s) address, "" none or no view), read as
+/// it changes.
+pub fn browser_page_icon(tab : Int) -> String {
+  match browser_view_of(tab) {
+    Some(v) => v.view.page_icon()
+    None => ""
+  }
+}
+
+// (tab `tab`'s web view, made at `url` in the partition the model names where it has none yet; None: this host has no
+// such view, or the address is refused)
+fn browser_view_at(bridge : comma_bridge::Bridge, tab : Int, url : String) -> Option[BrowserView] {
+  match browser_view_of(tab) {
+    Some(v) => return Some(v)
+    None => ()
+  }
+  let partition = signals::untracked(fn() { bridge.model.browser_partition() })
+  let view = ui::NativeView::browser(url, leave_gesture=fn(u : String, gesture : Bool) { browser_leaves(bridge, u, gesture) }, partition~, persistent=true, download=fn(u : String, _name : String) { browser_downloads(bridge, u) }, media_ask=fn(ask : Int, origin : String, main_frame : Bool, kinds : Array[String]) { media_asked(tab, ask, origin, main_frame, kinds) }, media_gone=fn(ask : Int) { media_gone(tab, ask) }, user_agent_app=browser_user_agent_app(hostapi::platform()))
+  if !view.here() {
+    hostapi::log("browser: no web view (" + view.page_error() + ")")
+    view.close()
+    return None
+  }
+  let (kept, gone) = comma_app_state::browser_partitions_with(partitions_kept(bridge), partition)
+  for p in gone {
+    ui::browser_drop_partition(p)
+  }
+  partitions_keep(bridge, kept)
+  let made = BrowserView::{ tab, view, partition, title_before: None, load_seen: false }
+  browser_views.push(made)
+  browser_views_changed()
+  Some(made)
+}
+
+// (the web views whose tab is open in no conversation's sidebar closed; the Team partitions of workspaces the account
+// no longer has let go of, once it has said which it has)
+fn browser_tidy(bridge : comma_bridge::Bridge) -> Unit {
+  let m = bridge.model
+  if browser_views.length() > 0 {
+    let open = signals::untracked(fn() { m.browser_pages_all() })
+    let keep : Array[BrowserView] = []
+    for v in browser_views {
+      if open.contains(v.tab) {
+        keep.push(v)
+      } else {
+        browser_close(v)
+        if browser_front[0] == v.tab {
+          browser_front[0] = 0
+        }
+      }
+    }
+    if keep.length() != browser_views.length() {
+      browser_views.clear()
+      for v in keep {
+        browser_views.push(v)
+      }
+      browser_views_changed()
+    }
+  }
+  // (only while a Team's partition is kept by name, and only once the account's workspaces are known: signed out or
+  // not read yet, none is judged lost)
+  let kept = signals::untracked(fn() { m.pref(browser_partitions_pref, "") })
+  if !kept.contains(comma_app_state::browser_partition_team) {
+    return
+  }
+  let ids : Array[String] = []
+  for w in signals::untracked(fn() { m.ui.workspaces.get() }) {
+    ids.push(w.id)
+  }
+  if ids.length() > 0 {
+    drop_browser_partitions(bridge, comma_app_state::browser_partitions_gone(comma_app_state::browser_partitions_read(kept), ids))
+  }
+}
+
+///|
+/// The Chat Sidebar's browser for `bridge`'s window: comma_app's port onto this host's web views. The views of an
+/// install before it are closed.
+pub fn install_browser(bridge : comma_bridge::Bridge) -> Unit {
+  for v in browser_views {
+    browser_close(v)
+  }
+  browser_views.clear()
+  browser_front[0] = 0
+  let rev = signals::signal(0)
+  browser_revs.clear()
+  browser_revs.push(rev)
+  for hook in browser_tidy_hook {
+    ui::remove_before_frame(hook)
+  }
+  browser_tidy_hook.clear()
+  browser_tidy_hook.push(ui::on_before_frame(fn() { browser_tidy(bridge) }))
+  comma_app::set_browser_view(Some(comma_app::BrowserPort::{
+    mount: fn(slot : view::View, tab : Int, url : String) -> Bool {
+      let safe = match comma_host::browser_url(url) {
+        Ok(u) => u
+        Err(why) => {
+          hostapi::log("browser: an address refused (" + why + ")")
+          return false
+        }
+      }
+      match browser_view_at(bridge, tab, safe) {
+        Some(v) => {
+          browser_front[0] = tab
+          match comma_app::chat_layer() {
+            Some(layer) => media_prompt_in(layer)
+            None => ()
+          }
+          // (kept past its slot: hidden while another tab or panel shows, the same view when this one shows again)
+          // (a view there already is shown where it is: a page that went on of its own while it was hidden is never
+          // sent back to the address its tab last knew)
+          let _ = ui::native(slot, v.view, corners=fn() { (0.0, 0.0, comma_tokens::radius_md, comma_tokens::radius_md) }, kept=true).fill().fills_across(view::Live::Is(true))
+          true
+        }
+        None => false
+      }
+    },
+    load: fn(tab : Int, url : String) {
+      match (browser_view_of(tab), comma_host::browser_url(url)) {
+        (Some(v), Ok(safe)) => browser_go_to(v, safe)
+        _ => ()
+      }
+    },
+    now: fn(tab : Int) -> Option[comma_app::BrowserNow] {
+      let _ = rev.get()
+      match browser_view_of(tab) {
+        Some(v) => {
+          let (url, can_back, can_forward, loading, title) = v.view.page_at()
+          let said = match v.title_before {
+            Some(before) => {
+              if loading {
+                v.load_seen = true
+              }
+              if title != before || (v.load_seen && !loading) {
+                v.title_before = None
+                title
+              } else {
+                ""
+              }
+            }
+            None => title
+          }
+          Some(comma_app::BrowserNow::{ url, title: said, icon: v.view.page_icon(), can_back, can_forward, loading, progress: v.view.page_progress(), error: v.view.page_error() })
+        }
+        None => None
+      }
+    },
+    go: fn(tab : Int, step : comma_app::BrowserGo) {
+      match browser_view_of(tab) {
+        Some(v) =>
+          match step {
+            comma_app::BrowserGo::GoBack => v.view.go_back()
+            comma_app::BrowserGo::GoForward => v.view.go_forward()
+            comma_app::BrowserGo::GoReload => v.view.reload()
+            comma_app::BrowserGo::GoStop => v.view.stop_loading()
+          }
+        None => ()
+      }
+    },
+    site: fn(url : String) -> Option[comma_app::SiteNow] {
+      match (comma_host::https_origin(url), browser_sites.length() > 0) {
+        (Some(origin), true) => {
+          let c = browser_sites[0].choices_for(origin)
+          Some(comma_app::SiteNow::{ origin, microphone: c.microphone.name(), camera: c.camera.name() })
+        }
+        _ => None
+      }
+    },
+    set_site: fn(url : String, kind : String, choice : String) {
+      match (comma_host::https_origin(url), comma_host::site_choice(choice), browser_sites.length() > 0) {
+        (Some(origin), Some(c), true) => browser_sites[0].change(origin, kind, c)
+        _ => ()
+      }
+    },
+    reset_site: fn(url : String) {
+      match (comma_host::https_origin(url), browser_sites.length() > 0) {
+        (Some(origin), true) => browser_sites[0].reset(origin)
+        _ => ()
+      }
+    },
+    site_enforced: true,
+    clear_logins: fn() -> Bool { clear_browser_logins(bridge) },
+    imports: false,
+  }))
+}
+
+// (view `v` taken to `url` where its page is not there already: an address typed, never the page's own word of where
+// it went coming back)
+fn browser_go_to(v : BrowserView, url : String) -> Unit {
+  let (at, _, _, _, title) = signals::untracked(fn() { v.view.page_at() })
+  if url == at {
+    return
+  }
+  v.title_before = Some(title)
+  v.load_seen = false
+  v.view.load(url)
+}
+
+///|
+/// What the browser's page shown last shows, as a PNG at its view's size in device pixels: None while it is grabbed (ask
+/// again on a later frame), Some(empty) where there is no page or the host could not grab it.
+pub fn grab_browser() -> Option[Bytes] {
+  let p = match browser_view_of(browser_front[0]) {
+    Some(v) => v.view
+    None => return Some(Bytes::new(0))
+  }
   if !p.here() {
     return Some(Bytes::new(0))
   }

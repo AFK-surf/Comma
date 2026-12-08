@@ -33,6 +33,7 @@ defmodule BridgeForTeamsWeb.DashboardDataPolicy do
              inbound_whitelist(overview["inbound_whitelist"], overview["project_kind"]),
            "lead_principals" => Enum.flat_map(overview["lead_principals"] || [], &writer/1),
            "department_principals_count" => length(overview["department_principals"] || []),
+           "inbound_sync" => inbound_sync(overview["inbound_sync"]),
            "connects" => Enum.map(overview["connects"] || [], &public_connect/1)
          }}
 
@@ -86,6 +87,42 @@ defmodule BridgeForTeamsWeb.DashboardDataPolicy do
     end
   end
 
+  @doc """
+  The Swarm's recent refused or only observed Feishu and Lark events, newest
+  first: metadata only, for an Organization owner or admin
+  (`MemoryWriters.recent_blocks/3`). Nothing on the list lets anyone in.
+  """
+  def recent_blocks(org, user, project_id) do
+    case MemoryWriters.recent_blocks(org, user.id, project_id) do
+      {:ok, blocks} when is_list(blocks) ->
+        {:ok, %{"blocks" => Enum.map(blocks, &public_block/1)}}
+
+      {:error, :project_not_found} ->
+        error(:project_not_found)
+
+      {:error, _reason} ->
+        error(:unavailable)
+    end
+  end
+
+  @doc """
+  The Swarm's whitelist requests still waiting for a lead, newest first, with
+  their grade: for an Organization owner or admin
+  (`MemoryWriters.pending_requests/3`). Leads decide them on the card.
+  """
+  def pending_requests(org, user, project_id) do
+    case MemoryWriters.pending_requests(org, user.id, project_id) do
+      {:ok, requests} when is_list(requests) ->
+        {:ok, %{"requests" => Enum.map(requests, &public_request/1)}}
+
+      {:error, :project_not_found} ->
+        error(:project_not_found)
+
+      {:error, _reason} ->
+        error(:unavailable)
+    end
+  end
+
   @doc "Set who may change memory, then read the settings again."
   def change(org, user, project_id, %{"memory_writers" => %{} = writers}) do
     case MemoryWriters.set(org, user.id, project_id, writers["restricted"], writers["writers"]) do
@@ -105,26 +142,10 @@ defmodule BridgeForTeamsWeb.DashboardDataPolicy do
   end
 
   def change(org, user, project_id, %{"inbound_whitelist" => %{} = whitelist}) do
-    opts =
-      []
-      |> then(fn acc ->
-        if Map.has_key?(whitelist, "deny_external"),
-          do: Keyword.put(acc, :deny_external, whitelist["deny_external"]),
-          else: acc
-      end)
-      |> then(fn acc ->
-        if Map.has_key?(whitelist, "departments"),
-          do: Keyword.put(acc, :departments, whitelist["departments"]),
-          else: acc
-      end)
+    actor_label = Map.get(user, :email) || Map.get(user, :name)
 
-    case MemoryWriters.set_inbound_whitelist(
-           org,
-           user.id,
-           project_id,
-           whitelist["restricted"],
-           whitelist["members"],
-           opts
+    case MemoryWriters.patch_inbound_whitelist(org, user.id, project_id, whitelist,
+           actor_label: actor_label
          ) do
       {:ok, _result} -> overview(org, user, project_id)
       :ok -> overview(org, user, project_id)
@@ -136,6 +157,34 @@ defmodule BridgeForTeamsWeb.DashboardDataPolicy do
   def change(_org, _user, _project_id, _params), do: error(:invalid_principal)
 
   defp public_connect(connect), do: Map.take(connect, ~w(connect_id provider name))
+
+  @block_fields ~w(at first_at count provider connect_id external chat_type reason decision)
+
+  # The person as the page names people (`id` of a connect), and no chat id:
+  # the dashboard never answers raw provider chat ids
+  # (`BridgeForTeamsWeb.ResponseSanitizer`).
+  defp public_block(block),
+    do: block |> Map.take(@block_fields) |> Map.put("id", block["open_id"] || "")
+
+  defp public_request(request),
+    do: Map.take(request, ~w(connect_id id via level reason department created_at))
+
+  defp inbound_sync(%{} = sync) do
+    %{
+      "synced_at" => int(sync["synced_at"]),
+      "unresolved" => int(sync["unresolved"]),
+      "truncated" => sync["truncated"] == true,
+      "departments" =>
+        for %{} = dept <- List.wrap(sync["departments"]) do
+          Map.take(dept, ~w(connect_id department_id count status reason))
+        end
+    }
+  end
+
+  defp inbound_sync(_absent), do: nil
+
+  defp int(value) when is_integer(value), do: value
+  defp int(_value), do: 0
 
   defp public_person(person), do: Map.take(person, ~w(id name email))
 
@@ -199,11 +248,33 @@ defmodule BridgeForTeamsWeb.DashboardDataPolicy do
          "This Agent Swarm's whitelist always holds the organization's owners and cannot be changed here."
        ), %{}}
 
+  defp error(:inbound_whitelist_full),
+    do:
+      {:error, 422, "inbound_whitelist_full",
+       gettext(
+         "The inbound whitelist already holds 500 people. Remove someone before adding more."
+       ), %{}}
+
   defp error(:inbound_whitelist_invalid),
     do:
       {:error, 422, "invalid_data_policy",
        gettext(
-         "Choose up to 500 people from this Agent Swarm's Feishu or Lark connects, and say whether the whitelist is on."
+         "Choose up to 500 people or 50 departments from this Agent Swarm's Feishu or Lark connects."
+       ), %{}}
+
+  defp error({:missing_scope, scope}) when is_binary(scope),
+    do:
+      {:error, 422, "missing_scope",
+       gettext(
+         "This Feishu or Lark app lacks the %{scope} permission. Re-authorize the app in Swarm Connections or enable the scope and publish a new app version in the open platform.",
+         scope: scope
+       ), %{"scope" => scope}}
+
+  defp error(:directory_read_failed),
+    do:
+      {:error, 503, "directory_unavailable",
+       gettext(
+         "Departments could not be read from Feishu or Lark right now. Check the app's Contacts permissions and data range in Swarm Connections, then try again."
        ), %{}}
 
   defp error(:connect_not_found),

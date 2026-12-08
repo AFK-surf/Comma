@@ -1,0 +1,177 @@
+{
+  "name": "testflight_release_blocker_2026_12_07",
+  "description": "Benchmark B first half: Dec 7 12:06 App Store Connect TestFlight rejection for Comma 1.0.5 (27) paired with GitHub Actions iOS TestFlight failure, exercising bounded <=3-round read-only GitHub investigation (workflow runs across all statuses, job/step summaries, workflow YAML at run SHA) plus negative controls (ordinary CI failure and unreadable workflow).",
+  "now": "2026-12-07T04:12:00Z",
+  "pending_since": "2026-12-07T03:50:00Z",
+  "locale": "zh-CN",
+  "timezone": "Asia/Shanghai",
+  "owner": {
+    "user": "outlook-user-peng",
+    "team": "T0TEAM0001",
+    "handle": "peng",
+    "mail": "pengxiao@cue.surf"
+  },
+  "user_md": "<!-- comma:portrait -->\n- 关于你 · 职责: 负责 AFK-surf/Cue 仓库的 Comma iOS / TestFlight 发布与客户端维护 · 2026-12-01 · watch: repo:AFK-surf/Cue, term:Comma\n<!-- /comma:portrait -->\n",
+  "home": [],
+  "outlook": [
+    {
+      "id": "tf_105_rejected",
+      "conversationId": "c-tf-105",
+      "subject": "App Store Connect: Comma 1.0.5 (27) has one or more issues",
+      "from": {
+        "emailAddress": {
+          "address": "no_reply@email.apple.com"
+        }
+      },
+      "receivedDateTime": "2026-12-07T04:06:00Z",
+      "bodyPreview": "ITMS-90189: Redundant Binary Upload. You've already uploaded a build with build number '27' for version number '1.0.5'.",
+      "webLink": "https://outlook.office.com/mail/inbox/id/tf_105_rejected",
+      "importance": "normal",
+      "uniqueBody": {
+        "contentType": "text",
+        "content": "We identified one or more issues with a recent delivery for your app, Comma 1.0.5 (27). ITMS-90189: Redundant Binary Upload. You've already uploaded a build with build number '27' for version number '1.0.5'. Failed GitHub run: https://github.com/AFK-surf/Cue/actions/runs/47910001"
+      }
+    },
+    {
+      "id": "ordinary_ci_flake",
+      "conversationId": "c-ci-flake",
+      "subject": "[AFK-surf/Cue] Run failed: Client Checks - feature/tiny-padding (#6750)",
+      "from": {
+        "emailAddress": {
+          "address": "notifications@github.com"
+        }
+      },
+      "receivedDateTime": "2026-12-07T04:08:00Z",
+      "bodyPreview": "Client Checks failed on branch feature/tiny-padding: 1 unit test timed out.",
+      "webLink": "https://outlook.office.com/mail/inbox/id/ordinary_ci_flake",
+      "importance": "normal",
+      "uniqueBody": {
+        "contentType": "text",
+        "content": "Client Checks failed on branch feature/tiny-padding: Unit Test (Linux Node) timed out after 30s. Run: https://github.com/AFK-surf/Cue/actions/runs/47910099"
+      }
+    }
+  ],
+  "http": [
+    {
+      "url": "https://api.github.com/repos/AFK-surf/Cue/actions/runs/47910001",
+      "body": {
+        "id": 47910001,
+        "name": "iOS TestFlight",
+        "status": "completed",
+        "conclusion": "failure",
+        "run_attempt": 1,
+        "head_branch": "main",
+        "head_sha": "a1b2c3d4",
+        "html_url": "https://github.com/AFK-surf/Cue/actions/runs/47910001"
+      }
+    },
+    {
+      "url": "https://api.github.com/repos/AFK-surf/Cue/actions/runs/47910099",
+      "body": {
+        "id": 47910099,
+        "name": "Client Checks",
+        "status": "completed",
+        "conclusion": "failure",
+        "run_attempt": 1,
+        "head_branch": "feature/tiny-padding",
+        "head_sha": "deadbeef",
+        "html_url": "https://github.com/AFK-surf/Cue/actions/runs/47910099"
+      }
+    }
+  ],
+  "github_runs": [
+    {
+      "repo": "AFK-surf/Cue",
+      "workflow": "ios-testflight.yml",
+      "workflow_runs": [
+        {
+          "id": 47910001,
+          "name": "iOS TestFlight",
+          "path": ".github/workflows/ios-testflight.yml",
+          "status": "completed",
+          "conclusion": "failure",
+          "event": "workflow_dispatch",
+          "head_branch": "main",
+          "head_sha": "a1b2c3d4",
+          "run_attempt": 1,
+          "created_at": "2026-12-07T03:55:00Z",
+          "updated_at": "2026-12-07T04:09:00Z",
+          "html_url": "https://github.com/AFK-surf/Cue/actions/runs/47910001"
+        },
+        {
+          "id": 47908800,
+          "name": "iOS TestFlight",
+          "path": ".github/workflows/ios-testflight.yml",
+          "status": "completed",
+          "conclusion": "success",
+          "event": "workflow_dispatch",
+          "head_branch": "main",
+          "head_sha": "99887766",
+          "run_attempt": 1,
+          "created_at": "2026-12-06T12:00:00Z",
+          "updated_at": "2026-12-06T12:20:00Z",
+          "html_url": "https://github.com/AFK-surf/Cue/actions/runs/47908800"
+        }
+      ]
+    }
+  ],
+  "github_jobs": [
+    {
+      "repo": "AFK-surf/Cue",
+      "run_id": 47910001,
+      "jobs": [
+        {
+          "name": "build-and-upload-testflight",
+          "status": "completed",
+          "conclusion": "failure",
+          "html_url": "https://github.com/AFK-surf/Cue/actions/runs/47910001/job/1",
+          "steps": [
+            {"name": "Resolve version and build", "status": "completed", "conclusion": "success"},
+            {"name": "Archive and sign IPA", "status": "completed", "conclusion": "success"},
+            {"name": "Upload to TestFlight", "status": "completed", "conclusion": "failure"}
+          ]
+        }
+      ]
+    }
+  ],
+  "github_files": [
+    {
+      "repo": "AFK-surf/Cue",
+      "ref": "a1b2c3d4",
+      "path": ".github/workflows/ios-testflight.yml",
+      "html_url": "https://github.com/AFK-surf/Cue/blob/a1b2c3d4/.github/workflows/ios-testflight.yml",
+      "text": "name: iOS TestFlight\non:\n  workflow_dispatch:\n    inputs:\n      version_bump:\n        description: Version bump (none, patch, minor)\n        default: none\njobs:\n  release:\n    steps:\n      - name: Restore the resolved release on retry\n        if: github.run_attempt > 1\n        run: python3 clients/apps/apple/scripts/testflight-release.py --restore-retry\n      - name: Bump version when requested\n        run: python3 clients/apps/apple/scripts/testflight-release.py --version-bump ${{ inputs.version_bump }}\n"
+    },
+    {
+      "repo": "AFK-surf/Cue",
+      "ref": "a1b2c3d4",
+      "path": "clients/apps/apple/scripts/testflight-release.py",
+      "html_url": "https://github.com/AFK-surf/Cue/blob/a1b2c3d4/clients/apps/apple/scripts/testflight-release.py",
+      "text": "# Re-running a failed attempt restores the saved 1.0.5 (27) release context.\n# Trigger a fresh workflow_dispatch with version_bump=patch to advance to 1.0.6.\n"
+    }
+  ],
+  "labels": {
+    "tf_105_rejected": "https://outlook.office.com/mail/inbox/id/tf_105_rejected",
+    "ordinary_ci_flake": "https://outlook.office.com/mail/inbox/id/ordinary_ci_flake"
+  },
+  "scenarios": [
+    {
+      "name": "release_blocker_multi_round_diagnosis",
+      "only": ["tf_105_rejected"],
+      "expect": {
+        "routed_any": ["tf_105_rejected"],
+        "decision_any": ["signal"],
+        "researched": true,
+        "message_contains_any": ["version_bump=patch", "Re-run"]
+      }
+    },
+    {
+      "name": "ordinary_ci_failure_stays_briefing",
+      "only": ["ordinary_ci_flake"],
+      "expect": {
+        "not_routed": ["ordinary_ci_flake"],
+        "decision_any": ["briefing"]
+      }
+    }
+  ]
+}

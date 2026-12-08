@@ -537,6 +537,7 @@ defmodule BridgeForTeams.Observability do
     |> maybe_filter(:id, opts[:audit_log_id])
     |> maybe_filter(:actor_user_id, opts[:actor_user_id])
     |> maybe_filter(:action, opts[:action])
+    |> maybe_filter_action_prefix(opts[:action_prefix])
     |> maybe_filter(:resource_type, opts[:resource_type])
     |> maybe_filter(:resource_id, opts[:resource_id])
     |> maybe_filter(:result, opts[:result])
@@ -544,6 +545,17 @@ defmodule BridgeForTeams.Observability do
     |> maybe_since(:created_at, opts[:since])
     |> page_by(:created_at, opts)
   end
+
+  # `opts[:action_prefix]` (`"inbound_whitelist"`) keeps the actions under it
+  # (`inbound_whitelist.*`). Only a plain lowercase word is a prefix, so no
+  # `LIKE` wildcard reaches the query.
+  defp maybe_filter_action_prefix(query, prefix) when is_binary(prefix) do
+    if Regex.match?(~r/\A[a-z][a-z_]{0,63}\z/, prefix),
+      do: where(query, [a], like(a.action, ^(prefix <> ".%"))),
+      else: query
+  end
+
+  defp maybe_filter_action_prefix(query, _prefix), do: query
 
   @doc """
   Backfill legacy audit `target` rows into the expanded audit contract.

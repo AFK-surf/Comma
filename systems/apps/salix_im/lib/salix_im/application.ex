@@ -11,6 +11,7 @@ defmodule SalixIM.Application do
     # supervised work): occupancy can only vanish with the application
     # itself, never with any crashable worker (round-11 shape).
     SalixIM.ProviderIdentityScanLimiter.create_table!()
+    SalixIM.LarkSuiteInboundBlocks.create_table!()
     SalixIM.Provider.Slack.AudiencePlacement.create_table!()
     SalixIM.Triage.SourceSpeakerLabels.create_table!()
     # Same ownership shape: the Triage admission-config table lets ingress read

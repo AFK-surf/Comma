@@ -65,6 +65,8 @@ test(
       sharedElectron.useApi(stub.server);
       await sharedElectron.signIn({ email: EMAIL, userId: stub.userId });
       await page.getByRole("link", { name: "Tasks" }).click();
+      await page.locator('[data-slot="task-view-action"]').click();
+      await page.getByRole("menuitemradio", { name: "Board", exact: true }).click();
 
       // The station's Task is listed with where it runs.
       const hosted = page.getByRole("button", { name: "Fix flaky checkout test" });

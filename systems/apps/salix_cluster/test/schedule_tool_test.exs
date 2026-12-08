@@ -306,7 +306,7 @@ defmodule SalixCluster.ScheduleToolTest do
        "invalid schedule parameters"},
       {"rejects an unknown timezone",
        %{"prompt" => "p", "cron" => "0 9 * * *", "timezone" => "Mars/Phobos"},
-       "invalid schedule parameters"}
+       "'timezone' must be an IANA timezone name, for example Asia/Shanghai"}
     ]
 
     for {name, args, message} <- @cron_rejections do

@@ -1,0 +1,92 @@
+// The menu bar's (tray's) icon turned off in Settings › General stays off as Comma starts again (Wave E-10z, P1-262;
+// app-preferences.ts `showInMenuBar`): kept in the data directory's `desktop-prefs.json`, read before the window so it
+// never shows, and back with a reset.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_host"
+import "comma_protocol"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+let MB_DIR : String = "/home/lin/.comma"
+
+// (the desk's worker over a data directory held here, `files` by path: `desk_step`'s answers, whose own disk the smoke test
+// reads back, smoke_host.pion)
+fn disk(files : Map[String, String], cmd : DeskCmd, emit : (DeskEv) -> Unit) -> Unit {
+  match cmd {
+    DeskCmd::Load(dir) => emit(DeskEv::Loaded(files.get(dir + "/desktop-prefs.json").unwrap_or(""), files.get(dir + "/site-permissions.json").unwrap_or("")))
+    DeskCmd::Save(path, text) => {
+      files.set(path, text)
+      emit(DeskEv::Saved(path, true))
+    }
+    DeskCmd::Reset(_) => {
+      files.clear()
+      emit(DeskEv::ResetDone(1, [].to_imm()))
+    }
+    _ => ()
+  }
+}
+
+// (the desktop started on the data directory `files` holds, `on` with it running: what the host was given as its menus, in
+// order)
+fn started(files : Map[String, String], on : (comma_bridge::Bridge, DeskHost, ui::Tester) -> Unit) -> Array[String] {
+  let b = signed_in_bridge()
+  let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let desk_worker : ui::Worker[DeskCmd, DeskEv] = ui::Worker::inline(fn(cmd : DeskCmd, emit : (DeskEv) -> Unit) { disk(files, cmd, emit) })
+  let menus : Array[String] = []
+  let desks : Array[DeskHost] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    hostapi::host().menu_setup = fn(json : String) { menus.push(json) }
+    let prefs = desk_prefs_of(files.get(MB_DIR + "/desktop-prefs.json").unwrap_or(""))
+    let mini = comma_host::install_mini_app_host(b, windows=false)
+    let sh = install_shell(b, comma_protocol::CommaChannel::Staging, "", updates, mini, prefs~)
+    let desk = DeskHost::new(b, desk_worker, MB_DIR, script_book([], []), prefs~)
+    sh.attach(desk~)
+    sh.follow(root)
+    desks.push(desk)
+  })
+  t.frame(ms=16.0)
+  on(b, desks[0], t)
+  t.frame(ms=16.0)
+  comma_app::set_web_views(None)
+  comma_app::set_browser_view(None)
+  updates.close()
+  desk_worker.close()
+  t.dispose()
+  menus
+}
+
+fn has_icon(json : String) -> Bool {
+  json.contains("\"role\":\"tray\"")
+}
+
+test "P1-262: the menu bar icon turned off stays off as Comma starts again on the same data directory, and never shows; a reset brings it back" {
+  let files : Map[String, String] = Map::new()
+  let in_bar = fn(b : comma_bridge::Bridge) { signals::untracked(fn() { b.model.desktop.get() }).in_menu_bar }
+  let first = started(files, fn(b : comma_bridge::Bridge, _d : DeskHost, _t : ui::Tester) {
+    debug_assert(in_bar(b), "on by default")
+    b.act(comma_app_state::AppAction::SetMenuBarIcon(false))
+    debug_assert(!in_bar(b), "off")
+  })
+  debug_assert(has_icon(first[0]) && !has_icon(first[first.length() - 1]), "its icon, then none")
+  let again = started(files, fn(b : comma_bridge::Bridge, _d : DeskHost, _t : ui::Tester) { debug_assert(!in_bar(b), "off as it starts again") })
+  for json in again {
+    debug_assert(!has_icon(json), "never shown: " + json)
+  }
+  // (keeping the computer awake is kept beside it)
+  let _ = started(files, fn(b : comma_bridge::Bridge, d : DeskHost, _t : ui::Tester) {
+    d.set_awake_while_working(true)
+    debug_assert(!in_bar(b), "still off")
+  })
+  let reset = started(files, fn(b : comma_bridge::Bridge, d : DeskHost, t : ui::Tester) {
+    debug_assert(signals::untracked(fn() { d.prefs.get() }) == DeskPrefs::{ awake_while_working: true, in_menu_bar: false }, "both kept")
+    let _ = d.reset()
+    t.frame(ms=16.0)
+    debug_assert(in_bar(b), "back with a reset")
+  })
+  debug_assert(has_icon(reset[reset.length() - 1]), "its icon again")
+}

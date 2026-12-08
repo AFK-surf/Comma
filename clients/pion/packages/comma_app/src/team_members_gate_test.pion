@@ -1,0 +1,111 @@
+// Settings › Team Workspace › Members' own rules, held to teamMembers.ts and TeamMemberDialogs.tsx: which writes a
+// row's menu offers, how an amount, an address and a join month read, and the monthly limit's dialog (the whole chain,
+// server to page, is comma_bridge's team_members_parity_test).
+
+import "comma_app_state"
+import "comma_i18n"
+import "ui"
+import "view"
+
+fn tmg_row(role : String, binding : String, is_self~ : Bool = false, email~ : String = "n@example.com") -> comma_app_state::TeamMemberRow {
+  comma_app_state::TeamMemberRow::{ ..comma_app_state::team_member_none, id: "u", name: "N", email, role, is_self, binding_status: binding }
+}
+
+test "team members: a row's menu offers what the viewer's role and the member's workspace allow; amounts, addresses and join months read as the React page reads them" {
+  debug_assert(member_actions("owner", tmg_row("member", "active")) == [MemberAction::MakeRole("owner"), MemberAction::MakeRole("admin"), MemberAction::EditCap, MemberAction::Pause, MemberAction::Remove], "an owner on an active member: every role, the limit, pause, remove")
+  debug_assert(member_actions("admin", tmg_row("admin", "active")) == [] && member_actions("admin", tmg_row("owner", "active")) == [], "an admin reaches only plain members")
+  debug_assert(member_actions("admin", tmg_row("member", "provisioning")) == [MemberAction::Pause, MemberAction::Remove] && member_actions("admin", tmg_row("member", "pending_acceptance")) == [MemberAction::EditCap, MemberAction::Pause, MemberAction::Remove], "invited: paused or removed; a limit once it is no longer being set up")
+  debug_assert(member_actions("owner", tmg_row("owner", "active", is_self=true)) == [MemberAction::MakeRole("admin"), MemberAction::MakeRole("member"), MemberAction::EditCap], "nobody pauses or removes themselves")
+  debug_assert(member_actions("admin", tmg_row("member", "suspended")) == [MemberAction::Reinvite, MemberAction::Remove] && member_actions("admin", tmg_row("member", "", email="")) == [MemberAction::Remove], "paused or none: invited again where they have an address")
+  debug_assert(dollars_to_credits("50") == Some(50000000L) && dollars_to_credits(" $12.5 ") == Some(12500000L) && dollars_to_credits("12.50") == Some(12500000L) && dollars_to_credits("0") == Some(0L), "whole dollars and cents")
+  debug_assert(dollars_to_credits("12.345") == None && dollars_to_credits("abc") == None && dollars_to_credits("") == None && dollars_to_credits("1e3") == None && dollars_to_credits("-5") == None && dollars_to_credits("9999999999999") == None, "what is no amount")
+  debug_assert(credits_as_dollars(50000000L) == "50" && credits_as_dollars(12500000L) == "12.5", "a cap as the dollars to type")
+  debug_assert(valid_email(" kai@example.com ") && !valid_email("kai") && !valid_email("@example.com") && !valid_email("kai@") && !valid_email("k ai@example.com") && !valid_email("a@b@c"), "an address")
+  set_locale(comma_i18n::Locale::En)
+  debug_assert(joined_month("2026-03-05T08:00:00Z") == "Mar 2026" && joined_month("2026-12-31") == "Dec 2026" && joined_month("") == "" && joined_month("soon") == "", "the month joined: \{joined_month("2026-03-05T08:00:00Z")}")
+  // (on this machine's clock: late on the 31st in UTC is already April eight hours east)
+  comma_app_state::set_local_offset(fn(_ms : Int64) { 480 })
+  let east = joined_month("2026-03-31T20:00:00Z")
+  comma_app_state::set_local_offset(fn(_ms : Int64) { 0 })
+  debug_assert(east == "Apr 2026", "read on the local clock: \{east}")
+  set_locale(comma_i18n::Locale::ZhCn)
+  let zh = joined_month("2026-03-05T08:00:00Z")
+  set_locale(comma_i18n::Locale::En)
+  debug_assert(zh == "2026年3月", "in Chinese: \{zh}")
+  debug_assert(member_write_words("last_owner") == msg("team_settings_member_error_last_owner") && member_write_words("already_bound") == msg("team_settings_member_error_already_bound") && member_write_words("insufficient_role") == msg("team_settings_member_error_owner_required") && member_write_words("invite_rate_limited") == msg("team_settings_member_error_rate_limited") && member_write_words("http_500") == msg("team_settings_member_error_failed"), "a refusal worded by its code")
+}
+
+fn tmg_team(m : comma_app_state::AppModel, failed~ : Array[(String, String)] = [], notes~ : Array[(String, String)] = []) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{
+    ..comma_app_state::team_none,
+    workspace: "ws-team",
+    name: "Acme Studio",
+    slug: "acme",
+    role: "owner",
+    can_manage: true,
+    default_cap: Some(100000000L),
+    members: [
+      comma_app_state::TeamMemberRow::{ ..comma_app_state::team_member_none, id: "u1", name: "Lin", email: "lin@example.com", role: "owner", is_self: true, binding_status: "active" },
+      comma_app_state::TeamMemberRow::{ ..comma_app_state::team_member_none, id: "u2", name: "Kai", email: "kai@example.com", role: "member", binding_status: "active", cap_credits: Some(50000000L), cap_is_custom: true, monthly_used_credits: Some(46000000L) },
+    ],
+    page_view: "admin",
+    page_total: 2,
+    page_limit: comma_app_state::team_member_page_size,
+    write_failed: failed,
+    write_notes: notes,
+  }))))
+}
+
+// React: TeamMemberDialogs.tsx (`TeamCapDialog`, `TeamInviteDialog`: what is typed checked before it is sent)
+test "team members: Edit monthly limit takes only an amount, sends it in credits, says a refusal, and puts the default back; an address that is none is not sent" {
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::TeamMembers, feed=comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })
+  tmg_team(m)
+  t.run_shown(300.0)
+  // (a member's own cap: its badge, and the warning colour at nine tenths of it)
+  debug_assert(shows(t, msg("team_settings_member_cap_custom")) && shows(t, msg("team_settings_member_usage_value", args=[("used", "$46.00"), ("cap", "$50")])), "a custom limit said beside the usage: \{joined(drawn_words(t))}")
+  let mut near = false
+  for d in t.drawn() {
+    if d.words == msg("team_settings_member_usage_value", args=[("used", "$46.00"), ("cap", "$50")]) && d.ink == comma_ui::colors().utility_warning_700 {
+      near = true
+    }
+  }
+  debug_assert(near, "usage at nine tenths of the cap reads in the warning colour")
+  t.click(view::Role::Button, label=msg("team_settings_member_actions", args=[("name", "Kai")]))
+  t.run_shown(300.0)
+  t.click(view::Role::MenuItem, label=msg("team_settings_member_edit_cap"))
+  t.run_shown(350.0)
+  let amount = msg("team_settings_cap_amount")
+  let asked_before = fx.length()
+  debug_assert(t.get(view::Role::TextField, label=amount).value == "50" && shows(t, msg("team_settings_cap_now_custom", args=[("cap", "$50")])), "their own cap in the field, and said under it: \{joined(drawn_words(t))}")
+  t.act(view::Role::TextField, view::Action::SetText("lots"), label=amount)
+  t.click(view::Role::Button, label=msg("settings_profile_save"))
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("team_settings_cap_invalid")) && fx.length() == asked_before, "what is no amount is said so, and nothing is sent")
+  let sent_before = fx.length()
+  t.act(view::Role::TextField, view::Action::SetText("12.5"), label=amount)
+  t.run_shown(100.0)
+  t.click(view::Role::Button, label=msg("settings_profile_save"))
+  t.run_shown(200.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::SetMemberCap("u2", 12500000L)) && fx.length() == sent_before + 1, "twelve and a half dollars, in credits, once")
+  // (refused: said in the dialog, which stays)
+  tmg_team(m, failed=[("cap:u2", "binding_provisioning")])
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("team_settings_member_error_provisioning")) && t.query(view::Role::Dialog, label=msg("team_settings_cap_title")) is Some(_), "the server's reason, the dialog kept: \{joined(drawn_words(t))}")
+  // (Use default: the organization's default put back; saved with its other side still converging says so)
+  t.click(view::Role::Button, label=msg("team_settings_cap_reset"))
+  t.run_shown(200.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::SetMemberCap("u2", -1L)), "the default asked for")
+  tmg_team(m, notes=[("cap:u2", "pending_sync")])
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("team_settings_cap_title")).is_none() && (match m.ui.notice.get() { Some(n) => n.title == msg("team_settings_cap_reset_done") && n.detail == msg("team_settings_member_pending_sync"); None => false }), "closed, said reset, and that it takes a minute to apply")
+  // (Invite: an address that is none is said so and not sent)
+  t.click(view::Role::Button, label=msg("team_settings_invite"))
+  t.run_shown(350.0)
+  t.click(view::Role::TextField, label=msg("team_settings_invite_email"))
+  t.type_text("kai")
+  t.run_shown(100.0)
+  t.click(view::Role::Button, label=msg("team_settings_invite_send"))
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("team_settings_email_invalid")) && !asked_more(fx, comma_app_state::MoreCmd::Invite("kai", "member")), "no address: said so, nothing sent: \{joined(drawn_words(t))}")
+  t.dispose()
+}

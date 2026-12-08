@@ -32,6 +32,7 @@ defmodule Comma.Workers.SalixTenantErasure do
   alias Comma.Repo
 
   @snooze_seconds 3
+  @backfill_wait_seconds 300
   @second_pass_delay_seconds 300
   @max_stalled_steps 20
   @max_backoff_seconds 300
@@ -101,22 +102,36 @@ defmodule Comma.Workers.SalixTenantErasure do
         case Comma.Salix.Client.erase_tenant_step(payload) do
           {:ok, _summary} ->
             if pass == "primary" do
-              _ =
-                Oban.insert(
-                  Comma.Oban,
-                  new(
-                    %{
-                      "workspace_id" => workspace.id,
-                      "tenant_id" => tenant_id,
-                      "group_ids" => merged_groups,
-                      "pass" => "second_pass"
-                    },
-                    schedule_in: @second_pass_delay_seconds
-                  )
-                )
+              case Oban.insert(
+                     Comma.Oban,
+                     new(
+                       %{
+                         "workspace_id" => workspace.id,
+                         "tenant_id" => tenant_id,
+                         "group_ids" => merged_groups,
+                         "pass" => "second_pass"
+                       },
+                       schedule_in: @second_pass_delay_seconds
+                     )
+                   ) do
+                {:ok, _job} ->
+                  :ok
+
+                {:error, reason} ->
+                  handle_error(job, tenant_id, "second_pass_enqueue:" <> inspect(reason))
+              end
+            else
+              :ok
             end
 
-            :ok
+          {:defer, :blob_backfill_incomplete} ->
+            Logger.warning(
+              "salix_tenant_erasure deferred until forwarded_blob_isolation_v1 completes",
+              workspace_id: workspace_id,
+              tenant_id: tenant_id
+            )
+
+            {:snooze, @backfill_wait_seconds}
 
           {:more, progress} ->
             handle_more(job, workspace_id, tenant_id, progress)

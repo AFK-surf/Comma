@@ -1,0 +1,253 @@
+// The Tasks board through the bridge and the core, as the server says it: the board's order read and written at
+// `…/task-order`, a save not taken said and the cards kept where they were dropped; the list's first read loading,
+// failed and read again, a later failure said over the Tasks kept; its next page read by its cursor, a failed one
+// read again by Retry; a card's label, origin, pull request and Loop off the list's own fields and its Worker's step
+// off its participants' status; the view last chosen kept on the device; Ask Comma's mentions in the message sent.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_i18n"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn tbb_task(id : String, title : String, status : String, at : Int, more~ : String = "") -> String {
+  "{\"group_id\":\"g_demo\",\"id\":\"" + id + "\",\"kind\":\"agent_task\",\"status\":\"" + status + "\",\"title\":\"" + title + "\",\"updated_at\":" + at.to_string() + more + "}"
+}
+
+fn tbb_demo(more : Array[String]) -> (DemoApp, Bridge) {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () }, more_tasks=more)
+  let ports = app.ports(fn(_u : String) { () }, comma_app_state::Platform::Linux, false)
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  (app, b)
+}
+
+fn tbb_tree(b : Bridge) -> ui::Tester {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  ui::Tester::tree(fn(root : view::View) {
+    render_app(root, b)
+    install_keys(root, b)
+  }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+}
+
+fn tbb_y(t : ui::Tester, title : String) -> Double {
+  match t.query(view::Role::Button, label=title) {
+    Some(n) => n.rect.1
+    None => -1.0
+  }
+}
+
+fn tbb_gets(host : comma_core::FakeHost, method : String, path : String) -> Int {
+  let mut n = 0
+  for s in host.sent {
+    if s.req.method == method && s.req.path == path {
+      n += 1
+    }
+  }
+  n
+}
+
+fn tbb_shows(t : ui::Tester, words : String) -> Bool {
+  for d in t.drawn() {
+    if d.words == words && d.alpha > 0.5 {
+      return true
+    }
+  }
+  false
+}
+
+let TBB_BOARD : comma_app_state::Route = comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)
+
+test "Tasks P1-275: the board's order read from …/task-order, a drop written there with the column's ids, a save not taken said, the cards kept" {
+  let (app, b) = tbb_demo([tbb_task("t-c", "Gamma task", "active", 1719999800)])
+  let m = b.model
+  b.act(comma_app_state::AppAction::Navigate(TBB_BOARD))
+  let t = tbb_tree(b)
+  let order = "/v1/comma/groups/g_demo/task-order"
+  debug_assert(tbb_gets(app.host, "GET", order) == 1, "the board opened reads its order: \{tbb_gets(app.host, "GET", order)}")
+  debug_assert(app.host.respond("GET", order, 200, "{\"orders\":{\"in_progress\":[\"t-c\",\"t-q4\",\"t-trip\"]}}"), "answered")
+  app.settle()
+  t.run_shown(300.0)
+  let (c, q, tr) = (tbb_y(t, "Gamma task"), tbb_y(t, "整理 Q4 季度报告"), tbb_y(t, "预订下周上海出差行程"))
+  debug_assert(c >= 0.0 && c < q && q < tr, "the column in the server's order: \{c}, \{q}, \{tr}")
+  // (the first card dragged under the last: the column's ids written to the same place)
+  let r0 = t.get(view::Role::Button, label="Gamma task").rect
+  let r2 = t.get(view::Role::Button, label="预订下周上海出差行程").rect
+  t.drag(r0.0 + r0.2 * 0.5, r0.1 + r0.3 * 0.5, r2.0 + r2.2 * 0.5, r2.1 + r2.3 + 28.0)
+  t.run_shown(300.0)
+  let put = match app.host.find("PUT", order + "/in_progress") {
+    Some(r) => r
+    None => {
+      debug_assert(false, "the drop is written to …/task-order/in_progress")
+      return
+    }
+  }
+  debug_assert(put.req.body.unwrap_or("").contains("\"ids\":[\"t-q4\",\"t-trip\",\"t-c\"]"), "the column's whole order: " + put.req.body.unwrap_or(""))
+  debug_assert(m.ui.notice.get() is None, "nothing said while it is saved")
+  // (not taken: said, the cards where they were dropped)
+  app.host.answer_id(put.id, 503, [], "{\"error\":\"conversation_unavailable\"}".to_bytes())
+  app.settle()
+  t.run_shown(600.0)
+  match m.ui.notice.get() {
+    Some(n) => debug_assert(n.tone == comma_app_state::NoticeTone::NoticeFailed && n.title == comma_app::msg("tasks_order_save_failed"), "the failure said: " + n.title)
+    None => debug_assert(false, "a save not taken is said")
+  }
+  let (c2, q2, tr2) = (tbb_y(t, "Gamma task"), tbb_y(t, "整理 Q4 季度报告"), tbb_y(t, "预订下周上海出差行程"))
+  debug_assert(q2 < tr2 && tr2 < c2, "the cards stay where they were dropped: \{q2}, \{tr2}, \{c2}")
+  t.dispose()
+}
+
+let TBB_LIST : String = "/v1/comma/groups/g_p/conversations?archive=include&limit=50"
+
+fn tbb_row(id : String, title : String, status : String, at : Int) -> String {
+  "{\"group_id\":\"g_p\",\"id\":\"" + id + "\",\"kind\":\"agent_task\",\"status\":\"" + status + "\",\"title\":\"" + title + "\",\"updated_at\":" + at.to_string() + "}"
+}
+
+test "Tasks P1-166: the list's first read loading; failed: Try again reads the conversations again; a later failure is said over the Tasks kept" {
+  let (host, b, settle) = signed_in_fake()
+  let m = b.model
+  b.act(comma_app_state::AppAction::Navigate(TBB_BOARD))
+  settle()
+  let t = tbb_tree(b)
+  t.run_shown(300.0)
+  debug_assert(signals::untracked(fn() { m.more.tasks_load.get() }).loading && t.query(view::Role::Status, label=comma_app::msg("tasks_loading")) is Some(_), "the first read under way: the spinner")
+  debug_assert(!tbb_shows(t, comma_app::msg("tasks_empty")), "never No tasks while it loads")
+  debug_assert(host.respond("GET", TBB_LIST, 500, "{\"error\":\"conversation_unavailable\"}"), "the read answered 500")
+  settle()
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Alert, label=comma_app::msg("tasks_error_title")) is Some(_) && tbb_shows(t, comma_app::msg("tasks_error_title")), "failed: the error page")
+  let before = tbb_gets(host, "GET", TBB_LIST)
+  t.click(view::Role::Button, label=comma_app::msg("tasks_try_again"))
+  settle()
+  debug_assert(tbb_gets(host, "GET", TBB_LIST) == before + 1, "Try again reads the conversations again: \{before} -> \{tbb_gets(host, "GET", TBB_LIST)}")
+  debug_assert(host.respond("GET", TBB_LIST, 200, "{\"data\":[" + tbb_row("a", "Task A", "active", 1719999900) + "]}"), "read")
+  settle()
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label="Task A") is Some(_) && signals::untracked(fn() { m.more.tasks_load.get() }) == comma_app_state::tasks_load_none, "read: the board")
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RefreshHome))
+  settle()
+  debug_assert(host.respond("GET", TBB_LIST, 503, "{\"error\":\"conversation_unavailable\"}"), "a later read answered 503")
+  settle()
+  t.run_shown(300.0)
+  match m.ui.notice.get() {
+    Some(n) => debug_assert(n.tone == comma_app_state::NoticeTone::NoticeFailed && n.title == comma_app::msg("product_inbox_unavailable"), "the failure said: " + n.title)
+    None => debug_assert(false, "a read failed over Tasks kept is said")
+  }
+  debug_assert(t.query(view::Role::Button, label="Task A") is Some(_), "and the board stays")
+  t.dispose()
+}
+
+test "Tasks P1-064: short columns read the next page by its cursor; a failed page offers Retry, which reads it again; the list ended, nothing more" {
+  let (host, b, settle) = signed_in_fake()
+  b.act(comma_app_state::AppAction::Navigate(TBB_BOARD))
+  settle()
+  debug_assert(host.respond("GET", TBB_LIST, 200, "{\"data\":[" + tbb_row("a", "Task A", "active", 1719999900) + "],\"has_more\":true,\"next_cursor\":\"c1\"}"), "the first page")
+  settle()
+  let t = tbb_tree(b)
+  t.run_shown(400.0)
+  settle()
+  let next = TBB_LIST + "&cursor=c1"
+  debug_assert(tbb_gets(host, "GET", next) == 1, "no column scrolls: the next page asked for by its cursor, once: \{tbb_gets(host, "GET", next)}")
+  debug_assert(host.respond("GET", next, 500, "{\"error\":\"conversation_unavailable\"}"), "it fails")
+  settle()
+  t.run_shown(400.0)
+  settle()
+  debug_assert(tbb_gets(host, "GET", next) == 1, "a failed page is not asked for again by itself: \{tbb_gets(host, "GET", next)}")
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("common_retry")) is Some(_), "Retry at the column's end")
+  t.click(view::Role::Button, label=comma_app::msg("common_retry"))
+  settle()
+  debug_assert(tbb_gets(host, "GET", next) == 2, "Retry reads it again: \{tbb_gets(host, "GET", next)}")
+  debug_assert(host.respond("GET", next, 200, "{\"data\":[" + tbb_row("b", "Task B", "active", 1719999800) + "],\"has_more\":false}"), "read")
+  settle()
+  t.run_shown(400.0)
+  settle()
+  debug_assert(t.query(view::Role::Button, label="Task B") is Some(_) && t.query(view::Role::Button, label=comma_app::msg("common_retry")) is None, "its Tasks come, Retry goes")
+  debug_assert(tbb_gets(host, "GET", next) == 2 && tbb_gets(host, "GET", TBB_LIST) == 1, "the list ended: nothing more asked")
+  t.dispose()
+}
+
+test "Tasks P1-023, P1-024, P1-025: a card's chips and Loop off the list's fields, its Worker's step off its participants' status; a label's chip leaves only its Tasks" {
+  let labelled = tbb_task("t-a", "Fix login", "active", 1719999990, more=",\"labels\":[\"lb-bug\"],\"origin\":\"slack\",\"pull_request\":{\"number\":12,\"state\":\"open\",\"url\":\"https://github.com/example/repo/pull/12\"}")
+  let looping = tbb_task("t-l", "Daily digest", "active", 1719999985, more=",\"labels\":[],\"loop\":{\"state\":\"paused\",\"reason\":\"failed\",\"cadence\":{\"cron\":\"0 9 * * *\",\"timezone\":\"Asia/Shanghai\"},\"started_at\":1719000000000,\"wake_count\":3}")
+  let (app, b) = tbb_demo([labelled, looping])
+  let m = b.model
+  b.act(comma_app_state::AppAction::Navigate(TBB_BOARD))
+  let t = tbb_tree(b)
+  t.run_shown(400.0)
+  app.settle()
+  t.run_shown(400.0)
+  for words in ["Bug", comma_app::msg("task_panel_origin_slack"), comma_app::msg("coding_pr_link", args=[("number", "12")])] {
+    debug_assert(tbb_shows(t, words), "the chip " + words + " on the card")
+  }
+  debug_assert(tbb_shows(t, comma_app::msg("task_loop_paused_failed")) && tbb_shows(t, comma_app::msg("task_loop_scheduled")), "the Loop stopped on an error says so, its chip its trigger")
+  // (its Worker's status comes: the card's second line)
+  debug_assert(app.host.stream_push("/v1/comma/groups/g_demo/conversations/events", "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g_demo\",\"conversation_id\":\"t-a\",\"participants\":[{\"conversation_id\":\"t-a\",\"participant_id\":\"w-a\",\"name\":\"Kai\",\"actor_role\":\"worker\",\"state\":\"active\",\"status\":\"Running tests\",\"updated_at\":1720000000}]}\n\n"), "the status sent")
+  app.settle()
+  t.run_shown(600.0)
+  debug_assert(tbb_shows(t, "Running tests"), "the card says its Worker's step")
+  debug_assert(app.host.stream_push("/v1/comma/groups/g_demo/conversations/events", "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g_demo\",\"conversation_id\":\"t-a\",\"participants\":[{\"conversation_id\":\"t-a\",\"participant_id\":\"w-a\",\"name\":\"Kai\",\"actor_role\":\"worker\",\"state\":\"active\",\"status\":\"is thinking...\",\"updated_at\":1720000001}]}\n\n"), "the next status sent")
+  app.settle()
+  t.run_shown(600.0)
+  debug_assert(tbb_shows(t, comma_app::msg("chat_activity_thinking")) && !tbb_shows(t, "is thinking..."), "the server's phrase for its name is said as the activity it is")
+  // (the label's chip: the core narrows the list, only its Tasks left)
+  let (bx, by) = match t.drawn_of("Bug") { Some(p) => p; None => (0.0, 0.0) }
+  t.tap(bx + 2.0, by + 2.0)
+  app.settle()
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Button, label="Fix login") is Some(_) && t.query(view::Role::Button, label="Daily digest") is None && t.query(view::Role::Button, label="整理 Q4 季度报告") is None, "only the labelled Task is left")
+  debug_assert(signals::untracked(fn() { m.route.get() }) == TBB_BOARD, "the card not opened")
+  t.dispose()
+}
+
+test "Tasks P2-363: the Tasks view last chosen is kept on the device and is the one after a restart" {
+  let r = signed_in()
+  r.b.act(comma_app_state::AppAction::Navigate(TBB_BOARD))
+  r.b.act(comma_app_state::AppAction::SetTasksView(comma_app_state::TasksView::List))
+  r.b.sync()
+  let r2 = signed_in_on(r.app.host.store)
+  let m2 = r2.b.model
+  debug_assert(signals::untracked(fn() { m2.tasks_view.get() }) == comma_app_state::TasksView::List, "List again after the restart")
+  r2.b.act(comma_app_state::AppAction::Navigate(comma_app_state::route_of_nav(comma_app_state::Nav::Tasks, view=signals::untracked(fn() { m2.tasks_view.get() }))))
+  debug_assert(signals::untracked(fn() { m2.route.get() }) == comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None), "Tasks opens as the list")
+}
+
+test "Tasks P1-276: Ask Comma's Tasks are in the message Home sends, after the draft it held" {
+  let (app, b) = tbb_demo([tbb_task("t1", "Fix login", "completed", 1719999700)])
+  let m = b.model
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", "hello"))))
+  b.act(comma_app_state::AppAction::Navigate(TBB_BOARD))
+  let t = tbb_tree(b)
+  t.run_shown(400.0)
+  t.hold_mods(ui::mod_shift_key)
+  t.click(view::Role::Button, label="Fix login")
+  t.hold_mods(0)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=comma_app::msg("tasks_ask_comma"))
+  app.settle()
+  t.run_shown(400.0)
+  debug_assert(signals::untracked(fn() { m.route.get() }) == TBB_BOARD && signals::untracked(fn() { m.router_open() }), "Floating Router opens in place on Tasks")
+  let words = match t.query(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder")) {
+    Some(f) => f.value
+    None => ""
+  }
+  debug_assert(words == "hello [Fix login](comma:task/t1) ", "Home's composer keeps its draft and names the Task: " + words)
+  b.act(comma_app_state::AppAction::SendTo("home", words))
+  app.settle()
+  let mut sent_it = false
+  for s in app.host.sent {
+    if s.req.method == "POST" && s.req.path.starts_with("/v1/comma/groups/g_demo/conversations/r-demo/messages") && s.req.body.unwrap_or("").contains("[Fix login](comma:task/t1)") {
+      sent_it = true
+    }
+  }
+  debug_assert(sent_it, "the message sent carries [Fix login](comma:task/t1)")
+  t.dispose()
+}

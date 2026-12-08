@@ -1263,8 +1263,7 @@
 
   /* Its own viewport only: as a descendant rule this also masked the viewport
      of every area nested inside — each code block and table of a transcript. */
-  .comma-scroll-area[data-edge-mask="true"]:not([data-window-resizing="true"])
-    > .comma-scroll-area__viewport {
+  .comma-scroll-area[data-edge-mask="true"] > .comma-scroll-area__viewport {
     --scroll-area-edge-mask-image: linear-gradient(
       var(--scroll-area-edge-mask-direction),
       rgb(0 0 0 / 0) 0,
@@ -2742,4 +2741,55 @@
    hoverable immediately after scrolling. */
 .comma-anchor-menu-popover .comma-menu-surface > [role="presentation"] {
   pointer-events: auto !important;
+}
+
+/* A list rail's divider (Tasks split list, Inbox list, Drive spaces), drawn as
+   the right sidebar's: a hairline on the rail's border while it is hovered,
+   focused or dragged, stopping short of the window's inner rounded corners and
+   fading out toward both ends. */
+.comma-rail-resize {
+  -webkit-app-region: no-drag;
+}
+
+.comma-rail-resize::after {
+  position: absolute;
+  top: var(--comma-window-inner-corner-radius, 0px);
+  bottom: var(--comma-window-inner-corner-radius, 0px);
+  left: 50%;
+  width: 1px;
+  border-radius: var(--radius-full);
+  background: linear-gradient(
+    to bottom,
+    transparent 10%,
+    var(--color-fg-quinary-hover) 50%,
+    transparent 90%
+  );
+  content: "";
+  opacity: 0;
+  transform: translateX(-50%);
+  transition: opacity 140ms ease;
+}
+
+/* Inside a rail that clips its content, the line is the rail's own border. */
+.comma-rail-resize[data-edge="inside"]::after {
+  left: auto;
+  right: 0;
+  transform: none;
+}
+
+.comma-rail-resize:hover::after,
+.comma-rail-resize:focus-visible::after,
+.comma-rail-resize[data-resizing="true"]::after {
+  opacity: 1;
+}
+
+.comma-rail-resize:focus-visible {
+  outline: 2px solid var(--color-border-brand);
+  outline-offset: -2px;
+}
+
+/* A dragged rail follows the pointer without its fold transition. */
+[data-rail-resizing="true"],
+[data-rail-resizing="true"] > * {
+  transition: none !important;
 }

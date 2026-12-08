@@ -197,6 +197,8 @@ defmodule SalixIM.LarkInbound do
   end
 
   defp admit(connect, decoded) do
+    note_connect_tenant_key(connect, decoded)
+
     case SalixIM.LarkSuiteInboundGate.admit("lark", connect, decoded) do
       :allow ->
         :ok
@@ -213,11 +215,24 @@ defmodule SalixIM.LarkInbound do
         SalixIM.LarkSuiteWhitelistRequests.request("lark", connect, decoded)
         {:ignored, reason}
 
+      {:deny, :external_sender = reason} ->
+        SalixIM.LarkSuiteInboundGate.block_external_chat_join_if_strict(connect, decoded)
+        {:ignored, reason}
+
       {:deny, reason} ->
         {:ignored, reason}
 
       {:error, _reason} = error ->
         error
+    end
+  end
+
+  defp note_connect_tenant_key(connect, decoded) do
+    if text(connect["tenant_key"]) == "" do
+      case text(get_in(decoded, ["header", "tenant_key"])) do
+        "" -> :ok
+        tenant_key -> _ = ProviderConnects.note_lark_suite_tenant_key(connect, tenant_key)
+      end
     end
   end
 
@@ -1311,6 +1326,21 @@ defmodule SalixIM.LarkInbound do
     do:
       {"duplicate", "info", "duplicate_event", "lark.callback.duplicate",
        "Lark callback duplicate ignored"}
+
+  defp diagnostic_outcome({:ignored, :external_sender}),
+    do:
+      {"ignored", "warning", "external_sender", "lark.callback.ignored",
+       "Lark callback blocked: external user denied by data policy"}
+
+  defp diagnostic_outcome({:ignored, :not_in_inbound_whitelist}),
+    do:
+      {"ignored", "warning", "not_in_inbound_whitelist", "lark.callback.ignored",
+       "Lark callback blocked: sender is not on inbound whitelist"}
+
+  defp diagnostic_outcome({:ignored, :chat_not_authorized}),
+    do:
+      {"ignored", "warning", "chat_not_authorized", "lark.callback.ignored",
+       "Lark callback blocked: chat not authorized under strict Swarm governance"}
 
   # An event that is not for the bot is expected, so it is no warning.
   defp diagnostic_outcome({:ignored, reason}),

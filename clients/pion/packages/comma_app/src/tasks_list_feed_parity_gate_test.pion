@@ -1,0 +1,381 @@
+// Tasks' List, Feed and a Task page's sequence as a person uses them (TaskWorkspace.tsx TaskListGroup /
+// TaskWorkspaceListRow, task-feed/TaskFeedView.tsx and TaskFeedEntryRow.tsx, TaskSequenceNavigator.tsx): a status
+// group folding its rows away down the column and back; rows checked into the selection; a row's date; the Feed's
+// columns, each entry's approve and reply, its steps, media and chips, a Task opened in its column, its unread dots,
+// column menu and new updates; "3 / 16" and K / M through the board's reading order.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn tlf_task(id : String, title : String, state : comma_app_state::TaskState, updated~ : Int64 = comma_app_state::fixture_now_ms) -> comma_app_state::TaskItem {
+  comma_app_state::TaskItem::{ id, title, state, assignee: "p-lin", priority: 1, updated_ms: updated, report: "" }
+}
+
+fn tlf_entry(id : String, state : comma_app_state::TaskState, back_min : Int64, words~ : String = "", version~ : Int64 = 0L, steps~ : Array[comma_app_state::FeedMilestone] = [], media~ : Array[comma_app_state::FeedMedia] = [], files~ : Array[comma_app_state::FeedFile] = [], pull? : comma_app_state::TaskPull) -> comma_app_state::FeedEntry {
+  comma_app_state::FeedEntry::{
+    id: "e-" + id,
+    conversation: id,
+    group: "g-1",
+    title: "Task " + id,
+    state,
+    occurred_ms: comma_app_state::fixture_now_ms - back_min * 60000L,
+    review_version: version,
+    trigger_text: "",
+    outcome_text: words,
+    outcome_message_id: "m-out-" + id,
+    milestones: steps,
+    milestone_count: steps.length(),
+    media,
+    files,
+    pull,
+  }
+}
+
+fn tlf_feed(m : comma_app_state::AppModel, entries : Array[comma_app_state::FeedEntry], last_seen~ : Int64 = 0L, accepts~ : Array[(String, String)] = [], replies~ : Array[(String, String)] = []) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskFeed(comma_app_state::TaskFeedData::{ ..comma_app_state::task_feed_none, entries, loaded: true, last_seen_ms: last_seen, accepts, replies }))))
+}
+
+fn tlf_feed_page(entries : Array[comma_app_state::FeedEntry], last_seen~ : Int64 = 0L) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None))
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_shown(300.0)
+  tlf_feed(m, entries, last_seen~)
+  t.run_shown(300.0)
+  (m, fx, t)
+}
+
+fn tlf_more(fx : Array[comma_app_state::Effect], c : comma_app_state::MoreCmd) -> Bool {
+  fx.contains(comma_app_state::Effect::More(c))
+}
+
+fn tlf_said(t : ui::Tester) -> String {
+  joined(drawn_words(t))
+}
+
+fn tlf_at(t : ui::Tester, w : String) -> (Double, Double) {
+  for d in t.drawn() {
+    if d.words == w && d.alpha > 0.5 {
+      return (d.x, d.y)
+    }
+  }
+  (-1.0, -1.0)
+}
+
+test "Tasks P1-027: the List groups In progress, Needs review and Done under tinted headers with their counts; a header folds its rows down to nothing over the collapse and back" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None), tasks=[
+    tlf_task("a", "Alpha", comma_app_state::TaskState::InProgress),
+    tlf_task("b", "Bravo", comma_app_state::TaskState::InProgress, updated=comma_app_state::fixture_now_ms - 1000L),
+    tlf_task("c", "Charlie", comma_app_state::TaskState::NeedsReview),
+    tlf_task("d", "Delta", comma_app_state::TaskState::Done),
+  ])
+  let t = page(m)
+  t.run_shown(300.0)
+  for h in [(comma_app_state::TaskState::InProgress, "2"), (comma_app_state::TaskState::NeedsReview, "1"), (comma_app_state::TaskState::Done, "1")] {
+    debug_assert(t.query(view::Role::Button, label=status_of(h.0).label(comma_i18n::Locale::En)) is Some(_) && shows(t, h.1), "the group's header and its count: \{tlf_said(t)}")
+  }
+  let head = t.get(view::Role::Button, label=status_of(comma_app_state::TaskState::InProgress).label(comma_i18n::Locale::En)).rect
+  // (each row's checkbox stands where the header's glyph is: the row's 18 slot under the header's chevron before it)
+  let cb = t.get(view::Role::Checkbox, label=msg("tasks_select_task", args=[("title", "Alpha")])).rect
+  debug_assert((cb.0 - (head.0 + comma_tokens::space_lg + 18.0 + comma_tokens::space_md)).abs() <= 1.0, "the row's slot lines up under the chevron: \{cb.0} vs \{head.0}")
+  // (TaskListItem `layout="content"`: the row's status glyph past the 18 handle and the checkbox's `size-4`, each
+  // `gap-md` on, 50 right of the header's chevron)
+  let row = t.get(view::Role::Button, label="Alpha").rect
+  let mut chevron_x = -1.0
+  let mut glyph_x = -1.0
+  for d in t.drawn() {
+    if (d.w - 18.0).abs() < 0.5 && (d.h - 18.0).abs() < 0.5 {
+      if d.y >= head.1 - 1.0 && d.y + d.h <= head.1 + head.3 + 1.0 && chevron_x < 0.0 {
+        chevron_x = d.x
+      }
+      if d.y >= row.1 - 1.0 && d.y + d.h <= row.1 + row.3 + 1.0 && glyph_x < 0.0 {
+        glyph_x = d.x
+      }
+    }
+  }
+  debug_assert((chevron_x - (head.0 + comma_tokens::space_lg)).abs() <= 1.0 && (glyph_x - chevron_x - (18.0 + comma_tokens::space_md + comma_tokens::space_xl + comma_tokens::space_md)).abs() <= 1.0, "the row's glyph 50 right of the chevron: \{glyph_x} - \{chevron_x}")
+  let rest_y = tlf_at(t, "Bravo").1
+  let charlie_y = tlf_at(t, "Charlie").1
+  t.click(view::Role::Button, label=status_of(comma_app_state::TaskState::InProgress).label(comma_i18n::Locale::En))
+  // (the rows' room closes up the column (Collapse's height): the next group passes through the places between, never
+  // jumping)
+  let ys : Array[Double] = []
+  for _i in 0..<50 {
+    let _ = t.frames(1, ms=16.0)
+    ys.push(tlf_at(t, "Charlie").1)
+  }
+  let mut between = false
+  for y in ys {
+    if y > 0.0 && y < charlie_y - 2.0 && y > ys[ys.length() - 1] + 2.0 {
+      between = true
+    }
+  }
+  debug_assert(between && ys[ys.length() - 1] < charlie_y - 20.0, "the next group moves up through the places between: \{charlie_y} -> \{ys[ys.length() - 1]}")
+  t.run_shown(400.0)
+  debug_assert(tlf_at(t, "Alpha").0 < 0.0 && tlf_at(t, "Bravo").0 < 0.0, "folded: the rows gone: \{tlf_said(t)}")
+  let folded_y = tlf_at(t, "Charlie").1
+  debug_assert(charlie_y - folded_y > 80.0 && charlie_y - folded_y < 100.0, "the two rows' room given back, the next group right under the folded header: \{charlie_y} -> \{folded_y}")
+  t.click(view::Role::Button, label=status_of(comma_app_state::TaskState::InProgress).label(comma_i18n::Locale::En))
+  t.run_shown(500.0)
+  debug_assert((tlf_at(t, "Bravo").1 - rest_y).abs() <= 0.5 && (tlf_at(t, "Charlie").1 - charlie_y).abs() <= 0.5, "unfolded: every row back where it was")
+  t.dispose()
+}
+
+test "Tasks P1-072: a row's checkbox checks it into the selection bar, the route kept; Shift and a press checks another; checked rows wear the brand wash; Escape lets go" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None), tasks=[
+    tlf_task("a", "Alpha", comma_app_state::TaskState::InProgress),
+    tlf_task("b", "Bravo", comma_app_state::TaskState::Done),
+  ])
+  let t = page(m)
+  t.run_shown(300.0)
+  let route = comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None)
+  // (the checkbox shows as the pointer comes over the row)
+  let row = t.get(view::Role::Button, label="Alpha").rect
+  t.move_to(row.0 + row.2 * 0.5, row.1 + row.3 * 0.5)
+  t.run_shown(200.0)
+  let mut seen = false
+  let cb = t.get(view::Role::Checkbox, label=msg("tasks_select_task", args=[("title", "Alpha")])).rect
+  for d in t.drawn() {
+    if (d.x - cb.0).abs() < 0.5 && (d.y - cb.1).abs() < 0.5 && d.w > 15.0 && d.alpha > 0.99 {
+      seen = true
+    }
+  }
+  debug_assert(seen, "the row's checkbox under the pointer")
+  t.click(view::Role::Checkbox, label=msg("tasks_select_task", args=[("title", "Alpha")]))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("tasks_selected_count", args=[("count", "1")])) && m.route.get() == route, "1 selected, nothing opened: \{tlf_said(t)}")
+  t.hold_mods(ui::mod_shift_key)
+  t.click(view::Role::Button, label="Bravo")
+  t.hold_mods(0)
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("tasks_selected_count", args=[("count", "2")])) && m.route.get() == route, "2 selected: \{tlf_said(t)}")
+  let wash = comma_ui::alpha(comma_ui::colors().utility_brand_50, 0.3)
+  let mut washed = 0
+  for r in t.drawn_rects() {
+    if r.4 == wash || r.4 == comma_ui::alpha(comma_ui::colors().utility_brand_50, 0.45) {
+      washed += 1
+    }
+  }
+  debug_assert(washed >= 2, "both rows under the brand wash: \{washed}")
+  t.key(ui::key_escape)
+  t.run_shown(300.0)
+  debug_assert(!shows(t, msg("tasks_selected_count", args=[("count", "2")])), "Escape lets go")
+  // (with none checked, a press opens the Task)
+  t.click(view::Role::Button, label="Alpha")
+  t.run_shown(200.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, Some("a")), "opened")
+  t.dispose()
+}
+
+test "Tasks P2-068: a row says Updated and its date as taskUpdatedAtLabel does; a Task with no time says Updated recently, never Jan 1" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None), tasks=[
+    tlf_task("a", "Alpha", comma_app_state::TaskState::InProgress),
+    tlf_task("b", "Bravo", comma_app_state::TaskState::InProgress, updated=0L),
+  ])
+  let t = page(m)
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("tasks_updated_date", args=[("date", task_date(comma_app_state::fixture_now_ms))])), "the date: \{tlf_said(t)}")
+  debug_assert(shows(t, msg("tasks_updated_recently")) && !tlf_said(t).contains("Jan 1"), "no time: Updated recently")
+  t.dispose()
+}
+
+test "Tasks P1-167: the Feed reads the task feed and shows Needs review, In progress and Done side by side, each 360 to 560 wide with its count; each entry its avatar, title, time and words; the List is another page" {
+  let (m, fx, t) = tlf_feed_page([
+    tlf_entry("r", comma_app_state::TaskState::NeedsReview, 5L, words="Ready for review", version=7L),
+    tlf_entry("p", comma_app_state::TaskState::InProgress, 90L, words="Halfway there"),
+    tlf_entry("d", comma_app_state::TaskState::Done, 3000L, words="Shipped"),
+  ])
+  debug_assert(tlf_more(fx, comma_app_state::MoreCmd::FeedShow(false)), "the feed asked for")
+  let cols : Array[(Double, Double, Double, Double)] = []
+  for s in [comma_app_state::TaskState::NeedsReview, comma_app_state::TaskState::InProgress, comma_app_state::TaskState::Done] {
+    cols.push(t.get(view::Role::Group, label=msg("task_feed_column_" + comma_app_state::task_order_bucket(s))).rect)
+  }
+  debug_assert(cols[0].0 < cols[1].0 && cols[1].0 < cols[2].0 && (cols[0].1 - cols[2].1).abs() < 1.0, "side by side in order")
+  for c in cols {
+    debug_assert(c.2 >= 359.5 && c.2 <= 560.5, "each 360 to 560 wide: \{c.2}")
+  }
+  debug_assert(shows(t, "Task r") && shows(t, "Ready for review") && shows(t, msg("task_feed_minutes_ago", args=[("count", "5")])), "title, words, time: \{tlf_said(t)}")
+  debug_assert(shows(t, msg("task_feed_hours_ago", args=[("count", "1")])) && shows(t, msg("task_feed_days_ago", args=[("count", "2")])), "hours and days")
+  m.act(comma_app_state::AppAction::SetTasksView(comma_app_state::TasksView::List))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Region, label=msg("task_feed_region")) is None && !shows(t, "Ready for review"), "the List is another page: \{tlf_said(t)}")
+  debug_assert(tlf_more(fx, comma_app_state::MoreCmd::FeedHide), "the feed let go as it leaves")
+  t.dispose()
+}
+
+test "Tasks P1-168: Approve accepts at the entry's review version and the entry moves to Done; Reply opens the field, sends into the Task, and a refusal says Could not send reply" {
+  let (m, fx, t) = tlf_feed_page([tlf_entry("r", comma_app_state::TaskState::NeedsReview, 5L, words="Ready for review", version=7L)])
+  t.click(view::Role::Button, label=msg("task_feed_approve"))
+  t.run_shown(100.0)
+  debug_assert(tlf_more(fx, comma_app_state::MoreCmd::FeedAccept("g-1", "r", 7L)), "accept with review_version 7")
+  tlf_feed(m, [{ ..tlf_entry("r", comma_app_state::TaskState::Done, 5L, words="Ready for review"), review_version: 0L }], accepts=[("r", "sent")])
+  t.run_shown(300.0)
+  let done = t.get(view::Role::Group, label=msg("task_feed_column_done")).rect
+  let (x, _) = tlf_at(t, "Task r")
+  debug_assert(x >= done.0 && x <= done.0 + done.2, "in Done now")
+  debug_assert(t.query(view::Role::Button, label=msg("task_feed_approve")) is None, "nothing left to approve")
+  t.click(view::Role::Button, label=msg("task_feed_reply"))
+  t.run_shown(300.0)
+  t.click(view::Role::TextField, label=msg("task_feed_reply_placeholder"))
+  t.type_text("Ship it")
+  t.run_shown(50.0)
+  t.click(view::Role::Button, label=msg("task_feed_reply_send"))
+  t.run_shown(100.0)
+  debug_assert(tlf_more(fx, comma_app_state::MoreCmd::FeedReply("g-1", "r", "Ship it")), "sent into the Task")
+  tlf_feed(m, [tlf_entry("r", comma_app_state::TaskState::Done, 5L)], replies=[("r", "forbidden")])
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("task_feed_reply_failed")), "refused: said: \{tlf_said(t)}")
+  t.dispose()
+}
+
+test "Tasks P2-252: an entry with five steps shows the newest with its time; Show earlier steps opens the rest; a step opens its Task in its column at that message" {
+  let steps : Array[comma_app_state::FeedMilestone] = []
+  for i in 0..<5 {
+    steps.push(comma_app_state::FeedMilestone::{ title: "Step \{i}", at_ms: comma_app_state::fixture_now_ms - (50 - i * 10).to_int64() * 60000L, message_id: "m-\{i}" })
+  }
+  let (_m, fx, t) = tlf_feed_page([tlf_entry("p", comma_app_state::TaskState::Done, 1L, steps~)])
+  debug_assert(shows(t, "Step 4") && !shows(t, "Step 3") && shows(t, msg("task_feed_minutes_ago", args=[("count", "10")])), "the newest step and when: \{tlf_said(t)}")
+  t.click(view::Role::Button, label=count_words("task_feed_show_earlier_steps", 4))
+  t.run_shown(300.0)
+  for i in 0..<5 {
+    debug_assert(shows(t, "Step \{i}"), "all five: \{tlf_said(t)}")
+  }
+  debug_assert(tlf_at(t, "Step 4").1 < tlf_at(t, "Step 0").1, "newest first")
+  t.click(view::Role::Button, label="Step 2")
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("task_feed_back_to_column")) is Some(_) && tlf_more(fx, comma_app_state::MoreCmd::LoadTaskPreview("p")), "opened in its column, its messages read")
+  t.dispose()
+}
+
+test "Tasks P2-253: four pictures make a sideways strip a drag of 200 moves without opening anything; a file chip's and the pull request's cards on the pointer's rest" {
+  let media : Array[comma_app_state::FeedMedia] = []
+  for i in 0..<4 {
+    media.push(comma_app_state::FeedMedia::{ attachment_id: "a-\{i}", mime_type: "image/png", width: 800, height: 600, filename: "shot-\{i}.png" })
+  }
+  let (_m, _fx, t) = tlf_feed_page([tlf_entry("d", comma_app_state::TaskState::Done, 1L, words="Shipped", media~, files=[comma_app_state::FeedFile::{ name: "report.pdf", mime_type: "application/pdf" }], pull=comma_app_state::TaskPull::{ number: 12, state: "merged", url: "https://github.com/example/repo/pull/12" })])
+  let before = tlf_at(t, "shot-0.png")
+  debug_assert(before.0 > 0.0 && shows(t, "shot-1.png"), "the strip's cells: \{tlf_said(t)}")
+  t.drag(before.0 + 20.0, before.1, before.0 - 180.0, before.1, steps=8)
+  t.run_shown(300.0)
+  let after = tlf_at(t, "shot-1.png")
+  debug_assert(after.0 < before.0 + 192.0 + 8.0 - 150.0, "dragged left, the cells moved: \{after.0}")
+  debug_assert(t.query(view::Role::Button, label=msg("task_feed_back_to_column")) is None, "nothing opened")
+  let chip = t.get(view::Role::Button, label="report.pdf").rect
+  t.move_to(chip.0 + chip.2 * 0.5, chip.1 + chip.3 * 0.5)
+  t.run_shown(600.0)
+  debug_assert(shows(t, "application/pdf"), "the file's card: \{tlf_said(t)}")
+  t.move_to(5.0, 5.0)
+  t.run_shown(400.0)
+  let pr = t.get(view::Role::Button, label="#12").rect
+  t.move_to(pr.0 + pr.2 * 0.5, pr.1 + pr.3 * 0.5)
+  t.run_shown(600.0)
+  debug_assert(shows(t, "https://github.com/example/repo/pull/12") && shows(t, msg("task_feed_pr_merged")), "the pull request's card: \{tlf_said(t)}")
+  t.dispose()
+}
+
+test "Tasks P2-254: an entry pressed opens its Task in its column (← column and Expand), the others kept; Escape goes back; Expand opens the whole Task" {
+  let (m, _fx, t) = tlf_feed_page([
+    tlf_entry("r", comma_app_state::TaskState::NeedsReview, 5L, words="Ready", version=7L),
+    tlf_entry("p", comma_app_state::TaskState::InProgress, 9L, words="Going"),
+  ])
+  t.click(view::Role::Button, label="Task r")
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("task_feed_back_to_column")) is Some(_) && t.all(view::Role::Button, label=msg("task_feed_open_full_task")).length() == 2, "← column and Expand (the other column's entry keeps its own)")
+  debug_assert(shows(t, "Going") && shows(t, msg("task_feed_column_in_progress")), "the other column as it was: \{tlf_said(t)}")
+  t.key(ui::key_escape)
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("task_feed_back_to_column")) is None && shows(t, "Ready"), "back to the list")
+  t.click(view::Role::Button, label="Task r")
+  t.run_shown(300.0)
+  // (the column's Expand: the topmost Open full task, over the other column's entries' own)
+  let mut top = (0.0, 1.0e9, 0.0, 0.0)
+  for n in t.all(view::Role::Button, label=msg("task_feed_open_full_task")) {
+    if n.rect.1 < top.1 {
+      top = n.rect
+    }
+  }
+  t.tap(top.0 + top.2 * 0.5, top.1 + top.3 * 0.5)
+  t.run_shown(200.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, Some("r")), "the whole Task")
+  t.dispose()
+}
+
+test "Tasks P2-255: only an entry after the watermark wears the unread dot; Mark caught up keeps the newest; Hide takes a column away and Manage columns brings it back" {
+  let seen = comma_app_state::fixture_now_ms - 30L * 60000L
+  let (_m, fx, t) = tlf_feed_page([
+    tlf_entry("new", comma_app_state::TaskState::NeedsReview, 5L, words="Newer"),
+    tlf_entry("old", comma_app_state::TaskState::NeedsReview, 60L, words="Older"),
+  ], last_seen=seen)
+  debug_assert(t.all(view::Role::Status, label="unread").length() == 1, "one unread dot")
+  t.click(view::Role::Button, label=msg("task_feed_column_needs_review") + " " + msg("task_feed_column_options"))
+  t.run_shown(300.0)
+  t.click(view::Role::MenuItem, label=msg("task_feed_mark_caught_up"))
+  t.run_shown(300.0)
+  debug_assert(tlf_more(fx, comma_app_state::MoreCmd::FeedMarkSeen(comma_app_state::fixture_now_ms - 5L * 60000L)), "caught up to the newest")
+  t.click(view::Role::Button, label=msg("task_feed_column_done") + " " + msg("task_feed_column_options"))
+  t.run_shown(300.0)
+  t.click(view::Role::MenuItem, label=msg("task_feed_column_hide"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Group, label=msg("task_feed_column_done")) is None && t.query(view::Role::Group, label=msg("task_feed_column_in_progress")) is Some(_), "two columns")
+  t.click(view::Role::Button, label=msg("task_feed_column_add"))
+  t.run_shown(300.0)
+  t.click(view::Role::MenuItem, has=msg("task_feed_column_done"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Group, label=msg("task_feed_column_done")) is Some(_), "Done back")
+  t.dispose()
+}
+
+test "Tasks P2-255b: new entries while a column is scrolled away say 1 new update; pressed, every column back at its top" {
+  let (m, _fx, t) = tlf_feed_page([tlf_entry("new", comma_app_state::TaskState::NeedsReview, 5L, words="Newer")])
+  // (scrolled away from the top, a new entry comes over the top one)
+  let many : Array[comma_app_state::FeedEntry] = []
+  for i in 0..<12 {
+    many.push(tlf_entry("n\{i}", comma_app_state::TaskState::NeedsReview, (10 + i).to_int64(), words="Entry \{i}"))
+  }
+  tlf_feed(m, many)
+  t.run_shown(300.0)
+  let col = t.get(view::Role::Group, label=msg("task_feed_column_needs_review")).rect
+  // (one turn of the wheel, well short of the column's end)
+  t.wheel(col.0 + col.2 * 0.5, col.1 + col.3 * 0.5, 240.0)
+  t.run_past_glides()
+  t.run_shown(300.0)
+  let more = [tlf_entry("fresh", comma_app_state::TaskState::NeedsReview, 1L, words="Fresh")]
+  for x in many {
+    more.push(x)
+  }
+  tlf_feed(m, more)
+  t.run_shown(300.0)
+  t.run_past_glides()
+  debug_assert(shows(t, count_words("task_feed_new_updates", 1)), "1 new update: \{tlf_said(t)}")
+  t.click(view::Role::Button, label=count_words("task_feed_new_updates", 1))
+  t.run_shown(400.0)
+  t.run_past_glides()
+  debug_assert(!shows(t, count_words("task_feed_new_updates", 1)) && tlf_at(t, "Fresh").1 > 0.0, "back at the top")
+  t.dispose()
+}
+
+test "Tasks P2-132: a Task's page says 2 / 3 and steps with its arrows and K / M in the board's order (In progress a, b then Done c); the ends stay put" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("b")), tasks=[
+    tlf_task("c", "Charlie", comma_app_state::TaskState::Done),
+    tlf_task("a", "Alpha", comma_app_state::TaskState::InProgress),
+    tlf_task("b", "Bravo", comma_app_state::TaskState::InProgress, updated=comma_app_state::fixture_now_ms - 1000L),
+  ])
+  debug_assert(m.task_sequence() == ["a", "b", "c"], "the board's order: \{joined(m.task_sequence())}")
+  let t = page(m)
+  t.run_shown(300.0)
+  debug_assert(shows(t, "2") && shows(t, " / 3") && t.query(view::Role::Status, label=msg("task_sequence_position", args=[("index", "2"), ("total", "3")])) is Some(_), "2 / 3: \{tlf_said(t)}")
+  t.click(view::Role::Button, label=msg("task_sequence_next"))
+  t.run_shown(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("c")), "down: Done's c")
+  debug_assert(t.get(view::Role::Button, label=msg("task_sequence_next")).disabled, "the last: Next off")
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyM"), 0.0, false))
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("c")), "M at the end stays")
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyK"), 0.0, false))
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyK"), 0.0, false))
+  t.run_shown(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("a")) && t.get(view::Role::Button, label=msg("task_sequence_previous")).disabled, "K twice: a, the first: Previous off")
+  t.dispose()
+}

@@ -1072,7 +1072,7 @@ defmodule SalixIM.TaskPlacement do
     do: "that station is not connected now; the Task was not made"
 
   defp runs_on_refusal({reason, info}, _source)
-       when reason in [:device_needs_station, :station_outdated],
+       when reason in [:device_needs_access, :device_needs_station, :station_outdated],
        do: station_refusal(reason, info)
 
   defp runs_on_refusal(:repo_requires_sandbox, _source),
@@ -1220,6 +1220,11 @@ defmodule SalixIM.TaskPlacement do
 
   # A device that cannot take Tasks: what its user does, for the agent to pass
   # on, with the structured reason (`SalixStore.StationReadiness`).
+  defp station_refusal(:device_needs_access = reason, info),
+    do:
+      "#{SalixStore.StationReadiness.instructions(reason)} The Task was not made " <>
+        "(reason: #{reason}; access #{info["access"]}). Tell the user."
+
   defp station_refusal(reason, info) do
     tasks = if info["tasks"], do: "tasks #{info["tasks"]}, ", else: ""
 

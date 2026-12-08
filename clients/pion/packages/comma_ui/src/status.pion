@@ -8,6 +8,7 @@ import "comma_icons"
 import "comma_tokens"
 import "headless"
 import "signals"
+import "ui"
 import "view"
 
 ///|
@@ -159,5 +160,145 @@ pub fn status_node(parent : view::View, chosen : signals::Signal[TaskStatus], lo
         let _ = item.focus_ring(view::Live::By(fn() { Some((focus_ring_width(), 0.0, colors().fg_primary)) }))
       })
     }
+  })
+}
+
+// ---- A Loop Task's glyph, and a running Task's progress line
+
+///|
+/// What stands for a Task whose Loop does not run now, in place of its status's glyph (TaskSummaryCard.tsx
+/// taskStatusIcon): its Loop paused, stopped on an error, or standing between runs: on a schedule, watching for
+/// events, being set up, or another.
+#derive(Eq, Debug)
+pub enum LoopGlyph {
+  LoopPaused
+  LoopFailed
+  LoopScheduled
+  LoopWatching
+  LoopPending
+  LoopOther
+}
+
+///|
+/// A Loop glyph's icon (PauseIcon, ExclamationTriangleIcon, CalendarIcon, EyeIcon, CircleDashedIcon, InfinityIcon).
+pub fn LoopGlyph::glyph(self : LoopGlyph) -> comma_icons::Icon {
+  match self {
+    LoopGlyph::LoopPaused => comma_icons::filled_pause
+    LoopGlyph::LoopFailed => comma_icons::outlined_exclamation_triangle
+    LoopGlyph::LoopScheduled => comma_icons::outlined_calendar_days
+    LoopGlyph::LoopWatching => comma_icons::outlined_eye_open
+    LoopGlyph::LoopPending => comma_icons::outlined_circle_dashed
+    LoopGlyph::LoopOther => comma_icons::outlined_infinity
+  }
+}
+
+///|
+/// A Loop glyph's colour now (PAUSED_TASK_STATUS_ICON `text-fg-warning-primary`, LOOP_FAILED_TASK_STATUS_ICON
+/// `text-fg-error-primary`, LOOP_STANDING_TASK_STATUS_ICONS `text-sidebar-icon-secondary`).
+pub fn LoopGlyph::ink(self : LoopGlyph) -> Int64 {
+  let c = colors()
+  match self {
+    LoopGlyph::LoopPaused => c.fg_warning_primary
+    LoopGlyph::LoopFailed => c.fg_error_primary
+    _ => c.sidebar_icon_secondary
+  }
+}
+
+///|
+/// A Loop glyph in `parent`, `side` across; the filled pause drawn a size smaller, so it weighs as the outlined
+/// glyphs do (styles.css `.comma-task-status-paused`: `padding: spacing-xxs`). The node.
+pub fn loop_glyph_node(parent : view::View, glyph : LoopGlyph, side : Double) -> view::View {
+  if glyph != LoopGlyph::LoopPaused {
+    return icon_node(parent, glyph.glyph(), side, fn() { glyph.ink() })
+  }
+  parent.box(fn(slot : view::View) -> Unit {
+    let _ = slot.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    let _ = icon_node(slot, glyph.glyph(), side - 2.0 * comma_tokens::space_xxs, fn() { glyph.ink() })
+  })
+}
+
+///|
+/// How far a line's ink is from its own toward the shine's at `share` of the shine's cycle (styles.css
+/// `.comma-shiny-text`: a band `transparent 40%, highlight 50%, transparent 60%` of four line widths, moved from three
+/// line widths back to none): the band's mean over the line then (two fifths with its middle on the line's), none
+/// while it is before or past it.
+pub fn shine_share(share : Double) -> Double {
+  // (the band's middle, in line widths from the line's start; the band four fifths of a line wide, highest in its
+  // middle)
+  let mid = 3.0 * share - 1.0
+  let from = if mid - 0.4 > 0.0 { mid - 0.4 } else { 0.0 }
+  let to = if mid + 0.4 < 1.0 { mid + 0.4 } else { 1.0 }
+  if to <= from {
+    return 0.0
+  }
+  // (the triangle's area between `from` and `to`)
+  let rise = fn(x : Double) -> Double {
+    let d = x - mid
+    if d <= 0.0 { (d + 0.4) * (d + 0.4) / 0.8 } else { 0.4 - (0.4 - d) * (0.4 - d) / 0.8 }
+  }
+  rise(to) - rise(from)
+}
+
+///|
+/// A running Task's progress on one cut line in `parent` (TaskProgressText.tsx, task-board.css
+/// `.comma-task-progress-line`): as `words` change the old line leaves `--motion-distance-reveal-item` upward over
+/// state-swap-exit, then the new one rises in from as far below over state-swap-enter, both through
+/// `--motion-blur-menu-enter` on calm-out (one after the other: never words over words); the first words are at rest,
+/// and with motion reduced the words change in place. `shine`: the line shimmers while work runs (styles.css
+/// `.comma-shiny-text`): its ink goes toward `text-primary` and back as the shine's band would cross it, each
+/// `--motion-duration-loading-shine`, on the resident clock's steps (never at the display's rate, as the CSS steps
+/// its band) and asleep while the band is off the line; its own ink alone where motion is reduced. The node.
+pub fn task_progress_text_node(parent : view::View, words : () -> String, role : comma_tokens::TypeRole, ink : () -> Int64, shine~ : Bool = false) -> view::View {
+  parent.box(fn(cell : view::View) -> Unit {
+    let _ = cell.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+    let now = signals::signal(signals::untracked(words))
+    let was = signals::signal("")
+    let turn = signals::signal(0)
+    let come : signals::Ref[Eased] = signals::ref_new(Eased::new(1.0))
+    let gone : signals::Ref[Eased] = signals::ref_new(Eased::new(0.0))
+    cell.reacts(words, fn(next : String) -> Unit {
+      let cur = signals::untracked(fn() { now.get() })
+      if next == cur {
+        return
+      }
+      was.set(cur)
+      now.set(next)
+      gone.v = Eased::new(1.0)
+      gone.v.go(cell, 0.0, comma_tokens::ms_state_swap_exit, comma_tokens::ease_calm_out)
+      come.v = Eased::new(0.0)
+      come.v.go(cell, 1.0, comma_tokens::ms_state_swap_enter, comma_tokens::ease_calm_out, delay=comma_tokens::ms_state_swap_exit)
+      turn.set(signals::untracked(fn() { turn.get() }) + 1)
+    }, at_start=false)
+    let rise = comma_tokens::motion_distance_reveal_item
+    let look = words_in(role, max_lines=1)
+    // (the line leaving: over the cell, taking no room)
+    let _ = cell.box(fn(l : view::View) -> Unit {
+      let share = fn() { let _ = turn.get(); gone.v.shown(l) }
+      let _ = l
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+      .points(view::Live::Is(false))
+      .words(view::Live::By(fn() { was.get() }), look=look)
+      .ink(view::Live::By(ink))
+      .alpha(view::Live::By(share))
+      .offset(view::Live::By(fn() { (0.0, -rise * (1.0 - share())) }))
+      .blur(view::Live::By(fn() { comma_tokens::motion_blur_menu_enter * (1.0 - share()) }))
+    })
+    let _ = cell.box(fn(line : view::View) -> Unit {
+      let share = fn() { let _ = turn.get(); come.v.shown(line) }
+      let _ = line
+      .words(view::Live::By(fn() { now.get() }), look=look)
+      .ink(view::Live::By(fn() {
+        if !shine || ui::reduced_motion() {
+          ink()
+        } else {
+          // (the cycle told two fifths of a period late, so the band's time off the line is one sleep at its start)
+          let period = comma_tokens::ms_loading_shine
+          mix(colors().text_primary, shine_share(line.cycle_resident(period, wake_from=0.4 * period) - 0.2), ink())
+        }
+      }))
+      .alpha(view::Live::By(share))
+      .offset(view::Live::By(fn() { (0.0, rise * (1.0 - share())) }))
+      .blur(view::Live::By(fn() { comma_tokens::motion_blur_menu_enter * (1.0 - share()) }))
+    })
   })
 }

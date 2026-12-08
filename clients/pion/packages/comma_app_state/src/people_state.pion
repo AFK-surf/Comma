@@ -1,0 +1,207 @@
+// People's Task together being written on the right (PeopleRoute.tsx StartTogether): who it is with (People picked,
+// more added from People as recipients to a mail, and, in a personal workspace, people not yet on Comma by the address
+// they will sign in with), its first message and start (`collaborations.start`: `people` and `emails`), a refusal said
+// in words above the box (startFailure.ts) until the person closes it or edits. Started, the Task opens as any Task
+// does. Its key is made again whenever whom it is with changes (StartTogether's `recipientSig`), so a retry with the
+// same people is the same Task and another set of people is another.
+
+///|
+/// Where a Task together being written stands: being written, being started, or refused (the words said).
+#derive(Eq, Debug)
+pub enum TogetherStage {
+  TogetherEditing
+  TogetherStarting
+  TogetherRefused(String)
+}
+
+///|
+/// A Task together being written: the People it is with (User ids), the addresses invited, its key, where it stands,
+/// and whether the address dialog is open (`inviting`; opened first when it was opened to invite by email).
+#derive(Eq, Debug)
+pub struct TogetherDraft {
+  pub with : Array[String]
+  pub emails : Array[String]
+  pub key : String
+  pub stage : TogetherStage
+  pub inviting : Bool
+}
+
+///|
+/// What People's Task together asks of the model.
+#derive(Eq, Debug)
+pub enum PeopleAct {
+  // Opened with these People (none: by email, the address asked first when `by_email`).
+  TogetherOpen(Array[String], Bool)
+  // Whom it is with as the picker left it: People and addresses.
+  TogetherWith(Array[String], Array[String])
+  // The address dialog opened or closed.
+  TogetherInviting(Bool)
+  // An address added (trimmed, lower case; once).
+  TogetherAddEmail(String)
+  // Start with these words in this workspace.
+  TogetherStart(String, String)
+  // The words changed or the notice closed: what went wrong goes until the next try.
+  TogetherEdited
+  // Cancel: back to the first person it was with, else to nothing.
+  TogetherCancel
+  // The core's answer for the key: made (the Task), or refused (the words).
+  TogetherStarted(String, String)
+  TogetherFailed(String, String)
+}
+
+///|
+/// Whether `email` is an address (InviteEmailDialog's `/^[^@\s]+@[^@\s]+\.[^@\s]+$/`).
+pub fn email_valid(email : String) -> Bool {
+  let n = email.length()
+  let mut at = -1
+  for i in 0..<n {
+    let c = email.code_unit_at(i).to_int()
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      return false
+    }
+    if c == 64 {
+      if at >= 0 {
+        return false
+      }
+      at = i
+    }
+  }
+  if at <= 0 || at >= n - 1 {
+    return false
+  }
+  // (a dot in the domain with something on either side)
+  for i in (at + 2)..<(n - 1) {
+    if email.code_unit_at(i).to_int() == 46 {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// An address as it is kept: trimmed, lower case (ASCII letters).
+pub fn email_kept(email : String) -> String {
+  lower_ascii(email.trim(" \t\r\n").to_string())
+}
+
+fn AppModel::together_key(self : AppModel) -> String {
+  self.new_tasks = self.new_tasks + 1
+  "together-" + signals::untracked(fn() { self.clock.get() }).to_string() + "-" + self.new_tasks.to_string()
+}
+
+///|
+/// People's Task together: what each act changes, and the start the host carries out.
+pub fn AppModel::people_act(self : AppModel, a : PeopleAct) -> Array[Effect] {
+  let none : Array[Effect] = []
+  let draft = signals::untracked(fn() { self.together.get() })
+  match a {
+    PeopleAct::TogetherOpen(ids, by_email) => {
+      if signals::untracked(fn() { self.login.get() }) != LoginStage::SignedIn {
+        return none
+      }
+      self.together.set(Some(TogetherDraft::{ with: ids, emails: [], key: self.together_key(), stage: TogetherStage::TogetherEditing, inviting: by_email }))
+      none
+    }
+    PeopleAct::TogetherWith(ids, emails) =>
+      match draft {
+        Some(d) =>
+          if d.stage != TogetherStage::TogetherStarting {
+            let key = if ids != d.with || emails != d.emails { self.together_key() } else { d.key }
+            self.together.set(Some(TogetherDraft::{ ..d, with: ids, emails, key, stage: TogetherStage::TogetherEditing }))
+            none
+          } else {
+            none
+          }
+        None => none
+      }
+    PeopleAct::TogetherInviting(on) =>
+      match draft {
+        Some(d) => {
+          // (opened only to ask for an address, and none given: back where it was)
+          if !on && d.with.length() == 0 && d.emails.length() == 0 {
+            return self.people_act(PeopleAct::TogetherCancel)
+          }
+          self.together.set(Some(TogetherDraft::{ ..d, inviting: on }))
+          none
+        }
+        None => none
+      }
+    PeopleAct::TogetherAddEmail(raw) =>
+      match draft {
+        Some(d) => {
+          let email = email_kept(raw)
+          if !email_valid(email) || d.stage == TogetherStage::TogetherStarting {
+            return none
+          }
+          let emails = d.emails.copy()
+          if !emails.contains(email) {
+            emails.push(email)
+          }
+          let key = if emails != d.emails { self.together_key() } else { d.key }
+          self.together.set(Some(TogetherDraft::{ ..d, emails, key, inviting: false, stage: TogetherStage::TogetherEditing }))
+          none
+        }
+        None => none
+      }
+    PeopleAct::TogetherStart(words, workspace) =>
+      match draft {
+        Some(d) => {
+          let body = words.trim(" \t\r\n").to_string()
+          if body == "" || workspace == "" || d.stage == TogetherStage::TogetherStarting || d.with.length() + d.emails.length() == 0 {
+            return none
+          }
+          self.together.set(Some(TogetherDraft::{ ..d, stage: TogetherStage::TogetherStarting }))
+          [Effect::StartTogether(d.key, workspace, d.with, d.emails, body)]
+        }
+        None => none
+      }
+    PeopleAct::TogetherEdited =>
+      match draft {
+        Some(d) =>
+          match d.stage {
+            TogetherStage::TogetherRefused(_) => {
+              self.together.set(Some(TogetherDraft::{ ..d, stage: TogetherStage::TogetherEditing }))
+              none
+            }
+            _ => none
+          }
+        None => none
+      }
+    PeopleAct::TogetherCancel =>
+      match draft {
+        Some(d) =>
+          if d.stage != TogetherStage::TogetherStarting {
+            self.together.set(None)
+            self.person_open.set(if d.with.length() > 0 { Some(d.with[0]) } else { None })
+            none
+          } else {
+            none
+          }
+        None => none
+      }
+    PeopleAct::TogetherStarted(key, conv) =>
+      match draft {
+        Some(d) =>
+          if d.key == key && d.stage == TogetherStage::TogetherStarting {
+            self.together.set(None)
+            let view = signals::untracked(fn() { self.tasks_view.get() })
+            self.go(Route::Tasks(view, None, Some(conv)))
+            none
+          } else {
+            none
+          }
+        None => none
+      }
+    PeopleAct::TogetherFailed(key, why) =>
+      match draft {
+        Some(d) =>
+          if d.key == key && d.stage == TogetherStage::TogetherStarting {
+            self.together.set(Some(TogetherDraft::{ ..d, stage: TogetherStage::TogetherRefused(why) }))
+            none
+          } else {
+            none
+          }
+        None => none
+      }
+  }
+}

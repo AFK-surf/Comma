@@ -81,7 +81,14 @@ defmodule CommaWeb.MemberPortrait do
   @feedback_signal_bytes 2_400
   @ignored_automatic_ms 48 * 60 * 60 * 1000
   @feedback_repeat_min 2
+  @ignored_repeat_min 3
+  @feedback_noise_threshold_bp 7_000
+  @feedback_jev_limit 4
   @agent_feedback_accounts ~w(task station_task)
+  @webmail_hosts MapSet.new(~w(
+    mail.google.com outlook.live.com outlook.office.com outlook.office365.com mail.yahoo.com
+  ))
+  @sender_email_re ~r/[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/u
   @home_history_limit 24
   @home_history_bytes 2_400
   @home_owner_types [nil, "text", "quick_chat"]
@@ -193,6 +200,7 @@ defmodule CommaWeb.MemberPortrait do
                history,
                SystemsClock.system_time(:millisecond)
              )
+             |> filter_feedback_signals_with_jev(ctx)
          },
          input =
            input(
@@ -984,16 +992,18 @@ defmodule CommaWeb.MemberPortrait do
   @doc """
   Bounded negative feedback patterns derived from local state (zero provider
   reads): explicit Routine dismissals matching current pool items, explicitly
-  dismissed Home proactive question cards, and recurring (`>= 2`) Router
-  `quiet` overrides or long-ignored (`>= 48h`) automatic reminders. May ground
-  `exclusion` or `preference` portrait entries only.
+  dismissed Home proactive question cards, recurring (`>= 2`) Router `quiet`
+  overrides, and recurring (`>= 3`) long-ignored (`>= 48h`) automatic reminders
+  (excluding irreversible, dated-deadline, and direct human items, and bucketing
+  webmail by resolved sender rather than host). May ground `exclusion` or
+  `preference` portrait entries only.
   """
   def feedback_signals(profile, pool_items, mail_interactions, home_messages, now_ms)
       when is_list(pool_items) and is_map(mail_interactions) and is_list(home_messages) and
              is_integer(now_ms) do
     dismissed = dismissed_pool_signals(profile, pool_items)
     dismissed_cards = dismissed_card_signals(mail_interactions, home_messages)
-    recurring = recurring_interaction_signals(mail_interactions, now_ms)
+    recurring = recurring_interaction_signals(mail_interactions, pool_items, now_ms)
 
     (dismissed ++ dismissed_cards ++ recurring)
     |> Enum.uniq()
@@ -1002,6 +1012,60 @@ defmodule CommaWeb.MemberPortrait do
   end
 
   def feedback_signals(_profile, _pool_items, _mail_interactions, _home_messages, _now_ms), do: []
+
+  @doc false
+  def feedback_noise_request(signal) when is_map(signal) do
+    %{
+      "state" => Map.take(signal, ~w(signal bucket channel count samples)),
+      "questions" => %{
+        "category" => %{
+          "type" => "choice",
+          "instructions" =>
+            "These automatic notifications from one recurring source/channel were repeatedly left unanswered in Comma Home. Classify whether this recurring bucket is clearly low-value automated/marketing/social noise safe to offer muting into the user's preferences, OR whether it represents legitimate human communication, security/account/billing/financial alerts, travel/medical/school/tax obligations, or production incidents that the user likely handled outside Comma and MUST NEVER be auto-muted.",
+          "criteria" => %{
+            "automated_noise" =>
+              "Recurring automated bot summaries, green deploy pings, marketing newsletters, retail promotions, bulk ticket-bot churn, or casual social/lunch channels",
+            "legitimate_or_protected" =>
+              "Direct human messages/DMs, colleague PR/work requests, security/login/fraud alerts, billing/domain/suspension warnings, production incidents, travel/medical/tax/school/real-estate obligations, or anything uncertain"
+          }
+        }
+      }
+    }
+  end
+
+  @doc false
+  def filter_feedback_signals_with_jev(signals, ctx) when is_list(signals) and is_map(ctx) do
+    {ignored, explicit} = Enum.split_with(signals, &(&1["signal"] == "ignored_automatic"))
+
+    verified_ignored =
+      ignored
+      |> Enum.take(@feedback_jev_limit)
+      |> Enum.filter(&jev_confirms_automated_noise?(&1, ctx))
+
+    explicit ++ verified_ignored
+  end
+
+  def filter_feedback_signals_with_jev(signals, _ctx) when is_list(signals) do
+    Enum.reject(signals, &(&1["signal"] == "ignored_automatic"))
+  end
+
+  defp jev_confirms_automated_noise?(signal, ctx) do
+    deadline = SystemsClock.monotonic_time(:millisecond) + 2_500
+
+    case SalixAgent.Decide.system_call(feedback_noise_request(signal), ctx,
+           entrypoint: "portrait_feedback_gate",
+           admission_deadline: deadline
+         ) do
+      {:ok, answer} ->
+        noise_bp =
+          get_in(answer, ["answers", "category", "probabilities_bp", "automated_noise"]) || 0
+
+        is_integer(noise_bp) and noise_bp >= @feedback_noise_threshold_bp
+
+      {:error, _reason} ->
+        false
+    end
+  end
 
   defp dismissed_pool_signals(%RecommendationProfile{} = profile, pool_items) do
     for item <- pool_items,
@@ -1086,7 +1150,13 @@ defmodule CommaWeb.MemberPortrait do
     end
   end
 
-  defp recurring_interaction_signals(mail_interactions, now_ms) do
+  defp recurring_interaction_signals(mail_interactions, pool_items, now_ms) do
+    pool_by_url =
+      for item <- pool_items,
+          is_binary(item.url) and item.url != "",
+          into: %{},
+          do: {item.url, item}
+
     mail_interactions
     |> Map.values()
     |> Enum.flat_map(fn entry ->
@@ -1094,7 +1164,7 @@ defmodule CommaWeb.MemberPortrait do
            signal when is_binary(signal) <- classify_negative_interaction(entry, now_ms),
            subject = clean_text(entry["subject"], 100),
            true <- subject != "" and not Regex.match?(@personal_signal_noise_re, subject),
-           bucket when is_binary(bucket) and bucket != "" <- feedback_bucket(entry) do
+           bucket when is_binary(bucket) and bucket != "" <- feedback_bucket(entry, pool_by_url) do
         [
           {signal, bucket, format_feedback_channel(entry["channel"]), subject,
            entry["changed_at"] || 0}
@@ -1104,7 +1174,12 @@ defmodule CommaWeb.MemberPortrait do
       end
     end)
     |> Enum.group_by(fn {signal, bucket, _channel, _subject, _at} -> {signal, bucket} end)
-    |> Enum.filter(fn {_key, rows} -> length(rows) >= @feedback_repeat_min end)
+    |> Enum.filter(fn {{signal, _bucket}, rows} ->
+      min_count =
+        if signal == "ignored_automatic", do: @ignored_repeat_min, else: @feedback_repeat_min
+
+      length(rows) >= min_count
+    end)
     |> Enum.sort_by(
       fn {_key, rows} ->
         newest = rows |> Enum.map(&elem(&1, 4)) |> Enum.max(fn -> 0 end)
@@ -1134,9 +1209,12 @@ defmodule CommaWeb.MemberPortrait do
   end
 
   defp feedback_eligible_interaction?(entry) when is_map(entry) do
+    assessment = entry["assessment"] || %{}
+
     entry["automatic"] == true and
       entry["account_id"] not in @agent_feedback_accounts and
-      get_in(entry, ["assessment", "code"]) != true
+      assessment["code"] != true and
+      assessment["reversible"] != false
   end
 
   defp feedback_eligible_interaction?(_entry), do: false
@@ -1147,30 +1225,30 @@ defmodule CommaWeb.MemberPortrait do
          %{
            "state" => "active",
            "decision" => %{"decision" => "notify"},
-           "task_id" => nil,
-           "schedule_id" => nil,
-           "changed_at" => changed_at
-         },
-         now_ms
-       )
-       when is_integer(changed_at) and now_ms - changed_at >= @ignored_automatic_ms,
-       do: "ignored_automatic"
-
-  defp classify_negative_interaction(
-         %{
-           "state" => "active",
-           "decision" => %{"decision" => "notify"},
            "changed_at" => changed_at
          } = entry,
          now_ms
        )
        when is_integer(changed_at) and now_ms - changed_at >= @ignored_automatic_ms do
-    if is_nil(entry["task_id"]) and is_nil(entry["schedule_id"]), do: "ignored_automatic"
+    assessment = entry["assessment"] || %{}
+    has_due? = is_binary(assessment["due"]) and String.trim(assessment["due"]) != ""
+    named_human? = assessment["link"] == "named" or direct_human_channel?(entry["channel"])
+
+    if is_nil(entry["task_id"]) and is_nil(entry["schedule_id"]) and not has_due? and
+         not named_human?,
+       do: "ignored_automatic"
   end
 
   defp classify_negative_interaction(_entry, _now_ms), do: nil
 
-  defp feedback_bucket(entry) do
+  defp direct_human_channel?(channel) when is_binary(channel) do
+    down = channel |> String.trim() |> String.downcase()
+    String.starts_with?(down, ["dm ", "dm:", "direct message", "私聊"])
+  end
+
+  defp direct_human_channel?(_channel), do: false
+
+  defp feedback_bucket(entry, pool_by_url) do
     case format_feedback_channel(entry["channel"]) do
       ch when is_binary(ch) and ch != "" ->
         ch
@@ -1184,11 +1262,41 @@ defmodule CommaWeb.MemberPortrait do
             end
 
           %URI{host: host} when is_binary(host) and host != "" ->
-            String.downcase(host)
+            down_host = String.downcase(host)
+
+            if MapSet.member?(@webmail_hosts, down_host) do
+              resolve_webmail_sender_bucket(entry, pool_by_url)
+            else
+              down_host
+            end
 
           _ ->
             nil
         end
+    end
+  end
+
+  defp resolve_webmail_sender_bucket(entry, pool_by_url) do
+    pool_item = Map.get(pool_by_url, entry["source_url"])
+
+    raw_sender =
+      [
+        entry["sender"],
+        pool_item && is_map(pool_item.facts) &&
+          (pool_item.facts["from"] || pool_item.facts["sender"]),
+        pool_item && is_map(pool_item.quote) && pool_item.quote["author"]
+      ]
+      |> Enum.find(&(is_binary(&1) and String.trim(&1) != ""))
+
+    case raw_sender do
+      text when is_binary(text) ->
+        case Regex.run(@sender_email_re, text) do
+          [email] -> "sender:" <> String.downcase(email)
+          _ -> nil
+        end
+
+      _ ->
+        nil
     end
   end
 
@@ -1562,12 +1670,6 @@ defmodule CommaWeb.MemberPortrait do
 
   @file_extension_term_re ~r/\.(?:md|markdown|txt|json|jsonl|ya?ml|toml|xml|csv|tsv|pdf|docx?|xlsx?|pptx?|png|jpe?g|gif|webp|svg|exs?|tsx?|jsx?|mjs|cjs|py|rs|go|rb|java|kt|swift|c|h|cpp|hpp|cs|sh|sql|html?|css|scss|log|lock|zip|tar|gz)$/i
   @numeric_only_term_re ~r/^[\d._\-\s]+$/
-  @web_radar_excluded_terms MapSet.new(~w(
-    notion codex claude cursor figma linear jira confluence stripe vercel docker
-    zoom google openai anthropic discord telegram wechat feishu lark gmail outlook
-    chrome safari xcode vscode kubernetes postgres postgresql redis elixir phoenix
-    react electron typescript python rust swift
-  ))
 
   defp valid_term?(name, down) do
     len = String.length(name)
@@ -1684,12 +1786,12 @@ defmodule CommaWeb.MemberPortrait do
 
   @doc """
   What the collection reads for the owner, from the portrait lines: Slack
-  channels (at most 8), GitHub repositories (at most 3), work terms (`work_terms`,
-  at most 5, for Slack watched-channel ranking and Web Radar), and combined terms
-  (`terms`, work terms first followed by up to 3 `interest:` terms within the
-  5-term cap, for Gmail promotions rescue and `ProactiveCheck` term matching).
-  `interest:` entries never contribute `#channel` or `repo:` targets, and a
-  target an exclusion names is left out.
+  channels (at most 8), GitHub repositories (at most 3), primary terms
+  (`work_terms`, at most 5, for Slack watched-channel ranking), and combined
+  terms (`terms`, primary terms first followed by up to 3 `interest:` terms
+  within the 5-term cap, for Gmail promotions rescue and `ProactiveCheck` term
+  matching). `interest:` entries never contribute `#channel` or `repo:` targets,
+  and a target an exclusion names is left out.
   """
   def targets(statements) do
     parsed = entries(statements)
@@ -1726,23 +1828,6 @@ defmodule CommaWeb.MemberPortrait do
     }
   end
 
-  @doc """
-  Watched `term:<name>` targets for public web mention sweeps (`ProactiveWebRadar`).
-  Excludes `exclusion:` and `interest:` entries so personal hobbies and retail
-  stores rescue matching inbox promotions without triggering open-web news sweeps,
-  and filters out filenames, numeric tokens, sentence-length phrases, and
-  ubiquitous third-party tools that generate open-web noise.
-  """
-  def web_radar_terms(statements) do
-    parsed = entries(statements)
-    excluded = excluded_targets(parsed)
-
-    for("term:" <> name <- work_watched_targets(parsed, excluded), do: name)
-    |> Enum.uniq_by(&String.downcase/1)
-    |> Enum.filter(&web_radar_term?/1)
-    |> Enum.take(5)
-  end
-
   defp work_watched_targets(parsed, excluded) do
     for %{"kind" => kind} = e <- parsed,
         kind not in ~w(exclusion preference interest),
@@ -1753,19 +1838,6 @@ defmodule CommaWeb.MemberPortrait do
         uniq: true,
         do: norm
   end
-
-  defp web_radar_term?(term) when is_binary(term) do
-    trimmed = String.trim(term)
-    down = String.downcase(trimmed)
-    words = String.split(trimmed, ~r/\s+/u, trim: true)
-
-    valid_term?(trimmed, down) and
-      String.length(trimmed) <= 36 and
-      length(words) <= 4 and
-      not MapSet.member?(@web_radar_excluded_terms, down)
-  end
-
-  defp web_radar_term?(_term), do: false
 
   defp excluded_targets(parsed_entries) do
     for %{"kind" => "exclusion"} = e <- parsed_entries,

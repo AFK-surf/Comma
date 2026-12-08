@@ -553,15 +553,20 @@ defmodule Comma.Salix.Client do
   @callback retire_collaboration_group(group :: map()) :: :ok | {:error, term()}
   @callback retire_linear_connections(connection_ids :: [String.t()]) :: :ok | {:error, term()}
   @callback erase_tenant_step(payload :: map()) ::
-              {:ok, map()} | {:more, map()} | {:error, term()}
+              {:ok, map()}
+              | {:more, map()}
+              | {:defer, :blob_backfill_incomplete}
+              | {:error, term()}
   @callback record_tenant_erasure_failure(tenant_id :: String.t(), reason :: String.t()) ::
               :ok | {:error, term()}
+  @callback run_clickhouse_tenant_purge_batch() :: {:ok, :disabled | map()} | {:error, term()}
 
   @optional_callbacks retire_workspace_scope: 1,
                       retire_collaboration_group: 1,
                       retire_linear_connections: 1,
                       erase_tenant_step: 1,
                       record_tenant_erasure_failure: 2,
+                      run_clickhouse_tenant_purge_batch: 0,
                       conversation_uses_private_model?: 2,
                       verify_workspace_scope: 1,
                       get_group_condensed_workspace: 1,
@@ -765,6 +770,9 @@ defmodule Comma.Salix.Client do
 
   def record_tenant_erasure_failure(tenant_id, reason),
     do: call_optional(:record_tenant_erasure_failure, [tenant_id, reason])
+
+  def run_clickhouse_tenant_purge_batch,
+    do: call_optional(:run_clickhouse_tenant_purge_batch, [])
 
   def open_task_file(workspace, conversation_id, path),
     do: call_optional(:open_task_file, [workspace, conversation_id, path])

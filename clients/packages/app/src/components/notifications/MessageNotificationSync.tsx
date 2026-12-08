@@ -3,6 +3,7 @@ import { useNavigate, useRouter } from "@tanstack/react-router";
 import { useEffect } from "react";
 import { useSelectWorkspace } from "../activeWorkspace";
 import { isSettingsPath } from "../productShellPaths";
+import { useOptionalRouterChatFloatingActions } from "../router-floating/RouterChatFloatingContext";
 import { useCommaSettingsOverlay } from "../settingsOverlay";
 
 /**
@@ -17,12 +18,14 @@ export function MessageNotificationSync() {
   const router = useRouter();
   const selectWorkspace = useSelectWorkspace();
   const { closeSettings } = useCommaSettingsOverlay();
+  const routerFloating = useOptionalRouterChatFloatingActions();
 
   useEffect(() => {
     if (!isDesktop) return;
 
     return bridge.messageNotifications.onEvent((event) => {
-      if (!isSettingsPath(router.state.location.pathname)) closeSettings();
+      const onSettingsRoute = isSettingsPath(router.state.location.pathname);
+      if (!onSettingsRoute) closeSettings();
       if (event.type === "task-request-clicked") {
         void navigate({
           params: { requestId: event.requestId },
@@ -31,9 +34,22 @@ export function MessageNotificationSync() {
         return;
       }
       selectWorkspace(event.target.workspaceId);
-      void navigate({ to: "/" });
+      if (routerFloating?.enabled) {
+        if (onSettingsRoute) void navigate({ to: "/" });
+        routerFloating.open({ focus: true });
+      } else {
+        void navigate({ to: "/" });
+      }
     });
-  }, [bridge, closeSettings, isDesktop, navigate, router, selectWorkspace]);
+  }, [
+    bridge,
+    closeSettings,
+    isDesktop,
+    navigate,
+    router,
+    routerFloating,
+    selectWorkspace,
+  ]);
 
   return null;
 }

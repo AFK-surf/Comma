@@ -86,17 +86,7 @@ defmodule BridgeForTeams.TriageContext do
          :ok <- validate_identity_connect_allowlist(connect, authority, opts),
          {:ok, identity_revision_status} <- validate_identity_input(input, connect),
          {:ok, product} <-
-           load_product(
-             product_source,
-             connect,
-             opts
-             |> Keyword.put(:knowledge_query, knowledge_query(input))
-             |> Keyword.put(:recheck_context_refs, recheck_context_refs(input))
-             |> Keyword.put(
-               :trajectory_target,
-               authority |> ChannelBatch.target(input["events"]) |> Map.take(@required_authority)
-             )
-           ),
+           load_initial_product(product_source, connect, authority, input, opts),
          :ok <- validate_identity_product_members(product, opts),
          {:ok, identity_base} <-
            identity_base(input, connect, product, identity_revision_status),
@@ -107,8 +97,6 @@ defmodule BridgeForTeams.TriageContext do
          {:ok, thread} <- read_thread(authority, connect, identity_profile, input, opts),
          {:ok, full_slack_context} <- slack_context(thread, authority),
          :ok <- verify_missing_events_deleted(full_slack_context, input, authority, connect, opts),
-         product =
-           retarget_trajectory(product_source, product, authority, input, full_slack_context),
          {:ok, slack_context} <-
            expression_slack_context(full_slack_context, authority, connect, opts),
          {:ok, recheck} <- compatibility_recheck(input, thread, full_slack_context, connect, opts),
@@ -119,9 +107,12 @@ defmodule BridgeForTeams.TriageContext do
              product_source,
              product,
              connect,
+             authority,
              input,
+             full_slack_context,
              slack_context,
-             identity_context
+             identity_context,
+             opts
            ) do
       context = %{
         "slack_context" => slack_context,
@@ -235,25 +226,119 @@ defmodule BridgeForTeams.TriageContext do
     safe_apply(source, :resolve_connect, [authority, opts], :product_connect_source)
   end
 
-  defp prepare_worker(@identity_product_source, product, connect, input, slack, identity) do
-    if input["source_mode"] in ~w(callback clickhouse_etl periodic_patrol) do
+  defp load_initial_product(@identity_product_source, connect, _authority, _input, opts) do
+    safe_apply(@identity_product_source, :load_core, [connect, opts], :product_fact_source)
+  end
+
+  defp load_initial_product(product_source, connect, authority, input, opts) do
+    load_product(
+      product_source,
+      connect,
+      opts
+      |> Keyword.put(:knowledge_query, knowledge_query(input))
+      |> Keyword.put(:recheck_context_refs, recheck_context_refs(input))
+      |> Keyword.put(
+        :trajectory_target,
+        authority |> ChannelBatch.target(input["events"]) |> Map.take(@required_authority)
+      )
+    )
+  end
+
+  # Ordinary intake (Jev gate / single-Worker assignment) consumes the Slack
+  # thread, the swarm's Task agent, and bounded retained project knowledge (so
+  # the assigned Worker's `internal.triage.read_context` and follow-up updates
+  # stay authorized), while skipping meetings, prior trajectory, and
+  # sourced-context grounding. Non-intake runs (scheduled rechecks, @other
+  # evaluator paths, legacy snapshots) load full enrichment once using the
+  # surviving decision target.
+  defp prepare_worker(
+         @identity_product_source,
+         product,
+         connect,
+         authority,
+         input,
+         full_slack,
+         slack,
+         identity,
+         opts
+       ) do
+    if input["source_mode"] in ~w(callback clickhouse_etl periodic_patrol) and is_map(identity) do
       with {:ok, target} <- raw_decision_target(slack["messages"], identity, input) do
         context = %{
           "identity_context" => identity,
           "slack_context" => Map.put(slack, "decision_target", target)
         }
 
-        if SalixIM.Triage.WorkerSelection.intake?(context),
-          do: prepare_intake_worker(product, connect),
-          else: {:ok, product}
+        if SalixIM.Triage.WorkerSelection.intake?(context) do
+          prepare_ordinary_intake(product, connect, input, opts)
+        else
+          load_deferred_enrichment(product, authority, input, full_slack, opts)
+        end
       end
     else
-      {:ok, product}
+      load_deferred_enrichment(product, authority, input, full_slack, opts)
     end
   end
 
-  defp prepare_worker(_fixture_source, product, _connect, _input, _slack, _identity),
-    do: {:ok, product}
+  defp prepare_worker(
+         _fixture_source,
+         product,
+         _connect,
+         _authority,
+         _input,
+         _full_slack,
+         _slack,
+         _identity,
+         _opts
+       ),
+       do: {:ok, product}
+
+  defp prepare_ordinary_intake(product, connect, input, opts) do
+    intake_opts =
+      opts
+      |> Keyword.put(:knowledge_query, knowledge_query(input))
+      |> Keyword.put(:recheck_context_refs, recheck_context_refs(input))
+
+    with {:ok, product} <-
+           safe_apply(
+             @identity_product_source,
+             :load_intake_enrichment,
+             [product, intake_opts],
+             :product_fact_source
+           ),
+         {:ok, product} <- prepare_intake_worker(product, connect) do
+      {:ok,
+       product
+       |> Map.put(:ordinary_intake, true)
+       |> Map.put(:meeting_source_status, :skipped_for_intake)}
+    end
+  end
+
+  defp load_deferred_enrichment(product, authority, input, full_slack, opts) do
+    enrichment_opts =
+      opts
+      |> Keyword.put(:knowledge_query, knowledge_query(input))
+      |> Keyword.put(:recheck_context_refs, recheck_context_refs(input))
+      |> Keyword.put(
+        :trajectory_target,
+        surviving_trajectory_target(authority, input, full_slack)
+      )
+
+    safe_apply(
+      @identity_product_source,
+      :load_enrichment,
+      [product, enrichment_opts],
+      :product_fact_source
+    )
+  end
+
+  defp surviving_trajectory_target(authority, input, full_slack) do
+    target =
+      ChannelBatch.present_target(authority, input["events"], full_slack["messages"]) ||
+        ChannelBatch.target(authority, input["events"])
+
+    Map.take(target, @required_authority)
+  end
 
   # Ordinary intake goes to the swarm's Task agent: its Task runs at the
   # swarm's default place and default Task model. No Worker is chosen.
@@ -1387,25 +1472,6 @@ defmodule BridgeForTeams.TriageContext do
     _kind, _reason -> false
   end
 
-  defp retarget_trajectory(@identity_product_source, product, authority, input, slack_context) do
-    initial = authority |> ChannelBatch.target(input["events"]) |> Map.take(@required_authority)
-
-    case ChannelBatch.present_target(authority, input["events"], slack_context["messages"]) do
-      %{} = present ->
-        present = Map.take(present, @required_authority)
-
-        if present == initial,
-          do: product,
-          else: @identity_product_source.retarget_trajectory(product, present)
-
-      nil ->
-        product
-    end
-  end
-
-  defp retarget_trajectory(_product_source, product, _authority, _input, _slack_context),
-    do: product
-
   # The target is the newest batch event whose message is still present in the
   # source read. Author-deleted batch messages are absent from current reads.
   defp raw_decision_target(messages, raw_identity, input) do
@@ -2050,11 +2116,15 @@ defmodule BridgeForTeams.TriageContext do
     member_refs = Enum.map(product.members, &member_ref(project, &1))
 
     facts =
-      investigation_worker_facts(product) ++
-        Enum.flat_map(product.meetings, &meeting_facts/1) ++
-        retained_context_facts(product) ++
-        trajectory_facts(product) ++
-        sourced_context_facts(product, input, authority, connect, opts)
+      if Map.get(product, :ordinary_intake, false) do
+        investigation_worker_facts(product) ++ retained_context_facts(product)
+      else
+        investigation_worker_facts(product) ++
+          Enum.flat_map(product.meetings, &meeting_facts/1) ++
+          retained_context_facts(product) ++
+          trajectory_facts(product) ++
+          sourced_context_facts(product, input, authority, connect, opts)
+      end
 
     %{
       "project" => %{
@@ -2529,26 +2599,19 @@ defmodule BridgeForTeams.TriageContext do
     @spec resolve_connect(map(), keyword()) :: {:ok, map()} | {:error, term()}
     def resolve_connect(authority, _opts), do: active_connect(authority)
 
-    @spec load_product(map(), keyword()) :: {:ok, map()} | {:error, term()}
-    def load_product(connect, opts) do
+    @spec load_core(map(), keyword()) :: {:ok, map()} | {:error, term()}
+    def load_core(connect, _opts) do
       with {:ok, project} <- Projects.get_project_by_salix_group(connect["group_id"]),
            {:ok, agent} <- Agents.get_project_agent(project.id, connect["inbound_agent_id"]),
            {:ok, %{members: members, completeness: completeness, truncated: truncated}}
            when completeness in [:complete, :truncated] and is_boolean(truncated) and
                   truncated == (completeness == :truncated) <-
              Memberships.list_project_members_bounded(project.id, @member_limit) do
-        # Meetings are optional enrichment for Slack Triage, not activation
-        # authority. Keep the bounded Meeting API fail-closed and preserve its
-        # finite availability class internally, but do not let an unready
-        # projection discard otherwise valid Slack/project/member context.
-        {{meetings, meeting_source_status}, retained_context, investigation_workers, trajectory} =
-          load_product_enrichment(project, agent, opts)
-
         {:ok,
          %{
            project: project,
            agent: agent,
-           investigation_workers: investigation_workers,
+           investigation_workers: [],
            members: members,
            member_roster: %{
              completeness: completeness,
@@ -2556,14 +2619,69 @@ defmodule BridgeForTeams.TriageContext do
              limit: @member_limit,
              returned_count: length(members)
            },
-           meetings: meetings,
-           retained_context: retained_context,
-           trajectory: trajectory,
-           meeting_source_status: meeting_source_status
+           meetings: [],
+           retained_context: [],
+           trajectory: nil,
+           meeting_source_status: :deferred
          }}
       else
         {:error, _reason} = error -> error
         _invalid -> {:error, :triage_project_member_source_invalid}
+      end
+    end
+
+    @spec load_intake_enrichment(map(), keyword()) :: {:ok, map()}
+    def load_intake_enrichment(%{project: project, agent: agent} = product, opts) do
+      {retained_context, investigation_workers} =
+        if parallel_reads?(opts) do
+          obs_ctx = SystemsObservability.Context.capture()
+
+          tasks = [
+            run_isolated_task(obs_ctx, fn -> load_retained_context(project, agent, opts) end),
+            run_isolated_task(obs_ctx, fn -> load_investigation_workers(project) end)
+          ]
+
+          [retained, workers] =
+            tasks
+            |> Enum.map(&SystemsRuntime.Task.await(&1, :infinity))
+            |> Enum.map(&unwrap_task_result!/1)
+
+          {retained, workers}
+        else
+          {
+            load_retained_context(project, agent, opts),
+            load_investigation_workers(project)
+          }
+        end
+
+      {:ok,
+       product
+       |> Map.put(:retained_context, retained_context)
+       |> Map.put(:investigation_workers, investigation_workers)}
+    end
+
+    @spec load_enrichment(map(), keyword()) :: {:ok, map()}
+    def load_enrichment(%{project: project, agent: agent} = product, opts) do
+      # Meetings are optional enrichment for Slack Triage, not activation
+      # authority. Keep the bounded Meeting API fail-closed and preserve its
+      # finite availability class internally, but do not let an unready
+      # projection discard otherwise valid Slack/project/member context.
+      {{meetings, meeting_source_status}, retained_context, investigation_workers, trajectory} =
+        load_product_enrichment(project, agent, opts)
+
+      {:ok,
+       product
+       |> Map.put(:investigation_workers, investigation_workers)
+       |> Map.put(:meetings, meetings)
+       |> Map.put(:retained_context, retained_context)
+       |> Map.put(:trajectory, trajectory)
+       |> Map.put(:meeting_source_status, meeting_source_status)}
+    end
+
+    @spec load_product(map(), keyword()) :: {:ok, map()} | {:error, term()}
+    def load_product(connect, opts) do
+      with {:ok, core} <- load_core(connect, opts) do
+        load_enrichment(core, opts)
       end
     end
 
@@ -2624,17 +2742,6 @@ defmodule BridgeForTeams.TriageContext do
         {:error, _reason} -> []
       end
     end
-
-    @doc "Reloads processing history for the surviving decision target."
-    def retarget_trajectory(%{trajectory: %{}} = product, target),
-      do:
-        Map.put(
-          product,
-          :trajectory,
-          load_trajectory(product.project, product.agent, trajectory_target: target)
-        )
-
-    def retarget_trajectory(product, _target), do: product
 
     defp load_trajectory(project, agent, opts) do
       case Keyword.get(opts, :trajectory_target) do

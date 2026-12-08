@@ -1751,6 +1751,23 @@ defmodule CommaWeb.Router do
     end
   end
 
+  get "/v1/comma/admin/users/:id/deletion" do
+    with_admin_query(conn, fn ->
+      case Comma.Admin.get_user_deletion(id) do
+        {:ok, status} ->
+          conn
+          |> put_resp_header("cache-control", "no-store")
+          |> send_json(200, status)
+
+        {:error, :not_found} ->
+          send_error(conn, 404, :not_found)
+
+        {:error, reason} ->
+          send_error(conn, 500, reason)
+      end
+    end)
+  end
+
   # Audited operator immediate account deletion (e.g. verified GDPR Art. 17
   # erasure request): bypasses the 7-day grace window and email code while
   # enforcing sole-owner and renewing-subscription guards.
@@ -7264,6 +7281,10 @@ defmodule CommaWeb.Router do
 
   defp send_cmft_result({:error, :credential_open_failed}, conn, _),
     do: send_json(conn, 500, %{"error" => "credential_open_failed"})
+
+  # A Swarm connects one Monoid workspace (`StillfailDevices.connect_swarm_line/3`).
+  defp send_cmft_result({:error, :too_many_stillfail_stations}, conn, _),
+    do: send_json(conn, 409, %{"error" => "too_many_stillfail_stations"})
 
   defp send_cmft_result({:error, :workspace_not_bound}, conn, _),
     do: send_json(conn, 409, %{"error" => "workspace_not_bound"})

@@ -1,16 +1,18 @@
 // The Chat Sidebar (ui right-sidebar/RightSidebar.tsx, right-sidebar-tabs.css; app chat-sidebar/ChatSidebar.tsx): the
 // content panel's right column, 440 wide by default and dragged between 320 and 720 (or what leaves the route its
-// minimum: chatSidebarMaxWidthForFrame) by the handle on its left edge (12 outside, 4 in); `border-l-[0.5px]
-// border-primary bg-main-panel-bg`. Its header (`h-11 gap-sm border-b-[0.5px] border-primary pl-lg pr-lg`) holds the
-// tab strip (each tab `max-w-[180px] min-w-[120px] gap-xs rounded-xs py-xs pl-xs pr-md text-sm font-medium
-// tracking-[-0.14px] text-quaternary`, its 20 glyph; the chosen one bg-quaternary with an 80% border-primary inset
-// ring and text-primary) and the close button (`size-7 text-tertiary`). The tabs: the task's context (its summary and
-// report), its files, the workers running, and a browser page (the host's web view goes in its slot).
+// minimum: chatSidebarMaxWidthForFrame) by its divider (comma_ui `side_panel_node`); `border-l-[0.5px] border-primary
+// bg-main-panel-bg`. Its header (`h-11 gap-sm border-b-[0.5px] border-primary pl-lg pr-lg`) holds the one strip of tabs
+// (comma_app_state sidebar.pion: the files previewed, the session histories, the web pages) and `+`; beside a Task,
+// before them, its context. Under it what is shown: a tab's object (the host's web view goes in a page's slot), the
+// Task's context, its files or the workers running, or nothing open.
 
 import "comma_app_state"
 import "comma_i18n"
+import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
+import "headless"
+import "paint"
 import "signals"
 import "ui"
 import "view"
@@ -23,45 +25,16 @@ pub let sidebar_tab_min_width : Double = 120.0
 /// RightSidebar.tsx's tab `max-w-[180px]`.
 pub let sidebar_tab_max_width : Double = 180.0
 
-fn sidebar_tab_icon(t : comma_app_state::SidebarTab) -> String {
-  match t {
-    comma_app_state::SidebarTab::Context => "ChatBubbleIcon"
-    comma_app_state::SidebarTab::Files => "Folder2Icon"
-    comma_app_state::SidebarTab::Workers => "LoaderIcon"
-    comma_app_state::SidebarTab::Browser => "GlobeIcon"
-  }
-}
-
 ///|
-/// A tab's label in the locale now.
+/// What the sidebar shows, as it is named in the locale now.
 pub fn tab_label_of(t : comma_app_state::SidebarTab) -> String {
   match t {
     comma_app_state::SidebarTab::Context => en_zh("Context", "上下文")
     comma_app_state::SidebarTab::Files => msg("drive_files")
     comma_app_state::SidebarTab::Workers => en_zh("Workers", "Worker")
+    comma_app_state::SidebarTab::History => msg("session_history_title")
     comma_app_state::SidebarTab::Browser => en_zh("Browser", "浏览器")
-  }
-}
-
-// (the task the sidebar is about: the one open beside Tasks or in the Inbox, else the first waiting for review, else
-// the newest)
-fn sidebar_task(m : comma_app_state::AppModel) -> Option[comma_app_state::TaskItem] {
-  let ts = m.tasks.get()
-  let open = match m.route.get() {
-    comma_app_state::Route::Tasks(_, _, Some(id)) | comma_app_state::Route::InboxOpen(id) => comma_app_state::find_task(ts, id)
-    _ => None
-  }
-  match open {
-    Some(t) => Some(t)
-    None => {
-      let review = comma_app_state::filter_tasks(ts, Some(comma_app_state::TaskState::NeedsReview))
-      if review.length() > 0 {
-        Some(review[0])
-      } else {
-        let all = comma_app_state::filter_tasks(ts, None)
-        if all.length() > 0 { Some(all[0]) } else { None }
-      }
-    }
+    comma_app_state::SidebarTab::Tabs => msg("settings_toggle_right_sidebar")
   }
 }
 
@@ -73,14 +46,12 @@ fn section_head(parent : view::View, words : String) -> Unit {
   })
 }
 
-fn context_tab(parent : view::View, m : comma_app_state::AppModel) -> Unit {
-  parent.switch_by(fn() { sidebar_task(m) }, fn(v : view::View, t : Option[comma_app_state::TaskItem]) -> Unit {
+// (the Task's context: its summary and report, then its files and the workers running)
+fn context_tab(parent : view::View, m : comma_app_state::AppModel, host : String) -> Unit {
+  parent.switch_by(fn() { comma_app_state::find_task(m.tasks.get(), host) }, fn(v : view::View, t : Option[comma_app_state::TaskItem]) -> Unit {
     let _ = v.fill()
     match t {
-      None => {
-        let _ = v.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-        let _ = words_node(v, fn() { msg("chat_sidebar_empty_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
-      }
+      None => ()
       Some(task) => {
         let _ = comma_ui::scroll_area_node(v, fn(s : view::View) {
           let _ = s.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg))).gap(view::Live::Is(comma_tokens::space_lg))
@@ -124,6 +95,13 @@ fn context_tab(parent : view::View, m : comma_app_state::AppModel) -> Unit {
               let _ = comma_ui::markdown_block_node(r, task.report, loc=locale())
             })
           }
+          let _ = s.box(fn(more : view::View) -> Unit {
+            let _ = more.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
+            for e in [(comma_app_state::SidebarTab::Files, "Folder2Icon"), (comma_app_state::SidebarTab::Workers, "LoaderIcon")] {
+              let (to, icon) = e
+              let _ = comma_ui::button_node(more, fn() { tab_label_of(to) }, fn() { m.act(comma_app_state::AppAction::SetSidebarTab(to)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, leading=ic(icon))
+            }
+          })
         }, label=tab_label_of(comma_app_state::SidebarTab::Context))
       }
     }
@@ -170,9 +148,33 @@ pub fn sidebar_files(files : Array[comma_app_state::DriveFile], task : Option[co
   (recent, false)
 }
 
-fn files_tab(parent : view::View, m : comma_app_state::AppModel) -> Unit {
+// (the Task's files, each with its menu and card; before they are read, or where it has none, what Drive has)
+fn files_tab(parent : view::View, f : Frame, host : String) -> Unit {
+  let m = f.model
+  let _ = parent.at_moment(0.0, fn() { m.ask_work(comma_app_state::WorkCmd::ReadFiles(host)) })
+  let own = fn() { match m.task_files_view(host) { Some(v) if v.status == "ready" => v.files; _ => [] } }
+  parent.switch_by(fn() { own().length() > 0 }, fn(v : view::View, has : Bool) -> Unit {
+    let _ = v.fill()
+    if !has {
+      drive_files_tab(v, m, host)
+      return
+    }
+    copies_pictures(v, m)
+    let _ = comma_ui::scroll_area_node(v, fn(s : view::View) {
+      s.switch_by(fn() { (own(), locale()) }, fn(list : view::View, k : (Array[comma_app_state::TaskFileRow], comma_i18n::Locale)) -> Unit {
+        let _ = list.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg))).gap(view::Live::Is(comma_tokens::space_xs))
+        section_head(list, en_zh("Outputs", "产出文件"))
+        for fl in k.0 {
+          let _ = task_file_row_node(list, f, host, host, fl)
+        }
+      })
+    }, label=tab_label_of(comma_app_state::SidebarTab::Files))
+  })
+}
+
+fn drive_files_tab(parent : view::View, m : comma_app_state::AppModel, host : String) -> Unit {
   let _ = comma_ui::scroll_area_node(parent, fn(s : view::View) {
-    s.switch_by(fn() { sidebar_files(m.files.get(), sidebar_task(m)) }, fn(s : view::View, found : (Array[comma_app_state::DriveFile], Bool)) -> Unit {
+    s.switch_by(fn() { sidebar_files(m.files.get(), comma_app_state::find_task(m.tasks.get(), host)) }, fn(s : view::View, found : (Array[comma_app_state::DriveFile], Bool)) -> Unit {
     let (listed, own) = found
     let _ = s.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg))).gap(view::Live::Is(comma_tokens::space_xxs))
     section_head(s, if own { en_zh("Outputs", "产出文件") } else { en_zh("Recent in Drive", "Drive 最近文件") })
@@ -230,143 +232,208 @@ pub fn worker_card(parent : view::View, t : comma_app_state::TaskItem, now : Int
   })
 }
 
-fn session_history_panel(parent : view::View, m : comma_app_state::AppModel, hist : comma_app_state::SessionHistoryFeed) -> Unit {
-  let _ = parent.box(fn(head : view::View) -> Unit {
-    let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_sm)))
-    let _ = comma_ui::button_node(head, fn() { msg("session_history_back") }, fn() {
-      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CloseSessionHistory)))
-    }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs)
-    let _ = spring_node(head)
-    let _ = words_node(head, fn() { msg("session_history_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-  })
-  let _ = comma_ui::scroll_area_node(parent, fn(lv : view::View) {
-    let _ = lv.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_sm, comma_tokens::space_lg, comma_tokens::space_lg))).gap(view::Live::Is(comma_tokens::space_md))
-    section_head(lv, msg("session_history_records"))
-    if hist.error == "forbidden" {
-      let _ = words_node(lv, fn() { msg("session_history_forbidden") }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
-    } else if hist.error != "" {
-      let _ = words_node(lv, fn() { msg("session_history_failed") }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
-      let conv = hist.conversation
-      let part = hist.participant
-      let _ = comma_ui::button_node(lv, fn() { msg("session_history_retry") }, fn() {
-        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadSessionHistory(conv, part, None))))
-      }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
-    } else if hist.loading && hist.records.length() == 0 {
-      let _ = words_node(lv, fn() { msg("session_history_loading") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
-    } else if hist.records.length() == 0 {
-      let _ = words_node(lv, fn() { msg("session_history_empty") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
-    } else {
-      if hist.has_more && hist.next_before != "" {
-        let conv = hist.conversation
-        let part = hist.participant
-        let before = hist.next_before
-        let _ = comma_ui::button_node(lv, fn() { if hist.loading { msg("common_loading") } else { msg("common_load_more") } }, fn() {
-          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadSessionHistory(conv, part, Some(before)))))
-        }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, disabled=fn() { hist.loading })
-      } else {
-        let _ = words_node(lv, fn() { msg("session_history_start") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary })
-      }
-      for rec in hist.records {
-        let _ = lv.box(fn(card : view::View) -> Unit {
-          let _ = card.gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
-          comma_ui::face(card, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
-          let _ = card.box(fn(hdr : view::View) -> Unit {
-            let _ = hdr.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
-            let _ = words_node(hdr, fn() { rec.kind }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-            if rec.lane != "" {
-              let _ = comma_ui::badge_node(hdr, fn() { rec.lane }, tone=if rec.lane == "tool" { comma_ui::Tone::Brand } else { comma_ui::Tone::Gray }, size=comma_ui::BadgeSize::BadgeSm)
-            }
-            let _ = spring_node(hdr)
-            if rec.duration_ms > 0L {
-              let _ = words_node(hdr, fn() { rec.duration_ms.to_string() + " ms" }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary })
-            }
-          })
-          let body_txt = if rec.input_text != "" { rec.input_text } else { rec.summary }
-          if body_txt != "" {
-            let _ = words_node(card, fn() { body_txt }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true, max_lines=4)
-          }
-        })
-      }
-    }
-  }, label=msg("session_history_title"))
+// (a participant's session history: full timeline + virtualized ledger in `session_history.pion`)
+fn session_history_panel(parent : view::View, m : comma_app_state::AppModel, tab : comma_app_state::HistoryTab) -> Unit {
+  session_history_view(parent, m, tab)
 }
 
-fn task_participant_for(parts : Array[comma_app_state::TaskParticipantRow], ps : Option[comma_app_state::ParticipantStatusFeed], conv : String) -> Option[(String, String)] {
-  for tp in parts {
-    if tp.conversation == conv && tp.participant_id != "" {
-      return Some((tp.participant_id, tp.name))
+// (the participants of conversation `conv` whose session history the host can read, each with its state: those its Task
+// reports, else the one the open conversation says)
+fn history_participants(m : comma_app_state::AppModel, conv : String) -> Array[(comma_app_state::HistoryTab, String)] {
+  let out : Array[(comma_app_state::HistoryTab, String)] = []
+  if !m.session_history_enabled() {
+    return out
+  }
+  let who = if conv == "home" {
+    "Comma"
+  } else {
+    match comma_app_state::find_task(m.tasks.get(), conv) {
+      Some(t) => match comma_app_state::find_person(t.assignee) { Some(p) => p.name; None => msg("chat_actor_worker") }
+      None => msg("chat_actor_worker")
     }
   }
-  match ps {
-    Some(p) if p.thread == conv && p.participant_id != "" => Some((p.participant_id, ""))
-    _ => None
-  }
-}
-
-fn workers_tab(parent : view::View, m : comma_app_state::AppModel) -> Unit {
-  parent.switch_by(fn() { (m.more.session_history.get(), locale()) }, fn(slot : view::View, hk : (Option[comma_app_state::SessionHistoryFeed], comma_i18n::Locale)) -> Unit {
-    let _ = slot.fill()
-    match hk.0 {
-      Some(hist) => session_history_panel(slot, m, hist)
-      None => {
-        let _ = comma_ui::scroll_area_node(slot, fn(s : view::View) {
-          s.switch_by(fn() { (comma_app_state::filter_tasks(m.tasks.get(), Some(comma_app_state::TaskState::InProgress)), sidebar_task(m), m.session_history_enabled(), m.more.task_participants.get(), m.more.participant_status.get(), m.clock.get() / 60000L, locale()) }, fn(lv : view::View, key : (Array[comma_app_state::TaskItem], Option[comma_app_state::TaskItem], Bool, Array[comma_app_state::TaskParticipantRow], Option[comma_app_state::ParticipantStatusFeed], Int64, comma_i18n::Locale)) -> Unit {
-            let (running, active_task, hist_on, parts, ps, now_min, _loc) = key
-            let now = now_min * 60000L
-            let _ = lv.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg))).gap(view::Live::Is(comma_tokens::space_md))
-            section_head(lv, msg("tasks_in_progress") + " · \{running.length()}")
-            for t in running {
-              let tid = t.id
-              let _ = worker_card(lv, t, now)
-              if hist_on {
-                match task_participant_for(parts, ps, tid) {
-                  Some((pid, pname)) => {
-                    let who = if pname != "" { pname } else { match comma_app_state::find_person(t.assignee) { Some(p) => p.name; None => t.title } }
-                    let _ = comma_ui::button_node(lv, fn() { msg("session_history_open", args=[("name", who)]) }, fn() {
-                      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadSessionHistory(tid, pid, None))))
-                    }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
-                  }
-                  None => ()
-                }
-              }
-            }
-            if hist_on && running.length() == 0 {
-              match active_task {
-                Some(at) => {
-                  let tid = at.id
-                  match task_participant_for(parts, ps, tid) {
-                    Some((pid, pname)) => {
-                      let who = if pname != "" { pname } else { match comma_app_state::find_person(at.assignee) { Some(p) => p.name; None => at.title } }
-                      let _ = comma_ui::button_node(lv, fn() { msg("session_history_open", args=[("name", who)]) }, fn() {
-                        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadSessionHistory(tid, pid, None))))
-                      }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
-                    }
-                    None => ()
-                  }
-                }
-                None => ()
-              }
-            }
-          })
-        }, label=tab_label_of(comma_app_state::SidebarTab::Workers))
-      }
+  for p in m.more.task_participants.get() {
+    if p.conversation == conv && p.participant_id != "" {
+      out.push((comma_app_state::HistoryTab::{ conversation: conv, participant: p.participant_id, name: if p.name != "" { p.name } else { who } }, p.state))
     }
-  })
+  }
+  if out.length() == 0 {
+    match m.more.participant_status.get() {
+      Some(p) if p.thread == conv && p.participant_id != "" => out.push((comma_app_state::HistoryTab::{ conversation: conv, participant: p.participant_id, name: who }, p.state))
+      _ => ()
+    }
+  }
+  out
 }
 
-let browser_mount : signals::Ref[Option[(view::View, String) -> Bool]] = signals::ref_new(None)
+fn open_history(m : comma_app_state::AppModel, h : comma_app_state::HistoryTab) -> Unit {
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenHistory(h)))
+}
 
 ///|
-/// How the host shows a page in the Chat Sidebar's browser: `mount(slot, url)` makes its web view in `slot` (the
-/// slot's whole box) and says whether it did; None: no host web view (the slot says so and offers the system's
-/// browser).
-pub fn set_browser_view(mount : Option[(view::View, String) -> Bool]) -> Unit {
-  browser_mount.v = mount
+/// Who takes part in conversation `conv`, over its thread while this device shows session histories
+/// (SessionHistory.tsx ConversationParticipants; sessionHistory.css `.comma-session-participants`): each one's face, name
+/// and whether it is at work, opening its session history in the Chat Sidebar.
+pub fn session_participants_node(parent : view::View, m : comma_app_state::AppModel, conv : String) -> Unit {
+  parent.show(fn() { history_participants(m, conv).length() > 0 }, at_once=true, fn(bar : view::View) -> Unit {
+    let _ = bar.shrink(view::Live::Is(0.0))
+    bar.switch_by(fn() { (history_participants(m, conv), locale()) }, fn(row : view::View, k : (Array[(comma_app_state::HistoryTab, String)], comma_i18n::Locale)) -> Unit {
+      // (`gap: 8px; padding: 8px 24px`)
+      let _ = row.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_md, comma_tokens::space_3xl, comma_tokens::space_md)))
+      for p in k.0 {
+        let (h, state) = p
+        let _ = plain_button(row, fn() { msg("session_history_open", args=[("name", h.name)]) }, fn() { open_history(m, h) }, fn(b : view::View) {
+          let on = fn() { comma_ui::lit(b, fn() { true }) || b.focus_shown() }
+          // (`gap: 6px; padding: 4px 8px; border-radius: 8px; font-size: 12px`)
+          let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_md))
+          .ground(view::Live::By(fn() { if on() { comma_ui::colors().bg_secondary } else { 0L } }))
+          let ink = fn() { let c = comma_ui::colors(); if on() { c.text_primary } else { c.text_secondary } }
+          let _ = comma_ui::avatar_node(b, fn() { h.name }, size=comma_ui::AvatarSize::AvatarXs)
+          let _ = words_node(b, fn() { h.name }, comma_tokens::type_mini, ink, max_lines=1)
+          let _ = b.box(fn(dot : view::View) -> Unit {
+            // (`.comma-session-participant-state`: 5px, the ink at 0.35, whole while it is active)
+            let _ = dot.width(view::Live::Is(Some(5.0))).height(view::Live::Is(Some(5.0))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(ink)).alpha(view::Live::Is(if state == "active" { 1.0 } else { 0.35 }))
+          })
+        })
+      }
+    })
+  })
 }
 
-fn browser_page(slot : view::View, m : comma_app_state::AppModel, url : String) -> Unit {
-  let mounted = match browser_mount.v {
-    Some(f) => f(slot, url)
+fn workers_tab(parent : view::View, m : comma_app_state::AppModel, host : String) -> Unit {
+  let _ = comma_ui::scroll_area_node(parent, fn(s : view::View) {
+    s.switch_by(fn() {
+      let running = comma_app_state::filter_tasks(m.tasks.get(), Some(comma_app_state::TaskState::InProgress))
+      let open : Array[(String, Array[(comma_app_state::HistoryTab, String)])] = []
+      for t in running {
+        open.push((t.id, history_participants(m, t.id)))
+      }
+      // (none running: the Task's own, whose worker is done)
+      if running.length() == 0 {
+        open.push((host, history_participants(m, host)))
+      }
+      (running, open, m.clock.get() / 60000L, locale())
+    }, fn(lv : view::View, key : (Array[comma_app_state::TaskItem], Array[(String, Array[(comma_app_state::HistoryTab, String)])], Int64, comma_i18n::Locale)) -> Unit {
+      let (running, open, now_min, _loc) = key
+      let _ = lv.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg))).gap(view::Live::Is(comma_tokens::space_md))
+      section_head(lv, msg("tasks_in_progress") + " · \{running.length()}")
+      for n, o in open {
+        if n < running.length() {
+          let _ = worker_card(lv, running[n], now_min * 60000L)
+        }
+        for p in o.1 {
+          let h = p.0
+          let _ = comma_ui::button_node(lv, fn() { msg("session_history_open", args=[("name", h.name)]) }, fn() { open_history(m, h) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+        }
+      }
+    })
+  }, label=tab_label_of(comma_app_state::SidebarTab::Workers))
+}
+
+///|
+/// Where a web page is, as its host's web view says it: its address and title, whether it can go back and forward,
+/// whether it is loading and how far that has come (0 to 1), and why its last load failed ("" it did not).
+#derive(Eq, Debug)
+pub struct BrowserNow {
+  url : String
+  title : String
+  icon : String
+  can_back : Bool
+  can_forward : Bool
+  loading : Bool
+  progress : Double
+  error : String
+}
+
+///|
+/// A step of a page's own history, its load again, or its load under way stopped.
+#derive(Eq, Debug)
+pub enum BrowserGo {
+  GoBack
+  GoForward
+  GoReload
+  GoStop
+}
+
+///|
+/// What a site may use, as the host keeps it for its origin: each of the microphone and the camera "ask", "allow" or
+/// "block".
+#derive(Eq, Debug)
+pub struct SiteNow {
+  origin : String
+  microphone : String
+  camera : String
+}
+
+///|
+/// The Chat Sidebar's browser as its host gives it (comma_desktop's browser_host.pion):
+/// - `mount(slot, tab, url)` shows tab `tab`'s web view in `slot` (the slot's whole box), at `url` where it is not
+///   there already, and says whether it did; the same view each time the tab is shown again, as it was left.
+/// - `load(tab, url)` takes it to `url`, where its page is not there already (an address typed).
+/// - `now(tab)` where its page is (read again as the host says it changed), None while it has no web view.
+/// - `go(tab, step)` drives it.
+/// - `site(url)` what the site of `url` may use (None: not an HTTPS page, which may use neither), `set_site(url, kind,
+///   choice)` and `reset_site(url)` change what is kept. `site_enforced`: whether the host's web view follows what is
+///   kept (else it asks the person itself each time, and the popup says so).
+/// - `clear_logins()` lets go of the cookies and storage the browser keeps for this workspace, every Task's; whether it
+///   did.
+/// - `imports`: whether this host can bring another browser's sign-ins in (none can yet: Settings offers none).
+pub struct BrowserPort {
+  mount : (view::View, Int, String) -> Bool
+  load : (Int, String) -> Unit
+  now : (Int) -> Option[BrowserNow]
+  go : (Int, BrowserGo) -> Unit
+  site : (String) -> Option[SiteNow]
+  set_site : (String, String, String) -> Unit
+  reset_site : (String) -> Unit
+  site_enforced : Bool
+  clear_logins : () -> Bool
+  imports : Bool
+}
+
+let browser_port : signals::Ref[Option[BrowserPort]] = signals::ref_new(None)
+
+///|
+/// How the host shows web pages in the Chat Sidebar's browser; None: no host web view (a page's slot says so and offers
+/// the system's browser).
+pub fn set_browser_view(port : Option[BrowserPort]) -> Unit {
+  browser_port.v = port
+}
+
+///|
+/// The host's browser, where it gave one.
+pub fn browser_view() -> Option[BrowserPort] {
+  browser_port.v
+}
+
+///|
+/// The browser's saved sign-ins for this workspace cleared by the host (Settings › Browser): false where there is no
+/// host browser or it could not.
+pub fn clear_browser_logins() -> Bool {
+  match browser_port.v {
+    Some(p) => (p.clear_logins)()
+    None => false
+  }
+}
+
+///|
+/// Whether this host has a browser of its own (Settings › Browser's rows are about it).
+pub fn browser_hosted() -> Bool {
+  browser_port.v is Some(_)
+}
+
+///|
+/// Whether this host can import another browser's sign-ins.
+pub fn browser_imports() -> Bool {
+  match browser_port.v {
+    Some(p) => p.imports
+    None => false
+  }
+}
+
+fn browser_page(slot : view::View, m : comma_app_state::AppModel, at : Int, url : String) -> Unit {
+  let mounted = match browser_port.v {
+    Some(p) => (p.mount)(slot, at, url)
     None => false
   }
   if mounted {
@@ -379,72 +446,198 @@ fn browser_page(slot : view::View, m : comma_app_state::AppModel, url : String) 
   let _ = comma_ui::button_node(slot, fn() { msg("common_open") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(url))) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, leading=ic("ArrowUpRightIcon"))
 }
 
-fn browser_tab(parent : view::View, m : comma_app_state::AppModel) -> Unit {
-  parent.switch_by(fn() { m.ui.browser_tabs.get().length() == 0 }, fn(p : view::View, empty : Bool) -> Unit {
-    let _ = p.fill()
-    if empty {
-      // (ChatSidebar's empty state: "Nothing open", its hint and New browser tab)
-      let _ = p.box(fn(e : view::View) -> Unit {
-        let _ = e.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
-        let _ = comma_ui::icon_node(e, ic("GlobeIcon"), comma_tokens::space_3xl, fn() { comma_ui::colors().fg_quaternary })
-        let _ = e.box(fn(c : view::View) -> Unit {
-          let _ = c.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
-          let _ = words_node(c, fn() { msg("chat_sidebar_empty_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-          let _ = words_node(c, fn() { msg("chat_sidebar_empty_description") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
-        })
-        let _ = comma_ui::button_node(e, fn() { msg("chat_sidebar_new_browser_tab") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab(""))) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, leading=ic("PlusSmallIcon"))
-      })
-      return
-    }
-    // (the tabs (each its page's host, X to close) and New tab; the address bar; the page)
-    let _ = p.box(fn(strip : view::View) -> Unit {
-      let _ = strip.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_xs))).clips(view::Live::Is(true))
-      strip.switch_by(fn() { (m.ui.browser_tabs.get(), m.ui.browser_at.get()) }, fn(tabs : view::View, key : (Array[comma_app_state::BrowserTab], Int)) -> Unit {
-        let (all, at) = key
-        let _ = tabs.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-        for t in all {
-          let id = t.id
-          let on = id == at
-          let _ = tabs.box(fn(chip : view::View) -> Unit {
-            let _ = chip.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs)).max_width(view::Live::Is(Some(sidebar_tab_max_width))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-            comma_ui::face(chip, fn() { comma_tokens::radius_sm }, fn() { if on { comma_ui::colors().bg_quaternary } else { 0L } }, edge=fn() { if on { (comma_tokens::border_width_0_5, comma_ui::alpha(comma_ui::colors().border_primary, 0.8)) } else { (0.0, 0L) } })
-            let _ = plain_button(chip, fn() { host_of(t.url) }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectBrowserTab(id))) }, fn(b : view::View) {
-              let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xs, 0.0, comma_tokens::space_xs))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-              let _ = comma_ui::icon_node(b, ic("GlobeIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().text_quaternary })
-              let _ = words_node(b, fn() { host_of(t.url) }, comma_tokens::type_mini, fn() { if on { comma_ui::colors().text_primary } else { comma_ui::colors().text_quaternary } }, weight=comma_tokens::weight_medium, max_lines=1)
-            })
-            let _ = comma_ui::icon_button_node(chip, ic("XIcon"), fn() { msg("search_palette_browser_close_tab") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::CloseBrowserTab(id))) }, size=comma_ui::Size::Xs)
-          })
-        }
-      })
-      let _ = comma_ui::icon_button_node(strip, ic("PlusSmallIcon"), fn() { msg("chat_browser_new_tab") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab(""))) }, size=comma_ui::Size::Xs)
+// (nothing open (ChatSidebar.tsx ChatSidebarEmptyState): the globe, `gap-md`, its words and New browser tab)
+fn sidebar_empty(parent : view::View, m : comma_app_state::AppModel) -> Unit {
+  let _ = parent.box(fn(e : view::View) -> Unit {
+    let _ = e.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+    let _ = comma_ui::icon_node(e, ic("GlobeIcon"), comma_tokens::space_3xl, fn() { comma_ui::colors().text_tertiary })
+    let _ = e.box(fn(c : view::View) -> Unit {
+      let _ = c.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+      let _ = words_node(c, fn() { msg("chat_sidebar_empty_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+      let _ = words_node(c, fn() { msg("chat_sidebar_empty_description") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
     })
-    p.switch_by(fn() { m.ui.browser_at.get() }, fn(page : view::View, at : Int) -> Unit {
-      let _ = page.fill()
-      let cur_url = fn() { let mut u = ""; for t in m.ui.browser_tabs.get() { if t.id == at { u = t.url } }; u }
-      let url = signals::untracked(cur_url)
-      // (the address bar: Enter goes there, an address or words to search)
-      let field = ui::Field::new(text=url)
-      page.reacts(cur_url, fn(u : String) -> Unit {
-        if field.text() != u {
-          field.set(u)
+    let _ = comma_ui::button_node(e, fn() { msg("chat_sidebar_new_browser_tab") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab(""))) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+  })
+}
+
+///|
+/// RightSidebarBrowserToolbar.tsx's and RightSidebarBrowserControlToolbar.tsx's `h-10`.
+pub let browser_toolbar_height : Double = comma_ui::tw(10.0)
+
+// (a toolbar's button (RightSidebarBrowserToolbar.tsx `toolbarButtonClassName`): `size-7 rounded-sm p-xs`, its 20 icon
+// in sidebar-icon-primary, the item fill under the pointer, `disabled:opacity-40`)
+fn browser_tool_button(parent : view::View, icon : () -> comma_icons::Icon, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }) -> view::View {
+  plain_button(parent, label, press, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { !disabled() }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = b.width(view::Live::Is(Some(comma_ui::tw(7.0)))).height(view::Live::Is(Some(comma_ui::tw(7.0)))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().sidebar_bg_item, hand.shown(b)) }))
+    .alpha(view::Live::By(fn() { if disabled() { 0.4 } else { 1.0 } }))
+    b.switch_by(fn() { icon().svg }, fn(g : view::View, _n : String) -> Unit {
+      let _ = comma_ui::icon_node(g, signals::untracked(icon), comma_tokens::space_2xl, fn() { comma_ui::colors().sidebar_icon_primary })
+    })
+  }, disabled~)
+}
+
+// (the web page of tab `at`, at `cur_url` now (RightSidebarBrowserToolbar.tsx, ChatSidebar.tsx's browser panel): its
+// toolbar (`h-10 gap-xl border-b-[0.5px] border-primary px-lg py-sm`: back, forward, reload or stop `gap-xs`; the
+// address; More actions), the load's 2px bar on the toolbar's rule while it loads, the control strip while an Agent
+// works in the page, then the host's web view; a Task's `terminal` has neither: it is no page to browse from)
+fn browser_tab(page : view::View, m : comma_app_state::AppModel, at : Int, cur_url : () -> String, terminal~ : Bool = false) -> Unit {
+  let now = fn() -> Option[BrowserNow] {
+    match browser_port.v {
+      Some(p) => (p.now)(at)
+      None => None
+    }
+  }
+  let go = fn(step : BrowserGo) {
+    match browser_port.v {
+      Some(p) => (p.go)(at, step)
+      None => ()
+    }
+  }
+  let loading = fn() { match now() { Some(n) => n.loading; None => false } }
+  // (where the page went of its own and what it is titled: the tab's from then on)
+  page.reacts(fn() { match now() { Some(n) => (n.url, n.title); None => ("", "") } }, fn(k : (String, String)) {
+    if k.0 != "" {
+      m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::PageAt(at, k.0, k.1)))
+    }
+  })
+  // (the address bar: Enter goes there, an address or words to search)
+  let field = ui::Field::new(text=signals::untracked(cur_url))
+  page.reacts(cur_url, fn(u : String) -> Unit {
+    if field.text() != u {
+      field.set(u)
+    }
+  }, at_start=false)
+  page.show(fn() { !terminal }, at_once=true, fn(bar : view::View) -> Unit {
+    let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl)).height(view::Live::Is(Some(browser_toolbar_height))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_sm, comma_tokens::space_lg, comma_tokens::space_sm))).says(view::Live::Is(Some(view::said(view::Role::Toolbar, label=en_zh("Browser navigation", "浏览器导航")))))
+    let _ = bar.box(fn(nav : view::View) -> Unit {
+      let _ = nav.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
+      let _ = browser_tool_button(nav, fn() { ic("ArrowLeftIcon") }, fn() { en_zh("Back", "后退") }, fn() { go(BrowserGo::GoBack) }, disabled=fn() { match now() { Some(n) => !n.can_back; None => true } })
+      let _ = browser_tool_button(nav, fn() { ic("ArrowRightIcon") }, fn() { en_zh("Forward", "前进") }, fn() { go(BrowserGo::GoForward) }, disabled=fn() { match now() { Some(n) => !n.can_forward; None => true } })
+      let _ = browser_tool_button(nav, fn() { if loading() { ic("XIcon") } else { ic("ReloadIcon") } }, fn() { if loading() { en_zh("Stop loading", "停止加载") } else { en_zh("Reload", "重新加载") } }, fn() { go(if signals::untracked(loading) { BrowserGo::GoStop } else { BrowserGo::GoReload }) }, disabled=fn() { now() is None })
+    })
+    // (`rounded-xs px-md py-xs`, bg-tertiary under the pointer; `text-sm text-secondary`, its placeholder's ink)
+    let _ = bar.box(fn(a : view::View) -> Unit {
+      let hand = comma_ui::eased_by(a, fn() { ui::pointing() == ui::Pointing::Mouse && a.pointed_in() }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+      let _ = a.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).radius(view::Live::Is(comma_tokens::radius_xs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))).cursor(view::Live::Is(Some(view::Cursor::IBeam)))
+      .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_tertiary, hand.shown(a)) }))
+      let t = ui::field(
+        a,
+        field,
+        placeholder=en_zh("Search or enter an address", "搜索或输入网址"),
+        label=msg("chat_browser_open"),
+        min_lines=1,
+        max_lines=1,
+        enter_sends=true,
+        // (the address it is at entered again loads it again, as a browser's does)
+        submitted=fn(typed : String) {
+          if comma_app_state::browser_address(typed) == signals::untracked(cur_url) && typed != "" {
+            go(BrowserGo::GoReload)
+          } else {
+            m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::BrowseTo(at, typed)))
+          }
+        },
+        size_by=fn() { comma_tokens::type_small.size },
+        line=comma_tokens::type_small.line,
+        colors_by=fn() { let c = comma_ui::colors(); (c.text_secondary, c.text_placeholder, c.fg_brand_primary) },
+      )
+      let _ = t.grow(view::Live::Is(1.0))
+    })
+    browser_more(bar, m, at, cur_url)
+    // (`.comma-right-sidebar-browser-progress`: 2px over the toolbar's rule, brand at 18% under how far the load has
+    // come in brand)
+    let _ = bar.box(fn(rule : view::View) -> Unit {
+      let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+    })
+    bar.show(loading, at_once=true, fn(track : view::View) -> Unit {
+      let _ = track.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(-1.0))).height(view::Live::Is(Some(2.0))).points(view::Live::Is(false)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().fg_brand_primary, 0.18) })).says(view::Live::Is(Some(view::said(view::Role::Group, label=en_zh("Loading page", "正在加载页面")))))
+      // (never less than a tenth: a load just begun shows)
+      let share = fn() { let p = match now() { Some(n) => n.progress; None => 0.0 }; if p < 0.1 { 0.1 } else if p > 1.0 { 1.0 } else { p } }
+      let _ = track.row(view::Live::Is(true))
+      let _ = track.box(fn(done : view::View) -> Unit {
+        let _ = done.height(view::Live::Is(Some(2.0))).basis(view::Live::Is(Some(0.0))).grow(view::Live::By(share)).ground(view::Live::By(fn() { comma_ui::colors().fg_brand_primary }))
+      })
+      let _ = track.box(fn(rest : view::View) -> Unit {
+        let _ = rest.basis(view::Live::Is(Some(0.0))).grow(view::Live::By(fn() { 1.0 - share() }))
+      })
+    })
+  })
+  browser_control_strip(page, m, at)
+  // (a new tab's blank page, else the host's web view: the same one as the page goes from address to address)
+  page.switch_by(fn() { cur_url() == "" }, fn(slot : view::View, blank : Bool) -> Unit {
+    let _ = slot.fill().says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("chat_browser_panel")))))
+    if blank {
+      let _ = slot.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      let _ = words_node(slot, fn() { en_zh("Type an address above", "在上方输入网址") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+    } else if browser_port.v is Some(port) {
+      // (the web view shown once; an address typed later is the host's to take it to)
+      browser_page(slot, m, at, signals::untracked(cur_url))
+      slot.reacts(cur_url, fn(u : String) {
+        if u != "" {
+          (port.load)(at, u)
         }
       }, at_start=false)
-      let _ = page.box(fn(bar : view::View) -> Unit {
-        let _ = bar.row(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, comma_tokens::space_sm)))
-        let input = comma_ui::input_node(bar, field, placeholder=en_zh("Search or enter an address", "搜索或输入网址"), label=msg("chat_browser_open"), size=comma_ui::ControlSize::ControlSm, leading=ic("GlobeIcon"), submitted=fn(typed : String) { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::BrowseTo(at, typed))) })
-        let _ = input.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      // (a load that failed: said over the web view, which shows nothing of its own then, with the ways on)
+      let failed = fn() { match now() { Some(n) => if n.loading { "" } else { n.error }; None => "" } }
+      slot.show(fn() { failed() != "" }, at_once=true, fn(e : view::View) -> Unit {
+        let _ = e.over(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg })).says(view::Live::Is(Some(view::said(view::Role::Group, label=en_zh("This page didn't load", "此页面未能加载")))))
+        let _ = comma_ui::icon_node(e, ic("GlobeIcon"), comma_tokens::space_3xl, fn() { comma_ui::colors().fg_quaternary })
+        let _ = e.box(fn(c : view::View) -> Unit {
+          let _ = c.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+          let _ = words_node(c, fn() { en_zh("This page didn't load", "此页面未能加载") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+          let _ = words_node(c, failed, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true, max_lines=3)
+        })
+        let _ = e.box(fn(acts : view::View) -> Unit {
+          let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md))
+          let _ = comma_ui::button_node(acts, fn() { en_zh("Try again", "重试") }, fn() { go(BrowserGo::GoReload) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+          let _ = comma_ui::button_node(acts, fn() { msg("chat_open_in_default_browser") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(signals::untracked(cur_url)))) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, leading=ic("ArrowUpRightIcon"))
+        })
       })
-      browser_tools(page, m, at, cur_url)
-      page.switch_by(cur_url, fn(slot : view::View, now : String) -> Unit {
-        let _ = slot.fill().says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("chat_browser_panel")))))
-        if now == "" {
-          let _ = slot.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-          let _ = words_node(slot, fn() { en_zh("Type an address above", "在上方输入网址") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
-        } else {
-          browser_page(slot, m, now)
-        }
+    } else {
+      slot.switch_by(cur_url, fn(inner : view::View, u : String) -> Unit {
+        let _ = inner.fill()
+        browser_page(inner, m, at, u)
       })
+    }
+  })
+}
+
+// (the strip under the toolbar while an Agent works in the page or the person has taken it
+// (RightSidebarBrowserControlToolbar.tsx): `h-10 justify-between gap-md border-b-[0.5px] border-primary bg-secondary
+// px-lg`; who drives it `text-xs font-medium` (the Agent: shining text-secondary; the person: text-primary after a 14
+// WindowCursor in utility-brand-400), then Take control (secondary-gray) or Return to agent (secondary-color), `h-7
+// rounded-sm px-md text-xs`)
+fn browser_control_strip(page : view::View, m : comma_app_state::AppModel, at : Int) -> Unit {
+  page.switch_by(fn() { m.browser_control(at) }, fn(strip : view::View, who : Option[comma_app_state::BrowserControl]) -> Unit {
+    let control = match who {
+      Some(c) => c
+      None => return
+    }
+    let agent = control == comma_app_state::BrowserControl::ByAgent
+    let status = fn() { msg(if agent { "chat_browser_status_agent" } else { "chat_browser_status_human" }) }
+    let _ = strip.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).height(view::Live::Is(Some(browser_toolbar_height))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0))).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary })).says(view::Live::By(fn() { Some(view::said(view::Role::Toolbar, label=status())) }))
+    let _ = strip.box(fn(who_row : view::View) -> Unit {
+      let _ = who_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      if agent {
+        let _ = comma_ui::task_progress_text_node(who_row, status, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, shine=true)
+      } else {
+        // (`size-3.5`)
+        let _ = comma_ui::icon_node(who_row, ic("WindowCursorIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().utility_brand_400 })
+        let _ = words_node(who_row, status, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+      }
+    })
+    let _ = comma_ui::button_node(
+      strip,
+      fn() { msg(if agent { "chat_browser_take_control" } else { "chat_browser_return_control" }) },
+      fn() { m.act(comma_app_state::AppAction::Sidebar(if agent { comma_app_state::SidebarAct::TakeControl(at) } else { comma_app_state::SidebarAct::ReturnControl(at) })) },
+      hierarchy=if agent { comma_ui::Hierarchy::SecondaryGray } else { comma_ui::Hierarchy::SecondaryColor },
+      size=comma_ui::Size::Xs,
+      // (`h-7 px-md`)
+      compact=(comma_tokens::space_md, (comma_ui::tw(7.0) - comma_tokens::type_small.line) * 0.5),
+    )
+    let _ = strip.box(fn(rule : view::View) -> Unit {
+      let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
     })
   })
 }
@@ -466,112 +659,717 @@ pub fn host_of(url : String) -> String {
 pub fn chat_sidebar_node(parent : view::View, f : Frame) -> Unit {
   let m = f.model
   set_chat_layer(f.layer)
-  let _ = parent.width(view::Live::By(fn() { Some(m.clamped_sidebar_width()) })).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg })).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("settings_toggle_right_sidebar")))))
-  // (header: the tabs and the close button)
+  // (what it shows stays as it closes or the route goes to a conversation whose own is closed: ChatSidebar.tsx's
+  // `renderedSidebar`)
+  let shown : signals::Signal[comma_app_state::SidebarView] = signals::signal(signals::untracked(fn() { m.sidebar_view() }))
+  parent.reacts(fn() { if m.right_sidebar_open.get() { Some(m.sidebar_view()) } else { None } }, fn(v : Option[comma_app_state::SidebarView]) {
+    match v {
+      Some(x) => shown.set(x)
+      None => ()
+    }
+  })
+  let width = followed(parent, fn() { m.clamped_sidebar_width() })
+  let _ = parent.width(view::Live::By(fn() { Some(width.get()) })).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg })).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("settings_toggle_right_sidebar")))))
   let _ = parent.box(fn(head : view::View) -> Unit {
-    let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).height(view::Live::Is(Some(comma_ui::tw(11.0)))).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0))).shrink(view::Live::Is(0.0))
-    // (ChatSidebar's tab strip: a tab per object opened here (a file previewed, a web page), the one shown chosen
-    // (`rounded-sm bg-quaternary` with a 0.5px edge), its type's glyph and name `text-sm font-medium`; then `+` (a new
-    // browser tab))
-    let _ = head.box(fn(strip : view::View) -> Unit {
-      let _ = strip.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).clips(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::TabList, label=msg("settings_toggle_right_sidebar")))))
-      strip.switch_by(fn() { (m.more.preview_tabs.get(), m.ui.browser_tabs.get(), m.sidebar_tab.get(), m.ui.browser_at.get()) }, fn(row : view::View, k : (comma_app_state::PreviewTabs, Array[comma_app_state::BrowserTab], comma_app_state::SidebarTab, Int)) -> Unit {
-        let (pt, pages, tab, at) = k
-        let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-        for key in pt.tabs {
-          let on = tab == comma_app_state::SidebarTab::Files && pt.active == Some(key)
-          let name = preview_name(m, key)
-          sidebar_tab_chip(row, name, true, on, fn() {
-            m.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Files))
-            m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewOpen(key)))
-          }, close=fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewClose(key))) })
-        }
-        for page in pages {
-          // (a page's tab by its id: the model's chosen one, and what it selects and closes)
-          let i = page.id
-          let on = tab == comma_app_state::SidebarTab::Browser && at == i
-          let url = page.url
-          let name = if url == "" { msg("chat_browser_new_tab") } else { host_of(url) }
-          sidebar_tab_chip(row, name, false, on, fn() {
-            m.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Browser))
-            m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectBrowserTab(i)))
-          }, close=fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::CloseBrowserTab(i))) })
-        }
-      })
-      sidebar_add_tab(strip, fn() {
-        m.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Browser))
-        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("")))
-      })
+    let task_here = followed(head, fn() { comma_app_state::find_task(m.tasks.get(), shown.get().host) != None })
+    let about_task = fn() { task_here.get() }
+    let bare = fn() { !about_task() && shown.get().items.length() == 0 }
+    let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).height(view::Live::Is(Some(comma_ui::tw(11.0)))).shrink(view::Live::Is(0.0))
+    // (`pr-lg`, and `pl-xs` with no tab, else `pl-lg`)
+    .padding(view::Live::By(fn() { (if bare() { comma_tokens::space_xs } else { comma_tokens::space_lg }, 0.0, comma_tokens::space_lg, 0.0) }))
+    head.show(about_task, at_once=true, fn(slot : view::View) -> Unit {
+      let _ = slot.shrink(view::Live::Is(0.0))
+      sidebar_context_button(slot, f, fn() { match shown.get().panel { comma_app_state::SidebarPanel::PanelItem(_) | comma_app_state::SidebarPanel::PanelEmpty => false; _ => true } })
     })
+    // (the room the tabs have: the sidebar less its header's insets, `+` and the context's button with their gaps)
+    let room = fn() {
+      let step = comma_ui::tw(7.0) + comma_tokens::space_sm
+      width.get() - comma_tokens::space_lg * 2.0 - step - (if about_task() { step } else { 0.0 })
+    }
+    head.show(fn() { shown.get().items.length() > 0 }, at_once=true, fn(strip : view::View) -> Unit {
+      let _ = strip.shrink(view::Live::Is(0.0))
+      sidebar_strip(strip, f, shown, room)
+    })
+    sidebar_add_tab(head, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab(""))) })
     let _ = head.box(fn(rule : view::View) -> Unit {
       let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
     })
   })
   let _ = parent.box(fn(panels : view::View) -> Unit {
     let _ = panels.fill()
-    panels.show(fn() { m.sidebar_tab.get() == comma_app_state::SidebarTab::Context }, fn(p : view::View) -> Unit { let _ = p.fill(); context_tab(p, m) })
-    panels.show(fn() { m.sidebar_tab.get() == comma_app_state::SidebarTab::Files }, fn(p : view::View) -> Unit {
+    // (a page gone to another address, a link read, changes opened at another file: the same tab's panel)
+    let which = fn() {
+      let v = shown.get()
+      let page = match v.panel {
+        comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SidePage(p)) => comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SidePage(comma_app_state::BrowserTab::{ ..p, url: "", title: "" }))
+        comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SideMore(t)) => comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SideMore(side_tab_named(t)))
+        x => x
+      }
+      (v.host, page)
+    }
+    panels.switch_by(which, fn(p : view::View, k : (String, comma_app_state::SidebarPanel)) -> Unit {
       let _ = p.fill()
-      p.switch_by(fn() { m.more.preview_tabs.get().active != None }, fn(q : view::View, previewing : Bool) -> Unit {
-        let _ = q.fill()
-        if previewing { preview_tabs_panel(q, m) } else { files_tab(q, m) }
-      })
+      let host = k.0
+      match k.1 {
+        comma_app_state::SidebarPanel::PanelContext => context_tab(p, m, host)
+        comma_app_state::SidebarPanel::PanelFiles => files_tab(p, f, host)
+        comma_app_state::SidebarPanel::PanelWorkers => workers_tab(p, m, host)
+        comma_app_state::SidebarPanel::PanelEmpty => sidebar_empty(p, m)
+        comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SideFile(key)) => preview_tab_panel(p, m, key, f.layer)
+        comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SideHistory(h)) => session_history_panel(p, m, h)
+        comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SidePage(page)) =>
+          browser_tab(p, m, page.id, fn() {
+            for i in shown.get().items {
+              match i {
+                comma_app_state::SidebarItem::SidePage(x) if x.id == page.id => return x.url
+                _ => ()
+              }
+            }
+            ""
+          }, terminal=signals::untracked(fn() { m.terminal_of(page.id) }) != "")
+        comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SideMore(t)) =>
+          side_tab_panel(p, f, t, fn() {
+            for i in shown.get().items {
+              match i {
+                comma_app_state::SidebarItem::SideMore(x) if x.id() == t.id() => return x
+                _ => ()
+              }
+            }
+            t
+          })
+      }
     })
-    panels.show(fn() { m.sidebar_tab.get() == comma_app_state::SidebarTab::Workers }, fn(p : view::View) -> Unit { let _ = p.fill(); workers_tab(p, m) })
-    panels.show(fn() { m.sidebar_tab.get() == comma_app_state::SidebarTab::Browser }, fn(p : view::View) -> Unit { let _ = p.fill(); browser_tab(p, m) })
   })
-  // (`border-l-[0.5px] border-primary`; resize drag handle lives in `comma_ui::side_panel_node` over `holder` so its
-  // 16px hit target stays in positive coordinates straddling this border rather than clipping outside `parent`)
+  // (`border-l-[0.5px] border-primary`; its divider is `comma_ui::side_panel_node`'s)
   let _ = parent.box(fn(rule : view::View) -> Unit {
     let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
   })
 }
 
-// --- Preview tabs (FilePreviewTabs) and the browser's tools ------------------------------------------------------------------
+// (what `f` says, as a signal of `n`'s own: what reads it told only as it changes, not by all `f` reads)
+fn followed[T : Eq](n : view::View, f : () -> T) -> signals::Signal[T] {
+  let s = signals::signal(signals::untracked(f))
+  n.reacts(f, fn(now : T) { s.set(now) }, at_start=false)
+  s
+}
 
-// (an object's tab in the strip (RightSidebar.tsx `comma-right-sidebar-tab`, right-sidebar-tabs.css): `max-w-[180px]`,
-// at least the strip's 120 (`--comma-right-sidebar-tab-min-width`), `gap-xs rounded-xs py-xs pl-xs pr-md`, chosen
-// `bg-quaternary` with a 0.5px border-primary/80 inset edge; a file its type's colored artwork (FileTypeIcon `size-5`),
-// a page the globe; its name `text-sm font-medium`, primary while chosen, else quaternary; Close (`size-5`, `right-xs`,
-// its 20 X text-tertiary) shown under the pointer)
-pub fn sidebar_tab_chip(parent : view::View, name : String, file : Bool, on : Bool, press : () -> Unit, close? : () -> Unit) -> Unit {
-  let _ = parent.box(fn(item : view::View) -> Unit {
-    let _ = item.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-    let tab_hot = signals::signal(false)
-    let close_hot = signals::signal(false)
-    let hot = fn() { comma_ui::lit(item, fn() { true }) || tab_hot.get() || close_hot.get() }
-    let hand = comma_ui::eased_by(item, hot, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
-    let _ = plain_button(item, fn() { name }, press, fn(b : view::View) {
-      b.reacts(fn() { comma_ui::lit(b, fn() { true }) }, fn(v : Bool) { tab_hot.set(v) })
-      let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))).max_width(view::Live::Is(Some(sidebar_tab_max_width))).min_width(view::Live::Is(Some(sidebar_tab_min_width))).shrink(view::Live::Is(1.0))
-      .says(view::Live::Is(Some(view::said(view::Role::Tab, label=name))))
-      comma_ui::face(b, fn() { comma_tokens::radius_xs }, fn() { let c = comma_ui::colors().bg_quaternary; if on { c } else { comma_ui::alpha(c, hand.shown(item)) } }, edge=fn() { if on { (comma_tokens::border_width_0_5, comma_ui::alpha(comma_ui::colors().border_primary, 0.8)) } else { (0.0, 0L) } })
-      if file {
-        let _ = file_type_icon_node(b, name, size=comma_tokens::space_2xl)
+// (the Task's context, always there before its tabs: a pinned tab's look (`comma-right-sidebar-tab-pinned`), chosen while
+// the context, the files or the workers show)
+fn sidebar_context_button(parent : view::View, f : Frame, on : () -> Bool) -> Unit {
+  let m = f.model
+  let b = plain_button(parent, fn() { tab_label_of(comma_app_state::SidebarTab::Context) }, fn() { m.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Context)) }, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = b.width(view::Live::Is(Some(sidebar_pinned_tab_width))).height(view::Live::Is(Some(sidebar_pinned_tab_width))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    tab_face(b, on, fn() { hand.shown(b) }, fn() { true })
+    let _ = comma_ui::icon_node(b, ic("ChatBubbleIcon"), comma_tokens::space_2xl, fn() { let c = comma_ui::colors(); if on() { c.text_primary } else { comma_ui::mix(c.text_primary, hand.shown(b), c.text_quaternary) } })
+  })
+  comma_ui::tooltip_node(f.layer, b, fn() { tab_label_of(comma_app_state::SidebarTab::Context) }, side=view::Side::Bottom)
+}
+
+// --- The strip of tabs (RightSidebar.tsx, right-sidebar-tabs.css) -------------------------------------------------------
+
+///|
+/// right-sidebar-tabs.css `--comma-right-sidebar-pinned-tab-width`: its icon and the tab's inline padding.
+pub let sidebar_pinned_tab_width : Double = comma_tokens::space_2xl + 2.0 * comma_tokens::space_xs
+
+///|
+/// How wide a tab named `name` is at most (its `max-content`, capped at `max-w-[180px]`, no less than the strip's 120):
+/// `pl-xs`, its 20 icon, `gap-xs`, its name, `pr-md`.
+pub fn sidebar_tab_most(name : String) -> Double {
+  let (words, _) = ui::host_words_measure(name, comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium), -1.0, 1.0)
+  let w = comma_tokens::space_xs + comma_tokens::space_2xl + comma_tokens::space_xs + words.ceil() + comma_tokens::space_md
+  if w < sidebar_tab_min_width { sidebar_tab_min_width } else if w > sidebar_tab_max_width { sidebar_tab_max_width } else { w }
+}
+
+///|
+/// Where the strip's tabs, each `(least, most)` wide, go in `room` (right-sidebar-tabs.css `.comma-right-sidebar-tab-item`,
+/// a browser's tab strip): where each starts and how wide it is. With room to spare each is as wide as it would be; once
+/// the strip runs out the widest give way first, none past its least; past that the strip scrolls.
+pub fn sidebar_tabs_laid(tabs : Array[(Double, Double)], room : Double) -> Array[(Double, Double)] {
+  let held = fn(t : (Double, Double), w : Double) -> Double { if w < t.0 { t.0 } else if w > t.1 { t.1 } else { w } }
+  // (the share that fills the room: between the least and the most any is)
+  let mut lo = 0.0
+  let mut hi = sidebar_tab_max_width
+  for _i in 0..<24 {
+    let mid = (lo + hi) * 0.5
+    let mut sum = comma_tokens::space_sm * (tabs.length() - 1).to_double()
+    for t in tabs {
+      sum += held(t, mid)
+    }
+    if sum > room { hi = mid } else { lo = mid }
+  }
+  let out : Array[(Double, Double)] = []
+  let mut x = 0.0
+  for t in tabs {
+    let w = held(t, lo)
+    out.push((x, w))
+    x += w + comma_tokens::space_sm
+  }
+  out
+}
+
+fn item_name(m : comma_app_state::AppModel, i : comma_app_state::SidebarItem) -> String {
+  match i {
+    comma_app_state::SidebarItem::SideFile(k) => preview_name(m, k)
+    comma_app_state::SidebarItem::SideHistory(h) => msg("session_history_title") + " · " + h.name
+    comma_app_state::SidebarItem::SidePage(p) => if m.terminal_of(p.id) != "" { msg("coding_terminal_tab") } else if p.title != "" { p.title } else { host_of(p.url) }
+    comma_app_state::SidebarItem::SideMore(t) => side_tab_name(m, t)
+  }
+}
+
+// (a tab as the strip draws it: what it shows, its name, whether it is chosen and pinned, where it starts and how wide it
+// is, and the last change it glides there for: `strip_moves`)
+#derive(Eq)
+struct StripTab {
+  item : comma_app_state::SidebarItem
+  name : String
+  on : Bool
+  pinned : Bool
+  x : Double
+  w : Double
+  glide : Int
+}
+
+// (pinned, its icon alone: a session history has none)
+fn StripTab::alone(self : StripTab) -> Bool {
+  self.pinned && (match self.item { comma_app_state::SidebarItem::SideHistory(_) => false; _ => true })
+}
+
+// (the tabs of `v` laid out in `room`)
+fn strip_tabs(m : comma_app_state::AppModel, v : comma_app_state::SidebarView, room : Double) -> Array[StripTab] {
+  let tabs : Array[StripTab] = []
+  let sizes : Array[(Double, Double)] = []
+  for i in v.items {
+    let id = i.id()
+    let t = StripTab::{ item: i, name: item_name(m, i), on: id == v.active(), pinned: v.pinned.contains(id), x: 0.0, w: 0.0, glide: 0 }
+    tabs.push(t)
+    sizes.push(if t.alone() { (sidebar_pinned_tab_width, sidebar_pinned_tab_width) } else { (sidebar_tab_min_width, sidebar_tab_most(t.name)) })
+  }
+  let out : Array[StripTab] = []
+  for n, at in sidebar_tabs_laid(sizes, room) {
+    out.push(StripTab::{ ..tabs[n], x: at.0, w: at.1 })
+  }
+  out
+}
+
+// (whether the tabs glide from `was` to `next`: some closed, none opened (tabCloseMotion.ts; pinned, a tab is there at once))
+fn strip_moves(was : Array[StripTab], next : Array[StripTab]) -> Bool {
+  if was.length() == 0 || next.length() >= was.length() {
+    return false
+  }
+  let ids = fn(ts : Array[StripTab]) -> Array[String] {
+    let out : Array[String] = []
+    for t in ts {
+      out.push(t.item.id())
+    }
+    out
+  }
+  let before = ids(was)
+  let after = ids(next)
+  for id in after {
+    if !before.contains(id) {
+      return false
+    }
+  }
+  true
+}
+
+// (the strip: the tabs sharing `room()`, scrolling across past their least, its ends fading where more goes on, the one
+// shown always in sight; as a tab closes the others glide to their places (tabCloseMotion.ts: spatial-move on
+// smooth-out); ← and → go round them, Home and End to its ends)
+fn sidebar_strip(strip : view::View, f : Frame, shown : signals::Signal[comma_app_state::SidebarView], room : () -> Double) -> Unit {
+  let m = f.model
+  let act = fn(a : comma_app_state::SidebarAct) { side_apps_closed(m, fn() { m.act(comma_app_state::AppAction::Sidebar(a)) }) }
+  let laid = fn() { strip_tabs(m, shown.get(), room()) }
+  let tabs : signals::Signal[Array[StripTab]] = signals::signal(signals::untracked(laid))
+  let active : signals::Signal[String] = signals::signal(signals::untracked(fn() { shown.get() }).active())
+  strip.reacts(laid, fn(next : Array[StripTab]) {
+    let was = signals::untracked(fn() { tabs.get() })
+    let glide = if strip_moves(was, next) { was[0].glide + 1 } else if was.length() > 0 { was[0].glide } else { 0 }
+    let out : Array[StripTab] = []
+    let mut on = ""
+    for t in next {
+      out.push(StripTab::{ ..t, glide })
+      if t.on {
+        on = t.item.id()
+      }
+    }
+    tabs.set(out)
+    active.set(on)
+  }, at_start=false)
+  // (how wide all of them are, and how much of that shows)
+  let wide = fn() { let all = tabs.get(); if all.length() == 0 { 0.0 } else { let t = all[all.length() - 1]; t.x + t.w } }
+  let seen_wide = fn() { let r = room(); let w = wide(); if r <= 0.0 { 0.0 } else if w < r { w } else { r } }
+  // (a number that glides where `glide` says so, else is there at once: one opened, the room changed)
+  let gliding = fn(n : view::View, at : () -> Double, glide : () -> Int) -> () -> Double {
+    let way : signals::Ref[comma_ui::Eased] = signals::ref_new(comma_ui::Eased::new(signals::untracked(at)))
+    let ways : signals::Signal[Int] = signals::signal(0)
+    let last : signals::Ref[Int] = signals::ref_new(signals::untracked(glide))
+    n.reacts(fn() { (at(), glide()) }, fn(k : (Double, Int)) {
+      if k.1 == last.v {
+        way.v = comma_ui::Eased::new(k.0)
+        ways.set(signals::untracked(fn() { ways.get() }) + 1)
       } else {
-        let _ = comma_ui::icon_node(b, ic("GlobeIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().text_quaternary })
+        last.v = k.1
+        way.v.go(n, k.0, comma_tokens::ms_spatial_move, comma_tokens::ease_smooth_out)
       }
-      let _ = b.box(fn(w : view::View) -> Unit {
-        let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-        let _ = words_node(w, fn() { name }, comma_tokens::type_small, fn() { let c = comma_ui::colors(); if on { c.text_primary } else { comma_ui::mix(c.text_quaternary, hand.shown(item), c.text_primary) } }, weight=comma_tokens::weight_medium, max_lines=1)
-      })
+    }, at_start=false)
+    fn() { let _ = ways.get(); way.v.shown(n) }
+  }
+  let scroll = view::Scroll::across()
+  // (the tab shown next takes the keys: the one that had them closed from them)
+  let hand_on : signals::Ref[Bool] = signals::ref_new(false)
+  let _ = headless::radio_group(strip, fn() { msg("settings_toggle_right_sidebar") }, fn() { active.get() }, fn(id : String) { act(comma_app_state::SidebarAct::SelectTab(id)) }, kind=headless::GroupKind::Tab, fn(vp : view::View, group : headless::RadioGroup[String]) -> Unit {
+    let end = gliding(vp, seen_wide, fn() { let all = tabs.get(); if all.length() == 0 { 0 } else { all[0].glide } })
+    let _ = vp
+    .width(view::Live::By(fn() { Some(end()) }))
+    .height(view::Live::Is(Some(sidebar_pinned_tab_width)))
+    .clips(view::Live::Is(true))
+    .fades(view::Live::By(fn() {
+      let most = comma_tokens::space_3xl
+      let at = scroll.drawn(vp.tree)
+      let rest = scroll.reach() - at
+      (if at < 0.0 { 0.0 } else if at > most { most } else { at }, 0.0, if rest < 0.0 { 0.0 } else if rest > most { most } else { rest }, 0.0)
+    }))
+    // (the one shown brought into sight, where it goes to: RightSidebar.tsx's reveal)
+    vp.reacts(fn() {
+      let mut at = (0.0, 0.0)
+      for t in tabs.get() {
+        if t.on {
+          at = (t.x, t.x + t.w)
+        }
+      }
+      (at, seen_wide())
+    }, fn(k : ((Double, Double), Double)) {
+      let (tab, room) = k
+      let (from, to) = tab
+      let at = scroll.drawn_now()
+      if from < at {
+        scroll.put(from)
+      } else if to > at + room {
+        scroll.put(to - room)
+      }
     })
-    match close {
-      Some(c) => {
-        let _ = item.box(fn(x : view::View) -> Unit {
-          let _ = x.over(view::Live::Is(true), edges=(None, Some(0.0), Some(comma_tokens::space_xs), Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-          let _ = plain_button(x, fn() { en_zh("Close " + name, "关闭 " + name) }, c, fn(b : view::View) {
-            b.reacts(fn() { comma_ui::lit(b, fn() { true }) }, fn(v : Bool) { close_hot.set(v) })
-            let _ = b.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::space_2xl))).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-            .ground(view::Live::By(fn() { if close_hot.get() { comma_ui::colors().sidebar_bg_item } else { 0L } }))
-            .alpha(view::Live::By(fn() { hand.shown(item) }))
-            let _ = comma_ui::icon_node(b, ic("XIcon"), comma_tokens::space_2xl, fn() { let c = comma_ui::colors(); if close_hot.get() { c.text_primary } else { c.text_tertiary } })
-          })
-        })
+    let _ = vp.scrolls(scroll, fn(row : view::View) {
+      let _ = row.width(view::Live::By(fn() { Some(wide()) })).height(view::Live::Is(Some(sidebar_pinned_tab_width)))
+      row.each(fn() { tabs.get() }, fn(t : StripTab) { t.item.id() }, fn(slot : view::View, now : signals::Signal[StripTab]) -> Unit {
+        let id = signals::untracked(fn() { now.get() }).item.id()
+        let x = gliding(slot, fn() { now.get().x }, fn() { now.get().glide })
+        let w = gliding(slot, fn() { now.get().w }, fn() { now.get().glide })
+        let _ = slot
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+        .offset(view::Live::By(fn() { (x(), 0.0) }))
+        .width(view::Live::By(fn() { Some(w()) }))
+        sidebar_tab_chip(
+          slot,
+          fn() { now.get().name },
+          fn(p : view::View, ink : () -> Int64) {
+            p.switch_by(fn() { let t = now.get(); match t.item { comma_app_state::SidebarItem::SideFile(_) => (0, t.name); comma_app_state::SidebarItem::SidePage(p) => (if m.terminal_of(p.id) != "" { 4 } else { 1 }, ""); comma_app_state::SidebarItem::SideHistory(_) => (2, ""); comma_app_state::SidebarItem::SideMore(_) => (3, "") } }, fn(g : view::View, k : (Int, String)) -> Unit {
+              if k.0 == 0 {
+                let _ = file_type_icon_node(g, k.1, size=comma_tokens::space_2xl)
+              } else if k.0 == 1 {
+                let page_id = match signals::untracked(fn() { now.get() }).item {
+                  comma_app_state::SidebarItem::SidePage(pg) => pg.id
+                  _ => 0
+                }
+                browser_tab_icon(g, m, page_id, ink)
+              } else if k.0 == 4 {
+                let _ = comma_ui::icon_node(g, ic("ConsoleSimpleIcon"), comma_tokens::space_2xl, ink)
+              } else if k.0 == 3 {
+                match signals::untracked(fn() { now.get() }).item {
+                  comma_app_state::SidebarItem::SideMore(t) => side_tab_icon(g, m, t, ink)
+                  _ => ()
+                }
+              }
+            })
+          },
+          fn() { now.get().on },
+          fn(keys : Bool) {
+            hand_on.v = keys && signals::untracked(fn() { now.get() }).on
+            act(comma_app_state::SidebarAct::CloseTab(id))
+          },
+          pinned=fn() { now.get().pinned },
+          alone=fn() { now.get().alone() },
+          in_group=(group, id),
+          menu=(f.layer, fn() { tab_menu(m, signals::untracked(fn() { shown.get() }), signals::untracked(fn() { now.get() }), act) }),
+          made=fn(tab : view::View) {
+            tab.reacts(fn() { now.get().on }, fn(on : Bool) {
+              if on && hand_on.v {
+                hand_on.v = false
+                let _ = tab.ask_focus(visible=true)
+              }
+            })
+          },
+        )
+      }, at_once=true)
+    }, slop=ui::touch_slop())
+  })
+}
+
+fn ico_u16le(b : Bytes, off : Int) -> Int {
+  (b[off].to_int() & 0xFF) | ((b[off + 1].to_int() & 0xFF) << 8)
+}
+
+fn ico_u32le(b : Bytes, off : Int) -> Int {
+  (b[off].to_int() & 0xFF) |
+  ((b[off + 1].to_int() & 0xFF) << 8) |
+  ((b[off + 2].to_int() & 0xFF) << 16) |
+  ((b[off + 3].to_int() & 0xFF) << 24)
+}
+
+fn decode_ico_dib_to_png(entry : Bytes) -> Option[Bytes] {
+  if entry.length() < 40 {
+    return None
+  }
+  let hdr = ico_u32le(entry, 0)
+  if hdr < 40 || hdr >= entry.length() {
+    return None
+  }
+  let w = ico_u32le(entry, 4)
+  let h_raw = ico_u32le(entry, 8)
+  let top_down = h_raw < 0
+  let h_abs = if top_down { -h_raw } else { h_raw }
+  let h = h_abs / 2
+  let planes = ico_u16le(entry, 12)
+  let bpp = ico_u16le(entry, 14)
+  let comp = ico_u32le(entry, 16)
+  if planes != 1 || (bpp != 32 && bpp != 24) || comp != 0 || w <= 0 || w > 256 || h <= 0 || h > 256 {
+    return None
+  }
+  let xor_stride = ((w * bpp + 31) / 32) * 4
+  let xor_bytes = xor_stride * h
+  if hdr + xor_bytes > entry.length() {
+    return None
+  }
+  let and_stride = ((w + 31) / 32) * 4
+  let and_off = hdr + xor_bytes
+  let has_and = and_off + and_stride * h <= entry.length()
+  let rgba = FixedArray::make(w * h * 4, b'\x00')
+  let mut any_alpha = false
+  for y in 0..<h {
+    let src_row = if top_down { y } else { h - 1 - y }
+    let row_off = hdr + src_row * xor_stride
+    for x in 0..<w {
+      let dst = (y * w + x) * 4
+      if bpp == 32 {
+        let p = row_off + x * 4
+        let a = entry[p + 3].to_int() & 0xFF
+        if a != 0 {
+          any_alpha = true
+        }
+        rgba[dst] = entry[p + 2]
+        rgba[dst + 1] = entry[p + 1]
+        rgba[dst + 2] = entry[p]
+        rgba[dst + 3] = entry[p + 3]
+      } else {
+        let p = row_off + x * 3
+        rgba[dst] = entry[p + 2]
+        rgba[dst + 1] = entry[p + 1]
+        rgba[dst + 2] = entry[p]
+        rgba[dst + 3] = b'\xFF'
       }
+    }
+  }
+  if (bpp == 24 || !any_alpha) && has_and {
+    for y in 0..<h {
+      let src_row = if top_down { y } else { h - 1 - y }
+      let arow = and_off + src_row * and_stride
+      for x in 0..<w {
+        let mask_byte = entry[arow + x / 8].to_int() & 0xFF
+        let transparent = ((mask_byte >> (7 - (x % 8))) & 1) != 0
+        rgba[(y * w + x) * 4 + 3] = if transparent { b'\x00' } else { b'\xFF' }
+      }
+    }
+  } else if bpp == 32 && !any_alpha {
+    for i in 0..<(w * h) {
+      rgba[i * 4 + 3] = b'\xFF'
+    }
+  }
+  Some(pixels::png(w, h, rgba))
+}
+
+fn ico_u32be(b : Bytes, off : Int) -> Int {
+  ((b[off].to_int() & 0xFF) << 24) |
+  ((b[off + 1].to_int() & 0xFF) << 16) |
+  ((b[off + 2].to_int() & 0xFF) << 8) |
+  (b[off + 3].to_int() & 0xFF)
+}
+
+fn ico_png_header_valid(entry : Bytes, expected_w : Int, expected_h : Int) -> Bool {
+  if entry.length() < 24 {
+    return false
+  }
+  if (entry[0].to_int() & 0xFF) != 0x89 ||
+    (entry[1].to_int() & 0xFF) != 0x50 ||
+    (entry[2].to_int() & 0xFF) != 0x4E ||
+    (entry[3].to_int() & 0xFF) != 0x47 ||
+    (entry[4].to_int() & 0xFF) != 0x0D ||
+    (entry[5].to_int() & 0xFF) != 0x0A ||
+    (entry[6].to_int() & 0xFF) != 0x1A ||
+    (entry[7].to_int() & 0xFF) != 0x0A {
+    return false
+  }
+  if ico_u32be(entry, 8) != 13 ||
+    (entry[12].to_int() & 0xFF) != 0x49 ||
+    (entry[13].to_int() & 0xFF) != 0x48 ||
+    (entry[14].to_int() & 0xFF) != 0x44 ||
+    (entry[15].to_int() & 0xFF) != 0x52 {
+    return false
+  }
+  let w = ico_u32be(entry, 16)
+  let h = ico_u32be(entry, 20)
+  w >= 1 && w <= 256 && h >= 1 && h <= 256 && w == expected_w && h == expected_h
+}
+
+fn decode_ico_to_png(bytes : Bytes) -> Option[Bytes] {
+  let n = bytes.length()
+  if n < 6 || ico_u16le(bytes, 0) != 0 || ico_u16le(bytes, 2) != 1 {
+    return None
+  }
+  let count = ico_u16le(bytes, 4)
+  if count < 1 || count > 64 || 6 + count * 16 > n {
+    return None
+  }
+  let dir_end = 6 + count * 16
+  let scan_count = if count > 16 { 16 } else { count }
+  // Rank up to 16 directory entries by metadata only (resolution + bpp) before decoding anything.
+  let candidates : Array[(Int, Int, Int, Int, Int)] = []
+  for i in 0..<scan_count {
+    let e = 6 + i * 16
+    let ew_raw = bytes[e].to_int() & 0xFF
+    let eh_raw = bytes[e + 1].to_int() & 0xFF
+    let ew = if ew_raw == 0 { 256 } else { ew_raw }
+    let eh = if eh_raw == 0 { 256 } else { eh_raw }
+    let bpp = ico_u16le(bytes, e + 6)
+    let size = ico_u32le(bytes, e + 8)
+    let off = ico_u32le(bytes, e + 12)
+    if size < 8 || off < dir_end || off + size > n {
+      continue
+    }
+    let res_score = if ew <= 64 && eh <= 64 { ew * eh + 100000 } else { ew * eh }
+    let score = res_score * 64 + (if bpp > 63 { 63 } else { bpp })
+    candidates.push((score, ew, eh, off, size))
+  }
+  // Insertion-sort descending by metadata score.
+  for i in 1..<candidates.length() {
+    let cur = candidates[i]
+    let mut j = i
+    while j > 0 && candidates[j - 1].0 < cur.0 {
+      candidates[j] = candidates[j - 1]
+      j = j - 1
+    }
+    candidates[j] = cur
+  }
+  let max_attempts = if candidates.length() > 8 { 8 } else { candidates.length() }
+  for i in 0..<max_attempts {
+    let (_, ew, eh, off, size) = candidates[i]
+    let entry = bytes.slice(off, off + size)
+    let is_png_magic = entry.length() >= 8 &&
+      (entry[0].to_int() & 0xFF) == 0x89 &&
+      (entry[1].to_int() & 0xFF) == 0x50 &&
+      (entry[2].to_int() & 0xFF) == 0x4E &&
+      (entry[3].to_int() & 0xFF) == 0x47
+    let decoded = if is_png_magic {
+      if !ico_png_header_valid(entry, ew, eh) {
+        None
+      } else {
+        match pixels::decode_png(entry) {
+          Some((w, h, _)) if w == ew && h == eh => Some(entry)
+          _ => None
+        }
+      }
+    } else {
+      decode_ico_dib_to_png(entry)
+    }
+    match decoded {
+      Some(png_bytes) => return Some(png_bytes)
       None => ()
     }
+  }
+  None
+}
+
+fn decode_favicon_bytes(bytes : Bytes) -> Option[Bytes] {
+  if bytes.length() == 0 {
+    return None
+  }
+  let kind = comma_app_state::image_kind(bytes)
+  let decoded = match kind {
+    "image/png" => pixels::decode_png(bytes)
+    "image/jpeg" => pixels::decode_jpeg(bytes)
+    "image/webp" => pixels::decode_webp(bytes)
+    _ => None
+  }
+  match decoded {
+    Some((w, h, _)) if w > 0 && h > 0 => Some(bytes)
+    _ => decode_ico_to_png(bytes)
+  }
+}
+
+// (a browser tab's 20 icon: the site's real favicon from `NativeView::page_icon()` via `BrowserNow.icon`, fetched
+// credential-free through `MoreCmd::LoadMedia(web_picture_key(url))`; falls back cleanly to `GlobeIcon`)
+fn browser_tab_icon(parent : view::View, m : comma_app_state::AppModel, page_id : Int, ink : () -> Int64) -> Unit {
+  let icon_url = fn() -> String {
+    match browser_port.v {
+      Some(port) =>
+        match (port.now)(page_id) {
+          Some(n) => n.icon
+          None => ""
+        }
+      None => ""
+    }
+  }
+  parent.switch_by(icon_url, fn(slot : view::View, url : String) -> Unit {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+      let _ = comma_ui::icon_node(slot, ic("GlobeIcon"), comma_tokens::space_2xl, ink)
+      return
+    }
+    let key = web_picture_key(url)
+    slot.reacts(fn() { m.media_of(key) is None }, fn(unread : Bool) {
+      if unread {
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(key))))
+      }
+    })
+    slot.switch_by(fn() { m.media_of(key) }, fn(v : view::View, st : Option[comma_app_state::MediaState]) -> Unit {
+      match st {
+        Some(comma_app_state::MediaState::MediaHere(bytes, _)) =>
+          match decode_favicon_bytes(bytes) {
+            Some(img_bytes) => {
+              let img_key = mem_key(key)
+              ui::add_image(img_key, img_bytes)
+              let side = comma_tokens::space_2xl
+              let _ = v
+              .width(view::Live::Is(Some(side)))
+              .height(view::Live::Is(Some(side)))
+              .shrink(view::Live::Is(0.0))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .lies_along(view::Live::Is(view::Lies::Middle))
+              .says(view::Live::Is(Some(view::said(view::Role::Group, label="browser-tab-favicon"))))
+              let _ = v.box(fn(pic : view::View) -> Unit {
+                let _ = pic
+                .width(view::Live::Is(Some(comma_tokens::space_xl)))
+                .height(view::Live::Is(Some(comma_tokens::space_xl)))
+                .radius(view::Live::Is(comma_tokens::radius_xs))
+                .clips(view::Live::Is(true))
+                .image(view::Live::Is(Some((img_key, "", 0))))
+                .image_contains(view::Live::Is(true))
+                .image_fades(view::Live::Is(false))
+              })
+            }
+            None => {
+              let _ = comma_ui::icon_node(v, ic("GlobeIcon"), comma_tokens::space_2xl, ink)
+            }
+          }
+        _ => {
+          let _ = comma_ui::icon_node(v, ic("GlobeIcon"), comma_tokens::space_2xl, ink)
+        }
+      }
+    })
   })
+}
+
+// (a tab's menu (RightSidebarTabMenu.tsx): what keeps or copies it, then what closes it or its neighbours)
+fn tab_menu(m : comma_app_state::AppModel, v : comma_app_state::SidebarView, t : StripTab, act : (comma_app_state::SidebarAct) -> Unit) -> Array[comma_ui::ContextEntry] {
+  let id = t.item.id()
+  let rows : Array[comma_ui::ContextEntry] = []
+  let add = fn(label : String, a : comma_app_state::SidebarAct, divided : Bool, disabled : Bool) { rows.push(comma_ui::context_row(comma_ui::menu_item(label, fn() { act(a) }, divided~, disabled~))) }
+  add(if t.pinned { msg("shell_sidebar_tab_unpin") } else { msg("shell_sidebar_tab_pin") }, comma_app_state::SidebarAct::PinTab(id, !t.pinned), false, false)
+  match t.item {
+    comma_app_state::SidebarItem::SidePage(p) if p.url != "" && signals::untracked(fn() { m.terminal_of(p.id) }) == "" => add(msg("shell_sidebar_tab_duplicate"), comma_app_state::SidebarAct::DuplicateTab(id), false, false)
+    _ => ()
+  }
+  add(msg("shell_sidebar_tab_close"), comma_app_state::SidebarAct::CloseTab(id), true, false)
+  add(msg("shell_sidebar_tab_close_others"), comma_app_state::SidebarAct::CloseOtherTabs(id), false, comma_app_state::sidebar_closes_round(v, id, false).length() == 0)
+  add(msg("shell_sidebar_tab_close_right"), comma_app_state::SidebarAct::CloseTabsRight(id), false, comma_app_state::sidebar_closes_round(v, id, true).length() == 0)
+  rows
+}
+
+// (a tab's ground and inset edge: chosen `bg-quaternary` with border-primary at 80%, under the pointer the same ground; a
+// pinned one its edge whether or not it is chosen)
+fn tab_face(b : view::View, on : () -> Bool, lit : () -> Double, framed : () -> Bool) -> Unit {
+  comma_ui::face(b, fn() { comma_tokens::radius_xs }, fn() { let c = comma_ui::colors().bg_quaternary; if on() { c } else { comma_ui::alpha(c, lit()) } }, edge=fn() {
+    let c = comma_ui::colors().border_primary
+    if on() { (comma_tokens::border_width_0_5, comma_ui::alpha(c, 0.8)) } else if framed() { (comma_tokens::border_width_0_5, c) } else { (0.0, 0L) }
+  })
+}
+
+///|
+/// An object's tab filling `item` (RightSidebar.tsx `comma-right-sidebar-tab`, right-sidebar-tabs.css): `gap-xs
+/// rounded-xs py-xs pl-xs pr-md`, its 20 `icon` (given the ink it is in), its name `text-sm font-medium`, primary while
+/// chosen or under the pointer, else quaternary. Close (`size-5 right-xs`, its 20 X text-tertiary, the name fading under
+/// it) there while the pointer or the keys are on the tab, or always for a finger; `close` told whether the keys pressed
+/// it, also by the middle button. `alone` (a pinned one): its icon and no Close. `in_group`: a tab of a strip, with its
+/// id. `menu`: the layer of what floats by it and its context menu's rows. `made` its tab's node.
+pub fn sidebar_tab_chip(
+  item : view::View,
+  name : () -> String,
+  icon : (view::View, () -> Int64) -> Unit,
+  on : () -> Bool,
+  close : (Bool) -> Unit,
+  pinned~ : () -> Bool = fn() { false },
+  alone~ : () -> Bool = fn() { false },
+  in_group? : (headless::RadioGroup[String], String),
+  menu? : (comma_ui::Layer, () -> Array[comma_ui::ContextEntry]),
+  made~ : (view::View) -> Unit = fn(_v : view::View) { () },
+) -> Unit {
+  let cm = comma_ui::ContextMenu::new()
+  let over = fn() { ui::pointing() == ui::Pointing::Mouse && item.pointed_in() || cm.is_open() }
+  let hand = comma_ui::eased_by(item, over, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+  let ink = fn() { let c = comma_ui::colors(); if on() { c.text_primary } else { comma_ui::mix(c.text_primary, hand.shown(item), c.text_quaternary) } }
+  let look = fn(b : view::View) {
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).min_width(view::Live::Is(Some(0.0)))
+    .padding(view::Live::By(fn() { (comma_tokens::space_xs, comma_tokens::space_xs, if alone() { comma_tokens::space_xs } else { comma_tokens::space_md }, comma_tokens::space_xs) }))
+    .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+    tab_face(b, on, fn() { hand.shown(item) }, alone)
+    icon(b, ink)
+    b.show(fn() { !alone() }, at_once=true, fn(w : view::View) -> Unit {
+      let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+      let _ = words_node(w, name, comma_tokens::type_small, ink, weight=comma_tokens::weight_medium, max_lines=1)
+    })
+    comma_ui::ring_node(b, ink=comma_ui::focus_ink_gray())
+  }
+  let tab = match in_group {
+    Some((group, id)) => group.item(item, fn() { id }, name, fn(b : view::View, _t : headless::RadioItem) -> Unit { look(b) })
+    None => item.box(fn(b : view::View) -> Unit { look(b); let _ = b.on_press(fn() { () }).says(view::Live::By(fn() { Some(view::said(view::Role::Tab, label=name(), selected=on())) })) })
+  }
+  made(tab)
+  let _ = item.on_middle(fn(b : view::Buttons) {
+    let (w, h) = item.laid_size()
+    if b.went == view::ButtonWent::ButtonUp && b.x >= 0.0 && b.y >= 0.0 && b.x <= w && b.y <= h {
+      close(false)
+    }
+  })
+  item.show(fn() { !pinned() }, at_once=true, fn(x : view::View) -> Unit {
+    let _ = x.over(view::Live::Is(true), edges=(None, Some(0.0), Some(comma_tokens::space_xs), Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+    let seen = fn() { over() || item.focus_within() || ui::pointing() == ui::Pointing::Finger }
+    let fade = comma_ui::eased_by(x, seen, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    // (`::before`: what is under its start fades into the tab's ground over 3xl)
+    let _ = x.box(fn(g : view::View) -> Unit {
+      let _ = g.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_2xl))).points(view::Live::Is(false)).alpha(view::Live::By(fn() { fade.shown(x) })).gradient(view::Live::By(fn() { let c = comma_ui::colors().bg_quaternary; Some(paint::linear_gradient(from=comma_ui::alpha(c, 0.0), to=c, angle=90.0)) }))
+    })
+    let keys : signals::Ref[Bool] = signals::ref_new(false)
+    let _ = plain_button(x, fn() { let n = name(); en_zh("Close " + n, "关闭 " + n) }, fn() { close(keys.v) }, fn(b : view::View) {
+      b.reacts(fn() { b.focus_shown() }, fn(k : Bool) { keys.v = k })
+      let lit = fn() { comma_ui::lit(b, fn() { true }) }
+      let _ = b.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::space_2xl))).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      .ground(view::Live::By(fn() { let c = comma_ui::colors(); if lit() { c.sidebar_bg_item } else { c.bg_quaternary } }))
+      .alpha(view::Live::By(fn() { if seen() { 1.0 } else { 0.0 } }))
+      // (`tabIndex={selected ? 0 : -1}`)
+      .tab_stop(view::Live::By(on))
+      let _ = comma_ui::icon_node(b, ic("XIcon"), comma_tokens::space_2xl, fn() { let c = comma_ui::colors(); if lit() { c.text_primary } else { c.text_tertiary } })
+    })
+  })
+  match menu {
+    Some((layer, rows)) => {
+      let _ = comma_ui::context_menu_on(item, cm)
+      comma_ui::context_menu_node(layer, item, cm, rows, label=msg("shell_sidebar_tab_actions"), min_width=comma_ui::tw(52.0), ground_first=true)
+      item.show(alone, at_once=true, fn(t : view::View) -> Unit {
+        let _ = t.over(view::Live::Is(true)).points(view::Live::Is(false))
+        comma_ui::tooltip_node(layer, tab, name, side=view::Side::Bottom)
+      })
+    }
+    None => ()
+  }
 }
 
 ///|
@@ -586,18 +1384,17 @@ pub fn sidebar_add_tab(parent : view::View, press : () -> Unit) -> Unit {
   })
 }
 
-// (a previewed object's name: a Drive file's, or a message's file's (`att:…`), or the name of a file the palette found
-// before its Task's files are read)
+// (a previewed object's name: a Drive file's, or a message's file's (`att:…`), or the name it was opened by, before what
+// it is of is read)
 fn preview_name(m : comma_app_state::AppModel, key : String) -> String {
-  match comma_app_state::find_file(signals::untracked(fn() { m.files.get() }), key) {
+  match comma_app_state::find_file(m.files.get(), key) {
     Some(fl) => fl.name
     None => {
-      for f in signals::untracked(fn() { m.more.chat_files.get() }) {
-        if comma_app_state::chat_file_key(f) == key {
-          return f.name
-        }
+      match m.previewed_file(key) {
+        Some(f) => return f.name
+        None => ()
       }
-      for n in signals::untracked(fn() { m.more.preview_names.get() }) {
+      for n in m.more.preview_names.get() {
         if n.0 == key {
           return n.1
         }
@@ -619,6 +1416,33 @@ fn is_chat_text_preview(name : String, mime : String) -> Bool {
   }
 }
 
+// (an attachment the panel draws from its bytes as a document: a PDF in the reader, an Office file read natively
+// (FilePreviewContent's PdfFilePreview and OfficeFilePreview), never the download card)
+fn is_chat_doc_preview(name : String, mime : String) -> Bool {
+  let m = lower_ascii(mime)
+  if m == "application/pdf" || m.contains("officedocument") || m == "application/msword" || m == "application/vnd.ms-excel" || m == "application/vnd.ms-powerpoint" {
+    return true
+  }
+  match lower_ascii(extension(name)) {
+    "pdf" | "docx" | "xlsx" | "pptx" | "doc" | "xls" | "ppt" => true
+    _ => false
+  }
+}
+
+// (what the panel reads an attachment's bytes for: a picture, text, a document)
+fn chat_file_drawn(cf : comma_app_state::ChatFile) -> Bool {
+  cf.kind == "image" || is_chat_text_preview(cf.name, cf.mime) || is_chat_doc_preview(cf.name, cf.mime)
+}
+
+///|
+/// The width a chat picture is drawn at in a panel `room` wide (its `p-lg` inset on each side), never past its own
+/// width: across the panel as the panel is widened (FilePreviewContent's ImagePreview `w-full h-auto max-w-full`).
+pub fn sidebar_picture_width(room : Double, natural : Double) -> Double {
+  let most = room - 2.0 * comma_tokens::space_lg
+  let w = if natural > 0.0 && natural < most { natural } else { most }
+  if w > 0.0 { w } else { 0.0 }
+}
+
 fn chat_file_download_card(parent : view::View, m : comma_app_state::AppModel, cf : comma_app_state::ChatFile, id : String, subtitle : String) -> Unit {
   let _ = parent.box(fn(e : view::View) -> Unit {
     let _ = e.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_2xl, comma_tokens::space_2xl, comma_tokens::space_2xl, comma_tokens::space_2xl)))
@@ -637,18 +1461,15 @@ fn chat_file_download_card(parent : view::View, m : comma_app_state::AppModel, c
 }
 
 // (the object shown (FilePreviewPanel): its name `text-sm text-primary` over a 0.5px rule, Download at its end (both
-// Drive files and chat attachments), then its preview)
-fn preview_tabs_panel(parent : view::View, m : comma_app_state::AppModel) -> Unit {
-  parent.switch_by(fn() { m.more.preview_tabs.get().active }, fn(body : view::View, active : Option[String]) -> Unit {
+// Drive files and chat attachments), then its preview; made again as what it is of comes to be known)
+fn preview_tab_panel(parent : view::View, m : comma_app_state::AppModel, id : String, layer : comma_ui::Layer) -> Unit {
+  parent.switch_by(fn() { if comma_app_state::find_file(m.files.get(), id) != None { (true, None, false) } else { (false, m.previewed_file(id), m.chat_loading.get()) } }, fn(body : view::View, k : (Bool, Option[comma_app_state::ChatFile], Bool)) -> Unit {
     let _ = body.fill()
-    let id = active.unwrap_or("")
     let found = comma_app_state::find_file(signals::untracked(fn() { m.files.get() }), id)
-    let chat_file = match found {
-      Some(_) => None
-      None => m.chat_file_by_key(id)
-    }
+    let chat_file = k.1
+    let unread = k.2
     match chat_file {
-      Some(cf) if !cf.local && (cf.kind == "image" || is_chat_text_preview(cf.name, cf.mime)) && signals::untracked(fn() { m.media_of(id) is None }) => {
+      Some(cf) if !cf.local && chat_file_drawn(cf) && signals::untracked(fn() { m.media_of(id) is None }) => {
         let dispatched = [false]
         let _ = ui::on_before_frame(fn() {
           if !dispatched[0] {
@@ -661,7 +1482,7 @@ fn preview_tabs_panel(parent : view::View, m : comma_app_state::AppModel) -> Uni
     }
     let _ = body.box(fn(bar : view::View) -> Unit {
       let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).min_height(view::Live::Is(Some(comma_ui::tw(11.0)))).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xs, comma_ui::tw(2.5), comma_tokens::space_xs))).shrink(view::Live::Is(0.0))
-      let name = preview_name(m, id)
+      let name = signals::untracked(fn() { preview_name(m, id) })
       let _ = bar.box(fn(w : view::View) -> Unit {
         let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
         let _ = words_node(w, fn() { name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
@@ -700,7 +1521,7 @@ fn preview_tabs_panel(parent : view::View, m : comma_app_state::AppModel) -> Uni
           Some(cf) =>
             if cf.local {
               chat_file_download_card(body, m, cf, id, if cf.path != "" { cf.path } else { en_zh("Local file reference", "本地文件引用") })
-            } else if !(cf.kind == "image" || is_chat_text_preview(cf.name, cf.mime)) {
+            } else if !chat_file_drawn(cf) {
               let meta = if cf.size > 0L { file_type_label(cf.name, cf.mime) + " · " + comma_app_state::size_label(cf.size) } else { file_type_label(cf.name, cf.mime) }
               chat_file_download_card(body, m, cf, id, meta)
             } else {
@@ -712,12 +1533,31 @@ fn preview_tabs_panel(parent : view::View, m : comma_app_state::AppModel) -> Uni
                     if cf.kind == "image" || effective_mime.starts_with("image/") {
                       let key = mem_key(id)
                       ui::add_image(key, bytes)
+                      let (nw, nh) = match pixels::image_size(bytes) {
+                        Some((w, h)) => if w > 0 && h > 0 { (w.to_double(), h.to_double()) } else { (0.0, 0.0) }
+                        None => (0.0, 0.0)
+                      }
+                      let ratio = if nw > 0.0 && nh > 0.0 { nw / nh } else { 4.0 / 3.0 }
+                      // (the picture across the panel at its own ratio, as the panel is widened; pressed, the lightbox)
+                      let open = signals::signal(false)
+                      let index = signals::signal(0)
                       let _ = comma_ui::scroll_area_node(slot, fn(s : view::View) {
                         let _ = s.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg))).lines_up(view::Live::Is(Some(view::Along::Middle)))
-                        let _ = s.box(fn(img : view::View) -> Unit {
-                          let _ = img.width(view::Live::Is(Some(comma_ui::tw(80.0)))).max_width(view::Live::Is(Some(10000.0)), within=true).height(view::Live::Is(Some(comma_ui::tw(72.0)))).radius(view::Live::Is(comma_tokens::radius_lg)).clips(view::Live::Is(true)).image(view::Live::Is(Some((key, "", 0)))).image_contains(view::Live::Is(true)).image_fades(view::Live::Is(false))
+                        let _ = plain_button(s, fn() { msg("ui_file_preview", args=[("fileName", cf.name)]) }, fn() { comma_ui::cause(fn() { open.set(true) }) }, fn(img : view::View) {
+                          let _ = img.width(view::Live::By(fn() { Some(sidebar_picture_width(m.clamped_sidebar_width(), nw)) })).aspect(view::Live::Is(ratio)).radius(view::Live::Is(comma_tokens::radius_lg)).clips(view::Live::Is(true)).image(view::Live::Is(Some((key, "", 0)))).image_contains(view::Live::Is(true)).image_fades(view::Live::Is(false))
                         })
                       }, label=cf.name)
+                      comma_ui::lightbox_node(layer, fn() { [comma_ui::GroupImage::{ src: key, alt: cf.name, width: nw, height: nh, uploading: false, failed: false }] }, open, index, title=cf.name, owner=slot)
+                    } else if is_chat_doc_preview(cf.name, effective_mime) {
+                      // (a PDF in the reader, page by page; an Office file read natively)
+                      if lower_ascii(extension(cf.name)) == "pdf" || lower_ascii(effective_mime) == "application/pdf" {
+                        public_share_pdf(slot, bytes, cf.name)
+                      } else {
+                        let _ = comma_ui::scroll_area_node(slot, fn(s : view::View) {
+                          let _ = s.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg)))
+                          office_file_node(s, cf.name, bytes)
+                        }, label=cf.name)
+                      }
                     } else if is_chat_text_preview(cf.name, effective_mime) {
                       let text_body = bytes.to_string()
                       let ext = lower_ascii(extension(cf.name))
@@ -750,7 +1590,7 @@ fn preview_tabs_panel(parent : view::View, m : comma_app_state::AppModel) -> Uni
           None => {
             let _ = body.box(fn(e : view::View) -> Unit {
               let _ = e.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-              let _ = words_node(e, fn() { msg("file_preview_failed") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
+              let _ = words_node(e, fn() { msg(if unread { "file_preview_loading" } else { "file_preview_failed" }) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
             })
           }
         }
@@ -759,54 +1599,126 @@ fn preview_tabs_panel(parent : view::View, m : comma_app_state::AppModel) -> Uni
 }
 
 ///|
-/// What the browser's page may be allowed (the host's `SitePermissions` kinds: an ask answered for its origin).
-pub let browser_permission_kinds : Array[String] = ["camera", "microphone"]
+/// What the browser's page may be allowed (the host's `SitePermissions` kinds), and what is kept for each: asked each
+/// time, allowed, blocked.
+pub let browser_permission_kinds : Array[String] = ["microphone", "camera"]
+
+///|
+pub let browser_permission_choices : Array[String] = ["ask", "allow", "block"]
 
 fn permission_words(kind : String) -> String {
   if kind == "camera" { en_zh("Camera", "摄像头") } else { en_zh("Microphone", "麦克风") }
 }
 
-// (the page's tools: its picture sent to the Agent with the next message, and what the site may use (each kind on or off
-// for its origin, the host's to keep))
-fn browser_tools(page : view::View, m : comma_app_state::AppModel, at : Int, url : () -> String) -> Unit {
+fn choice_words(choice : String) -> String {
+  if choice == "allow" { msg("settings_permission_allow") } else if choice == "block" { en_zh("Block", "禁止") } else { en_zh("Ask", "询问") }
+}
+
+// (a row of the More actions popup that does something: `gap-md rounded-sm px-md py-sm`, its 16 icon text-tertiary, its
+// words `text-sm text-primary`, bg-secondary under the pointer)
+fn browser_more_row(parent : view::View, icon : comma_icons::Icon, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }) -> Unit {
+  let _ = plain_button(parent, label, press, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { !disabled() }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).radius(view::Live::Is(comma_tokens::radius_sm)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+    .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary, hand.shown(b)) }))
+    .alpha(view::Live::By(fn() { if disabled() { 0.4 } else { 1.0 } }))
+    let _ = comma_ui::icon_node(b, icon, comma_tokens::space_xl, fn() { comma_ui::colors().text_tertiary })
+    let _ = words_node(b, label, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+  }, disabled~)
+}
+
+// (the toolbar's More actions (RightSidebarBrowserToolbar.tsx `onPageMenu`; the Electron app's page menu,
+// site-permission-menu-window.ts): the page handed to the system's browser, its picture sent to the Agent with the next
+// message, and what its site may use: the microphone and the camera each asked, allowed or blocked for its origin as
+// the host keeps it, read from the host each time it opens, kept as it is chosen, and Reset back to asking)
+fn browser_more(bar : view::View, m : comma_app_state::AppModel, at : Int, url : () -> String) -> Unit {
   let open = signals::signal(false)
-  let granted : signals::Signal[Array[(String, String)]] = signals::signal([])
-  let _ = page.box(fn(bar : view::View) -> Unit {
-    let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, comma_tokens::space_sm)))
-    let _ = comma_ui::button_node(bar, fn() { en_zh("Send screenshot to Agent", "截图发给 Agent") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CaptureBrowser(at)))) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, leading=ic("CameraIcon"), disabled=fn() { url() == "" })
-    let _ = spring_node(bar)
-    let anchor = comma_ui::button_node(bar, fn() { en_zh("Site permissions", "网站权限") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, leading=ic("ShieldCheckIcon"), disabled=fn() { url() == "" })
-    match chat_layer() {
-      Some(layer) =>
-        comma_ui::popup_node(layer, anchor, open, fn(p : view::View) {
-          let _ = p.gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
-          let origin = host_of(signals::untracked(url))
-          let _ = words_node(p, fn() { origin }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
-          for kind in browser_permission_kinds {
-            let k = kind
-            let _ = p.box(fn(r : view::View) -> Unit {
-              let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
-              let _ = words_node(r, fn() { permission_words(k) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary })
-              let _ = spring_node(r)
-              let on = fn() { granted.get().contains((origin, k)) }
-              let _ = comma_ui::toggle_node(r, on, fn(yes : Bool) {
-                let now = signals::untracked(fn() { granted.get() })
-                let next : Array[(String, String)] = []
-                for g in now {
-                  if g != (origin, k) {
-                    next.push(g)
-                  }
-                }
-                if yes {
-                  next.push((origin, k))
-                }
-                comma_ui::cause(fn() { granted.set(next) })
-                m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SitePermission(signals::untracked(url), k, yes))))
-              }, fn() { permission_words(k) })
+  let rev = signals::signal(0)
+  let anchor = browser_tool_button(bar, fn() { ic("MoreHorizontalIcon") }, fn() { msg("browser_more_actions") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, disabled=fn() { url() == "" })
+  let layer = match chat_layer() {
+    Some(l) => l
+    None => return
+  }
+  let close = fn() { comma_ui::cause(fn() { open.set(false) }) }
+  comma_ui::popup_node(layer, anchor, open, fn(p : view::View) {
+    let _ = p.gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))
+    browser_more_row(p, ic("ArrowUpRightIcon"), fn() { msg("chat_open_in_default_browser") }, fn() {
+      close()
+      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(signals::untracked(url))))
+    })
+    browser_more_row(p, ic("CameraIcon"), fn() { en_zh("Send screenshot to Agent", "截图发给 Agent") }, fn() {
+      close()
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CaptureBrowser(at))))
+    })
+    let _ = p.box(fn(rule : view::View) -> Unit {
+      let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).margin(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, comma_tokens::space_xs))).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+    })
+    let site = fn() -> Option[SiteNow] {
+      let _ = rev.get()
+      match browser_port.v {
+        Some(port) => (port.site)(url())
+        None => None
+      }
+    }
+    let _ = p.box(fn(perms : view::View) -> Unit {
+      let _ = perms.gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).says(view::Live::Is(Some(view::said(view::Role::Group, label=en_zh("Site permissions", "网站权限")))))
+      let _ = words_node(perms, fn() { en_zh("Site permissions", "网站权限") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+      perms.switch_by(fn() { match site() { Some(s) => s.origin; None => "" } }, fn(body : view::View, origin : String) -> Unit {
+        let _ = body.gap(view::Live::Is(comma_tokens::space_sm))
+        if origin == "" {
+          let _ = words_node(body, fn() { en_zh("Only a site opened over HTTPS can use the microphone or the camera.", "只有通过 HTTPS 打开的网站才能使用麦克风或摄像头。") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+          return
+        }
+        let _ = words_node(body, fn() { origin }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+        for kind in browser_permission_kinds {
+          let k = kind
+          let kept = fn() { match site() { Some(s) => if k == "camera" { s.camera } else { s.microphone }; None => "ask" } }
+          let _ = body.box(fn(r : view::View) -> Unit {
+            let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+            let _ = words_node(r, fn() { permission_words(k) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary })
+            let _ = spring_node(r)
+            browser_choice(r, fn() { permission_words(k) }, kept, fn(choice : String) {
+              match browser_port.v {
+                Some(port) => (port.set_site)(signals::untracked(url), k, choice)
+                None => ()
+              }
+              comma_ui::cause(fn() { rev.set(signals::untracked(fn() { rev.get() }) + 1) })
             })
-          }
-        }, label=en_zh("Site permissions", "网站权限"))
-      None => ()
+          })
+        }
+        if !(match browser_port.v { Some(port) => port.site_enforced; None => false }) {
+          let _ = words_node(body, fn() { en_zh("Kept for this site. This build's web view still asks you itself when a page wants the microphone or the camera.", "已为此网站保存。当前版本的网页视图在页面请求麦克风或摄像头时仍会自行向你询问。") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+        }
+        let _ = body.box(fn(foot : view::View) -> Unit {
+          let _ = foot.row(view::Live::Is(true))
+          let _ = comma_ui::button_node(foot, fn() { en_zh("Reset permissions", "重置权限") }, fn() {
+            match browser_port.v {
+              Some(port) => (port.reset_site)(signals::untracked(url))
+              None => ()
+            }
+            comma_ui::cause(fn() { rev.set(signals::untracked(fn() { rev.get() }) + 1) })
+          }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Xs, disabled=fn() { match site() { Some(s) => s.microphone == "ask" && s.camera == "ask"; None => true } })
+        })
+      })
+    })
+  }, label=msg("browser_more_actions"))
+}
+
+// (one of Ask, Allow, Block for what `named` names: three in one `rounded-sm bg-tertiary p-xxs` box, each `rounded-xs
+// px-md py-xxs text-xs font-medium`, the one kept on bg-primary in text-primary, the rest text-tertiary; a radio group,
+// the arrow keys going between them)
+fn browser_choice(parent : view::View, named : () -> String, kept : () -> String, choose : (String) -> Unit) -> Unit {
+  let _ = headless::radio_group(parent, named, kept, choose, fn(g : view::View, group : headless::RadioGroup[String]) -> Unit {
+    let _ = g.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_sm)).padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs))).ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
+    for choice in browser_permission_choices {
+      let c = choice
+      let _ = group.item(g, fn() { c }, fn() { named() + ": " + choice_words(c) }, fn(b : view::View, it : headless::RadioItem) -> Unit {
+        let on = fn() { it.chosen() }
+        let _ = b.radius(view::Live::Is(comma_tokens::radius_xs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xxs, comma_tokens::space_md, comma_tokens::space_xxs))).cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+        .ground(view::Live::By(fn() { if on() { comma_ui::colors().bg_primary } else { 0L } }))
+        let _ = words_node(b, fn() { choice_words(c) }, comma_tokens::type_mini, fn() { let k = comma_ui::colors(); if on() { k.text_primary } else { k.text_tertiary } }, weight=comma_tokens::weight_medium)
+        comma_ui::ring_node(b, ink=comma_ui::focus_ink_gray())
+      })
     }
   })
 }

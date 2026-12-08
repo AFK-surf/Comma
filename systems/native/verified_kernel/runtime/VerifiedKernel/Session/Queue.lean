@@ -273,7 +273,7 @@ def protectedRefs (state : Term) (candidates : Option (Std.HashSet ByteArray) :=
   let queueIds ← enumFold queue [] (fun acc item => do
     let payload := (← Data.event item "payload").default empty
     let id ← alias payload (b "tool_call_id") (b "source_tool_call_id")
-    return if id.isBinary then acc ++ [id] else acc)
+    return if id.isBinary then id :: acc else acc)
   let wait ← field state "wait"
   let waitIds ← if wait.isMap then do
     let ids ← aliases wait [b "tool_call_ids", a "tool_call_ids", b "tool_call_id", a "tool_call_id"]
@@ -284,10 +284,10 @@ def protectedRefs (state : Term) (candidates : Option (Std.HashSet ByteArray) :=
     let calls := (← access message (a "tool_calls")).default (list [])
     enumFold calls acc (fun ids call => do
       let id ← alias call (b "id") (a "id")
-      return if id.isBinary then ids ++ [id] else ids))
+      return if id.isBinary then id :: ids else ids))
   let queuedRefs ← enumFold queue [] (fun acc item => do
     let payload := (← Data.event item "payload").default empty
-    return acc ++ (← refsInMessage payload))
+    return (← refsInMessage payload).reverse ++ acc)
   -- Accumulate in reverse to avoid copying all earlier references for every message.
   let messageRefs ← enumFold messages [] (fun acc item => return (← refsInMessage item).reverse ++ acc)
   let knownKeys := (← entries ((← field state "async_result_refs").default empty)).map Prod.fst
@@ -299,7 +299,7 @@ def protectedRefs (state : Term) (candidates : Option (Std.HashSet ByteArray) :=
       | .binary needle => containsBytes bytes needle
       | _ => false)
     | _ => []
-  return uniq (queueIds ++ waitIds ++ windowIds ++ queuedRefs ++ messageRefs.reverse ++ summaryRefs)
+  return uniq (queueIds.reverse ++ waitIds ++ windowIds.reverse ++ queuedRefs.reverse ++ messageRefs.reverse ++ summaryRefs)
 
 def pruneResultRefs (state : Term) : KernelM Term := do
   let refs := (← field state "async_result_refs").default empty

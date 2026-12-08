@@ -9,6 +9,8 @@ defmodule SalixAgent.InternalSessionStore.PG do
   alias SalixStore.SessionHistoryRepo, as: HistoryRepo
 
   @page_size 128
+  @archive_page_size 2_048
+  @checkout_retry_delays_ms [50, 150, 300]
   @freeze_steps {__MODULE__, :freeze_steps}
   @write_steps {__MODULE__, :write_steps}
   @archive_batch_records 256
@@ -42,6 +44,7 @@ defmodule SalixAgent.InternalSessionStore.PG do
       :candidate,
       :command,
       :base_storage_revision,
+      :base_archived_through,
       :archive_refs
     ]
   end
@@ -1044,8 +1047,11 @@ defmodule SalixAgent.InternalSessionStore.PG do
   def finish_storage({:storage_committed, pending, revision}),
     do: write_step(:kernel_commit, fn -> finish(pending, revision) end)
 
-  def finish_storage({:storage_rebased, pending, _revision}),
-    do: write_step(:kernel_commit, fn -> read(pending.agent_id, pending.session_id) end)
+  def finish_storage({:storage_rebased, pending, revision, new_through, new_archives}),
+    do:
+      write_step(:kernel_commit, fn ->
+        rebase_archive_commit(pending, revision, new_through, new_archives)
+      end)
 
   def finish_storage({:storage_clean, command, revision}),
     do: write_step(:kernel_commit, fn -> finish_command(command, revision) end)
@@ -1330,7 +1336,13 @@ defmodule SalixAgent.InternalSessionStore.PG do
     baseline = baseline_view(cursor)
 
     {:ok, delta} = step(:delta, fn -> InternalSession.revision_delta(cursor) end)
-    refs = step(:reads, fn -> InternalSession.get(candidate.state, :archive_refs) end)
+
+    refs =
+      if delta["kind"] == "create" or delta["archives_add"] != [] do
+        step(:reads, fn -> InternalSession.get(candidate.state, :archive_refs) end)
+      else
+        nil
+      end
 
     delta =
       if delta["kind"] == "create" and is_map(refs),
@@ -1364,7 +1376,9 @@ defmodule SalixAgent.InternalSessionStore.PG do
       command: command,
       base_storage_revision:
         step(:reads, fn -> InternalSession.get(baseline, :storage_revision) end),
-      archive_refs: refs || %{}
+      base_archived_through:
+        step(:reads, fn -> InternalSession.archived_through(baseline) || 0 end),
+      archive_refs: refs
     }
   end
 
@@ -1390,12 +1404,21 @@ defmodule SalixAgent.InternalSessionStore.PG do
   defp transaction(initial_pending, fun),
     do: transaction_storage(initial_pending, fun) |> finish_storage()
 
-  defp transaction_storage(initial_pending, fun) do
+  defp transaction_storage(initial_pending, fun),
+    do: transaction_storage(initial_pending, fun, @checkout_retry_delays_ms, 1)
+
+  defp transaction_storage(initial_pending, fun, retry_delays, attempt) do
     key = {__MODULE__, SystemsRuntime.Proc.make_ref()}
+    entered_key = {__MODULE__, :entered, key}
     if initial_pending, do: Process.put(key, initial_pending)
 
     try do
-      case write_step(:pg_tx, fn -> Repo.transaction(fn -> fun.(key) end) end) do
+      case write_step(:pg_tx, fn ->
+             Repo.transaction(fn ->
+               Process.put(entered_key, true)
+               fun.(key)
+             end)
+           end) do
         {:ok, {:committed, pending, revision}} ->
           write_step(:notify, fn ->
             SalixStore.SessionWorkNotifications.publish(
@@ -1408,8 +1431,9 @@ defmodule SalixAgent.InternalSessionStore.PG do
           {:storage_committed, pending, revision}
 
         # The write landed over an archive publication, which moved
-        # archived_through. The owner continues from the stored view.
-        {:ok, {:rebased, pending, revision}} ->
+        # archived_through. Carry only the newly published archive spans so
+        # kernel commit can advance the resident state incrementally.
+        {:ok, {:rebased, pending, revision, new_through, new_archives}} ->
           write_step(:notify, fn ->
             SalixStore.SessionWorkNotifications.publish(
               pending.agent_id,
@@ -1418,7 +1442,7 @@ defmodule SalixAgent.InternalSessionStore.PG do
             )
           end)
 
-          {:storage_rebased, pending, revision}
+          {:storage_rebased, pending, revision, new_through, new_archives}
 
         {:ok, {:clean, command, revision}} ->
           {:storage_clean, command, revision}
@@ -1442,12 +1466,28 @@ defmodule SalixAgent.InternalSessionStore.PG do
           {:error, reason}
       end
     rescue
-      error in Postgrex.Error -> {:error, {:rolled_back, error}}
-      error in DBConnection.ConnectionError -> indeterminate(Process.get(key), error)
+      error in Postgrex.Error ->
+        {:error, {:rolled_back, error}}
+
+      error in DBConnection.ConnectionError ->
+        case {Process.get(entered_key), retry_delays} do
+          {nil, [delay_ms | rest]} ->
+            Process.delete(key)
+            Process.delete(entered_key)
+
+            Salix.Telemetry.emit_session_store_checkout_retry(delay_ms, attempt, error.reason)
+
+            SystemsClock.sleep(delay_ms)
+            transaction_storage(initial_pending, fun, rest, attempt + 1)
+
+          _ ->
+            indeterminate(Process.get(key), error)
+        end
     catch
       :exit, reason -> indeterminate(Process.get(key), reason)
     after
       Process.delete(key)
+      Process.delete(entered_key)
     end
   end
 
@@ -1462,7 +1502,20 @@ defmodule SalixAgent.InternalSessionStore.PG do
     if archive_only_advance?(pending, row) do
       next = row["revision"] + 1
       write_delta(pending, row, next)
-      {:rebased, pending, next}
+      new_through = row["archived_through"] || 0
+      old_through = pending.base_archived_through || 0
+
+      new_archives =
+        if new_through > old_through do
+          rows(
+            "SELECT * FROM salix_session_archives WHERE agent_id = $1 AND session_id = $2 AND first_seq > $3 AND last_seq <= $4 ORDER BY first_seq",
+            [pending.agent_id, pending.session_id, old_through, new_through]
+          )
+        else
+          []
+        end
+
+      {:rebased, pending, next, new_through, new_archives}
     else
       apply_locked(pending, row)
     end
@@ -1588,7 +1641,7 @@ defmodule SalixAgent.InternalSessionStore.PG do
     inputs = page_all("salix_session_inputs", "queue_id", scope)
     sources = page_all("salix_session_sources", "participant_id", scope)
     records = page_all("salix_session_records", "seq", scope, row["archived_through"] || 0)
-    archives = page_all("salix_session_archives", "first_seq", scope)
+    archives = page_all("salix_session_archives", "first_seq", scope, nil, [], @archive_page_size)
 
     {row, context, inputs, sources, records, archives}
   end
@@ -1661,18 +1714,18 @@ defmodule SalixAgent.InternalSessionStore.PG do
     end
   end
 
-  defp page_all(table, key, scope, cursor \\ nil, acc \\ []) do
+  defp page_all(table, key, scope, cursor \\ nil, acc \\ [], page_size \\ @page_size) do
     condition = if is_nil(cursor), do: "", else: "AND #{key} > $3"
     params = if is_nil(cursor), do: scope, else: scope ++ [cursor]
 
     page =
       rows(
-        "SELECT * FROM #{table} WHERE agent_id = $1 AND session_id = $2 #{condition} ORDER BY #{key} LIMIT #{@page_size}",
+        "SELECT * FROM #{table} WHERE agent_id = $1 AND session_id = $2 #{condition} ORDER BY #{key} LIMIT #{page_size}",
         params
       )
 
-    if length(page) == @page_size do
-      page_all(table, key, scope, List.last(page)[key], [page | acc])
+    if length(page) == page_size do
+      page_all(table, key, scope, List.last(page)[key], [page | acc], page_size)
     else
       [page | acc] |> Enum.reverse() |> List.flatten()
     end
@@ -2224,13 +2277,15 @@ defmodule SalixAgent.InternalSessionStore.PG do
       )
     )
 
-    insert_archives(
-      scope,
-      Enum.map(delta["archives_add"], fn [first, _, _, _] ->
-        Map.fetch!(archive_refs(pending), first)
-      end),
-      opts
-    )
+    if delta["archives_add"] != [] do
+      insert_archives(
+        scope,
+        Enum.map(delta["archives_add"], fn [first, _, _, _] ->
+          Map.fetch!(archive_refs(pending), first)
+        end),
+        opts
+      )
+    end
 
     context_revision =
       if delta["context"] do
@@ -2327,27 +2382,87 @@ defmodule SalixAgent.InternalSessionStore.PG do
   defp finish(%Pending{command: nil} = pending, version) do
     {:ok,
      pending.candidate.cursor
-     |> InternalSession.commit_revision_delta({version, archive_refs(pending)})
+     |> InternalSession.commit_revision_delta(version)
      |> revision()}
   end
 
-  defp finish(%Pending{command: command} = pending, version),
-    do: finish_command(command, version, archive_refs(pending))
+  defp finish(%Pending{command: command}, version),
+    do: finish_command(command, version)
 
-  defp finish_command(command, version, refs \\ nil) do
-    refs =
-      refs ||
-        command
-        |> InternalSession.command_revision()
-        |> revision()
-        |> Map.fetch!(:state)
-        |> InternalSession.get(:archive_refs) || %{}
-
+  defp finish_command(command, version) do
     {command, {:committed}} =
-      InternalSession.command_step(command, :pg_committed, {version, refs})
+      InternalSession.command_step(command, :pg_committed, version)
 
     {:ok, command}
   end
+
+  defp rebase_archive_commit(%Pending{command: nil} = pending, version, new_through, new_archives)
+       when is_integer(new_through) and is_list(new_archives) and new_archives != [] do
+    old_through = pending.base_archived_through || 0
+    delta = pending.delta
+
+    if not Map.has_key?(delta["columns"], "archived_through") and
+         delta["archives_add"] == [] and
+         Enum.all?(new_archives, &(&1["encoding"] != "jsonl")) and
+         contiguous_archive_spans?(new_archives, old_through + 1, new_through) do
+      added_catalog =
+        Enum.map(new_archives, fn archive ->
+          [
+            archive["first_seq"],
+            archive["last_seq"],
+            archive["message_count"],
+            archive["uncompressed_bytes"]
+          ]
+        end)
+
+      added_refs = Map.new(new_archives, &{&1["first_seq"], &1})
+
+      case InternalSession.rebase_archive_commit(
+             pending.candidate.cursor,
+             version,
+             old_through,
+             new_through,
+             added_catalog,
+             added_refs
+           ) do
+        {:ok, committed} ->
+          Salix.Telemetry.emit_session_store_archive_rebase(:incremental)
+          {:ok, revision(committed)}
+
+        :fallback ->
+          Salix.Telemetry.emit_session_store_archive_rebase(:fallback)
+          read(pending.agent_id, pending.session_id)
+      end
+    else
+      Salix.Telemetry.emit_session_store_archive_rebase(:fallback)
+      read(pending.agent_id, pending.session_id)
+    end
+  end
+
+  defp rebase_archive_commit(pending, _version, _new_through, _new_archives) do
+    Salix.Telemetry.emit_session_store_archive_rebase(:fallback)
+    read(pending.agent_id, pending.session_id)
+  end
+
+  defp contiguous_archive_spans?(spans, expected_first, target_last)
+       when is_integer(expected_first) and is_integer(target_last) and
+              expected_first <= target_last do
+    final =
+      Enum.reduce_while(spans, expected_first, fn span, next ->
+        first = span["first_seq"]
+        last = span["last_seq"]
+
+        if is_integer(first) and is_integer(last) and first == next and last >= first do
+          {:cont, last + 1}
+        else
+          {:halt, :invalid}
+        end
+      end)
+
+    final == target_last + 1
+  end
+
+  defp contiguous_archive_spans?(_spans, _expected_first, _target_last), do: false
 
   defp complete_input({:ok, {:verified_kernel, 1, :command_driver, _} = command}),
     do: command |> InternalSession.command_step(:next, nil) |> finish_input()

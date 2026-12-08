@@ -1669,6 +1669,7 @@ defmodule SalixIM.ProviderConnects do
          {:ok, token} <- validate_feishu_credentials(app_id, attrs["app_secret"]),
          :ok <- ProviderIdentity.ensure_available("feishu", app_id) do
       bot = fetch_feishu_bot_info(token)
+      tenant_key = nonblank(attrs["tenant_key"], fetch_feishu_tenant_key(token))
 
       create_secret_connect(
         tenant_id,
@@ -1680,6 +1681,7 @@ defmodule SalixIM.ProviderConnects do
           rec
           |> Map.put("app_name", nonblank(attrs["app_name"], nonblank(bot.app_name, "Comma")))
           |> put_lark_suite_installation(app_id)
+          |> put_optional_nonblank("tenant_key", tenant_key)
           |> put_own_feishu_secret(own_secret)
           |> Map.put("bot_open_id", bot.open_id)
           |> put_feishu_events(attrs)
@@ -1704,6 +1706,15 @@ defmodule SalixIM.ProviderConnects do
          :ok <- ProviderIdentity.ensure_available("feishu", app_id, connect_id) do
       bot = fetch_feishu_bot_info(token)
       same_app? = trim(current["app_id"]) == app_id
+
+      tenant_key =
+        nonblank(
+          attrs["tenant_key"],
+          nonblank(
+            fetch_feishu_tenant_key(token),
+            if(same_app?, do: trim(current["tenant_key"]), else: "")
+          )
+        )
 
       bot_open_id =
         nonblank(bot.open_id, if(same_app?, do: trim(current["bot_open_id"]), else: ""))
@@ -1737,6 +1748,7 @@ defmodule SalixIM.ProviderConnects do
               rec
               |> Map.put("app_name", app_name)
               |> put_lark_suite_installation(app_id)
+              |> put_optional_nonblank("tenant_key", tenant_key)
               |> put_own_feishu_secret(own_secret)
               |> Map.put("bot_open_id", bot_open_id)
               |> put_feishu_events(Map.merge(Map.take(current, @feishu_event_fields), attrs))
@@ -2062,6 +2074,8 @@ defmodule SalixIM.ProviderConnects do
     with :ok <- validate_lark_attrs(attrs),
          {:ok, bot} <- validate_lark_credentials(attrs),
          :ok <- ProviderIdentity.ensure_available("lark", app_id) do
+      tenant_key = nonblank(attrs["tenant_key"], fetch_lark_tenant_key(attrs))
+
       create_secret_connect(
         tenant_id,
         group_id,
@@ -2070,6 +2084,7 @@ defmodule SalixIM.ProviderConnects do
         ["app_id", "app_secret"],
         &(&1
           |> put_lark_connect_fields(attrs, bot)
+          |> put_optional_nonblank("tenant_key", tenant_key)
           |> Map.put("member_scope", Members.initial_scope(attrs))),
         identity: {"lark", app_id}
       )
@@ -2175,6 +2190,17 @@ defmodule SalixIM.ProviderConnects do
          :ok <- validate_lark_attrs(attrs),
          {:ok, bot} <- validate_lark_credentials(attrs),
          :ok <- ProviderIdentity.ensure_available("lark", app_id, connect_id) do
+      same_app? = trim(current["app_id"]) == app_id
+
+      tenant_key =
+        nonblank(
+          attrs["tenant_key"],
+          nonblank(
+            fetch_lark_tenant_key(attrs),
+            if(same_app?, do: trim(current["tenant_key"]), else: "")
+          )
+        )
+
       ProviderIdentity.update(
         "lark",
         tenant_id,
@@ -2190,7 +2216,11 @@ defmodule SalixIM.ProviderConnects do
             "lark",
             attrs,
             ["app_id", "app_secret"],
-            &put_lark_connect_fields(&1, attrs, bot)
+            fn rec ->
+              rec
+              |> put_lark_connect_fields(attrs, bot)
+              |> put_optional_nonblank("tenant_key", tenant_key)
+            end
           )
         end
       )
@@ -4263,6 +4293,60 @@ defmodule SalixIM.ProviderConnects do
 
   def note_missing_scope(_connect, _scope), do: :ok
 
+  @doc """
+  Records the Feishu or Lark installation's `tenant_key` on a connect that does
+  not hold one yet (from `/tenant/v2/tenant/query` or a verified callback header).
+  Never overwrites an existing `tenant_key`.
+  """
+  @spec note_lark_suite_tenant_key(map(), String.t()) :: :ok | {:error, term()}
+  def note_lark_suite_tenant_key(
+        %{"group_id" => group_id, "connect_id" => connect_id, "provider" => provider} = connect,
+        tenant_key
+      )
+      when provider in ["feishu", "lark"] and is_binary(group_id) and is_binary(connect_id) and
+             is_binary(tenant_key) do
+    tenant_key = trim(tenant_key)
+
+    cond do
+      tenant_key == "" ->
+        :ok
+
+      trim(connect["tenant_key"]) != "" ->
+        :ok
+
+      true ->
+        case CasRecord.update(
+               Keys.ctl_im_connect(group_id, connect_id),
+               fn rec ->
+                 if trim(rec["tenant_key"]) != "" do
+                   {:unchanged, rec}
+                 else
+                   rec
+                   |> Map.put("tenant_key", tenant_key)
+                   |> Map.put("updated_at", now())
+                 end
+               end,
+               create: false,
+               return_previous: true
+             ) do
+          {:ok, {previous, rec}} ->
+            InstallationCache.changed(previous, rec)
+            :ok
+
+          :unchanged ->
+            :ok
+
+          {:error, :not_found} ->
+            :ok
+
+          other ->
+            other
+        end
+    end
+  end
+
+  def note_lark_suite_tenant_key(_connect, _tenant_key), do: :ok
+
   def mark_im_connect_error(group_id, connect_id, message) do
     update_existing(Keys.ctl_im_connect(group_id, connect_id), fn rec ->
       rec
@@ -5180,6 +5264,66 @@ defmodule SalixIM.ProviderConnects do
     end
   rescue
     _ -> %{open_id: "", app_name: ""}
+  end
+
+  defp fetch_feishu_tenant_key(token) do
+    token = trim(token)
+
+    if token == "" do
+      ""
+    else
+      case Req.get("#{feishu_api_base()}/tenant/v2/tenant/query",
+             headers: [{"authorization", "Bearer #{token}"}],
+             retry: false,
+             receive_timeout: 3_000
+           ) do
+        {:ok,
+         %{
+           status: status,
+           body: %{"code" => 0, "data" => %{"tenant" => %{"tenant_key" => tenant_key}}}
+         }}
+        when status in 200..299 ->
+          trim(tenant_key)
+
+        _ ->
+          ""
+      end
+    end
+  rescue
+    _ -> ""
+  end
+
+  defp lark_api_base do
+    :salix_im
+    |> SystemsRuntime.get_env(:lark_api_base_url, "https://open.larksuite.com/open-apis")
+    |> trim()
+    |> default_base("https://open.larksuite.com/open-apis")
+  end
+
+  defp fetch_lark_tenant_key(attrs) do
+    connect = %{
+      "app_id" => trim(attrs["app_id"]),
+      "app_secret" => trim(attrs["app_secret"])
+    }
+
+    with {:ok, token} <- SalixIM.Provider.Lark.API.tenant_access_token(connect),
+         {:ok,
+          %{
+            status: status,
+            body: %{"code" => 0, "data" => %{"tenant" => %{"tenant_key" => tenant_key}}}
+          }}
+         when status in 200..299 <-
+           Req.get("#{lark_api_base()}/tenant/v2/tenant/query",
+             headers: [{"authorization", "Bearer #{token}"}],
+             retry: false,
+             receive_timeout: 3_000
+           ) do
+      trim(tenant_key)
+    else
+      _ -> ""
+    end
+  rescue
+    _ -> ""
   end
 
   defp default_base("", fallback), do: fallback

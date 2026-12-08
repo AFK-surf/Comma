@@ -6,7 +6,17 @@ defmodule SalixWeb.TenantErasureTest do
   alias SalixAgent.AgentWorkspace
   alias SalixAgent.SessionHistory.Hot, as: SessionHistoryHot
   alias SalixIM.{ConversationServer, ProviderIdentity}
-  alias SalixStore.{Blob, ConversationSearch, Keys, Repo, S3, Stations, TenantPurgeQueue}
+
+  alias SalixStore.{
+    Blob,
+    ConversationSearch,
+    CutoverMarkers,
+    Keys,
+    Repo,
+    S3,
+    Stations,
+    TenantPurgeQueue
+  }
 
   defmodule FakeComposioClient do
     def list_triggers(_settings, group_id),
@@ -48,9 +58,24 @@ defmodule SalixWeb.TenantErasureTest do
       start_supervised!(SalixStore.S3.Fake)
     end
 
+    marker_name = TenantErasure.blob_backfill_marker()
+    prev_marker = CutoverMarkers.get(marker_name)
+
+    CutoverMarkers.record(marker_name, %{
+      "phase" => "complete",
+      "processed" => 0,
+      "failed" => 0
+    })
+
     on_exit(fn ->
       SalixAgent.TestSupport.stop_all_agents()
       SystemsRuntime.put_env(:salix_store, :s3_backend, prev_store)
+
+      if is_nil(prev_marker) do
+        Repo.query!("DELETE FROM salix_cutover_markers WHERE name = $1", [marker_name])
+      else
+        CutoverMarkers.record(marker_name, prev_marker)
+      end
 
       if is_nil(prev_composio),
         do: SystemsRuntime.delete_env(:salix_web, :composio_client_mod),
@@ -256,9 +281,10 @@ defmodule SalixWeb.TenantErasureTest do
     vm_archive_key = "compute/cloudflare-archives/#{URI.encode(victim_gid)}/op1/0"
     {:ok, _} = S3.put(vm_archive_key, "archive-bytes")
 
-    # Run bounded erasure to completion with manifest blob purging enabled.
-    summary =
-      drain_erasure!(victim_tid, group_ids: [victim_gid], purge_manifest_blobs: true)
+    # Run bounded primary erasure to completion; manifest blobs are always
+    # deleted once the cutover marker is cleanly complete, and TenantPurgeQueue
+    # stays at pass = 0 until delayed second_pass completes.
+    summary = drain_erasure!(victim_tid, group_ids: [victim_gid])
 
     assert summary.tenant_id == victim_tid
 
@@ -333,10 +359,16 @@ defmodule SalixWeb.TenantErasureTest do
 
     assert rev_count >= 1
 
-    # Former agent_ids durably queued for PR 4 ClickHouse purge.
+    # Former agent_ids durably queued at pass = 0 until delayed second_pass runs.
     queued = TenantPurgeQueue.get(victim_tid)
     assert queued.status == "pending"
+    assert queued.pass == 0
     assert Enum.sort(queued.agent_ids) == Enum.sort([victim_worker, victim_hidden])
+
+    assert {:ok, %{second_pass: true}} =
+             TenantErasure.erase_step(victim_tid, group_ids: [victim_gid], second_pass: true)
+
+    assert %{status: "pending", pass: 1} = TenantPurgeQueue.get(victim_tid)
 
     # Bystander completely untouched.
     assert {:ok, _} = Tenants.get(bystander_tid)
@@ -361,24 +393,63 @@ defmodule SalixWeb.TenantErasureTest do
     assert {:ok, _} = S3.get(bystander_blob)
   end
 
-  test "refuses protected CFT / CXO / privacy tenants and gates manifest blob deletion by default" do
+  test "refuses protected CFT / CXO / privacy tenants, defers erasure until blob backfill completes cleanly, and propagates manifest read errors" do
     # CFT product tenant is refused.
     cft_tid = SalixStore.Ids.new_tenant_id()
     {:ok, _} = Tenants.create_preallocated(%{"name" => "Company", "product" => "cft"}, cft_tid)
     assert {:error, :protected_tenant} = TenantErasure.erase_step(cft_tid)
     assert {:ok, _} = Tenants.get(cft_tid)
 
-    # Personal tenant with default purge_manifest_blobs (false) keeps blobs/{uuid}
-    # while deleting the workspace manifest itself.
-    {:ok, tenant} = Tenants.create(%{"name" => "Personal Default"})
+    # Personal tenant defers without touching manifest or blobs when the
+    # forwarded_blob_isolation_v1 cutover marker is absent or has failed > 0.
+    {:ok, tenant} = Tenants.create(%{"name" => "Deferred Until Backfill"})
     tid = tenant["tenant_id"]
     {:ok, group} = Groups.create(%{"name" => "Group"}, tid)
     gid = group["group_id"]
     {agent_id, blob_key} = seed_agent_with_workspace_and_history!(tid, gid)
 
-    drain_erasure!(tid, group_ids: [gid])
-    assert {:error, :not_found} = S3.get(Keys.agent_workspace_state(agent_id))
+    Repo.query!("DELETE FROM salix_cutover_markers WHERE name = $1", [
+      TenantErasure.blob_backfill_marker()
+    ])
+
+    assert {:defer, :blob_backfill_incomplete} =
+             TenantErasure.erase_step(tid, group_ids: [gid])
+
+    assert {:ok, _} = S3.get(Keys.agent_workspace_state(agent_id))
     assert {:ok, _} = S3.get(blob_key)
+
+    # Marker marked complete with failed > 0 still defers fail-closed.
+    CutoverMarkers.record(TenantErasure.blob_backfill_marker(), %{
+      "phase" => "complete",
+      "processed" => 1,
+      "failed" => 1
+    })
+
+    assert {:defer, :blob_backfill_incomplete} =
+             TenantErasure.erase_step(tid, group_ids: [gid])
+
+    assert {:ok, _} = S3.get(Keys.agent_workspace_state(agent_id))
+    assert {:ok, _} = S3.get(blob_key)
+
+    # Once marker is cleanly complete, a transient S3 error reading the manifest
+    # propagates instead of silently skipping blob deletion and deleting the manifest.
+    CutoverMarkers.record(TenantErasure.blob_backfill_marker(), %{
+      "phase" => "complete",
+      "processed" => 1,
+      "failed" => 0
+    })
+
+    manifest_key = Keys.agent_workspace_state(agent_id)
+    SalixStore.S3.Fake.set_fault({:fail, 503, :get, manifest_key})
+    assert {:error, {:manifest_read_failed, _}} = TenantErasure.erase_step(tid, group_ids: [gid])
+    SalixStore.S3.Fake.set_fault(nil)
+    assert {:ok, _} = S3.get(manifest_key)
+    assert {:ok, _} = S3.get(blob_key)
+
+    # Retry succeeds and deletes both manifest and blob.
+    drain_erasure!(tid, group_ids: [gid])
+    assert {:error, :not_found} = S3.get(manifest_key)
+    assert {:error, :not_found} = S3.get(blob_key)
   end
 
   test "paginates across agents using salix_agents as cursor and unions agent_ids in purge queue" do

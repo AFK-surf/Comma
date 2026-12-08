@@ -1,0 +1,114 @@
+// The Mini App host as MiniAppFrame and miniAppOpen.ts run an app: the start timeout and the stall watch, the files
+// an app gets from the picker, what the host offers the frame, and the window an app opens in.
+
+import "comma_protocol"
+import "json"
+
+test "mini app P2-292: a page that never says it is ready fails at 10 seconds, its watch over" {
+  let w = StartWatch::new(1000.0)
+  debug_assert(w.step(1000.0) == WatchStep::WatchWait(10000.0), "the whole 10 seconds to start")
+  debug_assert(w.step(10999.0) == WatchStep::WatchWait(1.0), "not before 10 seconds")
+  debug_assert(w.step(11000.0) == WatchStep::WatchTimedOut, "failed at 10 seconds")
+  // (over: no ping, no wake asked for, a pong or a ready too late changes nothing)
+  w.ready_at(11001.0)
+  w.pong()
+  debug_assert(w.step(20000.0) == WatchStep::WatchWait(-1.0), "nothing more once over")
+}
+
+test "mini app P2-292: a ready page pinged each second stalls after 5 unanswered pings" {
+  let w = StartWatch::new(0.0)
+  w.ready_at(2000.0)
+  debug_assert(w.step(2500.0) == WatchStep::WatchWait(500.0), "the first ping a second after it is ready")
+  for i in 1..=5 {
+    debug_assert(w.step(2000.0 + 1000.0 * i.to_double()) == WatchStep::WatchPing(i), "ping " + i.to_string())
+  }
+  debug_assert(w.step(7500.0) == WatchStep::WatchWait(500.0), "between pings it waits")
+  debug_assert(w.step(8000.0) == WatchStep::WatchStalled, "stalled at the sixth tick")
+  debug_assert(w.step(9000.0) == WatchStep::WatchWait(-1.0), "no ping after it stalled")
+}
+
+test "mini app P2-292: an answered ping keeps a busy page running; a late tick counts as one ping" {
+  let w = StartWatch::new(0.0)
+  w.ready_at(0.0)
+  for i in 1..=4 {
+    let _ = w.step(1000.0 * i.to_double())
+  }
+  w.pong()
+  for i in 5..=9 {
+    debug_assert(w.step(1000.0 * i.to_double()) == WatchStep::WatchPing(i), "pinged again after its answer")
+  }
+  w.pong()
+  // (a host that ran no frame for a minute pings once, it does not count the minute as pings)
+  debug_assert(w.step(70000.0) == WatchStep::WatchPing(10), "one ping after a long pause")
+  debug_assert(w.step(70999.0) == WatchStep::WatchWait(1.0), "not stalled by the pause")
+  // (a reload starts the watch again)
+  w.restart(80000.0)
+  debug_assert(w.step(80000.0) == WatchStep::WatchWait(10000.0), "a reloaded page has 10 seconds again")
+}
+
+fn picked(files : Array[(String, Bytes)], args : String) -> Array[json::Json] {
+  let a = match json::parse(args) {
+    Ok(v) => v
+    Err(_) => json::Json::Null
+  }
+  picked_for_app(files, a).as_array().unwrap_or([])
+}
+
+test "mini app P1-187: a picked a.txt reaches the app as name, type and bytes" {
+  let got = picked([("a.txt", "hello".to_bytes())], "{}")
+  debug_assert(got.length() == 1, "one file")
+  debug_assert(got[0].get_str("name") == Some("a.txt") && got[0].get_str("mime") == Some("text/plain"), "its name and type")
+  let data = match got[0].get("data") {
+    Some(d) => comma_protocol::mini_app_bytes_of(d)
+    None => None
+  }
+  debug_assert(data == Some("hello".to_bytes()), "its bytes, which the SDK makes an ArrayBuffer")
+}
+
+test "mini app P1-187: at most 10 files, each of at most 20 MiB, one unless multiple" {
+  let many : Array[(String, Bytes)] = []
+  for i in 0..<12 {
+    many.push(("f" + i.to_string() + ".bin", "x".to_bytes()))
+  }
+  debug_assert(picked(many, "{\"multiple\":true}").length() == 10, "the first 10")
+  debug_assert(picked(many, "{}").length() == 1, "one without multiple")
+  let big = Bytes::new(20 * 1048576 + 1)
+  let edge = Bytes::new(20 * 1048576)
+  let got = picked([("big.bin", big), ("edge.bin", edge), ("dir/", Bytes::new(0))], "{\"multiple\":true}")
+  debug_assert(got.length() == 1 && got[0].get_str("name") == Some("edge.bin"), "over 20 MiB and folders left out")
+  debug_assert(got[0].get_str("mime") == Some("application/octet-stream"), "an unknown type as octet-stream")
+}
+
+test "mini app P1-187: only files of the types the app accepts" {
+  let files = [("a.TXT", "a".to_bytes()), ("b.png", "b".to_bytes()), ("c.pdf", "c".to_bytes()), ("d.jpg", "d".to_bytes())]
+  let got = picked(files, "{\"multiple\":true,\"accept\":[\".txt\",\"image/*\"]}")
+  let names : Array[String] = []
+  for g in got {
+    names.push(g.get_str("name").unwrap_or(""))
+  }
+  debug_assert(names == ["a.TXT", "b.png", "d.jpg"], "by extension in any case and by a type's family")
+  debug_assert(picked(files, "{\"accept\":[\"application/pdf\"]}").length() == 1, "by an exact type")
+}
+
+test "mini app P1-187: the host offers the frame what it runs, never a device it has no API for" {
+  debug_assert(host_runs("files.pick") && host_runs("clipboard.read"), "the picker and the clipboard read")
+  for c in ["camera", "location", "calendar.read", "microphone", "screen.wake", "fullscreen", "share", "haptics", "midi"] {
+    debug_assert(!host_runs(c), c + " is not offered: supports() says false, a call is refused unsupported")
+  }
+}
+
+test "mini app P2-001: the window takes the size of the panel the app leaves" {
+  // (the slot, its box, the app's column and the side panel with its 0.5px edge, then the page's row)
+  let chain = [(840.0, 88.0, 440.0, 700.0), (840.0, 88.0, 440.0, 700.0), (840.0, 0.0, 440.0, 788.0), (839.5, 0.0, 440.5, 788.0), (0.0, 0.0, 1280.0, 788.0)]
+  match panel_rect(chain) {
+    Some((x, y, w, h)) => debug_assert(x == 839.5 && y == 0.0 && w == 440.5 && h == 788.0, "the whole panel, not the row")
+    None => debug_assert(false, "a panel")
+  }
+  let (w, h, min_w, min_h) = app_window_size(panel_rect(chain))
+  debug_assert(w == 440.5 && h == 788.0 && min_w <= w && min_h <= h, "its content the panel's size, never forced larger")
+  debug_assert(panel_rect([(0.0, 0.0, 0.0, 0.0)]) == None, "a slot not laid out gives none")
+  let (fw, fh, _, _) = app_window_size(None)
+  debug_assert(fw == 440.0 && fh == 760.0, "no panel: the right panel's default width and a phone's height")
+  let (nw, _, nmin, _) = app_window_size(Some((0.0, 0.0, 360.0, 600.0)))
+  debug_assert(nw == 360.0 && nmin == 360.0, "a narrow panel's least width is its own")
+}

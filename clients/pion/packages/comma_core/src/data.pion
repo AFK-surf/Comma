@@ -98,6 +98,10 @@ fn Core::forget_account_state(self : Core) -> Unit {
   self.bootstrap = BootstrapStatus::Preparing(false)
   self.chats.clear()
   self.tasks.items = []
+  self.tasks.station_items = []
+  self.tasks.station_loading = false
+  self.tasks.station_dirty = false
+  self.tasks.station_ws_gen = self.tasks.station_ws_gen + 1
   self.tasks.participants.clear()
   self.tasks.error = None
   self.tasks.next_cursor = None
@@ -172,6 +176,8 @@ fn Core::on_profile(self : Core, v : json::Json) -> Unit {
       self.profile = Some(p)
       self.put_kept("profile", v)
       self.ver_account = self.ver_account + 1
+      // (Settings › Profile shows its name and avatar)
+      self.bump_extra()
     }
     Err(_) => ()
   }
@@ -310,8 +316,19 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
   }
   self.ver_account = self.ver_account + 1
   if !same {
+    match self.live.home.status {
+      HomeStatus::Ready(c) => self.close_chat(c)
+      _ => ()
+    }
+    self.live.home = new_home()
+    self.bump_home()
     self.forget_team_files()
+    self.clear_session_history()
     self.tasks.items = []
+    self.tasks.station_items = []
+    self.tasks.station_loading = false
+    self.tasks.station_dirty = false
+    self.tasks.station_ws_gen = self.tasks.station_ws_gen + 1
     self.tasks.participants.clear()
     self.tasks.next_cursor = None
     self.tasks.loading_more = false
@@ -368,7 +385,71 @@ fn Core::refresh_tasks(self : Core) -> Unit {
       None => ()
     }
   }
+  self.refresh_station_tasks()
   self.ensure_tasks_stream(w.group_id)
+}
+
+fn Core::refresh_station_tasks(self : Core) -> Unit {
+  let ws = match self.current_workspace {
+    Some(ws) => ws
+    None => return
+  }
+  let w = match self.workspace(ws) {
+    Some(w) => w
+    None => return
+  }
+  if !self.tasks.station_loading {
+    let gen = self.lease_gen()
+    let ws_gen = self.tasks.station_ws_gen
+    match self.api_request("GET", comma_protocol::station_tasks_path(w.group_id), None, Pending::StationTaskList(gen, ws, ws_gen)) {
+      Some(_) => {
+        self.tasks.station_loading = true
+      }
+      None => ()
+    }
+  }
+}
+
+fn Core::on_station_task_list(self : Core, ws : String, ws_gen : Int, v : json::Json) -> Unit {
+  if ws_gen != self.tasks.station_ws_gen || self.current_workspace != Some(ws) {
+    return
+  }
+  self.tasks.station_loading = false
+  let group_id = match self.workspace(ws) {
+    Some(w) => w.group_id
+    None => {
+      self.tasks.station_dirty = false
+      return
+    }
+  }
+  match comma_protocol::decode_station_tasks(v, "$") {
+    Ok(rows) => {
+      let out : Array[comma_protocol::TaskConversation] = []
+      for row in rows {
+        if !comma_protocol::is_legacy_stillfail_station_task(row) {
+          out.push(comma_protocol::station_task_to_conversation(group_id, row))
+        }
+      }
+      self.tasks.station_items = out
+      self.ver_tasks = self.ver_tasks + 1
+    }
+    Err(_) => ()
+  }
+  if self.tasks.station_dirty {
+    self.tasks.station_dirty = false
+    self.refresh_station_tasks()
+  }
+}
+
+fn Core::on_station_task_list_error(self : Core, ws : String, ws_gen : Int) -> Unit {
+  if ws_gen != self.tasks.station_ws_gen || self.current_workspace != Some(ws) {
+    return
+  }
+  self.tasks.station_loading = false
+  if self.tasks.station_dirty {
+    self.tasks.station_dirty = false
+    self.refresh_station_tasks()
+  }
 }
 
 fn Core::on_task_list(self : Core, ws : String, v : json::Json) -> Unit {
@@ -433,6 +514,8 @@ fn Core::on_tasks_stream_chunk(self : Core, bytes : Bytes) -> Unit {
   let r = self.tasks.stream_reader.feed(bytes, fn(e : comma_protocol::SseEvent) { events.push(e) }, fn(_id : String) { () })
   for e in events {
     if e.event == Some("task_participant_statuses") {
+      // (what the Task runs on and its Worker sessions, for its details)
+      self.took_task_run_event(e.value)
       match comma_protocol::decode_task_participant_statuses(e.value, "$") {
         Ok((conv, ps)) => {
           if ps.length() == 0 {
@@ -450,6 +533,12 @@ fn Core::on_tasks_stream_chunk(self : Core, bytes : Bytes) -> Unit {
     match comma_protocol::decode_list_event(e.value, "$") {
       Ok(comma_protocol::ConversationListEvent::Invalidated(_, version)) => self.tasks_changed(version)
       Ok(comma_protocol::ConversationListEvent::ResyncRequired(_, version)) => self.tasks_changed(version)
+      Ok(comma_protocol::ConversationListEvent::StationTasksInvalidated(_)) =>
+        if self.tasks.station_loading {
+          self.tasks.station_dirty = true
+        } else {
+          self.refresh_station_tasks()
+        }
       Err(_) => ()
     }
   }
@@ -488,12 +577,13 @@ fn Core::on_tasks_reconnect(self : Core, group : String, retry : Int) -> Unit {
   self.refresh_tasks()
 }
 
-// Tasks in `bucket` (all visible ones with None), newest change first.
+// Tasks in `bucket` (all visible ones with None), newest change first, merging Salix and Station-hosted Tasks.
 pub fn Core::tasks_in(self : Core, bucket : Option[comma_protocol::TaskBucket]) -> Array[comma_protocol::TaskConversation] {
   let out : Array[comma_protocol::TaskConversation] = []
-  for t in self.tasks.items {
-    if t.kind != "agent_task" {
-      continue
+  let seen : Map[String, Bool] = Map::new()
+  let add = fn(t : comma_protocol::TaskConversation) -> Unit {
+    if t.kind != "agent_task" || seen.contains(t.id) {
+      return
     }
     let b = comma_protocol::task_status_bucket(t.status, t.loop_state)
     let keep = match bucket {
@@ -501,8 +591,15 @@ pub fn Core::tasks_in(self : Core, bucket : Option[comma_protocol::TaskBucket]) 
       None => !comma_protocol::bucket_eq(b, comma_protocol::TaskBucket::Archived)
     }
     if keep {
+      seen.set(t.id, true)
       out.push(t)
     }
+  }
+  for t in self.tasks.items {
+    add(t)
+  }
+  for t in self.tasks.station_items {
+    add(t)
   }
   sort_by_updated(out)
   out
@@ -541,8 +638,24 @@ fn Core::open_task(self : Core, conv : String) -> Unit {
       return
     }
   }
+  for t in self.tasks.station_items {
+    if t.id == conv {
+      self.open_chat(t.group_id, t.id)
+      return
+    }
+  }
   match self.started_group(conv) {
     Some(group) => self.open_chat(group, conv)
     None => ()
   }
+}
+
+// Host metadata for a Station-hosted Task (`station:<station_id>:<thread>`), if present in the workspace's station list.
+pub fn Core::station_task_host(self : Core, conv : String) -> Option[comma_protocol::StationTaskHost] {
+  for t in self.tasks.station_items {
+    if t.id == conv {
+      return t.station_host
+    }
+  }
+  None
 }

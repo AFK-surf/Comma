@@ -721,7 +721,7 @@ export const RightSidebar = <TabId extends string = string>({
           className={cx(
             // pr-lg matches the window bar's trailing inset, so the header's
             // trailing actions share the Chat Sidebar toggle's column.
-            "comma-chat-sidebar-header flex h-11 shrink-0 items-center justify-between gap-sm border-b-[0.5px] border-primary py-0 pr-lg [-webkit-app-region:no-drag]",
+            "comma-chat-sidebar-header flex h-11 shrink-0 items-center justify-between gap-sm py-0 pr-lg shadow-[inset_0_-0.5px_0_0_var(--color-border-primary)] [-webkit-app-region:no-drag]",
             tabs.length === 0 ? "pl-xs" : "pl-lg"
           )}
         >

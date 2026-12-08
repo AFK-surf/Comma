@@ -243,7 +243,6 @@ defmodule SalixStore.ConfigJson do
     |> Kernel.++(m2square_env(json))
     |> Kernel.++(trajectory_eval_env(json))
     |> Kernel.++(station_task_watch_env(json))
-    |> Kernel.++(proactive_env(json))
     |> Enum.reject(fn {_app, _key, value} -> is_nil(value) end)
   end
 
@@ -571,26 +570,6 @@ defmodule SalixStore.ConfigJson do
       |> Enum.reject(fn {_key, value} -> is_nil(value) end)
 
     if kw == [], do: [], else: [{:salix_im, :station_task_watch, kw}]
-  end
-
-  # `CommaWeb.ProactiveWebRadar`: gated behind `comma.proactive.web_radar_enabled`
-  # (default `false`). Absent preserves the compiled default; an explicit
-  # non-boolean or malformed section fails closed to `false`.
-  defp proactive_env(json) do
-    case json_get(json, ~w(comma proactive)) do
-      nil ->
-        []
-
-      %{} = section ->
-        case Map.fetch(section, "web_radar_enabled") do
-          :error -> []
-          {:ok, true} -> [{:comma_web, :proactive_web_radar_enabled, true}]
-          {:ok, _other} -> [{:comma_web, :proactive_web_radar_enabled, false}]
-        end
-
-      _malformed ->
-        [{:comma_web, :proactive_web_radar_enabled, false}]
-    end
   end
 
   # The judge-model allowlist (`SalixAgent.TrajectoryEval.JudgeProviders`). ops

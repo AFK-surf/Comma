@@ -465,4 +465,20 @@ describe("a surface that only acts on the sidebar", () => {
     expect(seen.actions).toHaveLength(1);
     expect(seen.open).toEqual([false, true, false]);
   });
+
+  it("activates the caller host when opening a tab on a route with no registered host", () => {
+    installNativeBridgeMock({ platform: "web" });
+    const { result } = renderHook(() => useChatSidebar(), {
+      wrapper: ChatSidebarProvider,
+    });
+    expect(result.current.activeHost).toBeUndefined();
+    expect(result.current.isOpen).toBe(false);
+
+    act(() => result.current.openBrowser(host, { url: "https://example.com/" }));
+    expect(result.current.activeHost).toEqual(host);
+    expect(result.current.isOpen).toBe(true);
+    expect(result.current.activeSession?.browserPages[0]?.url).toBe(
+      "https://example.com/"
+    );
+  });
 });

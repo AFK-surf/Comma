@@ -1,0 +1,227 @@
+// The start of a package's deflated part (RFC 1951), made as far as it is needed and no further: a sheet of a hundred
+// thousand rows shows its first two hundred. pion-packages' `flate` and Invar's `zip` make a part whole or not at all (and
+// a part past their bound not at all), so the start is made here; a part needed whole is theirs (`ooxml_zip`, its checksum
+// held too).
+
+// The bits of `data` up to `end`, lowest first.
+struct DeflateBits {
+  data : Bytes
+  end : Int
+  mut at : Int
+  mut buf : Int
+  mut n : Int
+}
+
+// At least `k` bits (16 at most) held; past the end they are zeros, and `at` goes on past it.
+fn DeflateBits::need(self : DeflateBits, k : Int) -> Unit {
+  while self.n < k {
+    if self.at < self.end {
+      self.buf = self.buf | (self.data[self.at].to_int() << self.n)
+    }
+    self.at = self.at + 1
+    self.n = self.n + 8
+  }
+}
+
+fn DeflateBits::take(self : DeflateBits, k : Int) -> Int {
+  if k == 0 {
+    return 0
+  }
+  self.need(k)
+  let v = self.buf & ((1 << k) - 1)
+  self.buf = self.buf >> k
+  self.n = self.n - k
+  v
+}
+
+// Whether bits past the end were taken.
+fn DeflateBits::over(self : DeflateBits) -> Bool {
+  (self.at - self.end) * 8 > self.n
+}
+
+// A code's table: the next `bits` bits to its symbol << 4 | its length; 0 no code.
+struct DeflateCode {
+  table : FixedArray[Int]
+  bits : Int
+}
+
+fn DeflateCode::of(lens : FixedArray[Int], from : Int, count : Int) -> Option[DeflateCode] {
+  let per = FixedArray::make(16, 0)
+  let mut bits = 1
+  for i in 0..<count {
+    let l = lens[from + i]
+    per[l] = per[l] + 1
+    if l > bits {
+      bits = l
+    }
+  }
+  per[0] = 0
+  let next = FixedArray::make(16, 0)
+  let mut code = 0
+  let mut left = 1
+  for l in 1..<16 {
+    left = left * 2 - per[l]
+    if left < 0 {
+      return None
+    }
+    code = (code + per[l - 1]) << 1
+    next[l] = code
+  }
+  let table = FixedArray::make(1 << bits, 0)
+  for i in 0..<count {
+    let l = lens[from + i]
+    if l == 0 {
+      continue
+    }
+    let c = next[l]
+    next[l] = c + 1
+    let mut at = 0
+    for k in 0..<l {
+      at = at | (((c >> k) & 1) << (l - 1 - k))
+    }
+    while at < table.length() {
+      table[at] = (i << 4) | l
+      at = at + (1 << l)
+    }
+  }
+  Some(DeflateCode::{ table, bits })
+}
+
+// The next symbol of `c`; -1 no code.
+fn DeflateBits::symbol(self : DeflateBits, c : DeflateCode) -> Int {
+  self.need(c.bits)
+  let e = c.table[self.buf & ((1 << c.bits) - 1)]
+  if e == 0 {
+    return -1
+  }
+  self.buf = self.buf >> (e & 15)
+  self.n = self.n - (e & 15)
+  e >> 4
+}
+
+let deflate_len_base : Array[Int] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+
+let deflate_len_extra : Array[Int] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+
+let deflate_dist_base : Array[Int] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+
+let deflate_dist_extra : Array[Int] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+
+let deflate_order : Array[Int] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+// A block's two codes as its kind says them (1 fixed, 2 its own, read from its head).
+fn deflate_codes(b : DeflateBits, kind : Int) -> Option[(DeflateCode, DeflateCode)] {
+  if kind == 1 {
+    let lens = FixedArray::make(288 + 30, 5)
+    for i in 0..<288 {
+      lens[i] = if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 }
+    }
+    return Some((DeflateCode::of(lens, 0, 288)?, DeflateCode::of(lens, 288, 30)?))
+  }
+  let literals = b.take(5) + 257
+  let dists = b.take(5) + 1
+  let own = b.take(4) + 4
+  if literals > 286 || dists > 30 {
+    return None
+  }
+  let lens_lens = FixedArray::make(19, 0)
+  for i in 0..<own {
+    lens_lens[deflate_order[i]] = b.take(3)
+  }
+  let lens_code = DeflateCode::of(lens_lens, 0, 19)?
+  let lens = FixedArray::make(literals + dists, 0)
+  let mut i = 0
+  while i < lens.length() {
+    let s = b.symbol(lens_code)
+    if s < 0 || b.over() {
+      return None
+    }
+    if s < 16 {
+      lens[i] = s
+      i += 1
+      continue
+    }
+    if s == 16 && i == 0 {
+      return None
+    }
+    let value = if s == 16 { lens[i - 1] } else { 0 }
+    let mut times = if s == 16 { 3 + b.take(2) } else if s == 17 { 3 + b.take(3) } else { 11 + b.take(7) }
+    if i + times > lens.length() {
+      return None
+    }
+    while times > 0 {
+      lens[i] = value
+      i += 1
+      times -= 1
+    }
+  }
+  Some((DeflateCode::of(lens, 0, literals)?, DeflateCode::of(lens, literals, dists)?))
+}
+
+///|
+/// The first `most` bytes of what `data` holds deflated from `start` to `end` (all of them where there are no more); None
+/// where they are damaged.
+pub fn inflate_start(data : Bytes, start : Int, end : Int, most : Int) -> Option[Bytes] {
+  let b = DeflateBits::{ data, end, at: start, buf: 0, n: 0 }
+  let out = Bytes::new(most)
+  let mut n = 0
+  let mut last = false
+  while !last && n < most {
+    last = b.take(1) == 1
+    let kind = b.take(2)
+    if b.over() || kind == 3 {
+      return None
+    }
+    if kind == 0 {
+      // (stored: from the next whole byte)
+      let _ = b.take(b.n & 7)
+      let len = b.take(16)
+      if b.take(16) != 0xFFFF - len || b.over() {
+        return None
+      }
+      for _ in 0..<len {
+        if n >= most {
+          break
+        }
+        out[n] = b.take(8).to_byte()
+        n += 1
+      }
+      if b.over() {
+        return None
+      }
+      continue
+    }
+    let (literals, dists) = deflate_codes(b, kind)?
+    while n < most {
+      let s = b.symbol(literals)
+      if s < 0 || b.over() {
+        return None
+      }
+      if s < 256 {
+        out[n] = s.to_byte()
+        n += 1
+      } else if s == 256 {
+        break
+      } else {
+        if s - 257 >= 29 {
+          return None
+        }
+        let len = deflate_len_base[s - 257] + b.take(deflate_len_extra[s - 257])
+        let d = b.symbol(dists)
+        if d < 0 || d >= 30 {
+          return None
+        }
+        let dist = deflate_dist_base[d] + b.take(deflate_dist_extra[d])
+        if dist > n {
+          return None
+        }
+        let to = if n + len < most { n + len } else { most }
+        while n < to {
+          out[n] = out[n - dist]
+          n += 1
+        }
+      }
+    }
+  }
+  Some(if n == most { out } else { out.slice(0, n) })
+}

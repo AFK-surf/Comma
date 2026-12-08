@@ -6,12 +6,21 @@
 // `/__comma/sdk.js`, put first in its `index.html`) calls the broker through the host's bridge (`mbuiHost.post`, said
 // to the app) and gets its answers back by a script the app runs in the page; the session is the host's, bound to the
 // view, never the frame's to name. A link out of the app is not followed. What the core answers as the host's
-// (`host`) is done here: an outside link opened (after the viewer confirmed), the clipboard written, a notification
-// shown, words put in the composer; the rest this host does not run is not offered to the frame.
+// (`host`) is done here: an outside link opened (after the viewer confirmed), the clipboard written or read, a
+// notification shown, words put in the composer, files picked in the system's picker; the rest this host does not run
+// (the camera, the location, the calendar, the microphone: Invar's `hostapi` has none of them for an app's page) is not
+// offered to the frame, so `comma.supports` says false and a call is refused `unsupported`.
+//
+// As MiniAppFrame watches its frame: an app whose page has not said it is ready 10 seconds after it began loading
+// fails (`mini_app_failed_title`, Reload); one that is ready is pinged each second, and one that leaves 5 pings in a row
+// unanswered has stalled (`mini_app_stalled_title`). Its loader shows until it is ready. Both stop its page. The watch
+// runs on the frames before which the host is pumped (one wake a second at most while a page lives) and ends with the
+// page.
 //
 // Reload loads the page again over a new session (a newer Version if one went live); "Open in window" (the desktop:
-// `windows`) moves the app into a window of this run's own (`ui::window_open_spec`), its place here saying so until
-// that window closes. The phone runs the app in its run sheet only.
+// `windows`) moves the app into a window of this run's own (`ui::window_open_spec`), the size of the panel it leaves,
+// with only the app's 44px bar (it moves the window) over the app (AppWindowRoute); its place here saying so until that
+// window closes, the app back in it then. The phone runs the app in its run sheet only.
 
 import "comma_app"
 import "comma_app_state"
@@ -22,6 +31,7 @@ import "comma_tokens"
 import "comma_ui"
 import "hostapi"
 import "json"
+import "signals"
 import "ui"
 import "view"
 
@@ -33,7 +43,7 @@ let SDK_JS : String = "(()=>{\"use strict\";\n" +
 "const bytes=(v)=>{if(v&&typeof v===\"object\"&&typeof v.$bytes===\"string\"){const s=atob(v.$bytes);const u=new Uint8Array(s.length);for(let i=0;i<s.length;i++)u[i]=s.charCodeAt(i);return u.buffer;}return v;};\n" +
 "const enc=(v)=>{const u=v instanceof ArrayBuffer?new Uint8Array(v):ArrayBuffer.isView(v)?new Uint8Array(v.buffer,v.byteOffset,v.byteLength):null;if(!u)throw new CommaError(\"invalid\",\"data is text or bytes\");let s=\"\";for(let i=0;i<u.length;i+=32768)s+=String.fromCharCode.apply(null,u.subarray(i,i+32768));return{$bytes:btoa(s)};};\n" +
 "Object.defineProperty(window,\"__commaAnswer\",{value:(id,a)=>{const p=pending.get(id);if(!p)return;pending.delete(id);if(a&&a.status===\"done\")p.ok(a.value);else p.no(new CommaError((a&&a.code)||\"failed\",(a&&a.message)||\"The call failed.\"));}});\n" +
-"const OPS={\"identity.basic\":[\"viewer\"],\"ai.chat\":[\"ai.chat\",\"ai.decide\"],\"web.search\":[\"web.search\"],\"chat.draft\":[\"chat.draft\"],\"tasks.create\":[\"tasks.propose\"],\"files.pick\":[\"files.pick\"],\"drive.app_folder\":[\"drive.list\",\"drive.read\",\"drive.write\",\"drive.delete\"],\"calendar.read\":[\"calendar.events\"],\"notifications\":[\"notify\"],\"clipboard.write\":[\"clipboard.write\"],\"links.open\":[\"links.open\"],\"clipboard.read\":[\"clipboard.read\"]};\n" +
+"const OPS={\"identity.basic\":[\"viewer\"],\"ai.chat\":[\"ai.chat\",\"ai.decide\"],\"web.search\":[\"web.search\"],\"chat.draft\":[\"chat.draft\"],\"tasks.create\":[\"tasks.propose\"],\"files.pick\":[\"files.pick\"],\"drive.app_folder\":[\"drive.list\",\"drive.read\",\"drive.write\",\"drive.delete\"],\"calendar.read\":[\"calendar.events\"],\"notifications\":[\"notify\"],\"clipboard.write\":[\"clipboard.write\"],\"links.open\":[\"links.open\"],\"microphone\":[\"microphone.devices\",\"microphone.watch\",\"microphone.start\",\"microphone.startChannels\",\"microphone.stop\"],\"camera\":[\"camera.capture\"],\"location\":[\"location.current\"],\"screen.wake\":[\"screen.keepAwake\"],\"fullscreen\":[\"screen.fullscreen\"],\"clipboard.read\":[\"clipboard.read\"],\"share\":[\"share\"],\"haptics\":[\"haptics\"],\"midi\":[\"midi.start\",\"midi.stop\"]};\n" +
 "const caps=new Set(Array.isArray(init.capabilities)?init.capabilities:[]);const scopes=new Set(Array.isArray(init.storage)?init.storage:[]);\n" +
 "const supports=(op)=>{if(typeof op!==\"string\")return false;if(op===\"backend.fetch\")return init.backend===true;const m=/^storage\\.(device|user|app)\\.(get|put|delete|list)$/.exec(op);if(m)return scopes.has(m[1]);for(const c in OPS)if(OPS[c].includes(op))return caps.has(c);return false;};\n" +
 "const call=(op,args)=>{if(!supports(op))return Promise.reject(new CommaError(\"unsupported\",\"This app cannot use \"+op+\" here.\"));const id=String(++seq);return new Promise((ok,no)=>{pending.set(id,{ok,no});post({t:\"call\",id,op,args:args||{}});});};\n" +
@@ -48,11 +58,18 @@ let SDK_JS : String = "(()=>{\"use strict\";\n" +
 "web:Object.freeze({search:(query)=>call(\"web.search\",{query})}),\n" +
 "chat:Object.freeze({draft:async(t)=>{await call(\"chat.draft\",{text:t});}}),\n" +
 "tasks:Object.freeze({propose:(t)=>call(\"tasks.propose\",{text:t})}),\n" +
-"files:Object.freeze({pick:(o)=>call(\"files.pick\",o||{})}),\n" +
+"files:Object.freeze({pick:async(o)=>{const a={};if(o&&o.accept!==undefined)a.accept=o.accept;if(o&&o.multiple!==undefined)a.multiple=o.multiple;const v=await call(\"files.pick\",a);return Array.isArray(v)?v.map((f)=>({name:f.name,mime:f.mime,data:bytes(f.data)})):[];}}),\n" +
 "drive:Object.freeze({list:(path=\"\")=>call(\"drive.list\",{path}),read:async(path)=>{const v=await call(\"drive.read\",{path});return{data:bytes(v.data),mime:v.mime};},write:async(path,data)=>{if(typeof data!==\"string\")data=enc(data);await call(\"drive.write\",{path,data});},delete:async(path)=>{await call(\"drive.delete\",{path});}}),\n" +
 "calendar:Object.freeze({events:(r)=>call(\"calendar.events\",{from:new Date(r.from).toISOString(),to:new Date(r.to).toISOString()})}),\n" +
 "notify:async(title,body)=>{await call(\"notify\",body===undefined?{title}:{title,body});},\n" +
-"clipboard:Object.freeze({write:async(t)=>{await call(\"clipboard.write\",{text:t});},read:async()=>(await call(\"clipboard.read\",{})).text}),\n" +
+"clipboard:Object.freeze({write:async(t)=>{await call(\"clipboard.write\",{text:t});},read:async()=>{const v=await call(\"clipboard.read\",{});if(!v||typeof v.text!==\"string\")throw new CommaError(\"denied\",\"The viewer did not allow it.\");return v.text;}}),\n" +
+"microphone:Object.freeze({devices:async()=>(await call(\"microphone.devices\",{})).devices,watch:()=>call(\"microphone.watch\",{}),start:(_s,_e,o)=>call(\"microphone.start\",o&&o.deviceId!==undefined?{deviceId:o.deviceId}:{}),startChannels:(o)=>call(\"microphone.startChannels\",o||{})}),\n" +
+"camera:Object.freeze({capture:async(o)=>{const a={};if(o&&o.facing!==undefined)a.facing=o.facing;const v=await call(\"camera.capture\",a);return v?{mime:v.mime,width:v.width,height:v.height,data:bytes(v.data)}:null;}}),\n" +
+"location:Object.freeze({current:()=>call(\"location.current\",{})}),\n" +
+"screen:Object.freeze({keepAwake:async(on)=>{await call(\"screen.keepAwake\",{on:on===true});},fullscreen:async(on)=>{await call(\"screen.fullscreen\",{on:on===true});}}),\n" +
+"share:(c)=>call(\"share\",c||{}),\n" +
+"haptics:(p)=>call(\"haptics\",{pattern:Array.isArray(p)?p:[p]}),\n" +
+"midi:Object.freeze({start:()=>call(\"midi.start\",{})}),\n" +
 "open:(url)=>call(\"links.open\",{url}),\n" +
 "storage:Object.freeze({app:store(\"app\"),user:store(\"user\"),device:store(\"device\")}),\n" +
 "backend:Object.freeze({fetch:async(path,i={})=>{const headers={};new Headers(i.headers).forEach((v,k)=>{headers[k]=v;});let body=i.body;if(body instanceof URLSearchParams){if(!headers[\"content-type\"])headers[\"content-type\"]=\"application/x-www-form-urlencoded;charset=UTF-8\";body=body.toString();}else if(typeof Blob!==\"undefined\"&&body instanceof Blob){if(body.type&&!headers[\"content-type\"])headers[\"content-type\"]=body.type;body=enc(await body.arrayBuffer());}else if(body instanceof ArrayBuffer||ArrayBuffer.isView(body)){body=enc(body);}else if(body!==undefined&&body!==null&&typeof body!==\"string\"){throw new CommaError(\"invalid\",\"Use a string, ArrayBuffer, Blob or URLSearchParams body.\");}const r=await call(\"backend.fetch\",{path,method:(i.method||\"GET\").toUpperCase(),headers,body});const empty=r.status===204||r.status===205||r.status===304;return new Response(empty?null:bytes(r.body),{status:r.status,headers:r.headers||{}});}}),\n" +
@@ -60,7 +77,9 @@ let SDK_JS : String = "(()=>{\"use strict\";\n" +
 "onTheme:(l)=>{themed.add(l);return()=>{themed.delete(l);};}};\n" +
 "Object.defineProperty(window,\"comma\",{value:Object.freeze(comma),enumerable:true});\n" +
 "paint(theme,init.tokens);\n" +
-"addEventListener(\"DOMContentLoaded\",()=>post({t:\"ready\"}));\n" +
+"Object.defineProperty(window,\"__commaPing\",{value:(n)=>post({t:\"pong\",n})});\n" +
+"const startError=(e)=>post({t:\"error\",reason:String((e&&e.message)||\"\").slice(0,300)});addEventListener(\"error\",startError);\n" +
+"addEventListener(\"DOMContentLoaded\",()=>{removeEventListener(\"error\",startError);post({t:\"ready\"});});\n" +
 "})();\n"
 
 ///|
@@ -68,19 +87,145 @@ let SDK_JS : String = "(()=>{\"use strict\";\n" +
 pub let MINI_APP_CSP : String = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'"
 
 ///|
-/// The capabilities this host carries out (the device's own, a file picker and the calendar it does not: those are
-/// not offered to the frame), the same on the desktop and the phone.
+/// The capabilities this host carries out: what it does itself (a file picked in the system's picker, the clipboard
+/// read through Invar's `hostapi`) and what the core answers; the camera, the location, the calendar, the microphone,
+/// the screen, sharing, haptics and MIDI it does not (no such `hostapi` for an app's page): those are not offered to the
+/// frame. The same on the desktop and the phone (where the core offers no device capability).
 pub fn host_runs(capability : String) -> Bool {
-  ["identity.basic", "ai.chat", "web.search", "chat.draft", "tasks.create", "drive.app_folder", "notifications", "clipboard.write", "links.open"].contains(capability)
+  ["identity.basic", "ai.chat", "web.search", "chat.draft", "tasks.create", "files.pick", "drive.app_folder", "notifications", "clipboard.write", "clipboard.read", "links.open"].contains(capability)
 }
 
-// A page mounted: the app it runs, its view, the requests waiting for the bundle, the calls it waits on.
+// MiniAppFrame's MINI_APP_START_TIMEOUT_MS, PING_EVERY_MS and STALL_AFTER_PINGS; MAX_PICKED_FILES and MAX_PICKED_BYTES.
+let START_TIMEOUT_MS : Double = 10000.0
+
+let PING_EVERY_MS : Double = 1000.0
+
+let STALL_AFTER_PINGS : Int = 5
+
+let MAX_PICKED_FILES : Int = 10
+
+let MAX_PICKED_BYTES : Int = 20 * 1048576
+
+///|
+/// Where a page's app is (MiniAppFrame's state while its frame lives): starting (its loader shows), running, failed
+/// (why), or stalled. Failed and stalled stop the page: the notice and Reload in its place.
+#derive(Eq, Debug)
+pub enum PagePhase {
+  Starting
+  Running
+  StartFailed(String)
+  Stalled
+}
+
+///|
+/// What the watch of a page asks for now: nothing until `ms` from now, a ping (its number), or the app failed to start
+/// or stalled.
+#derive(Eq, Debug)
+pub enum WatchStep {
+  WatchWait(Double)
+  WatchPing(Int)
+  WatchTimedOut
+  WatchStalled
+}
+
+///|
+/// A page's watch (MiniAppFrame's `startup` and `watchdog`): 10 seconds to say it is ready, then a ping each second,
+/// counted in pings, not elapsed time (a busy or throttled host pings late, and the app can only answer a ping it was
+/// sent). Over once it timed out or stalled.
+pub struct StartWatch {
+  mut started_at : Double
+  mut ready : Bool
+  mut pinged_at : Double
+  mut unanswered : Int
+  mut pings : Int
+  mut over : Bool
+}
+
+///|
+/// A watch begun at `now` (ms).
+pub fn StartWatch::new(now : Double) -> StartWatch {
+  StartWatch::{ started_at: now, ready: false, pinged_at: now, unanswered: 0, pings: 0, over: false }
+}
+
+///|
+/// Begun again at `now` (the page loaded again).
+pub fn StartWatch::restart(self : StartWatch, now : Double) -> Unit {
+  self.started_at = now
+  self.ready = false
+  self.pinged_at = now
+  self.unanswered = 0
+  self.pings = 0
+  self.over = false
+}
+
+///|
+/// The page said it is ready at `now`: its first ping a second later.
+pub fn StartWatch::ready_at(self : StartWatch, now : Double) -> Unit {
+  if self.over || self.ready {
+    return
+  }
+  self.ready = true
+  self.pinged_at = now
+  self.unanswered = 0
+}
+
+///|
+/// The page answered a ping.
+pub fn StartWatch::pong(self : StartWatch) -> Unit {
+  self.unanswered = 0
+}
+
+///|
+/// What the watch asks for at `now`.
+pub fn StartWatch::step(self : StartWatch, now : Double) -> WatchStep {
+  if self.over {
+    return WatchStep::WatchWait(-1.0)
+  }
+  if !self.ready {
+    let left = START_TIMEOUT_MS - (now - self.started_at)
+    if left <= 0.0 {
+      self.over = true
+      return WatchStep::WatchTimedOut
+    }
+    return WatchStep::WatchWait(left)
+  }
+  let left = PING_EVERY_MS - (now - self.pinged_at)
+  if left > 0.0 {
+    return WatchStep::WatchWait(left)
+  }
+  if self.unanswered >= STALL_AFTER_PINGS {
+    self.over = true
+    return WatchStep::WatchStalled
+  }
+  self.unanswered = self.unanswered + 1
+  self.pings = self.pings + 1
+  self.pinged_at = now
+  WatchStep::WatchPing(self.pings)
+}
+
+// What the host does for a call later (the system answers after a frame or more): the files the viewer picks in the
+// system's picker (the call's args), the clipboard read.
+enum HostWait {
+  PickWait(hostapi::Pick, json::Json)
+  ClipWait(hostapi::ClipRead)
+}
+
+// A call the host answers once the system has: its app, its session's key, its id.
+struct HostAsk {
+  app : String
+  key : String
+  call : String
+  wait : HostWait
+}
+
+// A page mounted: the app it runs, its view, the requests waiting for the bundle, the calls it waits on, its watch.
 struct MiniPage {
   app : String
   view : ui::NativeView
   waiting : Array[(String, ui::SiteReply)]
   mut calls : Int
   mut dark : Bool
+  watch : StartWatch
 }
 
 ///|
@@ -93,13 +238,19 @@ pub struct MiniAppHost {
   log : (String) -> Unit
   // Apps whose page said `window.comma` is ready.
   ready : Array[String]
+  // App id -> where its page is (what its slot shows).
+  phases : Map[String, signals::Signal[PagePhase]]
+  // App id -> the slot of the main window it was last mounted in (the panel a window of its own opens over).
+  slots : Map[String, view::View]
+  // Calls the system answers later.
+  asks : Array[HostAsk]
 }
 
 ///|
 /// The host installed for `bridge` before `ui::run`: its pages answered before each frame, and, with `windows` (the
 /// desktop), a window of its own for an app where this run opens one.
 pub fn install_mini_app_host(bridge : comma_bridge::Bridge, log~ : (String) -> Unit = fn(_s : String) { () }, windows~ : Bool = true) -> MiniAppHost {
-  let h = MiniAppHost::{ bridge, pages: [], windows: Map::new(), log, ready: [] }
+  let h = MiniAppHost::{ bridge, pages: [], windows: Map::new(), log, ready: [], phases: Map::new(), slots: Map::new(), asks: [] }
   let _ = ui::on_before_frame(fn() { h.pump() })
   if windows && hostapi::windows_in_process() {
     // (Invar's one maker of windows' trees is windows.pion's: this host makes its kind's)
@@ -122,6 +273,64 @@ pub fn install_mini_app_host(bridge : comma_bridge::Bridge, log~ : (String) -> U
 
 let WINDOW_PREFIX : String = "mini-app:"
 
+// miniAppOpen.ts: a window with no panel to take over, the right panel's default width and a phone's height.
+let APP_WINDOW_WIDTH : Double = 440.0
+
+let APP_WINDOW_HEIGHT : Double = 760.0
+
+///|
+/// The panel an app leaves for a window of its own: of `chain` (the app's slot's box, then each that holds it, up to
+/// the window's root, each as `(x, y, w, h)` in the window), the outermost as wide as the slot (±2), the rest of the
+/// panel's column; None where the slot is not laid out.
+pub fn panel_rect(chain : Array[(Double, Double, Double, Double)]) -> Option[(Double, Double, Double, Double)] {
+  if chain.length() == 0 {
+    return None
+  }
+  let (sx, _, sw, sh) = chain[0]
+  if sw <= 0.0 || sh <= 0.0 {
+    return None
+  }
+  let mut best = chain[0]
+  for r in chain {
+    let (x, _, w, h) = r
+    let dw = w - sw
+    let dx = x - sx
+    if dw <= 2.0 && dw >= -2.0 && dx <= 2.0 && dx >= -2.0 && h > 0.0 {
+      best = r
+    } else {
+      break
+    }
+  }
+  Some(best)
+}
+
+// Where the app's slot in the main window is laid out now, and each that holds it.
+fn slot_chain(slot : view::View) -> Array[(Double, Double, Double, Double)] {
+  let out : Array[(Double, Double, Double, Double)] = []
+  let mut at : Option[view::View] = Some(slot)
+  while true {
+    match at {
+      Some(v) => {
+        out.push(v.laid_window_now())
+        at = v.parent()
+      }
+      None => break
+    }
+  }
+  out
+}
+
+///|
+/// The window an app opens in (miniAppOpen.ts): the panel's size where it left one, else the right panel's default;
+/// its least size never more than that. (w, h, min_w, min_h)
+pub fn app_window_size(panel : Option[(Double, Double, Double, Double)]) -> (Double, Double, Double, Double) {
+  let (w, h) = match panel {
+    Some((_, _, pw, ph)) => (pw, ph)
+    None => (APP_WINDOW_WIDTH, APP_WINDOW_HEIGHT)
+  }
+  (w, h, if w < 420.0 { w } else { 420.0 }, if h < 360.0 { h } else { 360.0 })
+}
+
 fn MiniAppHost::open_window(self : MiniAppHost, id : String) -> Unit {
   for w in self.windows.keys() {
     if self.windows.get(w) == Some(id) {
@@ -133,10 +342,17 @@ fn MiniAppHost::open_window(self : MiniAppHost, id : String) -> Unit {
     Some(a) => a.name
     None => id
   }
+  // (the panel's size, read while it still shows the app)
+  let panel = match self.slots.get(id) {
+    Some(slot) => panel_rect(slot_chain(slot))
+    None => None
+  }
+  let (w, h, min_w, min_h) = app_window_size(panel)
   // (the page here lets go first: one page per app)
   self.drop_pages(id)
   self.bridge.set_app_windowed(id, true)
-  let wid = ui::window_open_spec(ui::WindowSpec::new(what=WINDOW_PREFIX + id, role="mini-app", title=name, w=960.0, h=720.0, min_w=420.0, min_h=360.0))
+  // (inset: no title bar of the system's, the app's own bar is it, as AppWindowRoute's)
+  let wid = ui::window_open_spec(ui::WindowSpec::new(what=WINDOW_PREFIX + id, role="mini-app", title=name, w~, h~, min_w~, min_h~, inset=Some(true)))
   if wid <= 0 {
     self.bridge.set_app_windowed(id, false)
     (self.log)("mini app: no window of its own here")
@@ -194,18 +410,95 @@ pub fn MiniAppHost::windows_open(self : MiniAppHost) -> Int {
   n
 }
 
-// The tree of an app's own window: its container, as on the Apps page.
+// The tree of an app's own window (AppWindowRoute): only the app, under its own 44px bar (MiniAppChrome's `flush`
+// header: `h-11 gap-sm border-b-[0.5px] border-primary pr-md pl-xl`, its name `text-sm font-medium`) that moves the
+// window, the room the Mac's traffic lights take at its start (`h-8 w-13`); the grant or confirm the app asks for over
+// it; no tab strip.
 fn MiniAppHost::window_tree(self : MiniAppHost, root : view::View, what : String) -> Unit {
   if !what.starts_with(WINDOW_PREFIX) {
     return
   }
   let id = what.slice(WINDOW_PREFIX.length(), what.length())
   let m = self.bridge.model
-  let _ = root.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
-  match comma_app_state::find_app(m.apps.untracked(), id) {
-    Some(a) => comma_app::app_container(root, m, a)
-    None => ()
+  let name = fn() {
+    match comma_app_state::find_app(m.apps.get(), id) {
+      Some(a) => a.name
+      None => ""
+    }
   }
+  let _ = root.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+  let _ = root.box(fn(bar : view::View) -> Unit {
+    let _ = bar
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_sm))
+    .height(view::Live::Is(Some(comma_ui::tw(11.0))))
+    .padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_md, 0.0)))
+    .shrink(view::Live::Is(0.0))
+    .moves_window(view::Live::Is(true))
+    .says(view::Live::Is(Some(view::said(view::Role::Group, label="mini-app-window-bar:" + id))))
+    if ui::platform() == 0 {
+      let _ = bar.box(fn(tl : view::View) -> Unit {
+        let _ = tl.width(view::Live::Is(Some(comma_ui::tw(13.0)))).height(view::Live::Is(Some(comma_ui::tw(8.0)))).shrink(view::Live::Is(0.0))
+      })
+    }
+    let _ = bar.box(fn(w : view::View) -> Unit {
+      let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = comma_app::words_node(w, name, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+    })
+    // (the header's 0.5px border-primary foot)
+    let _ = bar.box(fn(rule : view::View) -> Unit {
+      let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+    })
+  })
+  self.window_prompt(root, id)
+  let _ = root.box(fn(body : view::View) -> Unit {
+    let _ = body.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).says(view::Live::Is(Some(view::said(view::Role::Group, label="web-view-host:" + id))))
+    // (the app's page once its session is open with its bundle; the loader, or why it does not run, before)
+    body.switch_by(fn() { comma_app::app_host_status(id) }, fn(s : view::View, status : Option[String]) -> Unit {
+      let _ = s.fill().fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      match status {
+        None => {
+          let _ = self.mount(s, id)
+        }
+        Some(words) => page_loader(s, words)
+      }
+    })
+  })
+}
+
+// The grant or confirm the app asks for, over its page in its own window (as the Apps page's prompt: the question,
+// its words, Don't allow and Allow).
+fn MiniAppHost::window_prompt(self : MiniAppHost, parent : view::View, id : String) -> Unit {
+  let deny = fn() {
+    match self.bridge.mini_app_prompt() {
+      Some(p) if p.kind == "confirm" => comma_app::msg("mini_app_cancel")
+      _ => comma_app::msg("mini_app_grant_deny")
+    }
+  }
+  parent.show(fn() { comma_app::app_host_prompt() != None }, fn(fold : view::View) -> Unit {
+    fold.switch_by(fn() { comma_app::app_host_prompt() }, fn(v : view::View, asked : Option[(String, String, String)]) -> Unit {
+      match asked {
+        None => ()
+        Some((title, words, allow)) => {
+          let _ = v.box(fn(card : view::View) -> Unit {
+            let _ = card.shrink(view::Live::Is(0.0)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg)))
+            comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
+            let _ = card.says(view::Live::Is(Some(view::said(view::Role::Group, label="mini-app-prompt:" + id))))
+            let _ = comma_app::words_node(card, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+            if words != "" {
+              let _ = comma_app::words_node(card, fn() { words }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+            }
+            let _ = card.box(fn(row : view::View) -> Unit {
+              let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).lies_along(view::Live::Is(view::Lies::End))
+              let _ = comma_ui::button_node(row, deny, fn() { comma_app::answer_app_prompt(false) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+              let _ = comma_ui::button_node(row, fn() { allow }, fn() { comma_app::answer_app_prompt(true) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm)
+            })
+          })
+        }
+      }
+    })
+  })
 }
 
 fn MiniAppHost::drop_pages(self : MiniAppHost, app : String) -> Unit {
@@ -237,8 +530,18 @@ fn MiniAppHost::drop_pages(self : MiniAppHost, app : String) -> Unit {
 }
 
 ///|
+/// Where the app `id`'s page is now (Starting where none was mounted).
+pub fn MiniAppHost::page_phase(self : MiniAppHost, id : String) -> PagePhase {
+  match self.phases.get(id) {
+    Some(s) => s.untracked()
+    None => PagePhase::Starting
+  }
+}
+
+///|
 /// The app `id`'s page in `slot` (comma_app's `WebSlot::MiniAppSlot`): whether it mounted one. None where this system
-/// has no web view, or where the app runs in a window of its own and this is not it.
+/// has no web view, or where the app runs in a window of its own and this is not it. The page with its loader over it
+/// until it says it is ready; once it failed to start or stalled, the page stopped and the notice in its place.
 pub fn MiniAppHost::mount(self : MiniAppHost, slot : view::View, id : String) -> Bool {
   let in_window = ui::current_window_id() != 0
   if self.bridge.app_windowed(id) && !in_window {
@@ -252,12 +555,79 @@ pub fn MiniAppHost::mount(self : MiniAppHost, slot : view::View, id : String) ->
     page.close()
     return false
   }
-  self.pages.push(MiniPage::{ app: id, view: page, waiting: [], calls: 0, dark: comma_ui::is_dark() })
+  // (a page's own: the slot made again for a page anew, as a reload makes it, starts again)
+  let phase = signals::signal(PagePhase::Starting)
+  self.phases.set(id, phase)
+  self.pages.push(MiniPage::{ app: id, view: page, waiting: [], calls: 0, dark: comma_ui::is_dark(), watch: StartWatch::new(hostapi::now()) })
+  if !in_window {
+    self.slots.set(id, slot)
+  }
   // (across its slot as well as along it: a slot that lines what it holds up in its middle would leave the web view
   // no width; on the phone the run sheet's whole page, square, on the desktop the slot's `rounded-xl`)
   let r = if is_phone_platform() { 0.0 } else { comma_tokens::radius_xl }
-  let _ = ui::native(slot, page, corners=fn() { (r, r, r, r) }).fill().fills_across(view::Live::Is(true))
+  let _ = slot.fill().fills_across(view::Live::Is(true))
+  slot.switch_by(fn() { page_lives(phase.get()) }, fn(s : view::View, lives : Bool) -> Unit {
+    let _ = s.fill().fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    if lives {
+      let _ = ui::native(s, page, corners=fn() { (r, r, r, r) }).fill().fills_across(view::Live::Is(true))
+      // (drawn after the page, so over it: MiniAppFrame's loader while the app starts)
+      s.show(fn() { phase.get() == PagePhase::Starting }, fn(cover : view::View) -> Unit {
+        let _ = cover.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+        page_loader(cover, comma_app::msg("mini_app_loading"))
+      })
+    } else {
+      self.page_notice(s, id, phase.untracked())
+    }
+  })
   true
+}
+
+fn page_lives(p : PagePhase) -> Bool {
+  p == PagePhase::Starting || p == PagePhase::Running
+}
+
+// (LoadingIndicator: `size-4` LoadingCircle turning, said as busy, its words under it)
+fn page_loader(parent : view::View, label : String) -> Unit {
+  let _ = parent.box(fn(l : view::View) -> Unit {
+    let _ = l.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).says(view::Live::Is(Some(view::said(view::Role::Status, label=label))))
+    let icon = comma_ui::icon_node(l, comma_app::ic("LoadingCircleIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().text_primary })
+    let _ = icon.turn(view::Live::By(fn() { if ui::reduced_motion() { 0.0 } else { 2.0 * 3.141592653589793 * icon.cycle(1000.0) } }))
+  })
+}
+
+// (MiniAppNotice for a failed or stalled app: `flex-col items-center justify-center gap-sm px-xl py-3xl text-center`,
+// CircleInfo `size-5 text-fg-quaternary`, its title `text-sm font-semibold text-primary`, why `text-sm text-tertiary
+// max-w-(--container-xs)`, Reload (secondary-gray sm): the app opened again)
+fn MiniAppHost::page_notice(self : MiniAppHost, parent : view::View, id : String, phase : PagePhase) -> Unit {
+  let (kind, title, why) = match phase {
+    PagePhase::Stalled => ("stalled", comma_app::msg("mini_app_stalled_title"), "")
+    PagePhase::StartFailed(r) => ("failed", comma_app::msg("mini_app_failed_title"), r)
+    _ => ("failed", comma_app::msg("mini_app_failed_title"), "")
+  }
+  let _ = parent.box(fn(n : view::View) -> Unit {
+    let _ = n.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl))).says(view::Live::Is(Some(view::said(view::Role::Status, label="mini-app-notice-" + kind + ":" + id))))
+    let _ = comma_ui::icon_node(n, comma_app::ic("CircleInfoIcon"), comma_ui::tw(5.0), fn() { comma_ui::colors().fg_quaternary })
+    centered_words(n, title, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold)
+    if why != "" {
+      let _ = n.box(fn(d : view::View) -> Unit {
+        let _ = d.max_width(view::Live::Is(Some(comma_ui::tw(80.0)))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        centered_words(d, why, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+      })
+    }
+    let _ = comma_ui::button_node(n, fn() { comma_app::msg("mini_app_reload") }, fn() { self.reload_ended(id) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+  })
+}
+
+// (words wrapping, each line in the middle: `text-center`)
+fn centered_words(parent : view::View, words : String, role : comma_tokens::TypeRole, ink : () -> Int64, weight~ : Int = comma_tokens::weight_regular) -> Unit {
+  let _ = parent.box(fn(w : view::View) -> Unit {
+    let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::Is(words), look=comma_ui::words_in(role, weight=weight, wrap=true)).words_centered(view::Live::Is(true)).ink(view::Live::By(ink))
+  })
+}
+
+// The notice's Reload: the app run again over a new session (its slot made again as it opens, its page with it).
+fn MiniAppHost::reload_ended(self : MiniAppHost, id : String) -> Unit {
+  comma_app::reload_mini_app(self.bridge.model, id)
 }
 
 fn MiniAppHost::page_of(self : MiniAppHost, app : String) -> Option[MiniPage] {
@@ -403,7 +773,7 @@ fn MiniAppHost::answer_waiting(self : MiniAppHost, p : MiniPage) -> Unit {
   p.waiting.clear()
 }
 
-// What the page said: a call to the broker, or that it is ready.
+// What the page said: a call to the broker, that it is ready, its answer to a ping, or that it failed to start.
 fn MiniAppHost::said(self : MiniAppHost, app : String, text : String) -> Unit {
   let v = match json::parse(text) {
     Ok(v) => v
@@ -432,10 +802,204 @@ fn MiniAppHost::said(self : MiniAppHost, app : String, text : String) -> Unit {
       if !self.ready.contains(app) {
         self.ready.push(app)
       }
+      match self.page_of(app) {
+        Some(p) => {
+          p.watch.ready_at(hostapi::now())
+          self.set_phase(app, PagePhase::Running)
+        }
+        None => ()
+      }
       (self.log)("mini app " + app + ": window.comma ready in the page")
+    }
+    Some("pong") =>
+    match self.page_of(app) {
+      Some(p) => p.watch.pong()
+      None => ()
+    }
+    Some("error") =>
+    // (an error while its scripts start fails the start: MiniAppFrame's `error` message)
+    match self.page_of(app) {
+      Some(p) =>
+      if !p.watch.ready && !p.watch.over {
+        p.watch.over = true
+        let why = v.get_str("reason").unwrap_or("")
+        self.end_page(app, PagePhase::StartFailed("The app failed to start: " + (if why.length() > 300 { why.slice(0, 300) } else { why })))
+      }
+      None => ()
     }
     _ => ()
   }
+}
+
+fn MiniAppHost::set_phase(self : MiniAppHost, app : String, to : PagePhase) -> Unit {
+  match self.phases.get(app) {
+    Some(s) => if s.untracked() != to { s.set(to) }
+    None => ()
+  }
+}
+
+// The app's page stopped (failed to start, stalled): its notice in its place, the page let go of after the frame
+// under way (its node goes with the place: Invar closes its view).
+fn MiniAppHost::end_page(self : MiniAppHost, app : String, why : PagePhase) -> Unit {
+  (self.log)("mini app " + app + ": " + (match why { PagePhase::Stalled => "stalled"; _ => "did not start" }))
+  self.set_phase(app, why)
+  ui::after_frame(fn() { self.drop_over(app) })
+}
+
+// The app's pages whose watch is over, let go of (their requests ended, their view closed).
+fn MiniAppHost::drop_over(self : MiniAppHost, app : String) -> Unit {
+  let keep : Array[MiniPage] = []
+  for p in self.pages {
+    if p.app == app && p.watch.over {
+      for w in p.waiting {
+        w.1.end(error="closed")
+      }
+      p.view.close()
+    } else {
+      keep.push(p)
+    }
+  }
+  if keep.length() != self.pages.length() {
+    self.pages.clear()
+    for p in keep {
+      self.pages.push(p)
+    }
+  }
+}
+
+// Before each frame: the pages that ended let go of; the rest's requests and answers, a reload, the theme, their
+// watch; the calls the system has answered since.
+fn MiniAppHost::pump(self : MiniAppHost) -> Unit {
+  self.sweep()
+  let mut busy = false
+  let now = hostapi::now()
+  // (the soonest a page's watch asks for again: a wake then, one a second at most while a page lives)
+  let mut next = -1.0
+  let ended : Array[(String, PagePhase)] = []
+  for p in self.pages {
+    self.answer_waiting(p)
+    if self.bridge.mini_app_reloaded(p.app) {
+      p.calls = 0
+      p.watch.restart(now)
+      let rest : Array[String] = []
+      for a in self.ready {
+        if a != p.app {
+          rest.push(a)
+        }
+      }
+      self.ready.clear()
+      for a in rest {
+        self.ready.push(a)
+      }
+      self.set_phase(p.app, PagePhase::Starting)
+      p.view.reload()
+    }
+    let dark = comma_ui::is_dark()
+    if dark != p.dark {
+      p.dark = dark
+      p.view.script(theme_script(dark))
+    }
+    match self.bridge.mini_app_key(p.app) {
+      Some(key) => {
+        for a in self.bridge.mini_app_take(key) {
+          let (call, answer) = a
+          let out = if answer.get_str("status") == Some("host") {
+            self.host_op(p.app, key, call, answer.get_str("op").unwrap_or(""), answer.get("args").unwrap_or(comma_protocol::jobj([])))
+          } else {
+            Some(answer)
+          }
+          match out {
+            Some(out) => {
+              p.view.script(answer_script(call, out))
+              (self.log)("mini app " + p.app + ": answer " + call + " " + out.get_str("status").unwrap_or("") + " " + out.get_str("code").unwrap_or(""))
+            }
+            // (the system answers it later: `asks`)
+            None => ()
+          }
+          if p.calls > 0 {
+            p.calls = p.calls - 1
+          }
+        }
+      }
+      None => ()
+    }
+    match p.watch.step(now) {
+      WatchStep::WatchPing(n) => {
+        p.view.script("window.__commaPing&&window.__commaPing(" + n.to_string() + ")")
+        if next < 0.0 || PING_EVERY_MS < next {
+          next = PING_EVERY_MS
+        }
+      }
+      WatchStep::WatchWait(ms) => if ms >= 0.0 && (next < 0.0 || ms < next) { next = ms }
+      WatchStep::WatchTimedOut => ended.push((p.app, PagePhase::StartFailed("The app did not start within 10 seconds.")))
+      WatchStep::WatchStalled => ended.push((p.app, PagePhase::Stalled))
+    }
+    if p.calls > 0 || p.waiting.length() > 0 {
+      busy = true
+    }
+  }
+  for e in ended {
+    self.end_page(e.0, e.1)
+  }
+  if self.follow_asks() {
+    busy = true
+  }
+  if busy {
+    ui::wake_after(50.0)
+  } else if next >= 0.0 {
+    ui::wake_after(if next < 16.0 { 16.0 } else { next })
+  }
+}
+
+fn answer_script(call : String, out : json::Json) -> String {
+  "window.__commaAnswer&&window.__commaAnswer(" + comma_protocol::encode(comma_protocol::jstr(call)) + "," + comma_protocol::encode(out) + ")"
+}
+
+// The calls the system has answered since: each answered to its page where it still runs the same session (the rest
+// let go of). Whether any still waits.
+fn MiniAppHost::follow_asks(self : MiniAppHost) -> Bool {
+  if self.asks.length() == 0 {
+    return false
+  }
+  let keep : Array[HostAsk] = []
+  for a in self.asks {
+    let out = match a.wait {
+      HostWait::PickWait(pick, args) =>
+      match pick.files() {
+        None => None
+        Some(files) => {
+          let got : Array[(String, Bytes)] = []
+          for f in files {
+            got.push((f.name, f.bytes))
+          }
+          Some(done(picked_for_app(got, args)))
+        }
+      }
+      HostWait::ClipWait(read) =>
+      match read.got() {
+        None => None
+        Some(got) => Some(done(comma_protocol::jobj([("text", comma_protocol::jstr(got.text))])))
+      }
+    }
+    match out {
+      None => keep.push(a)
+      Some(out) =>
+      if self.bridge.mini_app_key(a.app) == Some(a.key) {
+        match self.page_of(a.app) {
+          Some(p) => {
+            p.view.script(answer_script(a.call, out))
+            (self.log)("mini app " + a.app + ": answer " + a.call + " done")
+          }
+          None => ()
+        }
+      }
+    }
+  }
+  self.asks.clear()
+  for a in keep {
+    self.asks.push(a)
+  }
+  self.asks.length() > 0
 }
 
 // Pages whose app stopped running (closed, signed out) or whose view is gone: their requests ended, their view
@@ -476,48 +1040,6 @@ pub fn MiniAppHost::pages_held(self : MiniAppHost) -> Int {
   self.pages.length()
 }
 
-// Before each frame: the pages that ended let go of; the rest's requests and answers, a reload, the theme.
-fn MiniAppHost::pump(self : MiniAppHost) -> Unit {
-  self.sweep()
-  let mut busy = false
-  for p in self.pages {
-    self.answer_waiting(p)
-    if self.bridge.mini_app_reloaded(p.app) {
-      p.calls = 0
-      p.view.reload()
-    }
-    let dark = comma_ui::is_dark()
-    if dark != p.dark {
-      p.dark = dark
-      p.view.script(theme_script(dark))
-    }
-    match self.bridge.mini_app_key(p.app) {
-      Some(key) => {
-        for a in self.bridge.mini_app_take(key) {
-          let (call, answer) = a
-          let out = if answer.get_str("status") == Some("host") {
-            self.host_op(p.app, answer.get_str("op").unwrap_or(""), answer.get("args").unwrap_or(comma_protocol::jobj([])))
-          } else {
-            answer
-          }
-          p.view.script("window.__commaAnswer&&window.__commaAnswer(" + comma_protocol::encode(comma_protocol::jstr(call)) + "," + comma_protocol::encode(out) + ")")
-        (self.log)("mini app " + p.app + ": answer " + call + " " + out.get_str("status").unwrap_or("") + " " + out.get_str("code").unwrap_or(""))
-          if p.calls > 0 {
-            p.calls = p.calls - 1
-          }
-        }
-      }
-      None => ()
-    }
-    if p.calls > 0 || p.waiting.length() > 0 {
-      busy = true
-    }
-  }
-  if busy {
-    ui::wake_after(50.0)
-  }
-}
-
 ///|
 /// What the page of app `id` shows now, as a PNG at its view's size in device pixels, once its `window.comma` is
 /// ready: None while it is grabbed (the first call asks for it), Some(empty) where the system grabs none.
@@ -540,27 +1062,122 @@ fn done(v : json::Json) -> json::Json {
   comma_protocol::jobj([("status", comma_protocol::jstr("done")), ("value", v)])
 }
 
-// What the core allowed as the host's to do (`host`), done.
-fn MiniAppHost::host_op(self : MiniAppHost, app : String, op : String, args : json::Json) -> json::Json {
+fn refused(code : String, message : String) -> json::Json {
+  comma_protocol::mini_app_answer_json(comma_protocol::MiniAppAnswer::Refused(code, message))
+}
+
+// What the core allowed as the host's to do (`host`), done: its answer, or None where the system answers it later
+// (`asks`: the files the viewer picks, the clipboard read).
+fn MiniAppHost::host_op(self : MiniAppHost, app : String, key : String, call : String, op : String, args : json::Json) -> Option[json::Json] {
   if op == "links.open" {
-    done(comma_protocol::jobj([("opened", json::Json::Bool(hostapi::open_url(args.get_str("url").unwrap_or(""))))]))
+    Some(done(comma_protocol::jobj([("opened", json::Json::Bool(hostapi::open_url(args.get_str("url").unwrap_or(""))))])))
   } else if op == "clipboard.write" {
     hostapi::clipboard_set(args.get_str("text").unwrap_or(""))
-    done(json::Json::Null)
+    Some(done(json::Json::Null))
   } else if op == "notify" {
     let name = match comma_app_state::find_app(self.bridge.model.apps.untracked(), app) {
       Some(a) => a.name
       None => comma_app::msg("mini_apps_title")
     }
     hostapi::notice_show(channel=comma_app::msg("mini_apps_title"), tag="mini-app:" + app, title=args.get_str("title").unwrap_or(name), body=args.get_str("body").unwrap_or(""), opens="")
-    done(json::Json::Null)
+    Some(done(json::Json::Null))
   } else if op == "chat.draft" {
-    // (the words in Router Chat's composer, as a plugin's "Try in Chat" leaves them)
-    self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TryPluginInChat(args.get_str("text").unwrap_or(""))))
-    done(json::Json::Null)
+    // (the words in Home's composer, the app and the page it runs on left as they are, said in a toast (MiniAppFrame
+    // `chat.draft`, useMiniAppHomeDraft))
+    self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AppDraft(args.get_str("text").unwrap_or(""))))
+    Some(done(json::Json::Null))
+  } else if op == "files.pick" {
+    // (the viewer confirmed: the system's own picker, the app given only what they pick)
+    match hostapi::pick(hostapi::PickKind::Files) {
+      Some(pick) => {
+        self.asks.push(HostAsk::{ app, key, call, wait: HostWait::PickWait(pick, args) })
+        ui::wake_after(50.0)
+        None
+      }
+      None => Some(refused("unsupported", "This system has no file picker for the app."))
+    }
+  } else if op == "clipboard.read" {
+    // (the viewer confirmed this read: the clipboard's words)
+    match hostapi::clip_read() {
+      Some(read) => {
+        self.asks.push(HostAsk::{ app, key, call, wait: HostWait::ClipWait(read) })
+        ui::wake_after(50.0)
+        None
+      }
+      None => Some(refused("unsupported", "The clipboard cannot be read here."))
+    }
   } else {
-    comma_protocol::mini_app_answer_json(comma_protocol::MiniAppAnswer::Refused("unsupported", op + " is not available in this app here."))
+    Some(refused("unsupported", op + " is not available in this app here."))
   }
+}
+
+///|
+/// The files the viewer picked as the app gets them (MiniAppFrame's `files.pick`): those of the types it accepts (an
+/// `accept` entry `.ext`, `type/*` or `type/sub`), one unless it asked for `multiple`, the first 10 of them, each of
+/// at most 20 MiB, as `{name, mime, data}` (its bytes as the frame takes them back); a folder left out.
+pub fn picked_for_app(files : Array[(String, Bytes)], args : json::Json) -> json::Json {
+  let accept : Array[String] = []
+  match args.get("accept") {
+    Some(json::Json::Array(xs)) => {
+      for x in xs {
+        match x {
+          json::Json::Str(a) => {
+            let t = comma_protocol::ascii_lower(a)
+            if t != "" {
+              accept.push(t)
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  let multiple = match args.get("multiple") {
+    Some(json::Json::Bool(b)) => b
+    _ => false
+  }
+  let most = if multiple { MAX_PICKED_FILES } else { 1 }
+  let out : Array[json::Json] = []
+  let mut taken = 0
+  for f in files {
+    let (name, data) = f
+    if name.ends_with("/") || taken >= most {
+      continue
+    }
+    let mime = match comma_protocol::infer_mime_from_name(name) {
+      "" => "application/octet-stream"
+      m => m
+    }
+    if accept.length() > 0 && !accepts(accept, name, mime) {
+      continue
+    }
+    taken = taken + 1
+    if data.length() > MAX_PICKED_BYTES {
+      continue
+    }
+    out.push(comma_protocol::jobj([("name", comma_protocol::jstr(name)), ("mime", comma_protocol::jstr(mime)), ("data", comma_protocol::mini_app_bytes_json(data))]))
+  }
+  json::Json::Array(out)
+}
+
+// Whether a file `name` of `mime` is of a type in `accept` (an input's `accept`: `.ext`, `type/*`, `type/sub`).
+fn accepts(accept : Array[String], name : String, mime : String) -> Bool {
+  let lower = comma_protocol::ascii_lower(name)
+  for a in accept {
+    if a.starts_with(".") {
+      if lower.ends_with(a) {
+        return true
+      }
+    } else if a.ends_with("/*") {
+      if mime.starts_with(a.slice(0, a.length() - 1)) {
+        return true
+      }
+    } else if a == mime {
+      return true
+    }
+  }
+  false
 }
 
 ///|

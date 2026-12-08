@@ -172,6 +172,11 @@ defmodule BridgeForTeamsWeb.DashboardAPIBearerAuthTest do
             {:post, "/dashboard/api/v1/orgs/#{org.slug}/personal-link/approve"},
             {:delete, "/dashboard/api/v1/orgs/#{org.slug}/personal-link"},
             {:delete, "/dashboard/api/v1/orgs/#{org.slug}/settings/cli-sessions/x"},
+            # No agent or MCP tool reads what the inbound gate refused.
+            {:get,
+             "/dashboard/api/v1/orgs/#{org.slug}/data-policy/00000000-0000-0000-0000-000000000001/recent-blocks"},
+            {:get,
+             "/dashboard/api/v1/orgs/#{org.slug}/data-policy/00000000-0000-0000-0000-000000000001/pending-requests"},
             {:get, "/dashboard/api/v1/onboarding"},
             {:post, "/dashboard/api/v1/onboarding/skip"},
             {:get, "/dashboard/cli/sessions"},

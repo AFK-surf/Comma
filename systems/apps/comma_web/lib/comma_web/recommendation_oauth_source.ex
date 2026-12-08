@@ -297,6 +297,257 @@ defmodule CommaWeb.RecommendationOAuthSource do
   defp verify_expected_subject(_identity, {:ok, _expected}),
     do: {:error, :member_source_identity_mismatch}
 
+  @github_segment_re ~r/^[A-Za-z0-9_.-]{1,100}$/
+  @github_ref_re ~r/^[A-Za-z0-9_.\/-]{1,80}$/
+  @github_max_file_bytes 65_536
+
+  @doc """
+  Reads recent workflow runs across ALL statuses (not only failures) for
+  `owner/repo` (optionally scoped to a specific `workflow` filename or ID)
+  using the owner's managed GitHub grant.
+  """
+  def github_workflow_runs(
+        workspace,
+        user_id,
+        source,
+        owner,
+        repo,
+        workflow \\ nil,
+        deadline \\ RecommendationMemberRead.deadline()
+      )
+
+  def github_workflow_runs(
+        workspace,
+        user_id,
+        %{"appId" => "github"} = source,
+        owner,
+        repo,
+        workflow,
+        deadline
+      )
+      when is_binary(owner) and is_binary(repo) do
+    with true <- valid_github_repo?(owner, repo),
+         {:ok, url} <- workflow_runs_url(owner, repo, workflow),
+         {:ok, body} <-
+           member_github_request(
+             workspace,
+             user_id,
+             source,
+             "github_runs",
+             {:get, url, [params: [per_page: 8]]},
+             deadline
+           ) do
+      {:ok, body}
+    end
+  end
+
+  def github_workflow_runs(_, _, _, _, _, _, _), do: {:error, :invalid_github_query}
+
+  @doc """
+  Reads bounded job and step summaries for one GitHub Actions `run_id` using
+  the owner's managed GitHub grant.
+  """
+  def github_run_jobs(
+        workspace,
+        user_id,
+        source,
+        owner,
+        repo,
+        run_id,
+        deadline \\ RecommendationMemberRead.deadline()
+      )
+
+  def github_run_jobs(
+        workspace,
+        user_id,
+        %{"appId" => "github"} = source,
+        owner,
+        repo,
+        run_id,
+        deadline
+      )
+      when is_binary(owner) and is_binary(repo) and (is_integer(run_id) or is_binary(run_id)) do
+    run_str = to_string(run_id)
+
+    with true <- valid_github_repo?(owner, repo),
+         true <- Regex.match?(~r/^\d{1,20}$/, run_str),
+         url = "https://api.github.com/repos/#{owner}/#{repo}/actions/runs/#{run_str}/jobs",
+         {:ok, body} <-
+           member_github_request(
+             workspace,
+             user_id,
+             source,
+             "github_jobs",
+             {:get, url, [params: [per_page: 10]]},
+             deadline
+           ) do
+      {:ok, body}
+    else
+      false -> {:error, :invalid_github_query}
+      error -> error
+    end
+  end
+
+  def github_run_jobs(_, _, _, _, _, _, _), do: {:error, :invalid_github_query}
+
+  @doc """
+  Reads a size-capped (`<= 64 KB`) UTF-8 repository file (such as a workflow
+  YAML or release script) at an optional commit SHA or ref using the owner's
+  managed GitHub grant.
+  """
+  def github_file(
+        workspace,
+        user_id,
+        source,
+        owner,
+        repo,
+        path,
+        ref \\ nil,
+        deadline \\ RecommendationMemberRead.deadline()
+      )
+
+  def github_file(
+        workspace,
+        user_id,
+        %{"appId" => "github"} = source,
+        owner,
+        repo,
+        path,
+        ref,
+        deadline
+      )
+      when is_binary(owner) and is_binary(repo) and is_binary(path) do
+    with true <- valid_github_repo?(owner, repo),
+         {:ok, clean_path} <- sanitize_github_path(path),
+         {:ok, params} <- github_ref_params(ref),
+         encoded_path =
+           clean_path
+           |> String.split("/")
+           |> Enum.map_join("/", &URI.encode_www_form/1),
+         url = "https://api.github.com/repos/#{owner}/#{repo}/contents/#{encoded_path}",
+         {:ok, body} <-
+           member_github_request(
+             workspace,
+             user_id,
+             source,
+             "github_contents",
+             {:get, url, [params: params]},
+             deadline
+           ),
+         {:ok, decoded} <- decode_github_file(body) do
+      {:ok, decoded}
+    else
+      false -> {:error, :invalid_github_query}
+      error -> error
+    end
+  end
+
+  def github_file(_, _, _, _, _, _, _, _), do: {:error, :invalid_github_query}
+
+  defp member_github_request(workspace, user_id, source, kind, req_spec, deadline) do
+    with {:ok, identity} <-
+           CommaWeb.RecommendationMemberIdentity.resolve(workspace, user_id, source),
+         {:ok, token} <- member_token(workspace, identity, "github"),
+         {:ok, data} <-
+           RecommendationMemberRead.request(deadline, fn ->
+             request(kind, token, req_spec)
+           end),
+         {:ok, ^identity} <-
+           CommaWeb.RecommendationMemberIdentity.resolve(workspace, user_id, source) do
+      {:ok, data}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :member_source_changed}
+    end
+  end
+
+  defp valid_github_repo?(owner, repo) do
+    Regex.match?(@github_segment_re, owner) and Regex.match?(@github_segment_re, repo) and
+      owner not in [".", ".."] and repo not in [".", ".."]
+  end
+
+  defp workflow_runs_url(owner, repo, nil),
+    do: {:ok, "https://api.github.com/repos/#{owner}/#{repo}/actions/runs"}
+
+  defp workflow_runs_url(owner, repo, workflow) when is_binary(workflow) do
+    trimmed = String.trim(workflow)
+
+    cond do
+      trimmed == "" ->
+        {:ok, "https://api.github.com/repos/#{owner}/#{repo}/actions/runs"}
+
+      Regex.match?(~r/^[A-Za-z0-9_.-]{1,120}$/, trimmed) and trimmed not in [".", ".."] ->
+        {:ok,
+         "https://api.github.com/repos/#{owner}/#{repo}/actions/workflows/#{URI.encode_www_form(trimmed)}/runs"}
+
+      true ->
+        {:error, :invalid_github_query}
+    end
+  end
+
+  defp workflow_runs_url(_owner, _repo, _other), do: {:error, :invalid_github_query}
+
+  defp sanitize_github_path(path) do
+    trimmed = path |> String.trim() |> String.trim_leading("/")
+    segments = String.split(trimmed, "/")
+
+    cond do
+      trimmed == "" or byte_size(trimmed) > 240 ->
+        {:error, :invalid_github_query}
+
+      Enum.any?(segments, &(&1 in ["", ".", ".."])) ->
+        {:error, :invalid_github_query}
+
+      Regex.match?(~r/(?:^|\/)\.env(?:\.|$)|\.(?:pem|key|p12|jks|keystore|pfx)$/i, trimmed) ->
+        {:error, :invalid_github_query}
+
+      true ->
+        {:ok, trimmed}
+    end
+  end
+
+  defp github_ref_params(nil), do: {:ok, []}
+  defp github_ref_params(""), do: {:ok, []}
+
+  defp github_ref_params(ref) when is_binary(ref) do
+    trimmed = String.trim(ref)
+
+    if Regex.match?(@github_ref_re, trimmed) and not String.contains?(trimmed, ".."),
+      do: {:ok, [ref: trimmed]},
+      else: {:error, :invalid_github_query}
+  end
+
+  defp github_ref_params(_other), do: {:error, :invalid_github_query}
+
+  defp decode_github_file(%{"type" => "file", "size" => size})
+       when is_integer(size) and size > @github_max_file_bytes do
+    {:error, :file_too_large}
+  end
+
+  defp decode_github_file(
+         %{"type" => "file", "encoding" => "base64", "content" => encoded} = body
+       )
+       when is_binary(encoded) do
+    cleaned = String.replace(encoded, ~r/\s+/, "")
+
+    with true <- byte_size(cleaned) <= div(@github_max_file_bytes * 4, 3) + 8,
+         {:ok, raw} <- Base.decode64(cleaned),
+         true <- byte_size(raw) <= @github_max_file_bytes and String.valid?(raw) do
+      {:ok,
+       %{
+         "path" => body["path"],
+         "sha" => body["sha"],
+         "size" => byte_size(raw),
+         "html_url" => body["html_url"],
+         "text" => raw
+       }}
+    else
+      _ -> {:error, :invalid_provider_response}
+    end
+  end
+
+  defp decode_github_file(_body), do: {:error, :invalid_provider_response}
+
   @doc """
   The member's own Slack messages through the source's managed grant, as
   `CommaWeb.RecommendationSlackMemberSource.own_messages/3` reads them.
@@ -1250,6 +1501,13 @@ defmodule CommaWeb.RecommendationOAuthSource do
 
   defp normalize("github_runs", %{"workflow_runs" => runs} = body) when is_list(runs),
     do: {:ok, body}
+
+  defp normalize("github_jobs", %{"jobs" => jobs} = body) when is_list(jobs),
+    do: {:ok, body}
+
+  defp normalize("github_contents", %{"type" => "file", "content" => content} = body)
+       when is_binary(content),
+       do: {:ok, body}
 
   defp normalize("github_object", %{"html_url" => url} = body) when is_binary(url),
     do: {:ok, body}

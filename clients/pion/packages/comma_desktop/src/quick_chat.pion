@@ -178,8 +178,9 @@ let quick_chat_what : String = "quick-chat:main"
 pub struct QuickChat {
   bridge : comma_bridge::Bridge
   book : comma_host::WindowBook
-  shortcut : Option[QuickChatShortcut]
-  tap : ModifierTap
+  // (changed while it runs: Settings › Keyboard shortcuts, `QuickChat::rebind`)
+  mut shortcut : Option[QuickChatShortcut]
+  mut tap : ModifierTap
   mut mods : Int
   mut last_input : Double
   pub mut opened : Int
@@ -202,6 +203,25 @@ pub fn install_quick_chat(bridge : comma_bridge::Bridge, book : comma_host::Wind
 }
 
 ///|
+/// Its shortcut changed while it runs (Settings › Keyboard shortcuts): a chord registered in place of the one before
+/// (whether the system gave it), a double tap of another modifier followed from the next change of the modifiers.
+pub fn QuickChat::rebind(self : QuickChat, shortcut : Option[QuickChatShortcut]) -> Bool {
+  if shortcut == self.shortcut {
+    return true
+  }
+  match self.shortcut {
+    Some(QuickChatShortcut::Chord(_)) => hostapi::hotkey_clear(quick_chat_hotkey)
+    _ => ()
+  }
+  self.shortcut = shortcut
+  self.tap = ModifierTap::new()
+  match shortcut {
+    Some(QuickChatShortcut::Chord(keys)) => hostapi::hotkey_set(quick_chat_hotkey, keys)
+    _ => true
+  }
+}
+
+///|
 /// A global shortcut the host said (`mbui.hotkey`'s JSON, handed on by the shell, which owns that channel): whether it
 /// was Quick Chat's (then it opened).
 pub fn QuickChat::hotkey_said(self : QuickChat, json : String) -> Bool {
@@ -218,11 +238,13 @@ pub fn QuickChat::hotkey_said(self : QuickChat, json : String) -> Bool {
 ///|
 /// The main window's root followed: its modifiers (a double tap) and its keys' releases (input that makes a chord).
 pub fn QuickChat::follow(self : QuickChat, root : view::View) -> Unit {
-  let modifier = match self.shortcut {
-    Some(QuickChatShortcut::TapOf(m)) => m
-    _ => return
-  }
-  root.reacts(fn() { ui::key_modifiers() }, fn(now : Int) { self.modifiers_now(now, hostapi::now() / 1000.0, modifier) }, at_start=false)
+  // (the modifier as the shortcut says it at each change: a rebound one counts from then on)
+  root.reacts(fn() { ui::key_modifiers() }, fn(now : Int) {
+    match self.shortcut {
+      Some(QuickChatShortcut::TapOf(m)) => self.modifiers_now(now, hostapi::now() / 1000.0, m)
+      _ => self.mods = now
+    }
+  }, at_start=false)
   let _ = ui::on_window_key_up(fn(_code : Int, _mods : Int) -> Bool {
     self.input_at(hostapi::now() / 1000.0)
     false
@@ -264,7 +286,7 @@ pub fn QuickChat::open(self : QuickChat) -> Unit {
     return
   }
   self.opened = self.opened + 1
-  let _ = self.book.show(quick_chat_what, "Quick Chat", w=560.0, h=164.0, min_w=420.0, min_h=120.0)
+  let _ = self.book.show(quick_chat_what, "Quick Chat", w=560.0, h=quick_chat_line_h, min_w=420.0, min_h=quick_chat_line_h)
 }
 
 ///|
@@ -276,17 +298,25 @@ pub fn QuickChat::send(self : QuickChat, words : String) -> Unit {
   }
   self.sent = self.sent + 1
   self.bridge.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
-  self.bridge.act(comma_app_state::AppAction::Send(t))
+  self.bridge.act(comma_app_state::AppAction::SendTo("home", t))
   hostapi::window_set_visible(0, true)
   let _ = hostapi::window_front_id(0)
   self.book.close(quick_chat_what)
 }
 
-// The floating window: the compact composer on the app's ground, Escape closing it.
+// The floating window's height with one line of words: the composer's 38 pill (`h-9` row in its 1px border) and `md`
+// over and under it.
+let quick_chat_line_h : Double = 38.0 + 2.0 * comma_tokens::space_md
+
+// The floating window: the compact composer at its foot on the app's ground, `md` round it, its own layer for the
+// composer's menu, tooltips, editing menu and file preview (none of the main window's), Escape closing it. Its files
+// are Home's composer's (the thread it sends to), never the main window's open Task's.
 fn QuickChat::window_tree(self : QuickChat, root : view::View) -> Unit {
   let field = ui::Field::new()
-  let _ = root.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_window })).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
-  let _ = comma_app::compact_composer(root, field, fn(words : String) { self.send(words) }, placeholder=comma_app::en_zh("Ask Comma anything", "向 Comma 提问"), model=self.bridge.model, keeps_draft=false)
+  let _ = root.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_window })).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md))).lies_along(view::Live::Is(view::Lies::End))
+  let layer = comma_app::own_layer(root, None)
+  comma_app::set_chat_layer(layer)
+  let _ = comma_app::compact_composer(root, field, fn(words : String) { self.send(words) }, placeholder=comma_app::en_zh("Ask Comma anything", "向 Comma 提问"), model=self.bridge.model, thread="home", keeps_draft=false)
   let _ = root.on_key(fn(k : view::Key) -> Bool {
     if k.code == ui::key_escape {
       self.book.close(quick_chat_what)

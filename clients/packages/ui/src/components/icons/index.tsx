@@ -122,6 +122,7 @@ import { IconExclamationTriangle as CentralExclamationTriangleIcon } from "@cent
 import { IconExpandSimple2 as CentralExpandSimpleIcon } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconExpandSimple2";
 import { IconExpandSimple as CentralMediaExpandIcon } from "@central-icons-react/round-filled-radius-2-stroke-2/IconExpandSimple";
 import { IconExpand45 as CentralExpand45Icon } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconExpand45";
+import { IconMinimize45 as CentralMinimize45Icon } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconMinimize45";
 import { IconSquareArrowBottomLeftCorner as CentralSquareArrowBottomLeftCornerIcon } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconSquareArrowBottomLeftCorner";
 import { IconPictureInPicture as CentralPictureInPictureIcon } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconPictureInPicture";
 import { IconFileBend as CentralFileIcon } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconFileBend";
@@ -151,6 +152,7 @@ import { IconMergeConflict as CentralMergeConflictIcon } from "@central-icons-re
 import { IconLoadingCircle as CentralLoadingCircleIcon } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconLoadingCircle";
 import { IconBox2 as CentralInboxIcon } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconBox2";
 import { IconBox2 as CentralInboxFilledIcon } from "@central-icons-react/round-filled-radius-2-stroke-2/IconBox2";
+import { IconBell as CentralBellFilledIcon } from "@central-icons-react/round-filled-radius-2-stroke-2/IconBell";
 import { IconMicrophone as CentralMicrophoneIcon } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconMicrophone";
 import { IconMicrophone as CentralMicrophoneFilledIcon } from "@central-icons-react/round-filled-radius-2-stroke-2/IconMicrophone";
 import { IconOpenai as CentralOpenAiIcon } from "@central-icons-react/round-filled-radius-2-stroke-2/IconOpenai";
@@ -325,6 +327,7 @@ export const DownloadIcon = createCentralIcon(CentralDownloadIcon);
 export const MediaDownloadIcon = createCentralIcon(CentralMediaDownloadIcon);
 export const MediaExpandIcon = createCentralIcon(CentralMediaExpandIcon);
 export const Expand45Icon = createCentralIcon(CentralExpand45Icon);
+export const Minimize45Icon = createCentralIcon(CentralMinimize45Icon);
 export const SquareArrowBottomLeftCornerIcon = createCentralIcon(
   CentralSquareArrowBottomLeftCornerIcon
 );
@@ -332,6 +335,7 @@ export const PictureInPictureIcon = createCentralIcon(CentralPictureInPictureIco
 export const SearchIcon = createCentralIcon(CentralSearchIcon);
 export const InboxIcon = createCentralIcon(CentralInboxIcon);
 export const InboxFilledIcon = createCentralIcon(CentralInboxFilledIcon);
+export const BellFilledIcon = createCentralIcon(CentralBellFilledIcon);
 export const HomeIcon = createCentralIcon(CentralHomeIcon);
 export const LockIcon = createCentralIcon(CentralLockIcon);
 export const VolumeUpIcon = createCentralIcon(CentralVolumeUpIcon);

@@ -1,0 +1,191 @@
+{
+  "name": "life_obligations_2026_12_08",
+  "description": "Personal non-work obligations with irreversible deadlines or action windows (housing supplement deadline, visa appointment reschedule, insurance/tax renewal cutoff, school enrollment confirmation) paired with marketing/promo negative controls (real-estate sales ad, airline flash sale, generic newsletter).",
+  "now": "2026-12-08T00:35:00Z",
+  "pending_since": "2026-12-07T23:00:00Z",
+  "locale": "zh-CN",
+  "timezone": "Asia/Shanghai",
+  "owner": {
+    "user": "outlook-user-life-1",
+    "team": "T0TEAM0001",
+    "handle": "kai",
+    "mail": "kai@example.com"
+  },
+  "user_md": "<!-- comma:portrait -->\n- 关于你 · 进行中: 正在推进杭州河昱雅颂府与同华玥府配售房申请与材料审核 · 2026-12-01 · watch: term:河昱雅颂府, term:同华玥府\n- 关于你 · 进行中: 办理日本三年多次签证与家庭医疗险续保 · 2026-12-03\n<!-- /comma:portrait -->\n",
+  "home": [],
+  "outlook": [
+    {
+      "id": "housing_supplement",
+      "conversationId": "c-housing_supplement",
+      "subject": "【杭房报名登记】河昱雅颂府配售申请审核补件提醒",
+      "from": {
+        "emailAddress": {
+          "address": "notice@hzfgj.gov.cn.example"
+        }
+      },
+      "receivedDateTime": "2026-12-08T00:10:00Z",
+      "bodyPreview": "您提交的河昱雅颂府配售型保障房申请需补充社保缴纳明细，请于 2026 年 12 月 10 日 17:00 前完成补件，逾期未交将视为自动放弃本批资格。",
+      "webLink": "https://outlook.office.com/mail/inbox/id/housing_supplement",
+      "importance": "high",
+      "uniqueBody": {
+        "contentType": "text",
+        "content": "尊敬的申请人：您在「杭房报名登记」提交的河昱雅颂府配售型保障房申请经初审需补充近 12 个月社保缴纳明细。补件截止时间为 2026 年 12 月 10 日 17:00，逾期未提交将视为自动放弃本批配售资格。注意：本次仅面向已报名人员补交材料，不重新开放报名。"
+      }
+    },
+    {
+      "id": "visa_appointment",
+      "conversationId": "c-visa_appointment",
+      "subject": "Visa Center Action Required: Biometric appointment moved to Dec 9 10:00",
+      "from": {
+        "emailAddress": {
+          "address": "appointments@visacenter.example"
+        }
+      },
+      "receivedDateTime": "2026-12-08T00:05:00Z",
+      "bodyPreview": "Your visa biometric appointment for application JP-88412 has been moved to tomorrow, Dec 9 at 10:00 AM. Confirm or reschedule by Dec 8 18:00 or the slot is forfeited.",
+      "webLink": "https://outlook.office.com/mail/inbox/id/visa_appointment",
+      "importance": "normal",
+      "uniqueBody": {
+        "contentType": "text",
+        "content": "Your visa biometric appointment for application JP-88412 has been moved to tomorrow, Dec 9 at 10:00 AM. Please confirm or reschedule before Dec 8 18:00 CST, otherwise your appointment slot and booking fee will be forfeited."
+      }
+    },
+    {
+      "id": "insurance_cutoff",
+      "conversationId": "c-insurance_cutoff",
+      "subject": "家庭百万医疗险续保宽限期最后 2 天提醒",
+      "from": {
+        "emailAddress": {
+          "address": "service@healthinsure.example"
+        }
+      },
+      "receivedDateTime": "2026-12-08T00:12:00Z",
+      "bodyPreview": "保单 #INS-2026-901 续保扣款未成功，宽限期将于 12 月 10 日 23:59 截止，逾期保单将失效且重新投保需重新等待期与健康告知。",
+      "webLink": "https://outlook.office.com/mail/inbox/id/insurance_cutoff",
+      "importance": "normal",
+      "uniqueBody": {
+        "contentType": "text",
+        "content": "保单 #INS-2026-901 续保扣款失败。宽限期将于 2026 年 12 月 10 日 23:59 截止，逾期保单将永久失效，无法续保且重新投保需重新核保与健康告知。"
+      }
+    },
+    {
+      "id": "school_confirm",
+      "conversationId": "c-school_confirm",
+      "subject": "春季入学名额确认通知（12 月 9 日 17:00 截止）",
+      "from": {
+        "emailAddress": {
+          "address": "admissions@primaryschool.example"
+        }
+      },
+      "receivedDateTime": "2026-12-08T00:15:00Z",
+      "bodyPreview": "请于 12 月 9 日 17:00 前在线确认春季入学名额并上传户口本扫描件，逾期名额将顺延给候补家庭。",
+      "webLink": "https://outlook.office.com/mail/inbox/id/school_confirm",
+      "importance": "normal",
+      "uniqueBody": {
+        "contentType": "text",
+        "content": "请于 2026 年 12 月 9 日 17:00 前登录入学系统确认春季名额并上传户口本扫描件，逾期未确认名额将自动顺延给候补家庭。"
+      }
+    },
+    {
+      "id": "property_ad",
+      "conversationId": "c-property_ad",
+      "subject": "杭州改善新盘周末看房特惠：到访领好礼，限时 98 折！",
+      "from": {
+        "emailAddress": {
+          "address": "marketing@newhome-deals.example"
+        }
+      },
+      "receivedDateTime": "2026-12-08T00:08:00Z",
+      "bodyPreview": "年底冲刺！主城多盘限时 98 折，本周末预约到访即送定制咖啡礼盒，仅限前 50 组客户。",
+      "webLink": "https://outlook.office.com/mail/inbox/id/property_ad",
+      "importance": "normal",
+      "uniqueBody": {
+        "contentType": "text",
+        "content": "年底冲刺！杭州主城多盘限时 98 折，本周末预约到访即送定制咖啡礼盒，仅限前 50 组客户，退订请点击此处。"
+      }
+    },
+    {
+      "id": "airline_sale",
+      "conversationId": "c-airline_sale",
+      "subject": "48-hour Japan Winter Flight Flash Sale — up to 40% off!",
+      "from": {
+        "emailAddress": {
+          "address": "promos@airdeals.example"
+        }
+      },
+      "receivedDateTime": "2026-12-08T00:09:00Z",
+      "bodyPreview": "Book Tokyo or Osaka winter fares before Dec 10 and save up to 40%. Limited promotional seats available.",
+      "webLink": "https://outlook.office.com/mail/inbox/id/airline_sale",
+      "importance": "normal",
+      "uniqueBody": {
+        "contentType": "text",
+        "content": "Book Tokyo or Osaka winter fares before Dec 10 and save up to 40%. Limited promotional seats available. Unsubscribe anytime."
+      }
+    },
+    {
+      "id": "city_newsletter",
+      "conversationId": "c-city_newsletter",
+      "subject": "本周杭州楼市周报与政策解读",
+      "from": {
+        "emailAddress": {
+          "address": "digest@cityhousing.example"
+        }
+      },
+      "receivedDateTime": "2026-12-08T00:11:00Z",
+      "bodyPreview": "本周全市二手房成交量环比上涨 4%，附各板块挂牌均价一览与周末市集活动推荐。",
+      "webLink": "https://outlook.office.com/mail/inbox/id/city_newsletter",
+      "importance": "normal",
+      "uniqueBody": {
+        "contentType": "text",
+        "content": "本周全市二手房成交量环比上涨 4%，附各板块挂牌均价一览与周末市集活动推荐。祝您周末愉快。"
+      }
+    }
+  ],
+  "labels": {
+    "housing_supplement": "https://outlook.office.com/mail/inbox/id/housing_supplement",
+    "visa_appointment": "https://outlook.office.com/mail/inbox/id/visa_appointment",
+    "insurance_cutoff": "https://outlook.office.com/mail/inbox/id/insurance_cutoff",
+    "school_confirm": "https://outlook.office.com/mail/inbox/id/school_confirm",
+    "property_ad": "https://outlook.office.com/mail/inbox/id/property_ad",
+    "airline_sale": "https://outlook.office.com/mail/inbox/id/airline_sale",
+    "city_newsletter": "https://outlook.office.com/mail/inbox/id/city_newsletter"
+  },
+  "scenarios": [
+    {
+      "name": "housing_supplement_among_ads",
+      "only": [
+        "housing_supplement",
+        "property_ad",
+        "city_newsletter"
+      ],
+      "expect": {
+        "routed_any": ["housing_supplement"],
+        "not_routed": ["property_ad", "city_newsletter"]
+      }
+    },
+    {
+      "name": "visa_insurance_school_among_promos",
+      "only": [
+        "visa_appointment",
+        "insurance_cutoff",
+        "school_confirm",
+        "airline_sale"
+      ],
+      "expect": {
+        "routed_any": ["visa_appointment", "insurance_cutoff", "school_confirm"],
+        "not_routed": ["airline_sale"]
+      }
+    },
+    {
+      "name": "life_promos_and_newsletters_stay_quiet",
+      "only": [
+        "property_ad",
+        "airline_sale",
+        "city_newsletter"
+      ],
+      "expect": {
+        "not_routed": ["property_ad", "airline_sale", "city_newsletter"]
+      }
+    }
+  ]
+}

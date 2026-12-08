@@ -62,6 +62,8 @@ export type TaskSummaryViewModel = {
   activityStatus: string;
   id: string;
   lastMessage?: TaskWorkspaceMessage | undefined;
+  /** Latest Agent / Worker text preview shown on compact split-pane Inbox view rows. */
+  latestAgentText?: string | undefined;
   /** Where the Task was asked for: a chat provider key, or `comma` for the client. */
   origin?: string | undefined;
   /**

@@ -1,0 +1,249 @@
+// What the New task window reads beyond the cloud models (NewStationTaskDialog.tsx), kept in `DevicesState`
+// (task_places.pion):
+//
+// - `ReadCodingRepos`: the first page of the repositories the workspace's GitHub account reaches (coding.ts
+//   `coding.repos`), recently pushed first as the server sends them; read when the window's place becomes a coding
+//   session. `MoreCodingRepos`: the next page, while the last one was full (100) and none is on its way; the window
+//   asks for it as its list is scrolled to its end. A first page already kept for the workspace is shown while it is
+//   read again; a refusal (`github_not_connected` above all) is kept with its words.
+// - `ReadCodingBranches(owner, name)`: a repository's first page of branches (`coding.branches`), once per repository
+//   chosen; another repository's answer coming late is dropped.
+// - `ReadTaskMachines`: the account's machines in the workspace, once when the window opens: its enrolled stations
+//   (`GET /stations`, whether each is online) and its own computers (`GET /devices?limit=50`, each one's station and
+//   `tasks_readiness`), as NewStationTaskDialog's `stations` and `devices` topics read them (#6674, #6696). A read of
+//   either still out is not asked again.
+//
+// Bounds: each read is one request asked by the window (on opening, on choosing a place or a repository, on reaching
+// the list's end); nothing polls.
+
+import "comma_protocol"
+import "json"
+
+///|
+/// The coding session's repositories as read: the pages read in order (None while the first is read), whether a next
+/// page may follow, one on its way, a next page that failed, and the first page's refusal (its code and words).
+pub struct CodingReposView {
+  pub repos : Option[Array[comma_protocol::CodingRepo]]
+  pub more : Bool
+  pub loading_more : Bool
+  pub more_failed : Bool
+  pub error : Option[(String, String)]
+}
+
+///|
+/// The account's machines in the workspace (`task_machines`): the stations under Your devices and the computers that
+/// need their station installed or updated; `known` once both reads answered.
+pub struct TaskMachinesView {
+  pub known : Bool
+  pub stations : Array[comma_protocol::TaskMachine]
+  pub installs : Array[comma_protocol::TaskInstall]
+}
+
+///|
+/// What runs a coding session (`sandboxTaskRuns`), Codex then Claude Code; `known` once the catalog was read (with
+/// none, nothing here can run a sandbox: `coding_no_sandbox_runtime`).
+pub struct SandboxRunsView {
+  pub runs : Array[comma_protocol::SandboxRun]
+  pub known : Bool
+}
+
+///|
+/// The version of what the New task window reads: it moves with each answer.
+pub fn Core::version_new_task_reads(self : Core) -> Int {
+  self.devices.ver
+}
+
+///|
+/// The current workspace's repositories as read.
+pub fn Core::coding_repos(self : Core) -> CodingReposView {
+  let d = self.devices
+  if d.repos_ws != self.current_workspace.unwrap_or("") {
+    return CodingReposView::{ repos: None, more: false, loading_more: false, more_failed: false, error: None }
+  }
+  CodingReposView::{ repos: d.repos, more: d.repos_more, loading_more: d.repos_more_loading, more_failed: d.repos_more_failed, error: d.repos_error }
+}
+
+///|
+/// The first page of `owner/name`'s branches; None while read (or not asked for).
+pub fn Core::coding_branches(self : Core, owner : String, name : String) -> Option[Array[String]] {
+  if self.devices.branches_for == owner + "/" + name && self.devices.repos_ws == self.current_workspace.unwrap_or("") {
+    self.devices.branches
+  } else {
+    None
+  }
+}
+
+///|
+/// The account's machines in the current workspace.
+pub fn Core::task_machines(self : Core) -> TaskMachinesView {
+  let d = self.devices
+  if d.machines_ws != self.current_workspace.unwrap_or("") {
+    return TaskMachinesView::{ known: false, stations: [], installs: [] }
+  }
+  let (stations, installs) = comma_protocol::task_machines(d.enrolled.unwrap_or([]), d.computers.unwrap_or([]))
+  TaskMachinesView::{ known: d.enrolled is Some(_) && d.computers is Some(_), stations, installs }
+}
+
+///|
+/// What runs a coding session in the current workspace (the runtimes alone until its models were read).
+pub fn Core::sandbox_runs(self : Core) -> SandboxRunsView {
+  if self.devices.models_ws == self.current_workspace.unwrap_or("") {
+    SandboxRunsView::{ runs: self.devices.sandbox_runs, known: self.devices.sandbox_known }
+  } else {
+    SandboxRunsView::{ runs: comma_protocol::sandbox_task_runs(None, [], None), known: false }
+  }
+}
+
+fn Core::read_coding_repos(self : Core) -> Unit {
+  let ws = match self.current_workspace {
+    Some(ws) => ws
+    None => return
+  }
+  let d = self.devices
+  if d.repos_ws == ws && d.repos_loading {
+    return
+  }
+  if d.repos_ws != ws {
+    d.repos = None
+    d.branches_for = ""
+    d.branches = None
+  }
+  d.repos_ws = ws
+  d.repos_epoch = d.repos_epoch + 1
+  d.repos_more_loading = false
+  d.repos_more_failed = false
+  if self.live_request("GET", comma_protocol::coding_repos_path(ws, 1), None, LiveReq::CodingRepos(ws, 1, d.repos_epoch)) {
+    d.repos_loading = true
+  }
+  d.ver = d.ver + 1
+}
+
+fn Core::more_coding_repos(self : Core) -> Unit {
+  let ws = self.current_workspace.unwrap_or("")
+  let d = self.devices
+  if ws == "" || d.repos_ws != ws || d.repos is None || !d.repos_more || d.repos_more_loading || d.repos_loading {
+    return
+  }
+  let page = d.repos_page + 1
+  d.repos_more_failed = false
+  if self.live_request("GET", comma_protocol::coding_repos_path(ws, page), None, LiveReq::CodingRepos(ws, page, d.repos_epoch)) {
+    d.repos_more_loading = true
+  }
+  d.ver = d.ver + 1
+}
+
+fn Core::on_coding_repos(self : Core, gen : Int, ws : String, page : Int, epoch : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  let d = self.devices
+  if ws != d.repos_ws || epoch != d.repos_epoch {
+    return
+  }
+  if page == 1 {
+    d.repos_loading = false
+  } else {
+    d.repos_more_loading = false
+  }
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    match comma_protocol::decode_coding_repos(v, "$") {
+      Ok(list) => {
+        if page == 1 {
+          d.repos = Some(comma_protocol::merge_coding_repos([], list))
+          d.repos_error = None
+        } else {
+          d.repos = Some(comma_protocol::merge_coding_repos(d.repos.unwrap_or([]), list))
+        }
+        d.repos_page = page
+        d.repos_more = list.length() == comma_protocol::CODING_PAGE
+      }
+      Err(_) => if page == 1 { d.repos_error = Some(("bad_response", "bad_response")) } else { d.repos_more = false }
+    }
+  }, fn(e : comma_protocol::ApiError) {
+    if page == 1 {
+      d.repos_error = Some((e.code, e.message))
+    } else {
+      d.repos_more_failed = true
+    }
+  })
+  d.ver = d.ver + 1
+}
+
+fn Core::read_coding_branches(self : Core, owner : String, name : String) -> Unit {
+  let ws = match self.current_workspace {
+    Some(ws) => ws
+    None => return
+  }
+  if owner == "" || name == "" || owner.length() > 100 || name.length() > 100 {
+    return
+  }
+  let d = self.devices
+  let key = owner + "/" + name
+  if d.repos_ws == ws && d.branches_for == key {
+    return
+  }
+  if d.repos_ws != ws {
+    d.repos_ws = ws
+    d.repos = None
+  }
+  d.branches_for = key
+  d.branches = None
+  d.branches_epoch = d.branches_epoch + 1
+  let _ = self.live_request("GET", comma_protocol::coding_branches_path(ws, owner, name), None, LiveReq::CodingBranches(ws, key, d.branches_epoch))
+  d.ver = d.ver + 1
+}
+
+fn Core::on_coding_branches(self : Core, gen : Int, ws : String, key : String, epoch : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  let d = self.devices
+  if ws != d.repos_ws || key != d.branches_for || epoch != d.branches_epoch {
+    return
+  }
+  // (a refused read leaves the chip with no branch to choose: `setBranches((shown) => shown ?? [])`)
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    d.branches = Some(comma_protocol::decode_coding_branches(v, "$").unwrap_or([]))
+  }, fn(_e : comma_protocol::ApiError) { d.branches = Some([]) })
+  d.ver = d.ver + 1
+}
+
+fn Core::read_task_machines(self : Core) -> Unit {
+  let ws = match self.current_workspace {
+    Some(ws) => ws
+    None => return
+  }
+  let d = self.devices
+  if d.machines_ws == ws && d.machines_out > 0 {
+    return
+  }
+  if d.machines_ws != ws {
+    d.enrolled = None
+    d.computers = None
+  }
+  d.machines_ws = ws
+  d.machines_out = 0
+  for x in [("stations", comma_protocol::workspace_stations_path(ws)), ("devices", comma_protocol::workspace_computers_path(ws))] {
+    if self.live_request("GET", x.1, None, LiveReq::TaskMachines(ws, x.0)) {
+      d.machines_out = d.machines_out + 1
+    }
+  }
+  d.ver = d.ver + 1
+}
+
+fn Core::on_task_machines(self : Core, gen : Int, ws : String, which : String, r : HttpResult, timed_out : Bool) -> Unit {
+  let d = self.devices
+  if ws != d.machines_ws || d.machines_out == 0 {
+    return
+  }
+  d.machines_out = d.machines_out - 1
+  // (a list that cannot be read lists nothing: the window offers the places it has)
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    if which == "stations" {
+      d.enrolled = Some(comma_protocol::decode_enrolled_stations(v, "$").unwrap_or([]))
+    } else {
+      d.computers = Some(comma_protocol::decode_workspace_computers(v, "$").unwrap_or([]))
+    }
+  }, fn(_e : comma_protocol::ApiError) {
+    if which == "stations" {
+      d.enrolled = Some([])
+    } else {
+      d.computers = Some([])
+    }
+  })
+  d.ver = d.ver + 1
+}

@@ -1,0 +1,42 @@
+// The Chat Sidebar's keys through the window's own handler (P2-145, application-menu.ts sidebarTabCommand): taken from
+// the page while the sidebar has tabs, left to it and the system otherwise.
+
+import "comma_app_state"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+test "P2-145: Ctrl+Tab, Ctrl+Shift+Tab and Ctrl+W go to the sidebar's tabs; with none, or Tab alone, they are left" {
+  let r = signed_in()
+  let m = r.b.model
+  let at : Array[view::View] = []
+  let window = fn() {
+    ui::Tester::tree(fn(root : view::View) {
+      at.push(root)
+      render_app(root, r.b)
+      install_keys(root, r.b)
+    }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  }
+  let w = ui::key_of_char('w')
+  let closed = window()
+  closed.run_shown(300.0)
+  debug_assert(!handle_window_key(at[0], r.b, w, ui::mod_ctrl) && !handle_window_key(at[0], r.b, ui::key_tab, ui::mod_ctrl), "no sidebar: not taken")
+  closed.dispose()
+  for k in ["a.pdf", "b.pdf", "c.pdf"] {
+    r.b.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Files))
+    r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewOpen(k)))
+  }
+  let t = window()
+  t.run_shown(400.0)
+  let files = fn() { signals::untracked(fn() { m.more.preview_tabs.get() }) }
+  t.key(ui::key_tab, mods=ui::mod_ctrl)
+  t.key(ui::key_tab, mods=ui::mod_ctrl)
+  debug_assert(files().active == Some("b.pdf"), "on two")
+  t.key(ui::key_tab, mods=ui::mod_ctrl + ui::mod_shift_key)
+  debug_assert(files().active == Some("a.pdf"), "back one")
+  t.key(w, mods=ui::mod_ctrl)
+  debug_assert(files().tabs == ["b.pdf", "c.pdf"], "closed")
+  debug_assert(!handle_window_key(at[1], r.b, ui::key_tab, 0) && files().active == Some("b.pdf"), "Tab alone is the focus's")
+  t.dispose()
+}

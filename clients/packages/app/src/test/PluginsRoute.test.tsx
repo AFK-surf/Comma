@@ -44,6 +44,7 @@ import { PluginsRoute } from "../components/plugins/PluginsRoute";
 const harness = vi.hoisted(() => ({
   navigate: vi.fn(),
   openNativePlatformExternalUrl: vi.fn(),
+  useRealUserActionOpen: false,
 }));
 
 vi.mock("@tanstack/react-router", async (importOriginal) => ({
@@ -51,10 +52,25 @@ vi.mock("@tanstack/react-router", async (importOriginal) => ({
   useNavigate: () => harness.navigate,
 }));
 
-vi.mock("../nativePlatformActions", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../nativePlatformActions")>()),
-  openNativePlatformExternalUrl: harness.openNativePlatformExternalUrl,
-}));
+vi.mock("../nativePlatformActions", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../nativePlatformActions")>();
+  return {
+    ...actual,
+    openNativePlatformExternalUrl: harness.openNativePlatformExternalUrl,
+    openNativePlatformExternalUrlFromUserAction: (
+      resolveUrl: () => Promise<string | undefined>,
+      options?: { optional?: boolean }
+    ) => {
+      if (harness.useRealUserActionOpen) {
+        return actual.openNativePlatformExternalUrlFromUserAction(resolveUrl, options);
+      }
+      return resolveUrl().then(async (url) => {
+        if (url) await harness.openNativePlatformExternalUrl(url);
+        return undefined;
+      });
+    },
+  };
+});
 
 const WS = "wsp_1";
 
@@ -2517,5 +2533,295 @@ describe("PluginsRoute Google Colab", () => {
     // One-way Monoid integration: no reverse notification controls or inline task list
     expect(screen.queryByRole("heading", { name: "Notifications" })).toBeNull();
     expect(screen.queryByRole("heading", { name: "Monoid tasks" })).toBeNull();
+  });
+
+  it("shows connected account labels, reauthorized toast, and openExternal failure toast for personal sources", async () => {
+    const user = setupUser();
+    const googlePlugin: CommaPlugin = {
+      brand: "google",
+      category: "Integrations",
+      description: "Gmail and Google Calendar.",
+      id: "google",
+      installed: true,
+      locked: false,
+      mcps: [{ id: "mcp-google", name: "google-workspace" }],
+      name: "Google Workspace",
+      skills: [],
+      summary: "Gmail and Google Calendar.",
+    };
+    script.catalog = [googlePlugin];
+    script.personalSources = {
+      sources: [
+        {
+          connectionId: "gmail-composio",
+          toolkit: "gmail",
+          kind: "composio",
+          state: "ready",
+          selectedAccountId: "ca_1",
+          accountLabels: ["lin@example.com"],
+          candidates: [],
+        },
+        {
+          connectionId: "googlecalendar-composio",
+          toolkit: "googlecalendar",
+          kind: "composio",
+          state: "ready",
+          selectedAccountId: "ca_2",
+          candidates: [],
+        },
+      ],
+      error: null,
+      confirmation: null,
+      pending: null,
+    };
+
+    render(
+      <>
+        <Toaster />
+        <PluginsRoute />
+      </>
+    );
+    await flush();
+
+    await user.click(
+      screen.getByRole("button", { name: "View Google Workspace plugin details" })
+    );
+    await flush();
+
+    expect(screen.getByText("Ready · lin@example.com")).toBeVisible();
+
+    // Reauthorized notice surfaces a visible success toast naming the reconnected source.
+    notify({
+      kind: "reauthorized",
+      origin: "plugins",
+      plugin: "google",
+      connection: "gmail-composio",
+    });
+    await flush();
+    await flush();
+    expect(await screen.findByText("Reconnected Gmail.")).toBeVisible();
+
+    // Failing to open the browser during reconnect shows an error toast instead of staying silent.
+    answers["plugin.reauthorize"] = () => ({
+      authorizationUrl: "https://connect.composio.dev/googlecalendar",
+      authorizationState: "st-gcal-shell",
+    });
+    answers["plugin.cancel"] = () => null;
+    harness.openNativePlatformExternalUrl.mockRejectedValueOnce(
+      new Error("shell failed")
+    );
+
+    await user.click(screen.getByRole("button", { name: "Reconnect Google Calendar" }));
+    await flush();
+    await flush();
+    expect(await screen.findByText("Couldn’t reconnect this account.")).toBeVisible();
+    expect(core.sentTo("plugin.cancel")).toContainEqual({
+      plugin: "google",
+      workspace: WS,
+      state: "st-gcal-shell",
+    });
+  });
+
+  it("pre-opens a browser window on click and shows an error toast when Web blocks the reconnect popup", async () => {
+    const user = setupUser();
+    const googlePlugin: CommaPlugin = {
+      brand: "google",
+      category: "Integrations",
+      description: "Gmail and Google Calendar.",
+      id: "google",
+      installed: true,
+      locked: false,
+      mcps: [{ id: "mcp-google", name: "google-workspace" }],
+      name: "Google Workspace",
+      skills: [],
+      summary: "Gmail and Google Calendar.",
+    };
+    script.catalog = [googlePlugin];
+    script.personalSources = {
+      sources: [
+        {
+          connectionId: "gmail-composio",
+          toolkit: "gmail",
+          kind: "composio",
+          state: "ready",
+          selectedAccountId: "ca_1",
+          accountLabels: ["lin@example.com"],
+          candidates: [],
+        },
+        {
+          connectionId: "googlecalendar-composio",
+          toolkit: "googlecalendar",
+          kind: "composio",
+          state: "ready",
+          selectedAccountId: "ca_2",
+          candidates: [],
+        },
+      ],
+      error: null,
+      confirmation: null,
+      pending: null,
+    };
+
+    installNativeBridgeMock({ platform: "web" });
+    harness.useRealUserActionOpen = true;
+    const open = vi.spyOn(window, "open");
+
+    try {
+      render(
+        <>
+          <Toaster />
+          <PluginsRoute />
+        </>
+      );
+      await flush();
+
+      await user.click(
+        screen.getByRole("button", { name: "View Google Workspace plugin details" })
+      );
+      await flush();
+
+      // When popups are allowed, the blank window is reserved synchronously on click and navigated once the URL arrives.
+      const popup = {
+        close: vi.fn(),
+        location: { href: "about:blank" },
+        opener: {} as Window | null,
+      };
+      open.mockReturnValueOnce(popup as unknown as Window);
+      let resolveReauthorize!: (answer: PluginInstallAnswer) => void;
+      answers["plugin.reauthorize"] = () =>
+        new Promise<PluginInstallAnswer>((resolve) => {
+          resolveReauthorize = resolve;
+        });
+
+      await user.click(screen.getByRole("button", { name: "Reconnect Gmail" }));
+      expect(open).toHaveBeenCalledWith("about:blank", "_blank");
+      expect(popup.opener).toBeNull();
+      expect(popup.location.href).toBe("about:blank");
+
+      resolveReauthorize({
+        authorizationUrl: "https://connect.composio.dev/gmail",
+        authorizationState: "st-gmail-ok",
+      });
+      await flush();
+      await flush();
+      expect(popup.location.href).toBe("https://connect.composio.dev/gmail");
+      expect(popup.close).not.toHaveBeenCalled();
+
+      // When the browser blocks the popup (window.open returns null), reconnect shows an error toast and cancels polling.
+      open.mockReturnValueOnce(null);
+      answers["plugin.reauthorize"] = () => ({
+        authorizationUrl: "https://connect.composio.dev/googlecalendar",
+        authorizationState: "st-gcal-blocked",
+      });
+      answers["plugin.cancel"] = () => null;
+
+      await user.click(
+        screen.getByRole("button", { name: "Reconnect Google Calendar" })
+      );
+      await flush();
+      await flush();
+
+      expect(await screen.findByText("Couldn’t reconnect this account.")).toBeVisible();
+      expect(core.sentTo("plugin.cancel")).toContainEqual({
+        plugin: "google",
+        workspace: WS,
+        state: "st-gcal-blocked",
+      });
+    } finally {
+      open.mockRestore();
+      harness.useRealUserActionOpen = false;
+      Reflect.deleteProperty(globalThis, "commaNative");
+    }
+  });
+
+  it("scopes open-failure cancellation to the failed state and suppresses stale error toasts after switching rows", async () => {
+    const user = setupUser();
+    const googlePlugin: CommaPlugin = {
+      brand: "google",
+      category: "Integrations",
+      description: "Gmail and Google Calendar.",
+      id: "google",
+      installed: true,
+      locked: false,
+      mcps: [{ id: "mcp-google", name: "google-workspace" }],
+      name: "Google Workspace",
+      skills: [],
+      summary: "Gmail and Google Calendar.",
+    };
+    script.catalog = [googlePlugin];
+    script.personalSources = {
+      sources: [
+        {
+          connectionId: "gmail-composio",
+          toolkit: "gmail",
+          kind: "composio",
+          state: "ready",
+          selectedAccountId: "ca_1",
+          candidates: [],
+        },
+        {
+          connectionId: "googlecalendar-composio",
+          toolkit: "googlecalendar",
+          kind: "composio",
+          state: "ready",
+          selectedAccountId: "ca_2",
+          candidates: [],
+        },
+      ],
+      error: null,
+      confirmation: null,
+      pending: null,
+    };
+
+    answers["plugin.reauthorize"] = ({ connection }) =>
+      connection === "gmail-composio"
+        ? {
+            authorizationUrl: "https://connect.composio.dev/gmail",
+            authorizationState: "st-gmail-stale",
+          }
+        : {
+            authorizationUrl: "https://connect.composio.dev/googlecalendar",
+            authorizationState: "st-gcal-active",
+          };
+    answers["plugin.cancel"] = () => null;
+
+    let rejectGmailOpen!: (error: Error) => void;
+    harness.openNativePlatformExternalUrl
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectGmailOpen = reject;
+          })
+      )
+      .mockResolvedValueOnce(undefined);
+
+    render(
+      <>
+        <Toaster />
+        <PluginsRoute />
+      </>
+    );
+    await flush();
+
+    await user.click(
+      screen.getByRole("button", { name: "View Google Workspace plugin details" })
+    );
+    await flush();
+
+    // Start Gmail reconnect (its openExternal stays pending), then switch to Calendar reconnect.
+    await user.click(screen.getByRole("button", { name: "Reconnect Gmail" }));
+    await flush();
+    await user.click(screen.getByRole("button", { name: "Reconnect Google Calendar" }));
+    await flush();
+
+    // Now Gmail's delayed openExternal rejects: it sends only Gmail's state to cancel and shows no stale error toast.
+    rejectGmailOpen(new Error("delayed shell error"));
+    await flush();
+    await flush();
+
+    expect(core.sentTo("plugin.cancel")).toEqual([
+      { plugin: "google", workspace: WS, state: "st-gmail-stale" },
+    ]);
+    expect(screen.queryByText("Couldn’t reconnect this account.")).toBeNull();
   });
 });

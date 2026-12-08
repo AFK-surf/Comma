@@ -31,13 +31,23 @@ defmodule SalixAgent.Tools.Proactive do
       ),
       tool(
         "watch",
-        "Follow one matter the user asked about, such as a pull request, issue, page or thread, with the bundled proactive Loop. Slack, GitHub, Linear and Notion reads use the connected plugin MCP tool (mcp.slack.*, mcp.github.*, mcp.linear.*, mcp.notion.*) with a poll interval. Confirm the follow only after success. Comma already checks connected sources for new work; do not watch them again.\n\nDiscover read schemas with existing tools. Supply a stable key, source_ref, exact read recipe with a pinned account (or internal conversation), and either a provider trigger or a bounded poll interval of 1 minute to 24 hours. Plugin MCP, internal and Routine reads have no provider trigger. Optional related read binds a field from the primary result for a thread/context read. This is enrollment, not another Task or permission to write to a source.",
+        "Follow one matter the user asked about (a pull request, issue, thread, public notice, application, or page) or set a bounded implicit daily public web watch (`implicit: true`) for a concrete, high-stakes open decision the user is actively weighing in chat (e.g. housing lottery/supplement notice, visa, exam, school admission, tax/insurance deadline) with the bundled proactive Loop. Slack, GitHub, Linear and Notion reads use the connected plugin MCP tool (mcp.slack.*, mcp.github.*, mcp.linear.*, mcp.notion.*) with a poll interval. Confirm the follow only after success. Comma already checks connected sources for new arrivals; do not watch them again.\n\nDiscover read schemas with existing tools. Supply a stable key, source_ref, exact read recipe with a pinned account (or internal conversation), and either a provider trigger or a bounded poll interval of 1 minute to 24 hours. Plugin MCP, internal and Routine reads have no provider trigger. Implicit watches (`implicit: true`) accept only PII-free public web reads (`web.search` or official-host `web.read_pages`), require `poll_interval_ms: 86400000` (daily), auto-expire via `ends_at_ms` (default 30 days, max 90 days) and `max_runs` (default 6, max 10), are capped at 5 active per owner, and obey the automatic proactive switch and budgets. Optional related read binds a field from the primary result for a thread/context read. This is enrollment, not another Task or permission to write to a source.",
         %{
-          "key" => string(),
+          "key" => %{
+            "type" => "string",
+            "minLength" => 1,
+            "maxLength" => 80,
+            "pattern" => "^[a-z0-9_-]{1,80}$",
+            "description" =>
+              "Stable lowercase slug using only a-z, 0-9, _ or - (no colons or spaces)."
+          },
           "intent" => string(),
           "source_ref" => string(),
           "source" => read,
           "related" => read,
+          "implicit" => %{"type" => "boolean"},
+          "ends_at_ms" => %{"type" => "integer"},
+          "max_runs" => %{"type" => "integer", "minimum" => 1, "maximum" => 20},
           "poll_interval_ms" => %{
             "type" => "integer",
             "minimum" => 60_000,
@@ -148,6 +158,14 @@ defmodule SalixAgent.Tools.Proactive do
   defp hint(:invalid_proactive_watch),
     do:
       ". Check key (a-z, 0-9, _ or -), source_ref, intent, and either poll_interval_ms (60000-86400000) or a trigger."
+
+  defp hint(:implicit_watch_limit_reached),
+    do:
+      ". The user already has 5 active automatic follow-up watches. Retire an obsolete one with loop.delete before adding another."
+
+  defp hint(:invalid_implicit_watch),
+    do:
+      ". Implicit watches accept only PII-free public web reads (web.search or non-repost official web.read_pages), require poll_interval_ms 86400000 (daily), no trigger, ends_at_ms within 90 days, and max_runs 1..10."
 
   defp hint(:station_task_use_send_message),
     do:

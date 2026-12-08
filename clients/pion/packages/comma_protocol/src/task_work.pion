@@ -1,0 +1,1166 @@
+// What a Task's details and the sidebar's tabs ask of the server beyond the Task itself:
+// - a coding Task (a Task on a cloud sandbox of its own with a GitHub repository checked out): its changes, its pull
+//   request opened, edited, merged and read, its terminal and its screen (core coding.ts, coding-wire.ts;
+//   router.ex:3313 `…/coding/sessions/:task/changes` to :3373 `…/screen`, CommaWeb.Coding.Endpoints);
+// - a Task together's folder, and in a Team Workspace's the read-only snapshots in it: GitHub repositories
+//   (repo-snapshots.ts; router.ex:2988, CommaWeb.CollaborationRepoSnapshots) and Feishu or Lark documents
+//   (doc-imports.ts, doc-snapshots.ts; router.ex:3008, CommaWeb.CollaborationDocImports), and a sandbox's change to a
+//   repository snapshot reviewed and opened as a pull request;
+// - the Tasks together the account joined (collaborations.ts `collaborationSchema`; router.ex:2896);
+// - an email's or a still.fail chat's preview (link-previews.ts, comma/schemas.ts `linkPreviewSchema`).
+
+import "json"
+
+// --- A coding Task ------------------------------------------------------------------------------------------------
+
+///|
+/// A pull request's checks (`pullRequestSchema.checks`): how many passed (the skipped among them), failed, were skipped,
+/// of all.
+#derive(Eq, Debug)
+pub struct PullChecks {
+  pub passed : Int
+  pub failed : Int
+  pub skipped : Int
+  pub total : Int
+}
+
+///|
+/// The session branch's pull request as Comma reads it from GitHub (`CodingPullRequest`): its number (0 not said), its
+/// title, description and head commit (None not said), `state` open, draft, merged or closed, `mergeable` mergeable,
+/// conflicting or unknown, its checks, and whether the branch moved past a merged one.
+#derive(Eq, Debug)
+pub struct CodingPull {
+  pub url : String
+  pub number : Int64
+  pub title : Option[String]
+  pub body : Option[String]
+  pub head_sha : Option[String]
+  pub state : String
+  pub mergeable : String
+  pub checks : Option[PullChecks]
+  pub new_commits : Bool
+}
+
+///|
+/// A file the branch changed: its path, `status` (added, deleted, removed, renamed, else modified), lines added and
+/// removed, and its diff (None: too long, or binary).
+#derive(Eq, Debug)
+pub struct CodingFile {
+  pub path : String
+  pub status : String
+  pub additions : Int
+  pub deletions : Int
+  pub patch : Option[String]
+}
+
+///|
+/// A commit of the branch: its sha, first line, author ("" not said) and when (Unix ms, 0 not said).
+#derive(Eq, Debug)
+pub struct CodingCommit {
+  pub sha : String
+  pub title : String
+  pub author : String
+  pub at_ms : Int64
+}
+
+///|
+/// The branch's changes (`CodingChanges`): read from the `sandbox`, or from `github` once it is gone; its base and name
+/// ("" not said), its files, its pull request, its commits newest first, and whether the sandbox has some not committed.
+#derive(Eq, Debug)
+pub struct CodingChanges {
+  pub source : String
+  pub base : String
+  pub branch : String
+  pub truncated : Bool
+  pub files : Array[CodingFile]
+  pub pull : Option[CodingPull]
+  pub commits : Array[CodingCommit]
+  pub uncommitted : Bool
+}
+
+///|
+/// A sandbox Task's place (`commaTaskRunSchema` `place {kind: sandbox}` with the run's `facts`): its repository (""
+/// none: a plain sandbox), the branch it starts from and its own ("" not said), where the sandbox stands and why, who
+/// may see its screen ("" none), and what the server kept of its changes (files, lines added and removed) and of its
+/// pull request: None not said, `Some(None)` it has none.
+#derive(Eq, Debug)
+pub struct SandboxInfo {
+  pub owner : String
+  pub name : String
+  pub base_ref : String
+  pub branch : String
+  pub state : String
+  pub reason : String
+  pub screen_owner : String
+  pub changes : Option[(Int, Int, Int)]
+  pub pull : Option[CodingPull]
+}
+
+fn sandbox_text(v : json::Json, key : String) -> String {
+  match v.get(key) {
+    Some(json::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+///|
+/// A run's sandbox (`run.place` with `run.facts`); None for a Task that runs elsewhere. A part this client cannot read
+/// is left out, the rest stays (`.catch(undefined)`).
+pub fn read_sandbox(run : json::Json) -> Option[SandboxInfo] {
+  let place = match run.get("place") {
+    Some(p) => if sandbox_text(p, "kind") == "sandbox" { p } else { return None }
+    None => return None
+  }
+  let repo = place.get("repo").unwrap_or(json::Json::Null)
+  let coding = sandbox_text(repo, "owner") != "" && sandbox_text(repo, "name") != ""
+  let facts = run.get("facts").unwrap_or(json::Json::Null)
+  let changes = match facts.get("changes") {
+    Some(c) =>
+      match (c.get_i64("files"), c.get_i64("additions"), c.get_i64("deletions")) {
+        (Some(f), Some(a), Some(d)) => Some((f.to_int(), a.to_int(), d.to_int()))
+        _ => None
+      }
+    None => None
+  }
+  let pull = match facts.get("pull_request") {
+    Some(json::Json::Object(_)) =>
+      match decode_coding_pull(facts.get("pull_request").unwrap_or(json::Json::Null), "pull_request") {
+        Ok(p) => Some(p)
+        Err(_) => None
+      }
+    _ => None
+  }
+  Some(SandboxInfo::{
+    owner: if coding { sandbox_text(repo, "owner") } else { "" },
+    name: if coding { sandbox_text(repo, "name") } else { "" },
+    base_ref: if coding { sandbox_text(repo, "base_ref") } else { "" },
+    branch: if coding { sandbox_text(repo, "branch") } else { "" },
+    state: sandbox_text(place, "state"),
+    reason: sandbox_text(place, "reason"),
+    screen_owner: sandbox_text(place, "screen_owner"),
+    changes,
+    pull,
+  })
+}
+
+///|
+/// `GET …/conversations/:task` (chat/http.ts `getConversation`): the Task as its page reads it, its `run` with it. The
+/// Tasks' stream says a Task's run only as it changes.
+pub fn task_read_path(group : String, conversation : String) -> String {
+  conversation_path(group, conversation) + "?message_limit=" + STREAM_MESSAGE_LIMIT.to_string()
+}
+
+///|
+/// A coding Task's session (`coding.ts` `base` + `/sessions/:task`).
+pub fn coding_session_path(workspace : String, task : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/coding/sessions/" + enc(task)
+}
+
+///|
+/// A full commit sha (`SHA`, coding.ts:72).
+pub fn is_commit_sha(s : String) -> Bool {
+  if s.length() != 40 {
+    return false
+  }
+  for i in 0..<40 {
+    let c = s.code_unit_at(i)
+    if !((c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66)) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// `coding.changes`: the whole branch's (`of` ""), one commit's (its sha) or what is not committed (`uncommitted`).
+pub fn coding_changes_path(workspace : String, task : String, of : String) -> String {
+  let base = coding_session_path(workspace, task) + "/changes"
+  if of == "uncommitted" { base + "?uncommitted=1" } else if is_commit_sha(of) { base + "?commit=" + of } else { base }
+}
+
+///|
+/// `coding.pullRequest` (POST), `coding.updatePullRequest` (PATCH) and its status (GET).
+pub fn coding_pull_path(workspace : String, task : String) -> String {
+  coding_session_path(workspace, task) + "/pull-request"
+}
+
+///|
+/// `coding.mergePullRequest`: POST `{number, head_sha}`.
+pub fn coding_merge_path(workspace : String, task : String) -> String {
+  coding_pull_path(workspace, task) + "/merge"
+}
+
+///|
+/// `coding.terminal` and `coding.screen`: POST `{}`.
+pub fn coding_terminal_path(workspace : String, task : String) -> String {
+  coding_session_path(workspace, task) + "/terminal"
+}
+
+///|
+pub fn coding_screen_path(workspace : String, task : String) -> String {
+  coding_session_path(workspace, task) + "/screen"
+}
+
+///|
+/// The longest description GitHub is given (`BODY_CHARS`, coding.ts:75).
+pub let CODING_BODY_CHARS : Int = 60000
+
+///|
+/// `coding.pullRequest`'s body: made from the branch by the server, a draft or not.
+pub fn coding_open_body(draft : Bool) -> json::Json {
+  jobj([("draft", json::Json::Bool(draft))])
+}
+
+///|
+/// `coding.updatePullRequest`'s body: its title ("" left as it is), its description (None left, "" cleared), and a draft
+/// marked ready for review.
+pub fn coding_update_body(title : String, body : Option[String], ready : Bool) -> json::Json {
+  let out : Array[(String, json::Json)] = []
+  if title != "" {
+    out.push(("title", jstr(title)))
+  }
+  match body {
+    Some(b) => if b.length() <= CODING_BODY_CHARS { out.push(("body", jstr(b))) }
+    None => ()
+  }
+  if ready {
+    out.push(("ready", json::Json::Bool(true)))
+  }
+  jobj(out)
+}
+
+///|
+/// `coding.mergePullRequest`'s body: the pull request confirmed, by its number, at the head shown then.
+pub fn coding_merge_body(number : Int64, head_sha : String) -> json::Json {
+  jobj([("number", jint(number)), ("head_sha", jstr(head_sha))])
+}
+
+fn int_or(v : json::Json, key : String, path : String, none : Int) -> Result[Int, DecodeError] {
+  match nullish_num(v, key, path)? {
+    Some(n) => Ok(n.to_int())
+    None => Ok(none)
+  }
+}
+
+///|
+/// `pullRequestSchema` (coding-wire.ts:9).
+pub fn decode_coding_pull(v : json::Json, path : String) -> Result[CodingPull, DecodeError] {
+  let _ = obj_of(v, path)?
+  let checks = match v.get("checks") {
+    None | Some(json::Json::Null) => None
+    Some(c) => {
+      let p = path + ".checks"
+      let _ = obj_of(c, p)?
+      Some(PullChecks::{ passed: req_num(c, "passed", p)?.to_int(), failed: int_or(c, "failed", p, 0)?, skipped: int_or(c, "skipped", p, 0)?, total: req_num(c, "total", p)?.to_int() })
+    }
+  }
+  let mergeable = match nullish_str(v, "mergeable", path)? {
+    Some(m) => if ["mergeable", "conflicting", "unknown"].contains(m) { m } else { return Err(DecodeError::new(path + ".mergeable", "not one known")) }
+    None => "unknown"
+  }
+  Ok(CodingPull::{
+    url: req_str(v, "url", path)?,
+    number: match nullish_num(v, "number", path)? { Some(n) => n.to_int64(); None => 0L },
+    title: nullish_str(v, "title", path)?,
+    body: nullish_str(v, "body", path)?,
+    head_sha: nullish_str(v, "head_sha", path)?,
+    state: req_enum(v, "state", path, ["open", "draft", "merged", "closed"])?,
+    mergeable,
+    checks,
+    new_commits: match v.get("new_commits") { Some(json::Json::Bool(b)) => b; _ => false },
+  })
+}
+
+///|
+/// The `pull_request` an answer carries (`pullRequestAnswer`, and the merge's): None where the branch has none.
+pub fn decode_pull_answer(v : json::Json, path : String) -> Result[Option[CodingPull], DecodeError] {
+  let _ = obj_of(v, path)?
+  match v.get("pull_request") {
+    Some(json::Json::Null) => Ok(None)
+    Some(p) => Ok(Some(decode_coding_pull(p, path + ".pull_request")?))
+    None => Err(DecodeError::new(path + ".pull_request", "expected object or null"))
+  }
+}
+
+///|
+/// What `coding.pullRequest` answers: the pull request just made, open or a draft; how it merges, its head and its
+/// checks come with the read that follows (coding.ts:724).
+pub fn decode_opened_pull(v : json::Json, path : String, draft : Bool) -> Result[CodingPull, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(CodingPull::{
+    url: req_str(v, "url", path)?,
+    number: match nullish_num(v, "number", path)? { Some(n) => n.to_int64(); None => 0L },
+    title: nullish_str(v, "title", path)?,
+    body: None,
+    head_sha: None,
+    state: if draft { "draft" } else { "open" },
+    mergeable: "unknown",
+    checks: None,
+    new_commits: false,
+  })
+}
+
+///|
+/// `changesSchema` (coding.ts:222): at most 1000 files and 250 commits.
+pub fn decode_coding_changes(v : json::Json, path : String) -> Result[CodingChanges, DecodeError] {
+  let _ = obj_of(v, path)?
+  let files : Array[CodingFile] = []
+  let rows = req_array(v, "files", path)?
+  if rows.length() > 1000 {
+    return Err(DecodeError::new(path + ".files", "too many"))
+  }
+  for i, f in rows {
+    let p = path + ".files[" + i.to_string() + "]"
+    let _ = obj_of(f, p)?
+    files.push(CodingFile::{
+      path: req_str(f, "path", p)?,
+      status: req_str(f, "status", p)?,
+      additions: int_or(f, "additions", p, 0)?,
+      deletions: int_or(f, "deletions", p, 0)?,
+      patch: nullish_str(f, "patch", p)?,
+    })
+  }
+  let commits : Array[CodingCommit] = []
+  let ks = opt_array(v, "commits", path)?.unwrap_or([])
+  if ks.length() > 250 {
+    return Err(DecodeError::new(path + ".commits", "too many"))
+  }
+  for i, k in ks {
+    let p = path + ".commits[" + i.to_string() + "]"
+    let _ = obj_of(k, p)?
+    commits.push(CodingCommit::{
+      sha: req_str(k, "sha", p)?,
+      title: req_str(k, "title", p)?,
+      author: nullish_str(k, "author", p)?.unwrap_or(""),
+      at_ms: match nullish_str(k, "at", p)? { Some(at) => iso_epoch_ms(at).unwrap_or(0L); None => 0L },
+    })
+  }
+  let pull = match v.get("pull_request") {
+    None | Some(json::Json::Null) => None
+    Some(p) => Some(decode_coding_pull(p, path + ".pull_request")?)
+  }
+  Ok(CodingChanges::{
+    source: req_enum(v, "source", path, ["sandbox", "github"])?,
+    base: opt_str(v, "base", path)?.unwrap_or(""),
+    branch: opt_str(v, "branch", path)?.unwrap_or(""),
+    truncated: opt_bool(v, "truncated", path)?.unwrap_or(false),
+    files,
+    pull,
+    commits,
+    uncommitted: opt_bool(v, "uncommitted", path)?.unwrap_or(false),
+  })
+}
+
+///|
+/// Whether an open pull request still settles (coding-pull-requests.ts `settling`): its checks run, or GitHub has not
+/// said whether it merges.
+pub fn pull_settling(p : Option[CodingPull]) -> Bool {
+  match p {
+    Some(x) => (x.state == "open" || x.state == "draft") && (x.mergeable == "unknown" || (match x.checks { Some(c) => c.passed + c.failed < c.total; None => false }))
+    None => false
+  }
+}
+
+// --- A Task together's folder -------------------------------------------------------------------------------------
+
+///|
+/// A file of a Task together's own folder (`taskFolderSchema`, task-files.ts:60): its path (`/task/<task>/…`), name and
+/// size.
+#derive(Eq, Debug)
+pub struct FolderFile {
+  pub path : String
+  pub name : String
+  pub size : Int64
+}
+
+///|
+/// `GET …/collaborations/:group/:task/files`: the folder's files, newest upload first.
+pub fn task_folder_path(group : String, task : String) -> String {
+  collaboration_task_path(group, task) + "/files"
+}
+
+///|
+/// One of its files' bytes.
+pub fn task_folder_file_path(group : String, task : String, path : String) -> String {
+  task_folder_path(group, task) + "?path=" + enc(path)
+}
+
+///|
+pub fn decode_task_folder(v : json::Json, path : String) -> Result[Array[FolderFile], DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[FolderFile] = []
+  for i, f in req_array(v, "files", path)? {
+    let p = path + ".files[" + i.to_string() + "]"
+    let _ = obj_of(f, p)?
+    let _ = req_bool(f, "uploaded", p)?
+    out.push(FolderFile::{ path: req_str(f, "path", p)?, name: req_str(f, "name", p)?, size: req_num(f, "size", p)?.to_int64() })
+  }
+  Ok(out)
+}
+
+///|
+/// The most snapshots of each kind a Task's list reads the metadata of (`MAX_SNAPSHOTS`, `MAX_DOC_SNAPSHOTS`), a
+/// repository's metadata at most (`METADATA_BYTES`) and a document's front matter (`HEADER_BYTES`).
+pub let SNAPSHOTS_MAX : Int = 20
+
+///|
+pub let SNAPSHOT_METADATA_BYTES : Int = 65536
+
+///|
+pub let DOC_HEADER_BYTES : Int = 16384
+
+///|
+/// A repository snapshot file's `<owner>__<repo>`, and whether it is the snapshot itself or its metadata
+/// (repo-snapshots.ts `snapshotFile`); None for any other file of Task `task`.
+pub fn repo_snapshot_file(task : String, path : String) -> Option[(String, Bool)] {
+  let prefix = "/task/" + task + "/imports/repo-"
+  if !path.starts_with(prefix) {
+    return None
+  }
+  let name = path.slice(prefix.length(), path.length())
+  if name.contains("/") {
+    return None
+  }
+  if name.ends_with(".tar.gz") {
+    return Some((name.slice(0, name.length() - 7), true))
+  }
+  if name.ends_with(".json") {
+    return Some((name.slice(0, name.length() - 5), false))
+  }
+  None
+}
+
+///|
+/// A repository snapshot (`RepoSnapshot`): its slug, repository, the ref and commit it was read at, its size, who
+/// imported it, and the file that holds it.
+#derive(Eq, Debug)
+pub struct RepoSnapshot {
+  pub slug : String
+  pub owner : String
+  pub repo : String
+  pub reference : String
+  pub base_sha : String
+  pub size : Int64
+  pub imported_by : String
+  pub file : FolderFile
+}
+
+fn snapshot_text(v : json::Json, key : String, max : Int) -> Option[String] {
+  match v.get(key) {
+    Some(json::Json::Str(s)) => if s != "" && s.length() <= max { Some(s) } else { None }
+    _ => None
+  }
+}
+
+///|
+/// A repository snapshot from its metadata file (`metadataSchema`, repo-snapshots.ts:38); None where that does not read.
+pub fn read_repo_snapshot(v : json::Json, slug : String, file : FolderFile) -> Option[RepoSnapshot] {
+  let size = v.get_i64("size_bytes")?
+  if size < 0L {
+    return None
+  }
+  let _ = v.get_str("imported_at")?
+  Some(RepoSnapshot::{
+    slug,
+    owner: snapshot_text(v, "owner", 100)?,
+    repo: snapshot_text(v, "repo", 100)?,
+    reference: snapshot_text(v, "ref", 255)?,
+    base_sha: snapshot_text(v, "base_sha", 64)?,
+    size,
+    imported_by: v.get_str("imported_by")?,
+    file,
+  })
+}
+
+fn path_depth(path : String) -> Int {
+  let mut n = 0
+  for i in 0..<path.length() {
+    if path.code_unit_at(i) == 0x2F {
+      n += 1
+    }
+  }
+  n
+}
+
+///|
+/// The sandbox changes in a Task's folder (repo-snapshots.ts `repoSnapshotChanges`): each `changes.tar.gz` outside
+/// `imports/` with the `deleted.txt` beside it ("" none); the Task's own top folder first, then by path.
+pub fn repo_snapshot_changes(task : String, files : Array[FolderFile]) -> Array[(String, String)] {
+  let root = "/task/" + task + "/"
+  let found : Array[String] = []
+  for f in files {
+    let p = f.path
+    if p.starts_with(root) && !p.starts_with(root + "imports/") && p.ends_with("/changes.tar.gz") && !found.contains(p) {
+      // (an insertion by depth, then by path)
+      found.push(p)
+      let mut at = found.length() - 1
+      while at > 0 {
+        let a = found[at - 1]
+        let b = found[at]
+        let first = path_depth(a) < path_depth(b) || (path_depth(a) == path_depth(b) && a < b)
+        if first {
+          break
+        }
+        found[at - 1] = b
+        found[at] = a
+        at -= 1
+      }
+    }
+  }
+  let out : Array[(String, String)] = []
+  for p in found {
+    let deleted = p.slice(0, p.length() - 14) + "deleted.txt"
+    let mut there = ""
+    for f in files {
+      if f.path == deleted {
+        there = deleted
+      }
+    }
+    out.push((p, there))
+  }
+  out
+}
+
+///|
+/// `collaborations.importRepoSnapshot`: POST `{owner, repo, ref}`; `deleteRepoSnapshot`: DELETE `…/:slug`.
+pub fn repo_snapshots_path(group : String, task : String) -> String {
+  collaboration_task_path(group, task) + "/repo-snapshots"
+}
+
+///|
+pub fn repo_snapshot_path(group : String, task : String, slug : String) -> String {
+  repo_snapshots_path(group, task) + "/" + enc(slug)
+}
+
+///|
+pub fn repo_snapshot_body(owner : String, repo : String, reference : String) -> json::Json {
+  jobj([("owner", jstr(owner)), ("repo", jstr(repo)), ("ref", jstr(reference.trim(" ").to_string()))])
+}
+
+///|
+/// How long the requests that read or unpack a whole repository may take (repo-snapshots.ts: 120 s).
+pub let SNAPSHOT_TIMEOUT_MS : Int64 = 120000L
+
+///|
+/// `collaborations.previewRepoSnapshotPr`: POST `{changes_path, deleted_path?, base_sha}`.
+pub fn snapshot_preview_path(group : String, task : String, slug : String) -> String {
+  repo_snapshot_path(group, task, slug) + "/pr-preview"
+}
+
+///|
+/// `collaborations.createRepoSnapshotPr`: the same with `{proposal_sha256, branch, title, body?}`.
+pub fn snapshot_pull_path(group : String, task : String, slug : String) -> String {
+  repo_snapshot_path(group, task, slug) + "/pull-requests"
+}
+
+fn change_fields(changes : (String, String), base_sha : String) -> Array[(String, json::Json)] {
+  let out : Array[(String, json::Json)] = [("changes_path", jstr(changes.0))]
+  if changes.1 != "" {
+    out.push(("deleted_path", jstr(changes.1)))
+  }
+  out.push(("base_sha", jstr(base_sha)))
+  out
+}
+
+///|
+pub fn snapshot_preview_body(changes : (String, String), base_sha : String) -> json::Json {
+  jobj(change_fields(changes, base_sha))
+}
+
+///|
+pub fn snapshot_pull_body(changes : (String, String), base_sha : String, proposal : String, branch : String, title : String, body : String) -> json::Json {
+  let out = change_fields(changes, base_sha)
+  out.push(("proposal_sha256", jstr(proposal)))
+  out.push(("branch", jstr(branch)))
+  out.push(("title", jstr(title.trim(" ").to_string())))
+  if body.trim(" \n\t").to_string() != "" {
+    out.push(("body", jstr(body)))
+  }
+  jobj(out)
+}
+
+///|
+/// A file of a reviewed change (`RepoSnapshotPrFile`): lines counted -1 where it has none (binary).
+#derive(Eq, Debug)
+pub struct SnapshotPrFile {
+  pub path : String
+  pub status : String
+  pub additions : Int
+  pub deletions : Int
+  pub binary : Bool
+  pub truncated : Bool
+  pub patch : Option[String]
+}
+
+///|
+/// The server's diff of a sandbox's change against a snapshot (`RepoSnapshotPrPreview`): what names it, where it goes,
+/// its files.
+#derive(Eq, Debug)
+pub struct SnapshotPrPreview {
+  pub proposal : String
+  pub base_ref : String
+  pub base_sha : String
+  pub files : Array[SnapshotPrFile]
+}
+
+///|
+/// `previewSchema` (repo-snapshots.ts:151).
+pub fn decode_snapshot_preview(v : json::Json, path : String) -> Result[SnapshotPrPreview, DecodeError] {
+  let _ = obj_of(v, path)?
+  let proposal = req_str(v, "proposal_sha256", path)?
+  if proposal.length() != 64 {
+    return Err(DecodeError::new(path + ".proposal_sha256", "not a sha256"))
+  }
+  let _ = req_str(v, "owner", path)?
+  let _ = req_str(v, "repo", path)?
+  let files : Array[SnapshotPrFile] = []
+  for i, f in req_array(v, "files", path)? {
+    let p = path + ".files[" + i.to_string() + "]"
+    let _ = obj_of(f, p)?
+    files.push(SnapshotPrFile::{
+      path: req_str(f, "path", p)?,
+      status: req_enum(f, "status", p, ["added", "modified", "deleted"])?,
+      additions: int_or(f, "additions", p, -1)?,
+      deletions: int_or(f, "deletions", p, -1)?,
+      binary: opt_bool(f, "binary", p)?.unwrap_or(false),
+      truncated: opt_bool(f, "truncated", p)?.unwrap_or(false),
+      patch: nullish_str(f, "patch", p)?,
+    })
+  }
+  Ok(SnapshotPrPreview::{ proposal, base_ref: req_str(v, "base_ref", path)?, base_sha: req_str(v, "base_sha", path)?, files })
+}
+
+///|
+/// The pull request a change was opened as (`pullRequestSchema`, repo-snapshots.ts:178): its address and number.
+pub fn decode_snapshot_pull(v : json::Json, path : String) -> Result[(String, Int64), DecodeError] {
+  let _ = obj_of(v, path)?
+  let _ = req_str(v, "branch", path)?
+  Ok((req_str(v, "pr_url", path)?, req_int(v, "pr_number", path)?))
+}
+
+// --- Feishu and Lark documents ------------------------------------------------------------------------------------
+
+///|
+/// A document snapshot (`TaskDocSnapshot`): its slug (`<provider>-<token>`), provider (`feishu`, `lark`), its title and
+/// where it lives ("" not said), who imported it ("" not said), and the file that holds it.
+#derive(Eq, Debug)
+pub struct DocSnapshot {
+  pub slug : String
+  pub provider : String
+  pub title : String
+  pub source_url : String
+  pub imported_by : String
+  pub file : FolderFile
+}
+
+fn doc_token(s : String) -> Bool {
+  if s.length() < 8 || s.length() > 64 {
+    return false
+  }
+  for i in 0..<s.length() {
+    if !is_word_unit(s.code_unit_at(i)) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// A snapshot file's slug (doc-snapshots.ts `docSnapshotSlug`: `/task/<task>/imports/doc-<provider>-<token>.md`); ""
+/// for any other path.
+pub fn doc_snapshot_slug(path : String) -> String {
+  if !path.starts_with("/task/") || !path.ends_with(".md") {
+    return ""
+  }
+  let rest = path.slice(6, path.length() - 3)
+  let slash = rest.index_of("/")
+  if slash <= 0 {
+    return ""
+  }
+  let tail = rest.slice(slash, rest.length())
+  let prefix = "/imports/doc-"
+  if !tail.starts_with(prefix) {
+    return ""
+  }
+  let slug = tail.slice(prefix.length(), tail.length())
+  for p in ["feishu-", "lark-"] {
+    if slug.starts_with(p) && doc_token(slug.slice(p.length(), slug.length())) {
+      return slug
+    }
+  }
+  ""
+}
+
+///|
+/// A document snapshot from the front matter its file starts with (doc-snapshots.ts `parseDocSnapshotHeader`: only the
+/// server's header, up to the first line `---` after the opening one, each value one JSON scalar); where that does not
+/// read, its provider and nothing else.
+pub fn read_doc_snapshot(slug : String, file : FolderFile, text : String) -> DocSnapshot {
+  let bare = DocSnapshot::{ slug, provider: if slug.starts_with("lark-") { "lark" } else { "feishu" }, title: "", source_url: "", imported_by: "", file }
+  if !text.starts_with("---\n") {
+    return bare
+  }
+  let end = text.slice(3, text.length()).index_of("\n---\n")
+  if end < 0 {
+    return bare
+  }
+  let fields : Map[String, String] = Map::new()
+  for line in text.slice(4, 3 + end).split("\n") {
+    let l = line.to_string()
+    let colon = l.index_of(": ")
+    if colon < 0 {
+      continue
+    }
+    match json::parse(l.slice(colon + 2, l.length())) {
+      Ok(json::Json::Str(s)) => fields.set(l.slice(0, colon), s)
+      _ => ()
+    }
+  }
+  let get = fn(k : String) -> String { fields.get(k).unwrap_or("") }
+  let provider = get("provider")
+  if get("kind") != "doc_snapshot" || (provider != "feishu" && provider != "lark") || get("doc_token") == "" {
+    return bare
+  }
+  DocSnapshot::{ ..bare, provider, title: get("title"), source_url: get("source_url"), imported_by: get("imported_by") }
+}
+
+///|
+/// `collaborations.importDocSnapshot`: POST `{url}`; `deleteDocSnapshot`: DELETE `…/:slug`.
+pub fn doc_imports_path(group : String, task : String) -> String {
+  collaboration_task_path(group, task) + "/doc-imports"
+}
+
+///|
+pub fn doc_import_path(group : String, task : String, slug : String) -> String {
+  doc_imports_path(group, task) + "/" + enc(slug)
+}
+
+///|
+pub fn doc_import_body(url : String) -> json::Json {
+  jobj([("url", jstr(url.trim(" ").to_string()))])
+}
+
+// --- The Tasks together the account joined ------------------------------------------------------------------------
+
+///|
+/// A Task together another person hosts, as `GET /v1/comma/collaborations?workspace_id=` lists it (`Collaboration`):
+/// the membership's id (what an answer names), `invited` or `active`, its title, the Task with its host's Group and
+/// Workspace, its host and its members.
+pub struct Membership {
+  pub id : String
+  pub status : String
+  pub title : String
+  pub task : String
+  pub group : String
+  pub workspace : String
+  pub host : Option[CollabPerson]
+  pub members : Array[CollabMember]
+}
+
+///|
+/// `collaborationSchema` (collaborations.ts:80).
+pub fn decode_memberships(v : json::Json, path : String) -> Result[Array[Membership], DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[Membership] = []
+  for i, r in req_array(v, "data", path)? {
+    let p = path + ".data[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    let task = match r.get("task") {
+      Some(t) => t
+      None => return Err(DecodeError::new(p + ".task", "expected object"))
+    }
+    let tp = p + ".task"
+    out.push(Membership::{
+      id: req_str(r, "id", p)?,
+      status: req_enum(r, "status", p, ["invited", "active"])?,
+      title: req_str(r, "title", p)?,
+      task: req_str(task, "id", tp)?,
+      group: req_str(task, "group_id", tp)?,
+      workspace: req_str(task, "workspace_id", tp)?,
+      host: person_or_null(r, "host", p)?,
+      members: decode_members(r, "members", p)?,
+    })
+  }
+  Ok(out)
+}
+
+///|
+/// A conversation's route as a member reads it: `…/groups/:g/conversations/:c<rest>` as
+/// `…/collaborations/:g/:c<rest>` (collaborations.ts `conversationBasePath`).
+pub fn as_member_path(path : String, group : String, conversation : String) -> String {
+  let base = conversation_path(group, conversation)
+  if path.starts_with(base) { collaboration_task_path(group, conversation) + path.slice(base.length(), path.length()) } else { path }
+}
+
+// --- A Task's file added to a message -----------------------------------------------------------------------------
+
+///|
+/// `storeConversationFile` (chat/http.ts:529): POST `{}`: a message's attachment put in the workspace's files, to be
+/// named in another message.
+pub fn workspace_file_path(group : String, conversation : String, message : String, index : Int) -> String {
+  conversation_path(group, conversation) + "/messages/" + enc(message) + "/attachments/" + index.to_string() + "/workspace-file"
+}
+
+// --- What a tab of the sidebar previews ---------------------------------------------------------------------------
+
+///|
+/// An email or a calendar event as its preview has it (`outlookPreviewSchema`, `gmailMessagePreviewSchema`): its
+/// address, subject, sender and recipients ("" not said), when it came or starts (Unix ms, 0 not said), its text.
+#derive(Eq, Debug)
+pub struct MailPreview {
+  pub href : String
+  pub title : String
+  pub sender : String
+  pub recipients : String
+  pub at_ms : Int64
+  pub body : String
+}
+
+///|
+/// A message of a still.fail chat (`stillfailChatMessageSchema`): its number, whether a person wrote it, its words, when
+/// (Unix ms, 0 not said), and its card: what was chosen ("" nothing), whether it is closed, its options.
+#derive(Eq, Debug)
+pub struct StillfailMessage {
+  pub seq : Int64
+  pub person : Bool
+  pub text : String
+  pub at_ms : Int64
+  pub card : Option[(String, Bool, Array[String])]
+}
+
+///|
+/// A still.fail chat (`stillfailChatPreviewSchema`): `status` need, running, done or failed; `offline` while its station
+/// is not reached.
+#derive(Eq, Debug)
+pub struct StillfailPreview {
+  pub href : String
+  pub title : String
+  pub station : String
+  pub status : String
+  pub note : String
+  pub offline : Bool
+  pub messages : Array[StillfailMessage]
+}
+
+///|
+/// What a link previews as, of what a tab shows.
+#derive(Eq, Debug)
+pub enum LinkTabPreview {
+  MailTab(MailPreview)
+  StillfailTab(StillfailPreview)
+}
+
+///|
+/// `GET /v1/comma/workspaces/:workspace/recommendations/link-preview?href=&sourceId=` (link-previews.ts:96).
+pub fn link_preview_path(workspace : String, href : String, source : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/recommendations/link-preview?href=" + enc(href) + (if source != "" { "&sourceId=" + enc(source) } else { "" })
+}
+
+fn ms_or_zero(v : json::Json, key : String, path : String) -> Result[Int64, DecodeError] {
+  match nullish_num(v, key, path)? {
+    Some(n) => Ok(n.to_int64())
+    None => Ok(0L)
+  }
+}
+
+///|
+/// `linkPreviewSchema` (comma/schemas.ts:2248): an email, an event or a still.fail chat; any other kind is none a tab
+/// shows (None).
+pub fn decode_link_tab(v : json::Json, path : String) -> Result[Option[LinkTabPreview], DecodeError] {
+  let _ = obj_of(v, path)?
+  match req_str(v, "kind", path)? {
+    "outlook_message" | "outlook_event" | "gmail_message" => {
+      let excerpt = req_str(v, "excerpt", path)?
+      let body = nullish_str(v, "body", path)?.unwrap_or("").trim(" \t\r\n").to_string()
+      let came = ms_or_zero(v, "receivedAt", path)?
+      Ok(Some(LinkTabPreview::MailTab(MailPreview::{
+        href: req_str(v, "href", path)?,
+        title: req_str(v, "title", path)?,
+        sender: nullish_str(v, "sender", path)?.unwrap_or(""),
+        recipients: nullish_str(v, "recipients", path)?.unwrap_or(""),
+        at_ms: if came > 0L { came } else { ms_or_zero(v, "startsAt", path)? },
+        body: if body != "" { body } else { excerpt.trim(" \t\r\n").to_string() },
+      })))
+    }
+    "stillfail_chat" => {
+      let rows = req_array(v, "messages", path)?
+      if rows.length() > 32 {
+        return Err(DecodeError::new(path + ".messages", "too many"))
+      }
+      let messages : Array[StillfailMessage] = []
+      for i, x in rows {
+        let p = path + ".messages[" + i.to_string() + "]"
+        let _ = obj_of(x, p)?
+        let card = match x.get("card") {
+          None | Some(json::Json::Null) => None
+          Some(c) => {
+            let cp = p + ".card"
+            let _ = obj_of(c, cp)?
+            Some((nullish_str(c, "choice", cp)?.unwrap_or(""), req_bool(c, "closed", cp)?, opt_str_array(c, "options", cp)?.unwrap_or([])))
+          }
+        }
+        messages.push(StillfailMessage::{
+          seq: req_int(x, "seq", p)?,
+          person: req_enum(x, "authorKind", p, ["agent", "person"])? == "person",
+          text: req_str(x, "text", p)?,
+          at_ms: ms_or_zero(x, "createdAt", p)?,
+          card,
+        })
+      }
+      Ok(Some(LinkTabPreview::StillfailTab(StillfailPreview::{
+        href: req_str(v, "href", path)?,
+        title: req_str(v, "title", path)?,
+        station: nullish_str(v, "stationName", path)?.unwrap_or(""),
+        status: req_enum(v, "status", path, ["need", "running", "done", "failed"])?,
+        note: nullish_str(v, "note", path)?.unwrap_or(""),
+        offline: req_bool(v, "offline", path)?,
+        messages,
+      })))
+    }
+    _ => Ok(None)
+  }
+}
+
+// --- An email's text (`mailTextQuote`, recommendation-contract/src/index.ts:168) -------------------------------------
+
+fn encode_quote(t : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<t.length() {
+    match t.code_unit_at(i) {
+      0x26 => sb.write_string("&amp;")
+      0x3C => sb.write_string("&lt;")
+      0x3E => sb.write_string("&gt;")
+      _ => sb.write_substring(t, i, i + 1)
+    }
+  }
+  sb.to_string()
+}
+
+// (a `|` in an address written `%7C`: the quote's own separator)
+fn piped(t : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<t.length() {
+    if t.code_unit_at(i) == 0x7C {
+      sb.write_string("%7C")
+    } else {
+      sb.write_substring(t, i, i + 1)
+    }
+  }
+  sb.to_string()
+}
+
+fn mail_space(c : Int) -> Bool {
+  c == 0x20 || (c >= 0x09 && c <= 0x0D)
+}
+
+// (the characters of `s` as their byte spans: a clause break or an opening bracket may be three bytes long)
+fn mail_chars(s : String) -> Array[(Int, Int)] {
+  let out : Array[(Int, Int)] = []
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    let n = if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+    let e = if i + n > s.length() { s.length() } else { i + n }
+    out.push((i, e))
+    i = e
+  }
+  out
+}
+
+let MAIL_OPENS : Array[String] = ["(", "{", "\"", "'", "“", "‘", "（", "「", "『", "【"]
+
+// `[cid:…]`, `[http…]`: an image written as its address, left out.
+fn mail_without_images(raw : String) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < raw.length() {
+    if raw.code_unit_at(i) == 0x5B {
+      let rest = raw.slice(i + 1, raw.length())
+      let low = ascii_lower(if rest.length() > 8 { rest.slice(0, 8) } else { rest })
+      if low.starts_with("cid:") || low.starts_with("http://") || low.starts_with("https://") {
+        let mut j = 0
+        while j < rest.length() && rest.code_unit_at(j) != 0x5D && !mail_space(rest.code_unit_at(j)) {
+          j += 1
+        }
+        if j < rest.length() && rest.code_unit_at(j) == 0x5D {
+          i = i + j + 2
+          continue
+        }
+      }
+    }
+    sb.write_substring(raw, i, i + 1)
+    i += 1
+  }
+  sb.to_string()
+}
+
+// `^\[([^[\]]+)\]$`: an image's alternative text alone (its text), or "".
+fn mail_image_alt(s : String) -> String {
+  if s.length() < 3 || s.code_unit_at(0) != 0x5B || s.code_unit_at(s.length() - 1) != 0x5D {
+    return ""
+  }
+  let inner = s.slice(1, s.length() - 1)
+  if inner.contains("[") || inner.contains("]") { "" } else { inner }
+}
+
+// Where a link's words start in what stands before it (`mailLabelStart`): after the last clause break, all of them
+// where they are at most 5 words of 48 characters, else the last word alone.
+fn mail_label_start(before : String) -> Int {
+  if before == "" || mail_space(before.code_unit_at(before.length() - 1)) {
+    return before.length()
+  }
+  let chars = mail_chars(before)
+  let at = fn(n : Int) -> String { before.slice(chars[n].0, chars[n].1) }
+  let mut first = 0
+  for n in 0..<chars.length() {
+    let c = at(n)
+    let ascii = [",", ".", ";", ":", "!", "?"].contains(c) && n + 1 < chars.length() && mail_space(at(n + 1).code_unit_at(0))
+    if ascii || ["，", "。", "；", "：", "！", "？", "|", "·", "•"].contains(c) {
+      first = n + 1
+    }
+  }
+  while first < chars.length() && (mail_space(at(first).code_unit_at(0)) || MAIL_OPENS.contains(at(first))) {
+    first += 1
+  }
+  if first >= chars.length() {
+    return before.length()
+  }
+  let mut words = 1
+  for n in (first + 1)..<chars.length() {
+    if mail_space(at(n).code_unit_at(0)) && !mail_space(at(n - 1).code_unit_at(0)) {
+      words += 1
+    }
+  }
+  if words <= 5 && chars.length() - first <= 48 {
+    return chars[first].0
+  }
+  let mut last = chars.length()
+  while last > 0 && !mail_space(at(last - 1).code_unit_at(0)) && !MAIL_OPENS.contains(at(last - 1)) {
+    last -= 1
+  }
+  if last < chars.length() { chars[last].0 } else { before.length() }
+}
+
+fn without_slash(s : String) -> String {
+  if s.ends_with("/") { s.slice(0, s.length() - 1) } else { s }
+}
+
+// `mailLine`: a line of mail in the quote's markup; "" an image alone.
+fn mail_line(raw : String) -> String {
+  let text = mail_without_images(raw)
+  if mail_image_alt(text.trim(" \t\r\n").to_string()) != "" {
+    return ""
+  }
+  let sb = StringBuilder::new()
+  let mut cursor = 0
+  let mut i = 0
+  while i < text.length() {
+    if text.code_unit_at(i) != 0x3C {
+      i += 1
+      continue
+    }
+    let rest = text.slice(i + 1, text.length())
+    let low = ascii_lower(if rest.length() > 8 { rest.slice(0, 8) } else { rest })
+    if !(low.starts_with("http:") || low.starts_with("https:") || low.starts_with("mailto:")) {
+      i += 1
+      continue
+    }
+    let mut j = 0
+    while j < rest.length() && rest.code_unit_at(j) != 0x3C && rest.code_unit_at(j) != 0x3E && !mail_space(rest.code_unit_at(j)) {
+      j += 1
+    }
+    if j >= rest.length() || rest.code_unit_at(j) != 0x3E {
+      i += 1
+      continue
+    }
+    let before = text.slice(cursor, i)
+    let url = rest.slice(0, j)
+    cursor = i + j + 2
+    i = cursor
+    if low.starts_with("mailto:") {
+      let whole = url.slice(7, url.length())
+      let q = whole.index_of("?")
+      let address = if q >= 0 { whole.slice(0, q) } else { whole }
+      sb.write_string(encode_quote(if address == "" || before.ends_with(address) { before } else { before + " (" + address + ")" }))
+      continue
+    }
+    // (a link written as its own address is already a bare URL)
+    if without_slash(before).ends_with(without_slash(url)) {
+      sb.write_string(encode_quote(before))
+      continue
+    }
+    let start = mail_label_start(before)
+    let words = before.slice(start, before.length())
+    let alt = mail_image_alt(words)
+    let label = if alt != "" { alt } else { words }
+    sb.write_string(encode_quote(before.slice(0, start)))
+    sb.write_string("<")
+    sb.write_string(piped(encode_quote(url)))
+    if label != "" {
+      sb.write_string("|" + encode_quote(label))
+    }
+    sb.write_string(">")
+  }
+  sb.write_string(encode_quote(text.slice(cursor, text.length())))
+  sb.to_string().trim(" \t\r\n").to_string()
+}
+
+// (a body cut to its length can end inside an address)
+fn mail_uncut(text : String) -> String {
+  let mut open = -1
+  for i in 0..<text.length() {
+    if text.code_unit_at(i) == 0x3C {
+      open = i
+    }
+  }
+  if open < 0 {
+    return text
+  }
+  let rest = text.slice(open + 1, text.length())
+  let low = ascii_lower(if rest.length() > 8 { rest.slice(0, 8) } else { rest })
+  if !(low.starts_with("http:") || low.starts_with("https:") || low.starts_with("mailto:")) {
+    return text
+  }
+  for i in 0..<rest.length() {
+    if rest.code_unit_at(i) == 0x3E || mail_space(rest.code_unit_at(i)) {
+      return text
+    }
+  }
+  text.slice(0, open)
+}
+
+///|
+/// Mail text as the reader shows it: the quote lines of each paragraph. Outlook writes an HTML mail as text with each
+/// link as its words then `<address>`, and each image as `[its alt text or address]`; an image alone on its line is
+/// left out, and a link's words are a guess.
+pub fn mail_text_quote(text : String, source_href : String) -> Array[Array[RecommendationQuoteLine]] {
+  let out : Array[Array[RecommendationQuoteLine]] = []
+  let mut lines = StringBuilder::new()
+  let mut any = false
+  let end = fn(sb : StringBuilder) {
+    let quote = recommendation_source_quote(sb.to_string(), source_href)
+    if quote.length() > 0 {
+      out.push(quote)
+    }
+  }
+  for raw in mail_uncut(text).split("\n") {
+    let r = raw.to_string()
+    if r.trim(" \t\r").to_string() == "" {
+      if any {
+        end(lines)
+      }
+      lines = StringBuilder::new()
+      any = false
+    } else {
+      let l = mail_line(r)
+      if l != "" {
+        lines.write_string((if any { "\n" } else { "" }) + l)
+        any = true
+      }
+    }
+  }
+  if any {
+    end(lines)
+  }
+  out
+}

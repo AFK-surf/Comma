@@ -1,0 +1,377 @@
+// Wave E-20D gate tests for Tasks Split view (React #6671 Section E E01-E09 & F12):
+// - E01: 4 views (Split/Board/List/Feed), default priority (explicit -> stored -> floating?Split:Board), selection isolation.
+// - E02/E03: Centered "Start a new task" empty state (EN/ZH), header outside card, 120Hz enter motion & reduced-motion fade.
+// - E04: `+ New task` in Split focuses inline composer without modal, pendingCreated immediate detail, zero cross-talk.
+// - E05/E09: 312px resizable rail (min 240, max max(312, floor(vw/2)), 16px key step, reset clears pref), date groups,
+//            M/K Split stepping (no /inbox route write, no key-stealing in Floating Router / typing / modal), sidebar host.
+// - E06/F12: Conditional avatars (Together > task_request with requestedBy > self-owned task shows NO avatar).
+// - E08: Hover/menu-open overlay More button without shifting row title text.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn split_page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0) -> ui::Tester {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=w, h=h, theme=comma_ui::ui_theme, platform=0)
+}
+
+test "E01: 4-view picker, default priority (explicit > stored > floating?Split:Board), and /inbox route isolation" {
+  // Default with floating layout ON -> Split (TasksView::Inbox)
+  let m_on = comma_app_state::AppModel::new()
+  debug_assert(m_on.floating_router_on(), "floating layout on by default")
+  debug_assert(m_on.tasks_default_view() == comma_app_state::TasksView::Inbox, "floating on defaults to Split")
+  debug_assert(m_on.resolve_tasks_view(None) == comma_app_state::TasksView::Inbox, "resolve defaults to Split")
+  debug_assert(m_on.resolve_tasks_view(Some(comma_app_state::TasksView::Feed)) == comma_app_state::TasksView::Feed, "explicit ?view= wins")
+
+  // Stored comma.tasks.view overrides default
+  let _ = m_on.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::PrefsLoaded([(comma_app_state::tasks_view_legacy_pref, "list")])))
+  debug_assert(m_on.tasks_view.get() == comma_app_state::TasksView::List, "stored comma.tasks.view overrides default")
+  debug_assert(m_on.resolve_tasks_view(Some(comma_app_state::TasksView::Board)) == comma_app_state::TasksView::Board, "explicit ?view= still overrides stored")
+
+  // Floating layout OFF -> defaults to Board when no stored view
+  let m_off = comma_app_state::AppModel::new()
+  let _ = m_off.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::PrefsLoaded([(comma_app_state::floating_layout_pref, "false")])))
+  debug_assert(!m_off.floating_router_on(), "floating layout disabled")
+  debug_assert(m_off.tasks_default_view() == comma_app_state::TasksView::Board, "floating off defaults to Board")
+  debug_assert(m_off.tasks_view.get() == comma_app_state::TasksView::Board, "PrefsLoaded updates tasks_view to Board")
+
+  // 4-tile view picker UI: Split, Board, List, Feed
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  let fx = effects_of(m)
+  let t = split_page(m)
+  t.run_shown(250.0)
+  t.click(view::Role::Button, label=msg("tasks_list_view"))
+  t.run_shown(250.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("tasks_view")) is Some(_), "4-view picker dialog opens")
+  for k in ["tasks_inbox", "tasks_board", "tasks_list", "tasks_feed"] {
+    debug_assert(t.query(view::Role::Button, label=msg(k)) is Some(_), "view picker tile \{k} present")
+  }
+  // Choose Split ("tasks_inbox"): persists "inbox" and switches route to TasksView::Inbox
+  t.click(view::Role::Button, label=msg("tasks_inbox"))
+  t.run_shown(250.0)
+  debug_assert(m.tasks_view.get() == comma_app_state::TasksView::Inbox, "tasks_view set to Inbox (Split)")
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, None, None), "route updated to Split")
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SetPref(comma_app_state::tasks_view_pref, "inbox"))), "persisted ID is inbox")
+
+  // Clicking a task in Split rail selects it in Split ONLY (never writes Route::InboxOpen)
+  t.tap_text("冒烟任务")
+  t.run_shown(250.0)
+  debug_assert(m.split.selected.get() == Some("t-smoke"), "Split selection updated to t-smoke")
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, None, None), "route remains Tasks(Inbox, None, None), never InboxOpen")
+  debug_assert(m.sidebar.host.get() == "t-smoke", "real sidebar host follows Split selection")
+  t.dispose()
+}
+
+test "E02/E03/E04: empty inline composer (EN/ZH), 120Hz enter + reduced-motion, + New task focus & pendingCreated" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, None, None))
+  let fx = effects_of(m)
+  let t = split_page(m)
+  t.run_shown(300.0)
+
+  // E02: EN verbatim copy & directly typeable inline composer
+  debug_assert(shows(t, "Start a new task"), "EN empty title shown: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, "Runs in the background with an Agent; track progress anytime in Router."), "EN empty subtitle shown")
+  debug_assert(t.query(view::Role::TextField, label=msg("station_task_first_message")) is Some(_), "inline composer textarea present")
+
+  // ZH verbatim copy
+  set_locale(comma_i18n::Locale::ZhCn)
+  t.run_shown(200.0)
+  debug_assert(shows(t, "发起一个新 Task"), "ZH empty title shown")
+  debug_assert(shows(t, "交给 Agent 后台执行，可随时通过 Router 追踪进度"), "ZH empty subtitle shown")
+  set_locale(comma_i18n::Locale::En)
+  t.run_shown(200.0)
+
+  // Select a task -> right pane switches to live detail
+  t.tap_text("冒烟任务")
+  t.run_shown(250.0)
+  debug_assert(m.split.selected.get() == Some("t-smoke"), "task selected in Split")
+  debug_assert(!shows(t, "Start a new task"), "empty composer hidden while task selected")
+
+  // E04: Clicking `+ New task` in Split does NOT open modal; clears selection, bumps focus req, shows empty inline composer
+  let req_before = m.split.inline_focus_req.get()
+  t.click(view::Role::Button, label=msg("tasks_create_new"))
+  t.run_shown(250.0)
+  debug_assert(m.new_task.get() == None, "+ New task in Split must NOT open modal")
+  debug_assert(m.split.selected.get() == None, "+ New task clears Split selection")
+  debug_assert(m.split.inline_focus_req.get() == req_before + 1, "inline_focus_req incremented")
+  debug_assert(shows(t, "Start a new task"), "empty inline composer returns")
+
+  // Already empty: clicking `+ New task` again still bumps focus req
+  t.click(view::Role::Button, label=msg("tasks_create_new"))
+  t.run_shown(150.0)
+  debug_assert(m.split.inline_focus_req.get() == req_before + 2, "re-focuses even when already empty")
+
+  // Type & submit inline task -> emits StartTask -> NewTaskStarted immediately shows detail before m.tasks refreshes
+  t.click(view::Role::TextField, label=msg("station_task_first_message"))
+  t.type_text("Ship split view parity")
+  t.click(view::Role::Button, label=msg("station_task_create"))
+  t.run_shown(200.0)
+  let key1 = m.split.inline_draft_key.get()
+  debug_assert(key1 != "" && fx.contains(comma_app_state::Effect::StartTask(key1, "Ship split view parity")), "inline submit emits StartTask")
+  m.act(comma_app_state::AppAction::NewTaskStarted(key1, "t-brand-new"))
+  t.run_shown(250.0)
+  debug_assert(m.split.selected.get() == Some("t-brand-new"), "newly created task selected immediately")
+  debug_assert(m.split.pending_created.get() is Some(_), "pending_created recorded for immediate detail")
+  debug_assert(!shows(t, "Start a new task"), "live detail shown immediately before list refresh")
+
+  // Click `+ New task` immediately again -> clears pendingCreated, clean empty field, zero cross-talk
+  t.click(view::Role::Button, label=msg("tasks_create_new"))
+  t.run_shown(250.0)
+  debug_assert(m.split.selected.get() == None && m.split.pending_created.get() == None, "pendingCreated cleared on + New task")
+  debug_assert(m.split.inline_text.get() == "", "inline text clean with zero cross-talk")
+  debug_assert(shows(t, "Start a new task"), "empty composer ready for second task")
+
+  // Non-Split view (Board) keeps modal behavior for `+ New task`
+  m.act(comma_app_state::AppAction::SetTasksView(comma_app_state::TasksView::Board))
+  t.run_shown(200.0)
+  t.click(view::Role::Button, label=msg("tasks_create_new"))
+  t.run_shown(200.0)
+  debug_assert(m.new_task.get() is Some(_), "Board + New task still opens modal")
+  m.act(comma_app_state::AppAction::CloseNewTask)
+  t.dispose()
+
+  // E03: reduced_motion fade-only path passes 120Hz motion judge
+  ui::set_reduced_motion(Some(true))
+  let m_rm = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, None, None))
+  let t_rm = split_page(m_rm)
+  t_rm.run_shown(250.0)
+  debug_assert(shows(t_rm, "Start a new task"), "reduced_motion renders empty header")
+  t_rm.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "E05/E09: 312px resizable rail (clamping, 16px key step, reset clears pref) & M/K stepping without stealing keys" {
+  let now = comma_app_state::fixture_now_ms
+  let tasks = [
+    comma_app_state::TaskItem::{ id: "s-1", title: "Newest task", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: now - 60000L, report: "Working on split" },
+    comma_app_state::TaskItem::{ id: "s-2", title: "Yesterday task", state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: now - comma_app_state::day_ms - 60000L, report: "Ready for review" },
+    comma_app_state::TaskItem::{ id: "s-3", title: "Older task", state: comma_app_state::TaskState::Done, assignee: "Lin", priority: 1, updated_ms: now - 3L * comma_app_state::day_ms, report: "Finished" },
+  ]
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, None, None),
+    tasks=tasks,
+    clock=now,
+    w=1200.0,
+    h=800.0,
+  )
+  // Rail width bounds: default 312, min 240, max max(312, floor(1200/2)) = 600
+  debug_assert(m.tasks_inbox_rail_width() == 312.0, "default rail width is 312")
+  debug_assert(comma_app_state::tasks_inbox_rail_clamped(1200.0, 100.0) == 240.0, "clamps to min 240")
+  debug_assert(comma_app_state::tasks_inbox_rail_clamped(1200.0, 900.0) == 600.0, "clamps to floor(vw/2)")
+  debug_assert(comma_app_state::tasks_inbox_rail_clamped(500.0, 400.0) == 312.0, "narrow viewport max is at least 312")
+
+  let t = split_page(m, w=1200.0, h=800.0)
+  t.run_shown(250.0)
+  // Date group headers rendered
+  debug_assert(shows(t, msg("inbox_today")) && shows(t, msg("inbox_yesterday")), "Split rail groups by date")
+
+  // Keyboard resize via SetRailWidth (16px step) & reset to default 312 clears preference
+  m.act(comma_app_state::AppAction::TasksSplit(comma_app_state::TasksSplitAct::SetRailWidth(Some(328.0))))
+  debug_assert(m.tasks_inbox_rail_width() == 328.0 && m.pref(comma_app_state::tasks_inbox_rail_pref, "") == "328", "custom width persisted")
+  m.act(comma_app_state::AppAction::TasksSplit(comma_app_state::TasksSplitAct::SetRailWidth(Some(312.0))))
+  debug_assert(m.tasks_inbox_rail_width() == 312.0 && m.pref(comma_app_state::tasks_inbox_rail_pref, "") == "", "returning to 312 clears stored pref")
+
+  // Select first task, M steps forward, K steps back — never writes Route::InboxOpen
+  m.act(comma_app_state::AppAction::TasksSplit(comma_app_state::TasksSplitAct::Select(Some("s-1"))))
+  t.run_shown(200.0)
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyM"), 0.0, false))
+  debug_assert(m.split.selected.get() == Some("s-2"), "M steps to next task in Split")
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, None, None), "M does not write /inbox route")
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyK"), 10.0, false))
+  debug_assert(m.split.selected.get() == Some("s-1"), "K steps back to previous task in Split")
+
+  // Typing in an editable field does NOT steal M/K
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyM"), 20.0, true))
+  debug_assert(m.split.selected.get() == Some("s-1"), "typing does not trigger Split M/K")
+
+  // Floating Router open does NOT steal M/K (E05 + F08)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+  debug_assert(m.router_open(), "floating router open")
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyM"), 30.0, false))
+  debug_assert(m.split.selected.get() == Some("s-1"), "Floating Router open blocks Split M/K")
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(false)))
+  t.dispose()
+}
+
+test "E06/E08/F12: conditional avatars (Together > task_request > self-owned none) & hover More without text jump" {
+  let now = comma_app_state::fixture_now_ms
+  let tasks = [
+    comma_app_state::TaskItem::{ id: "t-tog-req", title: "Together and request task", state: comma_app_state::TaskState::Done, assignee: "Lin", priority: 1, updated_ms: now - 10000L, report: "Shared work" },
+    comma_app_state::TaskItem::{ id: "t-req-ok", title: "Requested task with sender", state: comma_app_state::TaskState::Done, assignee: "Lin", priority: 1, updated_ms: now - 20000L, report: "From Ada" },
+    comma_app_state::TaskItem::{ id: "t-req-missing", title: "Requested task missing sender", state: comma_app_state::TaskState::Done, assignee: "Lin", priority: 1, updated_ms: now - 30000L, report: "No sender" },
+    comma_app_state::TaskItem::{ id: "t-self", title: "Self owned task with very long title for hover check", state: comma_app_state::TaskState::Done, assignee: "Lin", priority: 1, updated_ms: now - 40000L, report: "My own task" },
+  ]
+  let meta = fn(id : String) {
+    comma_app_state::TaskMeta::{ id, activity: "done", labels: [], origin: "", pull: None, repeats: None, together: [], together_count: 0, runs_on: None, requested_by: "", requested_by_id: "", created_ms: now - 60000L, client_platform: "" }
+  }
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, None, None),
+    tasks=tasks,
+    clock=now,
+  )
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([
+    comma_app_state::TaskMeta::{ ..meta("t-tog-req"), origin: "task_request", requested_by: "Ada Park", together: ["p-ada", "p-kai"], together_count: 2 },
+    comma_app_state::TaskMeta::{ ..meta("t-req-ok"), origin: "task_request", requested_by: "Ada Park" },
+    comma_app_state::TaskMeta::{ ..meta("t-req-missing"), origin: "task_request", requested_by: "" },
+    comma_app_state::TaskMeta::{ ..meta("t-self"), origin: "comma", labels: ["l1"], pull: Some(comma_app_state::TaskPull::{ number: 42, state: "open", url: "https://example.com/42" }) },
+  ]))))
+  let t = split_page(m)
+  t.run_shown(450.0)
+
+  // E06: Together takes priority over task_request (with localized Together label)
+  let tog_label = msg("people_together_with", args=[("names", msg("people_member_unnamed") + ", Kai")])
+  let req_label = msg("task_request_chip_from", args=[("name", "Ada Park")])
+  debug_assert(t.query(view::Role::Group, label=tog_label) is Some(_), "together+request renders Together avatar stack")
+  // E06: task_request with requestedBy renders icon-only requester avatar with localized "From <name>" label
+  debug_assert(t.query(view::Role::Group, label=req_label) is Some(_), "task_request with requestedBy renders requester avatar")
+  // E06: task_request missing requestedBy and self-owned task render NO people badge
+  debug_assert(t.query(view::Role::Group, label=msg("task_request_chip_from", args=[("name", "Lin")])) is None, "self-owned task NEVER draws own avatar")
+
+  // E08: Hovering row overlays More button without shifting title x/y, and menu stays open & clickable after moving pointer away
+  let title_before = fn() -> Option[(Double, Double)] {
+    for d in t.drawn() {
+      if d.words.starts_with("Self owned task") {
+        return Some((d.x, d.y))
+      }
+    }
+    None
+  }
+  let pos_before = title_before()
+  debug_assert(pos_before is Some(_), "self-owned task title rendered")
+  match pos_before {
+    Some((tx, ty)) => {
+      t.move_to(tx + 20.0, ty + 6.0)
+      t.run_shown(200.0)
+      debug_assert(t.query(view::Role::Button, label=msg("tasks_archive")) is Some(_), "hovering Split row reveals overlay More button")
+      let pos_after = title_before()
+      debug_assert(pos_after == pos_before, "hovering Split row does NOT jump title text")
+      // Open archive menu and move pointer away: menu remains open & title still doesn't jump; external PR link is also offered
+      t.click(view::Role::Button, label=msg("tasks_archive"))
+      t.run_shown(200.0)
+      t.move_to(800.0, 500.0)
+      t.run_shown(150.0)
+      debug_assert(t.query(view::Role::MenuItem, label=msg("tasks_archive")) is Some(_), "archive menu stays open when pointer moves away")
+      debug_assert(t.query(view::Role::MenuItem, label=msg("stillfail_preview_open_external")) is Some(_), "external link action offered when task has PR url")
+      let pos_menu = title_before()
+      debug_assert(pos_menu == pos_before, "opening menu does NOT jump title text")
+    }
+    None => ()
+  }
+  t.dispose()
+}
+
+test "audit6877 Split detail composer addresses selected row" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, None, None))
+  let fx = effects_of(m)
+  let t = split_page(m)
+  t.run_shown(350.0)
+  t.tap_text("冒烟任务")
+  t.run_shown(250.0)
+  debug_assert(m.split.selected.get() == Some("t-smoke"), "fixture selection")
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.type_text("fixture-reply")
+  t.enter()
+  t.run_shown(200.0)
+  debug_assert(!fx.contains(comma_app_state::Effect::SendMessage("home", "fixture-reply")), "SPLIT_REPLY_ADDRESSED_HOME")
+  debug_assert(fx.contains(comma_app_state::Effect::SendMessage("t-smoke", "fixture-reply")), "selected detail receives action")
+  t.dispose()
+}
+
+test "audit6877 new task button focuses field without a second click" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, None, None))
+  let t = split_page(m)
+  t.run_shown(250.0)
+  t.tap_text("冒烟任务")
+  t.run_shown(200.0)
+  t.click(view::Role::Button, label=msg("tasks_create_new"))
+  t.run_shown(200.0)
+  t.type_text("keyboard fixture")
+  debug_assert(m.split.inline_text.get() == "keyboard fixture", "FOCUS_DID_NOT_ENTER_FIELD")
+  t.dispose()
+}
+
+test "audit6877 switching workspace clears inline draft" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, None, None))
+  m.act(comma_app_state::AppAction::TasksSplit(comma_app_state::TasksSplitAct::InlineType("old draft")))
+  m.act(comma_app_state::AppAction::WorkspaceSwitched)
+  debug_assert(m.split.inline_text.get() == "", "OLD_INLINE_DRAFT_RETAINED")
+}
+
+test "audit6877 canonical saved view respects subsequent picker" {
+  let m = comma_app_state::AppModel::new()
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::PrefsLoaded([("comma.tasks.view", "list")])))
+  m.act(comma_app_state::AppAction::SetTasksView(comma_app_state::TasksView::Inbox))
+  debug_assert(m.resolve_tasks_view(None) == comma_app_state::TasksView::Inbox, "OLD_PICKER_CHOICE_WON")
+}
+
+test "audit6877 standard panel color" {
+  comma_ui::set_dark(Some(false))
+  debug_assert(comma_ui::colors().main_panel_bg == 0xFDFDFDFFL, "wrong light")
+  comma_ui::set_dark(Some(true))
+  let c = comma_ui::colors().main_panel_bg
+  comma_ui::set_dark(None)
+  debug_assert(c == 0x17191CFFL, "DARK_PANEL=" + c.to_string())
+}
+
+test "audit6877 Split empty composer offers attachment" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, None, None))
+  let t = split_page(m)
+  t.run_shown(250.0)
+  debug_assert(t.query(view::Role::TextField, label=msg("station_task_first_message")) is Some(_), "fixture")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_add_attachment")) is Some(_), "INLINE_ATTACHMENT_ACTION_MISSING")
+  t.dispose()
+}
+
+test "audit6877 standard List theme on shell" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None))
+  let t = split_page(m)
+  t.run_shown(250.0)
+  m.act(comma_app_state::AppAction::SetThemeChoice(comma_app_state::ThemeChoice::Dark))
+  t.run_shown(250.0)
+  let c = comma_ui::colors().main_panel_bg
+  comma_ui::set_dark(None)
+  comma_ui::set_theme(None)
+  debug_assert(c == 0x17191CFFL, "SHELL_DARK_PANEL=" + c.to_string())
+  t.dispose()
+}
+
+test "audit6877 in-flight inline submit ignores NewTaskFocus and blocks duplicate create" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, None, None))
+  let fx = effects_of(m)
+  m.act(comma_app_state::AppAction::TasksSplit(comma_app_state::TasksSplitAct::InlineType("ship fix")))
+  m.act(comma_app_state::AppAction::TasksSplit(comma_app_state::TasksSplitAct::InlineSubmit))
+  let key1 = m.split.inline_draft_key.get()
+  debug_assert(key1 != "" && m.split.inline_stage.get() == comma_app_state::NewTaskStage::NewTaskStarting, "first submit in flight")
+  m.act(comma_app_state::AppAction::TasksSplit(comma_app_state::TasksSplitAct::NewTaskFocus))
+  debug_assert(m.split.inline_stage.get() == comma_app_state::NewTaskStage::NewTaskStarting, "NewTaskFocus must not reset Starting stage")
+  let before_len = fx.length()
+  m.act(comma_app_state::AppAction::TasksSplit(comma_app_state::TasksSplitAct::InlineSubmit))
+  debug_assert(fx.length() == before_len && m.split.inline_draft_key.get() == key1, "duplicate submit blocked while in flight")
+}
+
+test "Tasks Split empty inline composer shows New task breadcrumb, disabled Model chip without models, and compact height" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, None, None))
+  let t = split_page(m, w=960.0, h=720.0)
+  t.run_shown(300.0)
+  // Header breadcrumb shows New task beside Cloud computer
+  let mut saw_new_task = false
+  for d in t.drawn() {
+    if d.words == msg("station_task_new") {
+      saw_new_task = true
+    }
+  }
+  debug_assert(saw_new_task, "inline composer header shows New task breadcrumb")
+  // Footer shows disabled Model chip when no cloud models are loaded
+  let model_btn = t.query(view::Role::Button, label=msg("station_task_model"))
+  debug_assert(model_btn is Some(_), "Model chip rendered when no models are loaded")
+  // Card height stays compact without empty attachment/error slot gaps
+  let (_x, _y, _w, h) = t.get(view::Role::Group, label=msg("station_task_new")).rect
+  debug_assert(h > 0.0 && h <= 172.0, "inline composer card height compact: h=\{h}")
+  t.dispose()
+}

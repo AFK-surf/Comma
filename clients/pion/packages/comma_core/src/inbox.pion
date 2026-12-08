@@ -25,6 +25,8 @@ pub struct InboxView {
   pub loading : Bool
   pub loading_more : Bool
   pub error : Option[String]
+  // Why the next page's last read failed (InboxRoute.tsx `loadMoreState.error`), until it is asked again.
+  pub more_error : Option[String]
   // The list's event stream is open: changes show as they happen.
   pub live : Bool
 }
@@ -87,6 +89,7 @@ pub fn Core::inbox(self : Core) -> InboxView {
       Some(e) => Some(e)
       None => self.tasks.error
     },
+    more_error: self.live.inbox_error,
     live: self.tasks.stream_id.is_some(),
   }
 }

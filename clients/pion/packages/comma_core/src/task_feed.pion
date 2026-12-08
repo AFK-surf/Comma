@@ -1,0 +1,440 @@
+// The Task Feed (core/src/task-feed.ts, useTaskFeed.ts): the current workspace's feed of Task milestones and outcomes
+// while a page shows it, a page at a time (`GET /v1/comma/groups/:group/task-feed`, comma_protocol's tasks.pion), read
+// again as the workspace's Tasks change; the reader's watermark kept on the device per workspace
+// (`taskFeed.markSeen`: never moved back); a review accepted at the version the entry carries (`tasks.accept`: `POST
+// …/accept {review_version}`) and a reply sent into the entry's conversation (`chat.sendDetached`: `POST …/messages`),
+// each read back with the feed.
+//
+// Bounds: one read of the feed in flight (a change of the Tasks while it runs reads once more after it); a refresh
+// reads the first page only and keeps the deeper pages while their cursor still follows it; a next page one at a
+// time; per entry, one accept and one reply in flight. No polling and no timers: the Tasks' own stream moves it.
+
+import "comma_protocol"
+import "json"
+
+///|
+/// What the Task Feed asks of the core.
+pub enum TaskFeedCmd {
+  // A page shows the current workspace's feed (all, or only what needs a person); no page shows it (the newest
+  // entry's time kept as the reader's watermark).
+  Show(Bool)
+  Hide
+  // Read again now (the page's Retry).
+  Refresh
+  // Its next page.
+  LoadMore
+  // The reader caught up to `at` (epoch ms): kept for the workspace, never moved back.
+  MarkSeen(Int64)
+  // An entry's review accepted: (group, conversation, review version).
+  Accept(String, String, Int64)
+  // A reply sent into an entry's conversation: (group, conversation, words).
+  Reply(String, String, String)
+}
+
+enum FeedReq {
+  // (workspace, the read's number, the cursor it asked: "" the first page)
+  Page(String, Int, String)
+  // (conversation)
+  Accept(String)
+  // (conversation)
+  Reply(String)
+}
+
+///|
+/// The feed as a page shows it.
+#derive(Eq, Debug)
+pub struct TaskFeedView {
+  pub workspace : String
+  pub entries : Array[comma_protocol::TaskFeedEntry]
+  pub has_more : Bool
+  // Whether a first page was read for this workspace (until then, loading).
+  pub loaded : Bool
+  pub loading : Bool
+  // Why the last read of the first page failed ("" it did not).
+  pub error : String
+  pub more_loading : Bool
+  pub more_failed : Bool
+  // The reader's watermark for this workspace (epoch ms; 0 none).
+  pub last_seen_ms : Int64
+  // Each entry's accept and reply as they go, by conversation: `sending`, `sent`, or the server's code.
+  pub accepts : Array[(String, String)]
+  pub replies : Array[(String, String)]
+}
+
+struct TaskFeedState {
+  mut account : String
+  mut shown : Bool
+  mut attention : Bool
+  mut workspace : String
+  mut group : String
+  mut pages : Array[comma_protocol::TaskFeedPage]
+  mut loaded : Bool
+  mut reading : Int
+  mut reads : Int
+  mut again : Bool
+  mut error : String
+  mut more_cursor : String
+  mut more_failed : Bool
+  mut tasks_seen : Int
+  mut tasks_mark : String
+  accepts : Map[String, String]
+  replies : Map[String, String]
+  mut ver : Int
+}
+
+fn new_task_feed() -> TaskFeedState {
+  TaskFeedState::{
+    account: "",
+    shown: false,
+    attention: false,
+    workspace: "",
+    group: "",
+    pages: [],
+    loaded: false,
+    reading: 0,
+    reads: 0,
+    again: false,
+    error: "",
+    more_cursor: "",
+    more_failed: false,
+    tasks_seen: -1,
+    tasks_mark: "",
+    accepts: Map::new(),
+    replies: Map::new(),
+    ver: 0,
+  }
+}
+
+// (workspaces whose watermark is kept on the device: the latest 64, as task-feed.ts bounds its maps)
+let feed_seen_kept : Int = 64
+
+pub fn Core::version_task_feed(self : Core) -> Int {
+  self.feed.ver
+}
+
+fn Core::bump_feed(self : Core) -> Unit {
+  self.feed.ver = self.feed.ver + 1
+}
+
+// (another account, or another workspace: nothing of the feed before is kept)
+fn Core::feed_follow(self : Core) -> Unit {
+  let ws = self.current_workspace.unwrap_or("")
+  if self.feed.account != self.account_key || self.feed.workspace != ws {
+    let shown = self.feed.shown
+    let attention = self.feed.attention
+    let reads = self.feed.reads
+    let ver = self.feed.ver
+    self.feed = new_task_feed()
+    self.feed.account = self.account_key
+    self.feed.workspace = ws
+    self.feed.group = match self.current_ws() { Some(w) => w.group_id; None => "" }
+    self.feed.shown = shown
+    self.feed.attention = attention
+    self.feed.reads = reads
+    self.feed.ver = ver + 1
+  }
+}
+
+// The reader's watermarks, workspace by workspace, as kept on the device.
+fn Core::feed_seen_all(self : Core) -> Array[(String, Int64)] {
+  let out : Array[(String, Int64)] = []
+  match self.kept_json("task_feed_seen") {
+    Some(json::Json::Array(xs)) => {
+      for x in xs {
+        match (x.get_str("workspace"), x.get_i64("at")) {
+          (Some(w), Some(at)) => if w != "" && at > 0L { out.push((w, at)) }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn Core::feed_seen(self : Core, workspace : String) -> Int64 {
+  for x in self.feed_seen_all() {
+    if x.0 == workspace {
+      return x.1
+    }
+  }
+  0L
+}
+
+pub fn Core::task_feed(self : Core) -> TaskFeedView {
+  let f = self.feed
+  let entries : Array[comma_protocol::TaskFeedEntry] = []
+  // (each Task once, at its newest entry, across pages: task-feed.ts `mergePages`)
+  let ids : Map[String, Bool] = Map::new()
+  let convs : Map[String, Bool] = Map::new()
+  for p in f.pages {
+    for e in p.entries {
+      if !ids.contains(e.id) && !convs.contains(e.conversation_id) {
+        ids.set(e.id, true)
+        convs.set(e.conversation_id, true)
+        entries.push(e)
+      }
+    }
+  }
+  let last = if f.pages.length() > 0 { Some(f.pages[f.pages.length() - 1]) } else { None }
+  let pairs = fn(m : Map[String, String]) -> Array[(String, String)] {
+    let out : Array[(String, String)] = []
+    for k in m.keys() {
+      match m.get(k) {
+        Some(v) => out.push((k, v))
+        None => ()
+      }
+    }
+    out
+  }
+  TaskFeedView::{
+    workspace: f.workspace,
+    entries,
+    has_more: match last { Some(p) => p.has_more; None => false },
+    loaded: f.loaded,
+    loading: f.reading > 0 && f.pages.length() == 0 && f.more_cursor == "",
+    error: f.error,
+    more_loading: f.more_cursor != "",
+    more_failed: f.more_failed,
+    last_seen_ms: if f.workspace == "" { 0L } else { self.feed_seen(f.workspace) },
+    accepts: pairs(f.accepts),
+    replies: pairs(f.replies),
+  }
+}
+
+fn Core::feed_request(self : Core, method : String, path : String, body : Option[json::Json], req : FeedReq) -> Bool {
+  let gen = self.lease_gen()
+  self.api_request(method, path, body, Pending::Feed(gen, req)).is_some()
+}
+
+// The first page read (again), unless a read is under way: then once more after it.
+fn Core::feed_read(self : Core) -> Unit {
+  if !self.feed.shown || self.feed.group == "" {
+    return
+  }
+  if self.feed.reading > 0 {
+    self.feed.again = true
+    return
+  }
+  self.feed.reads = self.feed.reads + 1
+  let n = self.feed.reads
+  if self.feed_request("GET", comma_protocol::task_feed_path(self.feed.group, self.feed.attention, ""), None, FeedReq::Page(self.feed.workspace, n, "")) {
+    self.feed.reading = n
+    self.feed.again = false
+  }
+  self.bump_feed()
+}
+
+fn Core::on_task_feed_cmd(self : Core, cmd : TaskFeedCmd) -> Unit {
+  self.feed_follow()
+  match cmd {
+    TaskFeedCmd::Show(attention) => {
+      let was = self.feed.shown && self.feed.attention == attention
+      if self.feed.attention != attention {
+        self.feed.pages = []
+        self.feed.loaded = false
+        self.feed.more_cursor = ""
+      }
+      self.feed.shown = true
+      self.feed.attention = attention
+      if !was {
+        self.feed_read()
+      }
+    }
+    TaskFeedCmd::Hide => {
+      // (useTaskFeed.ts: leaving the feed keeps the newest entry's time as the reader's watermark)
+      let mut newest = 0L
+      for e in self.task_feed().entries {
+        if e.occurred_ms > newest {
+          newest = e.occurred_ms
+        }
+      }
+      self.feed.shown = false
+      self.bump_feed()
+      if newest > 0L {
+        self.on_task_feed_cmd(TaskFeedCmd::MarkSeen(newest))
+      }
+    }
+    TaskFeedCmd::Refresh => {
+      self.feed.more_failed = false
+      self.feed_read()
+    }
+    TaskFeedCmd::LoadMore => {
+      let last = if self.feed.pages.length() > 0 { Some(self.feed.pages[self.feed.pages.length() - 1]) } else { None }
+      match last {
+        Some(p) =>
+        if p.has_more && p.next_cursor != "" && self.feed.more_cursor == "" && self.feed.group != "" {
+          if self.feed_request("GET", comma_protocol::task_feed_path(self.feed.group, self.feed.attention, p.next_cursor), None, FeedReq::Page(self.feed.workspace, self.feed.reads, p.next_cursor)) {
+            self.feed.more_cursor = p.next_cursor
+            self.feed.more_failed = false
+            self.bump_feed()
+          }
+        }
+        None => ()
+      }
+    }
+    TaskFeedCmd::MarkSeen(at) => {
+      let ws = self.feed.workspace
+      if ws == "" || at <= 0L || at <= self.feed_seen(ws) {
+        return
+      }
+      let next : Array[(String, Int64)] = []
+      for x in self.feed_seen_all() {
+        if x.0 != ws {
+          next.push(x)
+        }
+      }
+      next.push((ws, at))
+      let drop = if next.length() > feed_seen_kept { next.length() - feed_seen_kept } else { 0 }
+      let items : Array[json::Json] = []
+      for i, x in next {
+        if i >= drop {
+          items.push(comma_protocol::jobj([("workspace", comma_protocol::jstr(x.0)), ("at", comma_protocol::jint(x.1))]))
+        }
+      }
+      self.put_kept("task_feed_seen", json::Json::Array(items))
+      self.bump_feed()
+    }
+    TaskFeedCmd::Accept(group, conv, version) => {
+      // (useTaskFeed.ts approveEntry: none without the version the server checks; one at a time)
+      if group == "" || conv == "" || version <= 0L || self.feed.accepts.get(conv) == Some("sending") {
+        return
+      }
+      if self.feed_request("POST", comma_protocol::task_accept_path(group, conv), Some(comma_protocol::task_accept_body(version)), FeedReq::Accept(conv)) {
+        self.feed.accepts.set(conv, "sending")
+      } else {
+        self.feed.accepts.set(conv, "signed_out")
+      }
+      self.bump_feed()
+    }
+    TaskFeedCmd::Reply(group, conv, text) => {
+      let words = text.trim(" \n\t").to_string()
+      if group == "" || conv == "" || words == "" || self.feed.replies.get(conv) == Some("sending") {
+        return
+      }
+      let crid = self.random_id("cr")
+      if self.feed_request("POST", comma_protocol::send_message_path(group, conv), Some(comma_protocol::send_text_body(words, crid, None, self.info.timezone)), FeedReq::Reply(conv)) {
+        self.feed.replies.set(conv, "sending")
+      } else {
+        self.feed.replies.set(conv, "signed_out")
+      }
+      self.bump_feed()
+    }
+  }
+}
+
+fn Core::on_feed_http(self : Core, gen : Int, req : FeedReq, r : HttpResult, timed_out : Bool) -> Unit {
+  self.feed_follow()
+  match req {
+    FeedReq::Page(ws, n, cursor) => {
+      if ws != self.feed.workspace {
+        return
+      }
+      let first = cursor == ""
+      if first && n == self.feed.reading {
+        self.feed.reading = 0
+      }
+      if !first && cursor == self.feed.more_cursor {
+        self.feed.more_cursor = ""
+      }
+      self.on_product(gen, r, timed_out, fn(v : json::Json) {
+        match comma_protocol::decode_task_feed_page(v, "task_feed", self.feed.group) {
+          Ok(page) =>
+          if first {
+            // (the deeper pages kept while their cursor still follows the page read: task-feed.ts keeps the tail
+            // that aligns)
+            let keep : Array[comma_protocol::TaskFeedPage] = [page]
+            if self.feed.pages.length() > 1 && page.has_more && page.next_cursor == self.feed.pages[0].next_cursor {
+              for i, p in self.feed.pages {
+                if i > 0 {
+                  keep.push(p)
+                }
+              }
+            }
+            self.feed.pages = keep
+            self.feed.loaded = true
+            self.feed.error = ""
+          } else {
+            // (a page whose cursor the feed's tail no longer ends at is dropped)
+            let tail = if self.feed.pages.length() > 0 { self.feed.pages[self.feed.pages.length() - 1].next_cursor } else { "" }
+            if tail == cursor {
+              self.feed.pages.push(page)
+            }
+          }
+          Err(_) => if first { self.feed.error = "protocol_mismatch"; self.feed.loaded = true } else { self.feed.more_failed = true }
+        }
+      }, fn(e : comma_protocol::ApiError) {
+        if first {
+          self.feed.error = if e.code == "" { "unknown" } else { e.code }
+          self.feed.loaded = true
+        } else {
+          self.feed.more_failed = true
+        }
+      })
+      self.bump_feed()
+      if first && self.feed.again {
+        self.feed_read()
+      }
+    }
+    FeedReq::Accept(conv) => {
+      self.on_product(gen, r, timed_out, fn(_v : json::Json) {
+        self.feed.accepts.set(conv, "sent")
+        // (the Task is done once the server took it: its entry moves to Done at once, then the feed is read again)
+        let pages : Array[comma_protocol::TaskFeedPage] = []
+        for p in self.feed.pages {
+          let es : Array[comma_protocol::TaskFeedEntry] = []
+          for e in p.entries {
+            es.push(if e.conversation_id == conv { comma_protocol::TaskFeedEntry::{ ..e, task_status: "completed", bucket: comma_protocol::TaskBucket::Done, review_version: 0L } } else { e })
+          }
+          pages.push(comma_protocol::TaskFeedPage::{ ..p, entries: es })
+        }
+        self.feed.pages = pages
+      }, fn(e : comma_protocol::ApiError) { self.feed.accepts.set(conv, if e.code == "" { "unknown" } else { e.code }) })
+      self.bump_feed()
+      self.feed_read()
+    }
+    FeedReq::Reply(conv) => {
+      self.on_product(gen, r, timed_out, fn(_v : json::Json) { self.feed.replies.set(conv, "sent") }, fn(e : comma_protocol::ApiError) { self.feed.replies.set(conv, if e.code == "" { "unknown" } else { e.code }) })
+      self.bump_feed()
+      if self.feed.replies.get(conv) == Some("sent") {
+        self.feed_read()
+      }
+    }
+  }
+}
+
+// After each step: while a page shows the feed, the workspace's Tasks changing (their ids, statuses or times, as the
+// Tasks' stream and reads tell them) read the feed again (task-feed.ts `tasksChanged`); another workspace or account
+// starts it over.
+fn Core::observe_task_feed(self : Core) -> Unit {
+  if !self.feed.shown {
+    return
+  }
+  let before = self.feed.ver
+  self.feed_follow()
+  if self.feed.ver != before && !self.feed.loaded && self.feed.reading == 0 {
+    self.feed_read()
+    return
+  }
+  if self.feed.tasks_seen == self.ver_tasks {
+    return
+  }
+  self.feed.tasks_seen = self.ver_tasks
+  let sb = StringBuilder::new()
+  for t in self.tasks.items {
+    sb.write_string(t.id)
+    sb.write_string(":")
+    sb.write_string(t.status)
+    sb.write_string(":")
+    sb.write_string(match t.updated_at { Some(u) => u.to_string(); None => "" })
+    sb.write_string(";")
+  }
+  let mark = sb.to_string()
+  if mark != self.feed.tasks_mark {
+    let had = self.feed.tasks_mark != ""
+    self.feed.tasks_mark = mark
+    if had && self.feed.loaded {
+      self.feed_read()
+    }
+  }
+}

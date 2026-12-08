@@ -1,0 +1,152 @@
+// End-to-end runs of the Task Feed through `FakeHost` (the host, its test clock and the server's scripted answers):
+// shown, its first page read with the request useTaskFeed.ts makes; its next page; a review accepted at the entry's
+// version, the entry in Done at once and the feed read again; a reply sent into the entry's conversation and a refusal
+// said; the reader's watermark kept and never moved back; the Tasks changing reading it again. No network, no sleep.
+
+import "comma_protocol"
+
+fn tf_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login asked")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"bearer-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify asked")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile asked")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"}]}"), "workspaces asked")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\"}}"), "bootstrap asked")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[" + tf_task("t1", "needs_review", "1719999990123") + "],\"has_more\":false}"), "the list read")
+  h
+}
+
+fn tf_task(id : String, status : String, updated : String) -> String {
+  "{\"group_id\":\"g_1\",\"id\":\"" + id + "\",\"kind\":\"agent_task\",\"status\":\"" + status + "\",\"title\":\"T " + id + "\",\"updated_at\":" + updated + "}"
+}
+
+// (an entry as the server sends it: `occurred_at` in seconds, as Salix stamps it)
+fn tf_entry(id : String, conv : String, status : String, at : Int, more~ : String = "") -> String {
+  "{\"id\":\"" + id + "\",\"conversation_id\":\"" + conv + "\",\"group_id\":\"g_1\",\"cluster_key\":\"k_" + id + "\",\"trigger_kind\":\"run\",\"task_title\":\"T " + conv + "\",\"task_status\":\"" + status + "\",\"task_updated_at\":" + at.to_string() + ",\"occurred_at\":" + at.to_string() + ",\"milestones\":[{\"title\":\"Read the plan\",\"at\":" + at.to_string() + ",\"message_id\":\"m_" + id + "\"},{\"title\":\"\"}],\"milestone_count\":1,\"media\":[],\"files\":[]" + more + "}"
+}
+
+fn tf_feed(h : FakeHost) -> TaskFeedView {
+  h.core.task_feed()
+}
+
+test "task feed e2e: shown, the first page read as useTaskFeed asks it; one entry per Task; a bad step dropped, a bad entry skipped; its next page appended" {
+  let h = tf_host()
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  match h.find("GET", "/v1/comma/groups/g_1/task-feed") {
+    Some(r) => debug_assert(r.req.path == "/v1/comma/groups/g_1/task-feed?limit=25", "the first page: \{r.req.path}")
+    None => debug_assert(false, "no feed read")
+  }
+  debug_assert(tf_feed(h).loading && !tf_feed(h).loaded, "loading")
+  let page = "{\"entries\":[" + tf_entry("e1", "t1", "needs_review", 1720000000, more=",\"review_version\":7,\"pull_request\":{\"number\":12,\"state\":\"merged\",\"url\":\"https://github.com/example/repo/pull/12\"}") + "," + tf_entry("e0", "t1", "active", 1719990000) + ",{\"id\":\"bad\"}," + tf_entry("e2", "t2", "active", 1719000000) + "],\"has_more\":true,\"next_cursor\":\"c2\"}"
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-feed", 200, page), "answered")
+  let v = tf_feed(h)
+  debug_assert(v.loaded && !v.loading && v.error == "" && v.has_more, "read")
+  debug_assert(v.entries.length() == 2 && v.entries[0].id == "e1" && v.entries[1].id == "e2", "each Task once at its newest; the malformed entry skipped: \{v.entries.length()}")
+  let e = v.entries[0]
+  debug_assert(e.occurred_ms == 1720000000000L && e.review_version == 7L && e.bucket == comma_protocol::TaskBucket::NeedsReview && e.milestones.length() == 1 && e.milestones[0].message_id == "m_e1", "times in ms, the version, its column, its one good step")
+  debug_assert(match e.pull { Some(p) => p.number == 12 && p.state == "merged"; None => false }, "its pull request")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  match h.find("GET", "/v1/comma/groups/g_1/task-feed?limit=25&cursor=") {
+    Some(r) => debug_assert(r.req.path == "/v1/comma/groups/g_1/task-feed?limit=25&cursor=c2", "the next page: \{r.req.path}")
+    None => debug_assert(false, "no next page asked")
+  }
+  debug_assert(tf_feed(h).more_loading, "the next page under way")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(h.waiting().length() >= 1, "one next page at a time")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-feed?limit=25&cursor=c2", 200, "{\"entries\":[" + tf_entry("e3", "t3", "completed", 1718000000) + "],\"has_more\":false}"), "answered")
+  let v2 = tf_feed(h)
+  debug_assert(v2.entries.length() == 3 && v2.entries[2].bucket == comma_protocol::TaskBucket::Done && !v2.has_more && !v2.more_loading, "appended, no more")
+  // (an entry of another group is a bad answer: said, not shown)
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-feed", 200, "{\"entries\":[{\"id\":\"x\",\"conversation_id\":\"t9\",\"group_id\":\"g_9\",\"cluster_key\":\"k\",\"task_title\":\"X\",\"task_status\":\"active\",\"task_updated_at\":1,\"occurred_at\":1}],\"has_more\":false}"), "answered")
+  debug_assert(tf_feed(h).error == "protocol_mismatch" && tf_feed(h).entries.length() == 3, "said; what was read kept")
+}
+
+test "task feed e2e: Approve accepts at the entry's review version; the entry moves to Done at once and the feed is read again; a refusal said" {
+  let h = tf_host()
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-feed", 200, "{\"entries\":[" + tf_entry("e1", "t1", "needs_review", 1720000000, more=",\"review_version\":7") + "],\"has_more\":false}"), "read")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Accept("g_1", "t1", 7L)))
+  match h.find("POST", "/v1/comma/groups/g_1/conversations/t1/accept") {
+    Some(r) => debug_assert(r.req.body == Some("{\"review_version\":7}"), "the version the entry carries: \{r.req.body.unwrap_or("")}")
+    None => debug_assert(false, "no accept")
+  }
+  debug_assert(comma_app_status(tf_feed(h).accepts, "t1") == "sending", "sending")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Accept("g_1", "t1", 7L)))
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/conversations/t1/accept", 200, tf_task("t1", "completed", "1720000001000")), "taken")
+  debug_assert(!h.has_request("POST", "/v1/comma/groups/g_1/conversations/t1/accept"), "the second press while sending sent nothing")
+  let v = tf_feed(h)
+  debug_assert(comma_app_status(v.accepts, "t1") == "sent" && v.entries[0].bucket == comma_protocol::TaskBucket::Done, "in Done at once")
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/task-feed?limit=25"), "the feed read again")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-feed", 200, "{\"entries\":[" + tf_entry("e1", "t1", "completed", 1720000001) + "],\"has_more\":false}"), "read")
+  // (no version: nothing asked; refused: its code said)
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Accept("g_1", "t2", 0L)))
+  debug_assert(!h.has_request("POST", "/v1/comma/groups/g_1/conversations/t2/accept"), "none without a version")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Accept("g_1", "t1", 8L)))
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/conversations/t1/accept", 409, "{\"error\":\"task_review_changed\"}"), "refused")
+  debug_assert(comma_app_status(tf_feed(h).accepts, "t1") == "task_review_changed", "said: \{comma_app_status(tf_feed(h).accepts, "t1")}")
+}
+
+fn comma_app_status(xs : Array[(String, String)], conv : String) -> String {
+  for x in xs {
+    if x.0 == conv {
+      return x.1
+    }
+  }
+  ""
+}
+
+test "task feed e2e: a reply goes into the entry's conversation as a message; sent reads the feed again; a refusal is said and nothing read" {
+  let h = tf_host()
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-feed", 200, "{\"entries\":[" + tf_entry("e1", "t1", "needs_review", 1720000000) + "],\"has_more\":false}"), "read")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Reply("g_1", "t1", "  Ship it  ")))
+  match h.find("POST", "/v1/comma/groups/g_1/conversations/t1/messages") {
+    Some(r) => debug_assert(r.req.body.unwrap_or("").contains("\"message\":{\"type\":\"text\",\"text\":\"Ship it\"}") && r.req.body.unwrap_or("").contains("\"client_request_id\":\"cr"), "the words trimmed, a request id: \{r.req.body.unwrap_or("")}")
+    None => debug_assert(false, "no send")
+  }
+  debug_assert(comma_app_status(tf_feed(h).replies, "t1") == "sending", "sending")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/conversations/t1/messages", 200, tf_task("t1", "active", "1720000002000")), "taken")
+  debug_assert(comma_app_status(tf_feed(h).replies, "t1") == "sent" && h.has_request("GET", "/v1/comma/groups/g_1/task-feed"), "sent; the feed read again")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-feed", 200, "{\"entries\":[],\"has_more\":false}"), "read")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Reply("g_1", "t1", "again")))
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/conversations/t1/messages", 403, "{\"error\":\"forbidden\"}"), "refused")
+  debug_assert(comma_app_status(tf_feed(h).replies, "t1") == "forbidden" && !h.has_request("GET", "/v1/comma/groups/g_1/task-feed"), "said; nothing read")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Reply("g_1", "t1", "   ")))
+  debug_assert(!h.has_request("POST", "/v1/comma/groups/g_1/conversations/t1/messages"), "blank words send nothing")
+}
+
+test "task feed e2e: Mark caught up keeps the watermark on the device, never moved back; the Tasks changing read the feed again, one read at a time" {
+  let h = tf_host()
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf_feed(h).last_seen_ms == 0L, "no watermark yet")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-feed", 200, "{\"entries\":[" + tf_entry("e1", "t1", "needs_review", 1720000000) + "],\"has_more\":false}"), "read")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::MarkSeen(1720000000000L)))
+  debug_assert(tf_feed(h).last_seen_ms == 1720000000000L, "kept")
+  debug_assert(h.store.get(h.core.acct_key("task_feed_seen")).unwrap_or("").contains("\"at\":1720000000000"), "on the device")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::MarkSeen(1710000000000L)))
+  debug_assert(tf_feed(h).last_seen_ms == 1720000000000L, "never back")
+  // (the Tasks' list read again with a changed Task: the feed read again, once while a read is under way)
+  h.cmd(CoreCmd::RefreshTasks)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[" + tf_task("t1", "completed", "1720000005000") + "],\"has_more\":false}"), "the list read")
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/task-feed"), "the feed read again")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  let mut reads = 0
+  for r in h.waiting() {
+    if r.req.path.starts_with("/v1/comma/groups/g_1/task-feed") {
+      reads += 1
+    }
+  }
+  debug_assert(reads == 1, "one read in flight: \{reads}")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-feed", 200, "{\"entries\":[],\"has_more\":false}"), "read")
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/task-feed"), "then once more for the Refresh asked meanwhile")
+  // (hidden: the Tasks changing read nothing)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-feed", 200, "{\"entries\":[],\"has_more\":false}"), "read")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Hide))
+  h.cmd(CoreCmd::RefreshTasks)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[" + tf_task("t1", "active", "1720000009000") + "],\"has_more\":false}"), "the list read")
+  debug_assert(!h.has_request("GET", "/v1/comma/groups/g_1/task-feed"), "not shown: no read")
+}

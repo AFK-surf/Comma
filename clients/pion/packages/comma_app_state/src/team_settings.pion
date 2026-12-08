@@ -1,0 +1,280 @@
+// Settings › Team Workspace as the pages read and change it (`clients/packages/app/src/components/team-settings`):
+// - the organization's overview as the core last read it (`TeamAdminView`: its profile and icon, the person's role and
+//   the capabilities the server gives it, the model policy an owner or admin sees, the usage period and exhaustion,
+//   and how its writes went);
+// - the model policy's draft an owner or admin edits on Permissions (teamModelPolicyDraft.ts): a choice's identity,
+//   pay-per-use turned on or off, the scope chosen, what differs from the stored policy and what the server would refuse.
+
+///|
+/// A model choice of the organization's policy (team-admin.ts `TeamAdminModelOption`): the server's key (\"\" none), its
+/// label (\"\" none), the catalog model it names (\"\" none: `choiceModel`), whether pay-per-use keys may serve it
+/// (`allowsPaid`), and the choice as the server gave it (JSON; \"\" a catalog choice made here).
+#derive(Eq, Debug)
+pub struct TeamModelOption {
+  pub key : String
+  pub label : String
+  pub model : String
+  pub paid : Bool
+  pub raw : String
+}
+
+///|
+/// The organization of a Team Workspace as Settings shows it (team-admin.ts `TeamAdminOverview`), for the workspace
+/// it was read for: whether an overview was read (`loaded`), a read under way, the server's code of the last read's
+/// failure (\"\" none); its name, slug, default language (\"\" none), whether it has an icon and the icon's bytes once
+/// read; the person's role and what the server says that role may do now; the model policy (None: the server sends the
+/// person none, as to a member) with the allowed choices and the defaults (None: Comma's built-in); the usage period
+/// (ISO 8601, \"\" unknown) and what ran out (`team_pool_exhausted`, `member_cap_exhausted`, \"\" nothing); the CFT console
+/// (\"\" none); how Team › MCP's read went (\"\" not asked, `loading`, `ready`, else the server's code); and the writes
+/// asked from Settings, each (`general`, `icon`, `models`, `invite:<email>`; `busy`, `ok`, `ok:<notes>` or the server's
+/// code).
+#derive(Eq, Debug)
+pub struct TeamAdminView {
+  pub workspace : String
+  pub loaded : Bool
+  pub reading : Bool
+  pub read_failed : String
+  pub name : String
+  pub slug : String
+  pub locale : String
+  pub has_icon : Bool
+  pub icon : Option[Bytes]
+  pub role : String
+  pub can_update_org : Bool
+  pub can_manage_members : Bool
+  pub can_manage_models : Bool
+  pub can_leave_org : Bool
+  pub is_sole_owner : Bool
+  pub policy : Option[(Array[TeamModelOption], Option[TeamModelOption], Option[TeamModelOption])]
+  pub period_start : String
+  pub period_end : String
+  pub exhaustion : String
+  pub console_url : String
+  pub mcp_read : String
+  pub plugins_read : String
+  pub writes : Array[(String, String)]
+}
+
+///|
+/// Nothing read.
+pub let team_admin_none : TeamAdminView = TeamAdminView::{
+  workspace: "",
+  loaded: false,
+  reading: false,
+  read_failed: "",
+  name: "",
+  slug: "",
+  locale: "",
+  has_icon: false,
+  icon: None,
+  role: "",
+  can_update_org: false,
+  can_manage_members: false,
+  can_manage_models: false,
+  can_leave_org: false,
+  is_sole_owner: false,
+  policy: None,
+  period_start: "",
+  period_end: "",
+  exhaustion: "",
+  console_url: "",
+  mcp_read: "",
+  plugins_read: "",
+  writes: [],
+}
+
+///|
+/// How the write `what` asked from Settings went: \"\" not asked, `busy`, `ok` (`ok:<notes>`), else the server's code.
+pub fn TeamAdminView::write(self : TeamAdminView, what : String) -> String {
+  for w in self.writes {
+    if w.0 == what {
+      return w.1
+    }
+  }
+  ""
+}
+
+///|
+/// Whether the person is an owner or admin (team-admin's `canManage`).
+pub fn TeamAdminView::admin(self : TeamAdminView) -> Bool {
+  self.role == "owner" || self.role == "admin"
+}
+
+// --- The model policy's draft (teamModelPolicyDraft.ts) ---------------------------------------------------------------
+
+///|
+/// A choice's identity (`optionKey`): the server's key, or the choice itself (with its paid flag) where it gave none.
+pub fn TeamModelOption::id(self : TeamModelOption) -> String {
+  if self.key != "" {
+    self.key
+  } else if self.raw != "" {
+    self.raw + (if self.paid { "+paid" } else { "-paid" })
+  } else {
+    "catalog:" + self.model + (if self.paid { "+paid" } else { "" })
+  }
+}
+
+///|
+/// The plain choice of a catalog model (`catalogChoice`): `catalog:<model>`, `+paid` where pay-per-use keys may serve it.
+pub fn team_catalog_choice(id : String, name : String, paid~ : Bool = false) -> TeamModelOption {
+  TeamModelOption::{ key: "catalog:" + id + (if paid { "+paid" } else { "" }), label: name, model: id, paid, raw: "" }
+}
+
+///|
+/// The same choice with pay-per-use on or off (`withPaid`); any other part of it (an effort, a profile) stays.
+pub fn TeamModelOption::with_paid(self : TeamModelOption, paid : Bool) -> TeamModelOption {
+  let key = if self.key == "" {
+    ""
+  } else if paid {
+    if self.key.contains("+paid") {
+      self.key
+    } else {
+      // (`+paid` before a profile's `#…`, else at the end)
+      let at = self.key.index_of("#")
+      if at < 0 { self.key + "+paid" } else { self.key.slice(0, at).to_string() + "+paid" + self.key.slice(at, self.key.length()).to_string() }
+    }
+  } else {
+    let at = self.key.index_of("+paid")
+    if at < 0 { self.key } else { self.key.slice(0, at).to_string() + self.key.slice(at + 5, self.key.length()).to_string() }
+  }
+  TeamModelOption::{ ..self, key, paid }
+}
+
+///|
+/// The policy as an owner or admin edits it before it is saved (`ModelPolicyDraft`): every platform model allowed
+/// (`allowed_models: []`), the allowed choices while not (kept while `all` is on, for turning it off again), and the
+/// defaults (None: Comma's built-in).
+#derive(Eq, Debug)
+pub struct TeamPolicyDraft {
+  pub all : Bool
+  pub allowed : Array[TeamModelOption]
+  pub router : Option[TeamModelOption]
+  pub task : Option[TeamModelOption]
+}
+
+///|
+/// The stored policy as a draft (`draftOf`).
+pub fn team_draft_of(allowed : Array[TeamModelOption], router : Option[TeamModelOption], task : Option[TeamModelOption]) -> TeamPolicyDraft {
+  TeamPolicyDraft::{ all: allowed.length() == 0, allowed, router, task }
+}
+
+fn option_id(o : Option[TeamModelOption]) -> String {
+  match o {
+    Some(x) => x.id()
+    None => ""
+  }
+}
+
+///|
+/// The allowed list the draft saves: none for every model.
+pub fn TeamPolicyDraft::saved_allowed(self : TeamPolicyDraft) -> Array[TeamModelOption] {
+  if self.all { [] } else { self.allowed }
+}
+
+fn same_allowed(a : Array[TeamModelOption], b : Array[TeamModelOption]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for x in b {
+    let mut found = false
+    for y in a {
+      if y.id() == x.id() {
+        found = true
+      }
+    }
+    if !found {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// What differs from the stored policy (`policyChanges`): the allowed list, the Router's default, the Tasks' default.
+pub fn team_policy_changes(allowed : Array[TeamModelOption], router : Option[TeamModelOption], task : Option[TeamModelOption], d : TeamPolicyDraft) -> (Bool, Bool, Bool) {
+  (!same_allowed(allowed, d.saved_allowed()), option_id(router) != option_id(d.router), option_id(task) != option_id(d.task))
+}
+
+///|
+/// What keeps the draft from being saved, as the server would refuse it (`policyProblems`): a list that allows
+/// nothing, and each default that is not one of the allowed choices.
+pub fn team_policy_problems(d : TeamPolicyDraft) -> (Bool, Bool, Bool) {
+  let ids : Array[String] = []
+  for o in d.saved_allowed() {
+    ids.push(o.id())
+  }
+  let outside = fn(o : Option[TeamModelOption]) {
+    match o {
+      Some(x) => ids.length() > 0 && !ids.contains(x.id())
+      None => false
+    }
+  }
+  (!d.all && d.allowed.length() == 0, outside(d.router), outside(d.task))
+}
+
+///|
+/// Pay-per-use turned on or off for an allowed choice (`togglePaid`): a default that was that choice follows it; the
+/// other choice of the same model, already listed, is kept once.
+pub fn team_toggle_paid(d : TeamPolicyDraft, o : TeamModelOption, paid : Bool) -> TeamPolicyDraft {
+  let key = o.id()
+  let next = o.with_paid(paid)
+  let next_key = next.id()
+  let follow = fn(cur : Option[TeamModelOption]) {
+    match cur {
+      Some(c) if c.id() == key => Some(next)
+      _ => cur
+    }
+  }
+  let allowed : Array[TeamModelOption] = []
+  for e in d.allowed {
+    let x = if e.id() == key { next } else { e }
+    let mut seen = false
+    for y in allowed {
+      if y.id() == x.id() && x.id() == next_key {
+        seen = true
+      }
+    }
+    if !seen {
+      allowed.push(x)
+    }
+  }
+  TeamPolicyDraft::{ ..d, allowed, router: follow(d.router), task: follow(d.task) }
+}
+
+///|
+/// The scope chosen (`chooseScope`): only chosen models with nothing chosen yet starts the list with the defaults.
+pub fn team_choose_scope(d : TeamPolicyDraft, all : Bool) -> TeamPolicyDraft {
+  if all || d.allowed.length() > 0 {
+    return TeamPolicyDraft::{ ..d, all }
+  }
+  let allowed : Array[TeamModelOption] = []
+  for s in [d.router, d.task] {
+    match s {
+      Some(x) => {
+        let mut seen = false
+        for y in allowed {
+          if y.id() == x.id() {
+            seen = true
+          }
+        }
+        if !seen {
+          allowed.push(x)
+        }
+      }
+      None => ()
+    }
+  }
+  TeamPolicyDraft::{ ..d, all, allowed }
+}
+
+///|
+/// The draft without the allowed choice `o` (the row's Remove).
+pub fn team_remove_allowed(d : TeamPolicyDraft, o : TeamModelOption) -> TeamPolicyDraft {
+  let allowed : Array[TeamModelOption] = []
+  for e in d.allowed {
+    if e.id() != o.id() {
+      allowed.push(e)
+    }
+  }
+  TeamPolicyDraft::{ ..d, allowed }
+}

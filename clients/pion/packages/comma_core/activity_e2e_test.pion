@@ -1,0 +1,39 @@
+// The round's Activity frames and the participant's wait through `FakeHost`: a running tool call with its public
+// target becomes the chat's activity; the participant's wait (tool, start) comes with its status; the round's idle frame
+// ends the activity, a failed one stays; a frame that breaks the public-prose contract is dropped.
+
+test "e2e: an Activity frame is the chat's live activity till its round's idle frame; the participant's wait comes with its status" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/cnv_1/messages?limit=50", 200, "{\"data\":[" + msg("m1", 1, "user", "find pion", "") + "],\"has_older\":false}"), "history page")
+  let path = "/v1/comma/groups/g_1/conversations/cnv_1/events"
+  debug_assert(h.stream_accept(path + "?message_limit=24", 200, ""), "events stream")
+  let _ = h.stream_push(path, "event: snapshot\ndata: {\"type\":\"snapshot\",\"messages\":[]}\n\n")
+  let activity = fn() { match h.core.chat_view(CONV) { Some(v) => v.activity; None => None } }
+  let _ = h.stream_push(path, "event: activity\ndata: {\"type\":\"activity\",\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":1,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"Searching\",\"tool_name\":\"web.search\",\"target\":\"pion\"}\n\n")
+  match activity() {
+    Some(a) => debug_assert(a.phase == "execution" && a.status == "running" && a.tool_name == "web.search" && a.target == "pion", "the running call")
+    None => debug_assert(false, "a running frame is the chat's activity")
+  }
+  // (public prose past 200 code points breaks the frame's contract: dropped, the last frame stays)
+  let mut long = ""
+  for _ in 0..<201 {
+    long = long + "x"
+  }
+  let _ = h.stream_push(path, "event: activity\ndata: {\"type\":\"activity\",\"producer_epoch\":\"e1\",\"sequence\":2,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"" + long + "\",\"tool_name\":\"fs.read_file\"}\n\n")
+  debug_assert((match activity() { Some(a) => a.tool_name; None => "" }) == "web.search", "a frame past the prose bound is dropped")
+  let _ = h.stream_push(path, "event: participant_status\ndata: {\"type\":\"participant_status\",\"conversation_id\":\"cnv_1\",\"participant_id\":\"p1\",\"state\":\"active\",\"status\":\"working\",\"updated_at\":1720000000,\"wait_tool\":\"web.search\",\"wait_started_at\":1720000000000}\n\n")
+  match h.core.chat_view(CONV) {
+    Some(v) =>
+      match v.participant_status {
+        Some(ps) => debug_assert(ps.state == "active" && ps.wait_tool == "web.search" && ps.wait_started_at == 1720000000000L && !ps.waiting, "the wait")
+        None => debug_assert(false, "status")
+      }
+    None => ()
+  }
+  let _ = h.stream_push(path, "event: activity\ndata: {\"type\":\"activity\",\"producer_epoch\":\"e1\",\"sequence\":3,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"none\",\"phase\":\"idle\",\"status\":\"idle\"}\n\n")
+  debug_assert(activity() is None, "the round's idle frame ends it")
+  let _ = h.stream_push(path, "event: activity\ndata: {\"type\":\"activity\",\"producer_epoch\":\"e1\",\"sequence\":4,\"response_key\":\"k2\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"generic\",\"phase\":\"thinking\",\"status\":\"failed\"}\n\n")
+  let _ = h.stream_push(path, "event: activity\ndata: {\"type\":\"activity\",\"producer_epoch\":\"e1\",\"sequence\":5,\"response_key\":\"k2\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"none\",\"phase\":\"idle\",\"status\":\"idle\"}\n\n")
+  debug_assert((match activity() { Some(a) => a.status; None => "" }) == "failed", "a failure frame stays past its round's idle frame")
+}

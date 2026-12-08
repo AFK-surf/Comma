@@ -1,0 +1,122 @@
+// End-to-end Bridge + FakeHost probes for Models API key 422 retention, subscription OAuth sign-in (callback,
+// device-code polling, and expired re-auth with account_id + version), Voice key delete rollback on 500, and
+// Plugins reconnect notice + account labels.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_i18n"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+test "bridge round-trip: AddProfile 422 keeps dialog open, device-code polling completes, and re-auth sends account_id + version" {
+  let r = ms_loaded()
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::AddProvider)))
+  r.settle()
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::AddProfile("openai", "sk-bad", "Bad"))))
+  r.settle()
+  r.answer("POST", MS_WS + "/subscription-accounts", 422, "{\"error\":{\"code\":\"invalid_api_key\",\"message\":\"Key rejected\"}}")
+  debug_assert(r.b.model.settings_dialog.get() == comma_app_state::SettingsDialog::AddProvider, "dialog stays open on 422")
+  debug_assert(r.b.model.settings_feed.get().failed == Some(("model:profile", "invalid_api_key")), "server error code preserved")
+
+  // Device-code OAuth sign-in (codex): sends mode=device and polls automatically by interval until complete.
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SignInBegin("codex", "", ""))))
+  r.settle()
+  let begin_body = r.body("POST", MS_WS + "/subscription-accounts/oauth")
+  debug_assert(begin_body.contains("\"mode\":\"device\""), "device-code provider sends mode=device: " + begin_body)
+  r.answer("POST", MS_WS + "/subscription-accounts/oauth", 200, "{\"id\":\"att_dev\",\"url\":\"https://auth.example.test/device\",\"expires_at\":\"2026-12-09T00:00:00Z\",\"mode\":\"device\",\"user_code\":\"WXYZ-9999\",\"interval\":3}")
+  match r.b.model.settings_feed.get().sign_in {
+    Some(si) => debug_assert(si.id == "att_dev" && si.mode == "device" && si.user_code == "WXYZ-9999", "device sign_in attempt stored")
+    None => debug_assert(false, "expected device sign_in attempt")
+  }
+  // Advance clock by 3s -> automatic poll fires with empty code; server replies pending -> advance 3s -> server replies profile.
+  r.host.advance(3000L)
+  r.settle()
+  debug_assert(r.asked("POST", MS_WS + "/subscription-accounts/oauth/att_dev") == 1, "first device poll fired after 3s")
+  r.answer("POST", MS_WS + "/subscription-accounts/oauth/att_dev", 200, "{\"status\":\"pending\",\"interval\":2}")
+  r.host.advance(2000L)
+  r.settle()
+  debug_assert(r.asked("POST", MS_WS + "/subscription-accounts/oauth/att_dev") == 2, "second device poll fired after 2s")
+  r.answer("POST", MS_WS + "/subscription-accounts/oauth/att_dev", 200, "{\"id\":\"pf_sub_new\",\"credential_kind\":\"subscription_oauth\",\"source\":\"codex\",\"name\":\"Codex Sub\",\"disabled\":false,\"status\":\"active\",\"version\":\"v7\"}")
+  let mut found_sub = false
+  match r.b.model.settings_feed.get().models {
+    Some(mv) => {
+      for p in mv.profiles {
+        if p.id == "pf_sub_new" && p.subscription {
+          found_sub = true
+        }
+      }
+    }
+    None => ()
+  }
+  debug_assert(found_sub, "polled device sign-in adds subscription=true profile")
+  debug_assert(r.b.model.settings_feed.get().sign_in.is_none(), "sign_in cleared after device poll completion")
+
+  // Re-authorizing an existing profile looks up its real version from core and sends both account_id and version.
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SignInBegin("codex", "pf_sub_new", ""))))
+  r.settle()
+  let reauth_body = r.body("POST", MS_WS + "/subscription-accounts/oauth")
+  debug_assert(reauth_body.contains("\"account_id\":\"pf_sub_new\"") && reauth_body.contains("\"version\":\"v7\""), "re-auth sends both non-empty account_id and version: " + reauth_body)
+  r.t.dispose()
+}
+
+test "bridge round-trip: Voice delete key 500 preserves row and shows failure" {
+  let r = ms_open()
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Voice))
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::OpenArea("voice"))))
+  r.settle()
+  r.answer("GET", MS_WS + "/voice-api-keys", 200, "{\"data\":[{\"key_id\":\"vk_1\",\"name\":\"Desk CLI\",\"prefix\":\"cvk_1\",\"status\":\"active\"}]}")
+  r.answer("GET", MS_WS + "/integrations/voice", 200, "{\"lines\":[\"+15550100100\"],\"numbers\":[{\"e164\":\"+15550100200\",\"status\":\"verified\",\"pin_set\":false}],\"readiness\":{\"ready\":true,\"reason\":\"ok\"}}")
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::VoiceDeleteKey("vk_1", "Desk CLI"))))
+  r.settle()
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::DeleteVoiceKey("vk_1"))))
+  r.settle()
+  r.answer("DELETE", MS_WS + "/voice-api-keys/vk_1", 500, "{\"error\":{\"code\":\"internal_error\",\"message\":\"boom\"}}")
+  // Row must remain intact and dialog stays open with failure recorded.
+  match r.b.model.settings_feed.get().voice {
+    Some(v) => debug_assert(v.keys.length() == 1 && v.keys[0].0 == "vk_1", "voice key row preserved on 500")
+    None => debug_assert(false, "expected voice feed")
+  }
+  debug_assert(r.b.model.settings_dialog.get() == comma_app_state::SettingsDialog::VoiceDeleteKey("vk_1", "Desk CLI"), "delete key dialog stays open on 500")
+  debug_assert(r.b.model.settings_failed("voicekey:vk_1"), "voice key delete failure recorded")
+  r.t.dispose()
+}
+
+test "bridge round-trip: Plugins reconnect maps connection name for toast and carries accountLabels" {
+  let r = ms_open()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
+  r.settle()
+  let g_plugin = "{\"id\":\"google\",\"name\":\"Google\",\"summary\":\"Gmail\",\"category\":\"productivity\",\"installed\":true,\"locked\":false,\"mcps\":[],\"skills\":[]}"
+  r.answer("GET", MS_WS + "/plugins", 200, "{\"data\":[" + g_plugin + "]}")
+  r.b.act(comma_app_state::AppAction::OpenPlugin(Some("google")))
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenPluginDetail("google"))))
+  r.settle()
+  r.answer("GET", MS_WS + "/plugins/google/personal-sources", 200, "{\"sources\":[{\"bindingId\":\"b1\",\"connectionId\":\"gmail-composio\",\"toolkit\":\"gmail\",\"kind\":\"composio\",\"state\":\"ready\",\"selectedAccountId\":\"a1\",\"accountLabels\":[\"lin@example.com\"],\"candidates\":[{\"id\":\"a1\"}],\"mcpIds\":[],\"missingScopes\":[]},{\"bindingId\":\"b2\",\"connectionId\":\"googlecalendar-composio\",\"toolkit\":\"googlecalendar\",\"kind\":\"composio\",\"state\":\"needs_reauthorization\",\"selectedAccountId\":\"a2\",\"accountLabels\":[],\"candidates\":[{\"id\":\"a2\"}],\"mcpIds\":[],\"missingScopes\":[]}]}")
+  match r.b.model.more.plugin_detail.get() {
+    Some(d) => debug_assert(d.sources.length() == 2 && d.sources[0].account_labels == ["lin@example.com"], "accountLabels decoded through bridge")
+    None => debug_assert(false, "expected plugin detail")
+  }
+  // Start reconnect on gmail-composio, then supersede with googlecalendar-composio: second request must not be dropped.
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReauthorizePluginSource("google", "gmail-composio", "b1"))))
+  r.settle()
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReauthorizePluginSource("google", "googlecalendar-composio", "b2"))))
+  r.settle()
+  debug_assert(r.asked("POST", MS_WS + "/plugins/google/reauthorize") == 2, "switching connection supersedes previous reconnect")
+  r.answer("POST", MS_WS + "/plugins/google/reauthorize", 200, "{\"plugin\":" + g_plugin + ",\"authorization\":null,\"reauthorized\":true}")
+  r.answer("POST", MS_WS + "/plugins/google/reauthorize", 200, "{\"plugin\":" + g_plugin + ",\"authorization\":null,\"reauthorized\":true}")
+  match r.b.model.ui.notice.get() {
+    Some(n) => debug_assert(n.title == comma_app::msg("plugins_reauthorized_named", args=[("name", "Google Calendar")]) && n.tone == comma_app_state::NoticeTone::NoticeDone, "mapped connection emits named toast: " + n.title)
+    None => debug_assert(false, "reauthorized=true emits success toast (got None)")
+  }
+  // Unmapped connection id falls back to unnamed plugins_reauthorized (never plugin name "Google").
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReauthorizePluginSource("google", "custom-conn", "b3"))))
+  r.settle()
+  r.answer("POST", MS_WS + "/plugins/google/reauthorize", 200, "{\"plugin\":" + g_plugin + ",\"authorization\":null,\"reauthorized\":true}")
+  match r.b.model.ui.notice.get() {
+    Some(n) => debug_assert(n.title == comma_app::msg("plugins_reauthorized") && n.tone == comma_app_state::NoticeTone::NoticeDone, "unmapped connection emits unnamed toast: " + n.title)
+    None => debug_assert(false, "unmapped reauthorized=true emits toast")
+  }
+  r.t.dispose()
+}

@@ -1,0 +1,23 @@
+// The tray's Open Comma row and the global shortcut (status-tray.ts `shortcut(openCommaAccelerator)`): its keys shown
+// while the system holds the shortcut for Comma, none where it refused it.
+
+import "comma_app"
+import "comma_i18n"
+import "json"
+
+fn ts_open_row(menu : String) -> json::Json {
+  match json::parse(menu) {
+    Ok(v) => v.at(0).unwrap_or(json::Json::Null).get_array("items").unwrap_or([])[0]
+    Err(_) => abort("the menu is not JSON")
+  }
+}
+
+test "tray P2-360: Open Comma shows its shortcut while held, none where the system refused it" {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let held = ts_open_row(menus_json(false, true, open_keys=tray_open_keys("", "Alt+,")))
+  debug_assert(held.get_str("role").unwrap_or("") == "show" && held.get_str("keys").unwrap_or("") == "Alt+,", "held: its keys")
+  let refused = ts_open_row(menus_json(false, true, open_keys=tray_open_keys("unavailable", "Alt+,")))
+  debug_assert(refused.get_str("role").unwrap_or("") == "show" && refused.get("keys") is None, "refused: no keys field")
+  let cleared = ts_open_row(menus_json(false, true, open_keys=tray_open_keys("", "")))
+  debug_assert(cleared.get("keys") is None, "none kept: no keys field")
+}

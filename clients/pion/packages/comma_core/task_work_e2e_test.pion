@@ -1,0 +1,255 @@
+// End-to-end runs of a Task's details and the sidebar's tabs through `FakeHost` (the host, its test clock and the server's
+// scripted answers): a coding Task's changes and pull request with the requests coding.ts makes, a watched pull request
+// read again while it settles; a Task together's folder with its snapshots, one imported, a sandbox's change reviewed
+// and opened; the Tasks joined, read and written through the member's route, one left; a file stored for a message; a
+// link's preview. No network, no sleep.
+
+import "comma_protocol"
+
+fn tw_host(kind~ : String = "standard", tasks~ : String = "", group~ : String = "g_1") -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login asked")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"bearer-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify asked")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile asked")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"kind\":\"" + kind + "\",\"name\":\"Studio\",\"status\":\"ready\"}]}"), "workspaces asked")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"kind\":\"" + kind + "\",\"name\":\"Studio\"}}"), "bootstrap asked")
+  let one = if tasks != "" { tasks } else { "{\"group_id\":\"" + group + "\",\"id\":\"t1\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Fix login\",\"updated_at\":1719999990123}" }
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[" + one + "],\"has_more\":false}"), "the list read")
+  h
+}
+
+fn tw(h : FakeHost, c : TaskWorkCmd) -> Unit {
+  h.cmd(CoreCmd::TaskWork(c))
+}
+
+// (the request sent last to `prefix`: its method, path and body)
+fn tw_sent(h : FakeHost, method : String, prefix : String) -> (String, String) {
+  match h.find(method, prefix) {
+    Some(r) => (r.req.path, r.req.body.unwrap_or(""))
+    None => ("", "")
+  }
+}
+
+fn tw_last(h : FakeHost) -> WorkDone {
+  let all = h.core.work_done_since(0)
+  debug_assert(all.length() > 0, "something ended")
+  all[all.length() - 1]
+}
+
+let TW_S : String = "/v1/comma/workspaces/ws_1/coding/sessions/t1"
+
+let TW_SHA : String = "0123456789abcdef0123456789abcdef01234567"
+
+fn tw_pull(state : String, more : String) -> String {
+  "{\"url\":\"https://github.com/example/app/pull/7\",\"number\":7,\"title\":\"Fix login\",\"body\":\"Why\",\"head_sha\":\"" + TW_SHA + "\",\"state\":\"" + state + "\"" + more + "}"
+}
+
+test "task work e2e: a coding Task's run with its page; its changes as coding.ts reads them, shared while on their way; a commit's beside them, one gone from the branch said" {
+  let h = tw_host()
+  tw(h, TaskWorkCmd::ReadTask("t1"))
+  debug_assert(tw_sent(h, "GET", "/v1/comma/groups/g_1/conversations/t1?").0 == "/v1/comma/groups/g_1/conversations/t1?message_limit=24", "the Task read as its page reads it")
+  let run = "{\"place\":{\"kind\":\"sandbox\",\"state\":\"stopped\",\"reason\":null,\"screen_owner\":\"u_1\",\"repo\":{\"owner\":\"example\",\"name\":\"app\",\"base_ref\":\"main\",\"branch\":\"comma/fix-login\"}},\"facts\":{\"changes\":{\"files\":3,\"additions\":20,\"deletions\":5},\"pull_request\":null}}"
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1?", 200, "{\"group_id\":\"g_1\",\"id\":\"t1\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Fix login\",\"updated_at\":1719999990123,\"run\":" + run + "}"), "answered")
+  match h.core.task_edit("t1").run {
+    Some(r) =>
+      match r.sandbox {
+        Some(x) => debug_assert(x.state == "stopped" && x.owner == "example" && x.base_ref == "main" && x.branch == "comma/fix-login" && x.screen_owner == "u_1" && x.changes == Some((3, 20, 5)) && x.pull is None, "its sandbox")
+        None => debug_assert(false, "no sandbox")
+      }
+    None => debug_assert(false, "no run")
+  }
+  tw(h, TaskWorkCmd::ReadChanges("t1", ""))
+  tw(h, TaskWorkCmd::ReadChanges("t1", ""))
+  let mut asked = 0
+  for r in h.sent {
+    if r.req.path == TW_S + "/changes" {
+      asked += 1
+    }
+  }
+  debug_assert(asked == 1, "one read for both: \{asked}")
+  let commits = ",\"commits\":[{\"sha\":\"" + TW_SHA + "\",\"title\":\"Keep the session\",\"author\":\"Comma\",\"at\":\"2024-07-03T10:00:00Z\"}],\"uncommitted\":true"
+  debug_assert(h.respond("GET", TW_S + "/changes", 200, "{\"source\":\"sandbox\",\"base\":\"main\",\"branch\":\"comma/fix-login\",\"files\":[{\"path\":\"src/login.ts\",\"status\":\"modified\",\"additions\":18,\"deletions\":5,\"patch\":\"@@ -1 +1 @@\\n-a\\n+b\"},{\"path\":\"logo.png\",\"status\":\"added\",\"additions\":null,\"patch\":null}],\"pull_request\":null" + commits + "}"), "answered")
+  let w = h.core.coding_work("t1")
+  match w.changes {
+    Some(c) => debug_assert(c.files.length() == 2 && c.files[0].additions == 18 && c.files[1].patch is None && c.commits[0].at_ms == 1720000800000L && c.uncommitted, "its files and commits")
+    None => debug_assert(false, "no changes")
+  }
+  debug_assert(w.pull_known && w.pull is None, "the branch has no pull request")
+  tw(h, TaskWorkCmd::ReadChanges("t1", TW_SHA))
+  debug_assert(tw_sent(h, "GET", TW_S + "/changes?").0 == TW_S + "/changes?commit=" + TW_SHA, "one commit's")
+  debug_assert(h.respond("GET", TW_S + "/changes?", 404, "{\"error\":\"not_found\"}"), "answered")
+  debug_assert(h.core.coding_work("t1").scope_gone == TW_SHA, "gone from the branch")
+  tw(h, TaskWorkCmd::ReadChanges("t1", "uncommitted"))
+  debug_assert(tw_sent(h, "GET", TW_S + "/changes?").0 == TW_S + "/changes?uncommitted=1", "what is not committed")
+  debug_assert(h.respond("GET", TW_S + "/changes?", 200, "{\"source\":\"sandbox\",\"files\":[],\"uncommitted\":true}"), "answered")
+  debug_assert((match h.core.coding_work("t1").scoped { Some((s, _)) => s; None => "" }) == "uncommitted" && h.core.coding_work("t1").scope_gone == "", "shown beside the whole")
+  tw(h, TaskWorkCmd::ReadChanges("t1", ""))
+  debug_assert(h.respond("GET", TW_S + "/changes", 502, "{\"error\":\"sandbox_unavailable\"}"), "answered")
+  debug_assert(h.core.coding_work("t1").failed && h.core.coding_work("t1").changes is Some(_), "a failed read says so and keeps what was read")
+}
+
+test "task work e2e: a pull request opened, marked ready, edited and merged with coding.ts's bodies, one request at a time; its status read every 30 s only while watched and settling" {
+  let h = tw_host()
+  tw(h, TaskWorkCmd::OpenPull("t1", true))
+  tw(h, TaskWorkCmd::OpenPull("t1", false))
+  debug_assert(tw_sent(h, "POST", TW_S + "/pull-request") == (TW_S + "/pull-request", "{\"draft\":true}"), "a draft asked")
+  debug_assert(h.core.coding_work("t1").busy, "busy meanwhile")
+  debug_assert(h.respond("POST", TW_S + "/pull-request", 200, "{\"url\":\"https://github.com/example/app/pull/7\",\"number\":7,\"title\":\"Fix login\"}"), "answered")
+  debug_assert(!h.respond("POST", TW_S + "/pull-request", 200, "{}"), "the second press was not sent")
+  debug_assert(tw_last(h).op == "pull_open" && tw_last(h).ok && tw_last(h).says.contains(("url", "https://github.com/example/app/pull/7")), "said with its address")
+  debug_assert((match h.core.coding_work("t1").pull { Some(p) => p.state; None => "" }) == "draft", "a draft at once")
+  debug_assert(h.respond("GET", TW_S + "/pull-request", 200, "{\"pull_request\":" + tw_pull("draft", ",\"mergeable\":\"mergeable\",\"checks\":{\"passed\":1,\"failed\":0,\"skipped\":0,\"total\":3}") + "}"), "its status read after")
+  // (its checks run: nothing is read until a surface watches)
+  h.advance(60000L)
+  debug_assert(!h.has_request("GET", TW_S + "/pull-request"), "not watched, not read")
+  tw(h, TaskWorkCmd::WatchPull("t1", true))
+  h.advance(29999L)
+  debug_assert(!h.has_request("GET", TW_S + "/pull-request"), "not before 30 s")
+  h.advance(1L)
+  debug_assert(h.respond("GET", TW_S + "/pull-request", 200, "{\"pull_request\":" + tw_pull("draft", ",\"mergeable\":\"mergeable\",\"checks\":{\"passed\":3,\"total\":3}") + "}"), "read at 30 s")
+  h.advance(60000L)
+  debug_assert(!h.has_request("GET", TW_S + "/pull-request"), "settled: not read again")
+  tw(h, TaskWorkCmd::UpdatePull("t1", "", None, true))
+  debug_assert(tw_sent(h, "PATCH", TW_S + "/pull-request").1 == "{\"ready\":true}", "marked ready")
+  debug_assert(h.respond("PATCH", TW_S + "/pull-request", 200, "{\"pull_request\":" + tw_pull("open", ",\"mergeable\":\"mergeable\"") + "}"), "answered")
+  debug_assert(tw_last(h).op == "pull_ready" && tw_last(h).ok, "said")
+  tw(h, TaskWorkCmd::UpdatePull("t1", "Keep the session", Some(""), false))
+  debug_assert(tw_sent(h, "PATCH", TW_S + "/pull-request").1 == "{\"title\":\"Keep the session\",\"body\":\"\"}", "a cleared description is sent as it is")
+  debug_assert(h.respond("PATCH", TW_S + "/pull-request", 422, "{\"error\":\"pull_request_failed\"}"), "refused")
+  debug_assert(tw_last(h).op == "pull_update" && !tw_last(h).ok && tw_last(h).code == "pull_request_failed" && !h.core.coding_work("t1").busy, "said")
+  tw(h, TaskWorkCmd::MergePull("t1", 7L, "short"))
+  debug_assert(!h.has_request("POST", TW_S + "/pull-request/merge"), "only at a whole commit")
+  tw(h, TaskWorkCmd::MergePull("t1", 7L, TW_SHA))
+  debug_assert(tw_sent(h, "POST", TW_S + "/pull-request/merge").1 == "{\"number\":7,\"head_sha\":\"" + TW_SHA + "\"}", "the one confirmed, at its head")
+  debug_assert(h.respond("POST", TW_S + "/pull-request/merge", 200, "{\"method\":\"squash\",\"pull_request\":" + tw_pull("merged", "") + "}"), "answered")
+  debug_assert((match h.core.coding_work("t1").pull { Some(p) => p.state; None => "" }) == "merged" && tw_last(h).op == "pull_merge", "merged")
+  tw(h, TaskWorkCmd::OpenTerminal("t1"))
+  debug_assert(tw_sent(h, "POST", TW_S + "/terminal").1 == "{}" && h.core.coding_work("t1").opening == "terminal", "asked at the press")
+  debug_assert(h.respond("POST", TW_S + "/terminal", 200, "{\"url\":\"https://t1.sandbox.example.com/\"}"), "answered")
+  debug_assert(tw_last(h).op == "terminal" && tw_last(h).says == [("url", "https://t1.sandbox.example.com/")], "its address")
+  tw(h, TaskWorkCmd::OpenScreen("t1"))
+  debug_assert(h.respond("POST", TW_S + "/screen", 403, "{\"error\":\"forbidden\"}"), "refused")
+  debug_assert(tw_last(h).op == "screen" && tw_last(h).code == "forbidden" && h.core.coding_work("t1").opening == "", "said")
+}
+
+let TW_C : String = "/v1/comma/collaborations/g_c/t1"
+
+fn tw_together() -> FakeHost {
+  tw_host(kind="team", tasks="{\"group_id\":\"g_c\",\"id\":\"t1\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Plan\",\"updated_at\":1719999990123,\"together\":[\"u_2\"],\"together_count\":2}")
+}
+
+let TW_FILES : String = "{\"files\":[{\"path\":\"/task/t1/imports/repo-example__app.tar.gz\",\"name\":\"repo-example__app.tar.gz\",\"size\":2048,\"uploaded\":true},{\"path\":\"/task/t1/imports/repo-example__app.json\",\"name\":\"repo-example__app.json\",\"size\":200,\"uploaded\":true},{\"path\":\"/task/t1/imports/doc-feishu-AbCdEfGh12.md\",\"name\":\"doc-feishu-AbCdEfGh12.md\",\"size\":900,\"uploaded\":true},{\"path\":\"/task/t1/out/changes.tar.gz\",\"name\":\"changes.tar.gz\",\"size\":10,\"uploaded\":false},{\"path\":\"/task/t1/out/deleted.txt\",\"name\":\"deleted.txt\",\"size\":5,\"uploaded\":false},{\"path\":\"/task/t1/notes.md\",\"name\":\"notes.md\",\"size\":12,\"uploaded\":true}]}"
+
+fn tw_read_folder(h : FakeHost) -> Unit {
+  tw(h, TaskWorkCmd::ReadFolder("t1"))
+  debug_assert(h.respond("GET", TW_C + "/files", 200, TW_FILES), "the folder listed")
+  debug_assert(h.respond("GET", TW_C + "/files?path=%2Ftask%2Ft1%2Fimports%2Frepo-example__app.json", 200, "{\"owner\":\"example\",\"repo\":\"app\",\"ref\":\"main\",\"base_sha\":\"" + TW_SHA + "\",\"size_bytes\":2048,\"imported_by\":\"u_2\",\"imported_at\":\"2024-07-03T10:00:00Z\"}"), "the repository's metadata read")
+  let _ = h.respond("GET", TW_C + "/files?path=%2Ftask%2Ft1%2Fimports%2Fdoc-feishu", 206, "---\nkind: \"doc_snapshot\"\nprovider: \"feishu\"\ndoc_token: \"AbCdEfGh12\"\nsource_url: \"https://example.feishu.cn/docx/AbCdEfGh12\"\ntitle: \"Launch plan\"\nimported_by: \"u_1\"\n---\ntitle: \"not the header\"\n")
+}
+
+test "task work e2e: a Team Workspace's Task together's folder: its snapshots from their metadata and front matter, the sandbox's change beside them, the rest files; imported, refused, removed" {
+  let h = tw_together()
+  tw_read_folder(h)
+  let f = match h.core.task_folder("t1") { Some(f) => f; None => { debug_assert(false, "no folder"); return } }
+  debug_assert(f.read && f.team && f.host, "a Team's, hosted")
+  debug_assert(f.repos.length() == 1 && f.repos[0].slug == "example__app" && f.repos[0].reference == "main" && f.repos[0].imported_by == "u_2", "its repository")
+  debug_assert(f.docs.length() == 1 && f.docs[0].title == "Launch plan" && f.docs[0].slug == "feishu-AbCdEfGh12" && f.docs[0].source_url == "https://example.feishu.cn/docx/AbCdEfGh12", "its document, by its header alone")
+  debug_assert(f.changes == [("/task/t1/out/changes.tar.gz", "/task/t1/out/deleted.txt")], "a sandbox's change")
+  debug_assert(f.files.length() == 3, "the rest: \{f.files.length()}")
+  tw(h, TaskWorkCmd::ImportRepo("t1", "example", "site", "dev"))
+  debug_assert(tw_sent(h, "POST", TW_C + "/repo-snapshots") == (TW_C + "/repo-snapshots", "{\"owner\":\"example\",\"repo\":\"site\",\"ref\":\"dev\"}"), "imported as repo-snapshots.ts asks")
+  debug_assert((match h.core.task_folder("t1") { Some(x) => x.busy; None => [] }) == ["example__site"], "busy meanwhile")
+  debug_assert(h.respond("POST", TW_C + "/repo-snapshots", 413, "{\"error\":\"repository_too_large\",\"limit_bytes\":1000}"), "refused")
+  debug_assert(tw_last(h).op == "repo_import" && tw_last(h).status == 413 && tw_last(h).says == [("limit_bytes", "1000")], "said")
+  debug_assert(h.has_request("GET", TW_C + "/files"), "the folder read again")
+  tw(h, TaskWorkCmd::ImportDoc("t1", " https://example.larksuite.com/docx/XyZ "))
+  debug_assert(tw_sent(h, "POST", TW_C + "/doc-imports").1 == "{\"url\":\"https://example.larksuite.com/docx/XyZ\"}", "a document by its link")
+  debug_assert(h.respond("POST", TW_C + "/doc-imports", 200, "{\"path\":\"/task/t1/imports/doc-lark-XyZ12345.md\",\"title\":\"Notes\"}"), "answered")
+  debug_assert(tw_last(h).op == "doc_import" && tw_last(h).ok, "said")
+  tw(h, TaskWorkCmd::RemoveRepo("t1", "example__app"))
+  debug_assert(h.respond("DELETE", TW_C + "/repo-snapshots/example__app", 200, "{\"removed\":true}"), "removed by its slug")
+  tw(h, TaskWorkCmd::RemoveDoc("t1", "feishu-AbCdEfGh12"))
+  debug_assert(h.respond("DELETE", TW_C + "/doc-imports/feishu-AbCdEfGh12", 403, "{\"error\":\"forbidden\"}"), "removed by its slug")
+  debug_assert(tw_last(h).op == "doc_remove" && !tw_last(h).ok, "refused said")
+}
+
+test "task work e2e: a sandbox's change reviewed as the server diffs it, then opened as the pull request reviewed; a change that moved refused" {
+  let h = tw_together()
+  tw_read_folder(h)
+  tw(h, TaskWorkCmd::PreviewChange("t1", "example__app", TW_SHA, "/task/t1/out/changes.tar.gz", "/task/t1/out/deleted.txt"))
+  let p = TW_C + "/repo-snapshots/example__app"
+  debug_assert(tw_sent(h, "POST", p + "/pr-preview").1 == "{\"changes_path\":\"/task/t1/out/changes.tar.gz\",\"deleted_path\":\"/task/t1/out/deleted.txt\",\"base_sha\":\"" + TW_SHA + "\"}", "the change named")
+  debug_assert((match h.core.change_preview() { Some(x) => x.loading; None => false }), "read")
+  let proposal = "abababababababababababababababababababababababababababababababab"
+  debug_assert(h.respond("POST", p + "/pr-preview", 200, "{\"proposal_sha256\":\"" + proposal + "\",\"owner\":\"example\",\"repo\":\"app\",\"base_ref\":\"main\",\"base_sha\":\"" + TW_SHA + "\",\"files\":[{\"path\":\"a.ts\",\"status\":\"modified\",\"additions\":2,\"deletions\":1,\"patch\":\"@@\"},{\"path\":\"b.bin\",\"status\":\"added\",\"binary\":true}]}"), "answered")
+  match h.core.change_preview() {
+    Some(x) =>
+      match x.read {
+        Some(r) => debug_assert(r.base_ref == "main" && r.files.length() == 2 && r.files[1].binary && r.files[1].additions == -1, "reviewed")
+        None => debug_assert(false, "not read")
+      }
+    None => debug_assert(false, "none")
+  }
+  tw(h, TaskWorkCmd::OpenChange("t1", "example__app", TW_SHA, "/task/t1/out/changes.tar.gz", "", proposal, "comma/changes-abababab", " Keep the session ", ""))
+  debug_assert(tw_sent(h, "POST", p + "/pull-requests").1 == "{\"changes_path\":\"/task/t1/out/changes.tar.gz\",\"base_sha\":\"" + TW_SHA + "\",\"proposal_sha256\":\"" + proposal + "\",\"branch\":\"comma/changes-abababab\",\"title\":\"Keep the session\"}", "what was reviewed, its title trimmed, no empty body")
+  debug_assert(h.respond("POST", p + "/pull-requests", 409, "{\"error\":\"proposal_changed\"}"), "refused")
+  debug_assert(tw_last(h).op == "change_open" && tw_last(h).code == "proposal_changed", "said")
+  tw(h, TaskWorkCmd::OpenChange("t1", "example__app", TW_SHA, "/task/t1/out/changes.tar.gz", "", proposal, "comma/x", "T", "Why"))
+  debug_assert(h.respond("POST", p + "/pull-requests", 200, "{\"pr_url\":\"https://github.com/example/app/pull/9\",\"pr_number\":9,\"branch\":\"comma/x\"}"), "answered")
+  debug_assert(tw_last(h).ok && tw_last(h).says.contains(("number", "9")), "opened")
+}
+
+let TW_MEMBERSHIPS : String = "{\"data\":[{\"id\":\"col_1\",\"status\":\"active\",\"title\":\"Trip\",\"task\":{\"id\":\"t9\",\"group_id\":\"g_h\",\"workspace_id\":\"ws_h\"},\"host\":{\"id\":\"u_9\",\"name\":\"Mo\"},\"members\":[{\"person\":{\"id\":\"u_1\",\"name\":\"Lin\"},\"status\":\"active\"},{\"person\":null,\"status\":\"invited\"}],\"member_count\":2,\"invited_at\":1}]}"
+
+test "task work e2e: a Task the account joined waits for its memberships, then is read, followed and written through the member's route; left, its conversation closes" {
+  let h = tw_host()
+  h.cmd(CoreCmd::OpenTaskIn("g_h", "t9"))
+  debug_assert(!h.has_request("GET", "/v1/comma/groups/g_h/"), "not the host's Group's route")
+  debug_assert(h.respond("GET", "/v1/comma/collaborations?workspace_id=ws_1", 200, TW_MEMBERSHIPS), "the memberships read first")
+  debug_assert(h.respond("GET", "/v1/comma/collaborations/g_h/t9/messages?limit=50", 200, "{\"data\":[],\"has_more\":false}"), "read as a member")
+  debug_assert(h.stream_open("/v1/comma/collaborations/g_h/t9/events"), "followed as a member")
+  debug_assert(h.core.together_role("t9") == "member" && h.core.joined_task("g_h", "t9"), "a member")
+  debug_assert(h.stream_accept("/v1/comma/collaborations/g_h/t9/events", 200, ""), "open")
+  debug_assert(h.stream_push("/v1/comma/collaborations/g_h/t9/events", "event: message\ndata: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_h\",\"version\":\"2\"}\n\n"), "it changed")
+  debug_assert(h.respond("GET", "/v1/comma/collaborations/g_h/t9/messages?limit=50", 200, "{\"data\":[],\"has_more\":false}"), "read again")
+  h.cmd(CoreCmd::SetComposer("t9", "On it"))
+  h.cmd(CoreCmd::Send("t9"))
+  debug_assert(h.has_request("POST", "/v1/comma/collaborations/g_h/t9/messages"), "written as a member")
+  tw(h, TaskWorkCmd::LeaveTask("col_1"))
+  debug_assert(h.respond("POST", "/v1/comma/collaborations/col_1/leave", 200, "{\"id\":\"col_1\",\"status\":\"left\"}"), "left")
+  debug_assert(tw_last(h).op == "leave" && tw_last(h).ok && tw_last(h).task == "t9", "said")
+  debug_assert(!h.stream_open("/v1/comma/collaborations/g_h/t9/events"), "no longer followed")
+  debug_assert(h.has_request("GET", "/v1/comma/collaborations?workspace_id=ws_1"), "the memberships read again")
+}
+
+test "task work e2e: a Task's file stored for a message; an email's and a still.fail chat's preview read as link-previews.ts reads them, another kind none a tab shows" {
+  let h = tw_host()
+  tw(h, TaskWorkCmd::StoreFile("k1", "t1", "m_1", 2))
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/conversations/t1/messages/m_1/attachments/2/workspace-file", 200, "{\"path\":\"/uploads/report.pdf\",\"name\":\"report.pdf\",\"size\":10}"), "stored")
+  debug_assert(tw_last(h).key == "k1" && tw_last(h).says == [("path", "/uploads/report.pdf"), ("name", "report.pdf")], "its path")
+  let mail = "https://mail.google.com/mail/u/0/#inbox/abc"
+  tw(h, TaskWorkCmd::ReadLink(mail, "", false))
+  debug_assert(h.core.link_tab(mail, "") == Some(LinkTabState::LinkReading), "read")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/recommendations/link-preview?href=https%3A%2F%2Fmail.google.com%2Fmail%2Fu%2F0%2F%23inbox%2Fabc", 200, "{\"kind\":\"gmail_message\",\"href\":\"" + mail + "\",\"title\":\"Invoice\",\"sender\":\"Mo <mo@example.com>\",\"recipients\":null,\"receivedAt\":1720000000000,\"excerpt\":\"Short\",\"body\":\" Pay here<https://pay.example.com/i/1>\\n\\nThanks \"}"), "answered")
+  match h.core.link_tab(mail, "") {
+    Some(LinkTabState::LinkReady(comma_protocol::LinkTabPreview::MailTab(m))) => {
+      debug_assert(m.title == "Invoice" && m.at_ms == 1720000000000L, "")
+      let q = comma_protocol::mail_text_quote(m.body, m.href)
+      debug_assert(q.length() == 2 && q[0][0].runs[0].text == "Pay here" && q[0][0].runs[0].href == Some("https://pay.example.com/i/1"), "two paragraphs, its link by its words")
+    }
+    x => debug_assert(false, "")
+  }
+  let chat = "https://still.fail/o/w1/s1/c1"
+  tw(h, TaskWorkCmd::ReadLink(chat, "", false))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/recommendations/link-preview", 200, "{\"kind\":\"stillfail_chat\",\"href\":\"" + chat + "\",\"ref\":\"r\",\"title\":\"Deploy\",\"stationName\":\"lab\",\"status\":\"need\",\"note\":null,\"updatedAt\":1,\"offline\":false,\"messages\":[{\"seq\":1,\"authorKind\":\"agent\",\"author\":null,\"text\":\"Ship it?\",\"createdAt\":1720000000000,\"card\":{\"type\":\"options\",\"choice\":null,\"closed\":false,\"options\":[\"Yes\",\"No\"]}}]}"), "answered")
+  match h.core.link_tab(chat, "") {
+    Some(LinkTabState::LinkReady(comma_protocol::LinkTabPreview::StillfailTab(s))) => debug_assert(s.status == "need" && s.messages[0].card == Some(("", false, ["Yes", "No"])), "")
+    x => debug_assert(false, "")
+  }
+  tw(h, TaskWorkCmd::ReadLink("https://example.com/", "src_1", false))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/recommendations/link-preview?href=https%3A%2F%2Fexample.com%2F&sourceId=src_1", 200, "{\"kind\":\"web_page\",\"href\":\"https://example.com/\",\"title\":\"E\",\"description\":null,\"siteName\":\"e\",\"image\":null,\"icon\":null}"), "answered")
+  debug_assert(h.core.link_tab("https://example.com/", "src_1") == Some(LinkTabState::LinkMissing), "nothing a tab shows")
+}

@@ -1,0 +1,188 @@
+// A page's ask for the microphone or the camera in the Chat Sidebar's browser (browser_host.pion's web views hand theirs
+// to the app): judged by what is kept for its site (comma_host's `SitePermissions`), else asked of the person in a dialog
+// of the window's layer, as the Electron app's (`site-permissions-platform.ts` `prompt`): Allow and Block kept for the
+// site, Not now (Escape, a press outside) kept as nothing and refused. One dialog at a time, whichever tab asks: the next
+// opens once the one before has gone, so a press meant for one never answers another. An ask the web view withdraws (its
+// page left or reloaded), or whose tab closes, takes its dialog with it. With no layer to ask in, an ask is refused.
+
+import "comma_app"
+import "comma_host"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// An ask not answered yet: its ticket in the site permissions, the tab, and the web view's own name for it.
+struct MediaAsk {
+  ticket : Int
+  tab : Int
+  ask : Int
+}
+
+let media_asks : Array[MediaAsk] = []
+
+// The dialog in the window's layer `node`: the ticket it asks for (0 none), whether the one before is still going, and
+// what it says (the site and the kinds).
+struct MediaPrompt {
+  node : view::View
+  open : signals::Signal[Bool]
+  said : signals::Signal[(String, Array[String])]
+  mut ticket : Int
+  mut going : Bool
+}
+
+let media_prompts : Array[MediaPrompt] = []
+
+fn media_prompt() -> Option[MediaPrompt] {
+  if media_prompts.length() > 0 && media_prompts[0].node.alive() { Some(media_prompts[0]) } else { None }
+}
+
+fn media_tell(a : MediaAsk, grant : Bool) -> Unit {
+  match browser_view_of(a.tab) {
+    Some(v) => v.view.media_answer(a.ask, grant)
+    None => ()
+  }
+}
+
+// (the asks `gone` says taken off the list)
+fn media_take(gone : (MediaAsk) -> Bool) -> Array[MediaAsk] {
+  let out : Array[MediaAsk] = []
+  let keep : Array[MediaAsk] = []
+  for a in media_asks {
+    if gone(a) { out.push(a) } else { keep.push(a) }
+  }
+  media_asks.clear()
+  media_asks.extend(keep)
+  out
+}
+
+///|
+/// Tab `tab`'s web view asks (`ask`) for `kinds` ("audio", "video") for a frame of `origin`: answered at once by what is
+/// kept, or once the person answers.
+fn media_asked(tab : Int, ask : Int, origin : String, main_frame : Bool, kinds : Array[String]) -> Unit {
+  let a = fn(ticket : Int) { MediaAsk::{ ticket, tab, ask } }
+  let page = match browser_view_of(tab) {
+    Some(v) => signals::untracked(fn() { v.view.page_at() }).0
+    None => return
+  }
+  if browser_sites.length() == 0 {
+    media_tell(a(0), false)
+    return
+  }
+  let sites = browser_sites[0]
+  match sites.request(tab, page, main_frame, origin, kinds) {
+    comma_host::SiteDecision::Granted => media_tell(a(0), true)
+    comma_host::SiteDecision::Denied(_) => media_tell(a(0), false)
+    comma_host::SiteDecision::Asking(ticket) =>
+      if media_prompt() is Some(_) {
+        media_asks.push(a(ticket))
+        media_show()
+      } else {
+        sites.withdraw(ticket)
+        media_tell(a(ticket), false)
+      }
+  }
+}
+
+fn media_withdraw(gone : Array[MediaAsk]) -> Unit {
+  if gone.length() == 0 {
+    return
+  }
+  for a in gone {
+    for s in browser_sites {
+      s.withdraw(a.ticket)
+    }
+  }
+  media_show()
+}
+
+///|
+/// Tab `tab`'s web view withdrew its `ask`.
+fn media_gone(tab : Int, ask : Int) -> Unit {
+  media_withdraw(media_take(fn(a : MediaAsk) { a.tab == tab && a.ask == ask }))
+}
+
+///|
+/// Tab `tab`'s web view closed, its asks refused by it.
+fn media_closed(tab : Int) -> Unit {
+  media_withdraw(media_take(fn(a : MediaAsk) { a.tab == tab }))
+}
+
+// (the person's answer to `ticket`, and to each ask behind it that it decides)
+fn media_answer(ticket : Int, choice : comma_host::SiteChoice) -> Unit {
+  for s in browser_sites {
+    for d in s.answer(ticket, choice) {
+      for a in media_take(fn(a : MediaAsk) { a.ticket == d.0 }) {
+        media_tell(a, d.1)
+      }
+    }
+  }
+  media_show()
+}
+
+// (the dialog brought to the ask to show now: the one shown closed where its ask is no longer the first, the next opened
+// once it has gone)
+fn media_show() -> Unit {
+  let p = match media_prompt() {
+    Some(p) => p
+    None => return
+  }
+  let next = if browser_sites.length() > 0 { browser_sites[0].shown() } else { None }
+  if p.ticket != 0 {
+    if (match next { Some(a) => a.ticket; None => 0 }) == p.ticket {
+      return
+    }
+    p.ticket = 0
+    p.going = true
+    comma_ui::cause(fn() { p.open.set(false) })
+    let _ = ui::after(p.node, comma_tokens::ms_dialog_exit, fn() {
+      p.going = false
+      media_show()
+    })
+    return
+  }
+  match next {
+    Some(a) =>
+      if !p.going {
+        p.ticket = a.ticket
+        p.said.set((a.origin, browser_sites[0].undecided(a.origin, a.media)))
+        comma_ui::cause(fn() { p.open.set(true) })
+      }
+    None => ()
+  }
+}
+
+fn media_words(kinds : Array[String]) -> String {
+  let mic = kinds.contains("microphone")
+  if mic && kinds.contains("camera") {
+    comma_app::en_zh("microphone and camera", "麦克风和摄像头")
+  } else if mic {
+    comma_app::en_zh("microphone", "麦克风")
+  } else {
+    comma_app::en_zh("camera", "摄像头")
+  }
+}
+
+///|
+/// The dialog made in the window's `layer`, once for it.
+fn media_prompt_in(layer : comma_ui::Layer) -> Unit {
+  if media_prompt() is Some(_) {
+    return
+  }
+  let p = MediaPrompt::{ node: layer.node(), open: signals::signal(false), said: signals::signal(("", [])), ticket: 0, going: false }
+  media_prompts.clear()
+  media_prompts.push(p)
+  let choose = fn(choice : comma_host::SiteChoice) { if p.ticket != 0 { media_answer(p.ticket, choice) } }
+  // (closed by Escape or a press outside: not now)
+  p.node.reacts(fn() { p.open.get() }, fn(on : Bool) { if !on { choose(comma_host::SiteChoice::Ask) } }, at_start=false)
+  comma_ui::dialog_node(layer, p.open, fn() {
+    let (origin, kinds) = p.said.get()
+    comma_app::en_zh("\{origin} wants to use your \{media_words(kinds)}", "\{origin} 请求使用\{media_words(kinds)}")
+  }, description=fn() { comma_app::en_zh("Your choice is saved for this website. Change it from More actions in the address bar.", "选择将仅为此网站保存。可在地址栏的“更多操作”菜单中修改。") }, actions=fn(row : view::View) {
+    // (Enter allows nothing: `defaultId` is Not now)
+    let _ = comma_ui::dialog_action_node(row, fn() { comma_app::en_zh("Not now", "暂不允许") }, fn() { choose(comma_host::SiteChoice::Ask) })
+    let _ = comma_ui::dialog_action_node(row, fn() { comma_app::en_zh("Block", "禁止") }, fn() { choose(comma_host::SiteChoice::Block) }, shortcut=None)
+    let _ = comma_ui::dialog_action_node(row, fn() { comma_app::en_zh("Allow", "允许") }, fn() { choose(comma_host::SiteChoice::Allow) }, hierarchy=comma_ui::Hierarchy::Primary, shortcut=None)
+  })
+}

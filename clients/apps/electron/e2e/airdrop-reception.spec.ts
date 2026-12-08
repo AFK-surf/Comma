@@ -7,6 +7,7 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { findElectronWindowByNativeRole } from "../src/test-support/electron-native-window";
 import { recordElectronOnboardingCompleted } from "../../../e2e/helpers/electron-profile";
+import { openFloatingRouter } from "../../../e2e/helpers/floating-router";
 import { startChatSmokeStub } from "../../../e2e/p0/chat-stub";
 import { closeElectronTestApp } from "./close-electron-test-app";
 
@@ -77,9 +78,8 @@ async function launchReceivingComma() {
   };
   try {
     const main = await findElectronWindowByNativeRole(app, "main-window");
-    const composer = main
-      .getByRole("region", { name: "Content" })
-      .locator(".comma-chat-composer");
+    const content = await openFloatingRouter(main);
+    const composer = content.locator(".comma-chat-composer");
     await composer.getByRole("textbox", { name: "AI prompt" }).waitFor();
     let port: string | undefined;
     await expect

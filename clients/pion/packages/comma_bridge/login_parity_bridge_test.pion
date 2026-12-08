@@ -1,0 +1,247 @@
+// Sign-in through the bridge and the core on comma_core's `FakeHost` (Login Part 1): what the page asks reaches the
+// server once, the code under way is gone back to, the server's wait and refusals come back to the page, Google's
+// sign-in starts again on a second press, and the session's own states (a problem, signing out, a sign-out still
+// finishing) reach the page. No network, no window.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_i18n"
+import "comma_protocol"
+
+struct SignIn {
+  host : comma_core::FakeHost
+  b : Bridge
+  cmds : Array[String]
+  settle : () -> Unit
+}
+
+fn sign_in_cmd(c : comma_core::CoreCmd) -> String {
+  match c {
+    comma_core::CoreCmd::RequestEmailCode(_) => "RequestEmailCode"
+    comma_core::CoreCmd::ResendEmailCode(_) => "ResendEmailCode"
+    comma_core::CoreCmd::SignInWithGoogle => "SignInWithGoogle"
+    comma_core::CoreCmd::CancelSignIn => "CancelSignIn"
+    comma_core::CoreCmd::RetrySession => "RetrySession"
+    comma_core::CoreCmd::VerifyEmailCode(_) => "VerifyEmailCode"
+    _ => "other"
+  }
+}
+
+fn sign_in_run(fault? : comma_protocol::ProblemCode) -> SignIn {
+  let host = comma_core::FakeHost::new(test_info())
+  host.vault_fault = fault
+  let sig = comma_core::CoreSignals::new(host.core)
+  let cmds : Array[String] = []
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      cmds.push(sign_in_cmd(c))
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  host.start()
+  settle()
+  SignIn::{ host, b, cmds, settle }
+}
+
+fn times_sent(r : SignIn, name : String) -> Int {
+  let mut n = 0
+  for c in r.cmds {
+    if c == name {
+      n += 1
+    }
+  }
+  n
+}
+
+fn times_asked(r : SignIn, method : String, path : String) -> Int {
+  let mut n = 0
+  for s in r.host.sent {
+    if s.req.method == method && s.req.path == path {
+      n += 1
+    }
+  }
+  n
+}
+
+let LOGIN_PATH : String = "/v1/comma/auth/email/login"
+
+let VERIFY_PATH : String = "/v1/comma/auth/email/verify"
+
+let SESSION_OK : String = "{\"expires_at\":2000000000,\"session_id\":\"s_t\",\"token\":\"t-bearer\",\"user\":{\"id\":\"u_t\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"
+
+fn ask_code(r : SignIn, addr : String) -> Unit {
+  r.b.act(comma_app_state::AppAction::TypeEmail(addr))
+  r.b.act(comma_app_state::AppAction::SubmitEmail)
+}
+
+fn signed_in_run() -> SignIn {
+  let r = sign_in_run()
+  ask_code(r, "lin@example.com")
+  let _ = r.host.respond("POST", LOGIN_PATH, 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}")
+  (r.settle)()
+  r.b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = r.host.respond("POST", VERIFY_PATH, 200, SESSION_OK)
+  (r.settle)()
+  let _ = r.host.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_t\",\"user\":{\"id\":\"u_t\",\"email\":\"lin@example.com\"}}")
+  (r.settle)()
+  r
+}
+
+fn trouble_words(r : SignIn) -> String {
+  match r.b.model.trouble.get() {
+    comma_app_state::LoginTrouble::Refused(w) => "refused:" + w
+    comma_app_state::LoginTrouble::CodeRejected(w) => "code:" + w
+    comma_app_state::LoginTrouble::GoogleRefused(w) => "google:" + w
+    comma_app_state::LoginTrouble::NoTrouble => "none"
+    _ => "other"
+  }
+}
+
+test "P1-054: Continue pressed twice before the answer asks the server once; the page is free again after a refusal" {
+  let r = sign_in_run()
+  ask_code(r, "lin@example.com")
+  r.b.act(comma_app_state::AppAction::SubmitEmail)
+  debug_assert(times_asked(r, "POST", LOGIN_PATH) == 1, "one request: \{times_asked(r, "POST", LOGIN_PATH)}")
+  debug_assert(r.b.model.login_busy.get(), "the page waits")
+  debug_assert(r.host.fail("POST", LOGIN_PATH, "offline"), "no answer")
+  (r.settle)()
+  debug_assert(!r.b.model.login_busy.get() && trouble_words(r) == "refused:" + comma_app::msg("auth_network_unavailable"), "free, the refusal said: \{trouble_words(r)}")
+}
+
+test "P2-327: Use a different email and the same address again goes back to its code: no second request, the code signs in" {
+  let r = sign_in_run()
+  ask_code(r, "lin@example.com")
+  let _ = r.host.respond("POST", LOGIN_PATH, 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}")
+  (r.settle)()
+  debug_assert(r.b.model.login.get() == comma_app_state::LoginStage::Code("lin@example.com", ""), "the code step")
+  r.b.act(comma_app_state::AppAction::UseDifferentEmail)
+  debug_assert(r.b.model.login.get() == comma_app_state::LoginStage::Email && times_sent(r, "CancelSignIn") == 0, "the address step; the code kept")
+  ask_code(r, " LIN@example.com ")
+  debug_assert(times_asked(r, "POST", LOGIN_PATH) == 1, "no second request: \{times_asked(r, "POST", LOGIN_PATH)}")
+  debug_assert(r.b.model.login.get() == comma_app_state::LoginStage::Code("lin@example.com", "") && !r.b.model.login_busy.get(), "back on the code")
+  r.b.act(comma_app_state::AppAction::TypeCode("123456"))
+  match r.host.find("POST", VERIFY_PATH) {
+    Some(s) => debug_assert(s.req.body.unwrap_or("").contains("\"challenge_id\":\"ch_1\""), "the first code's challenge")
+    None => debug_assert(false, "the code sent")
+  }
+  let _ = r.host.respond("POST", VERIFY_PATH, 200, SESSION_OK)
+  (r.settle)()
+  debug_assert(r.host.core.session().phase_name() == "signed_in", "signed in with the first code")
+}
+
+test "P1-232: Resend asks the server for another code to the same address" {
+  let r = sign_in_run()
+  ask_code(r, "lin@example.com")
+  let _ = r.host.respond("POST", LOGIN_PATH, 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}")
+  (r.settle)()
+  r.b.act(comma_app_state::AppAction::ResendCode)
+  debug_assert(times_sent(r, "ResendEmailCode") == 1 && times_asked(r, "POST", LOGIN_PATH) == 2, "another code asked")
+  let _ = r.host.respond("POST", LOGIN_PATH, 200, "{\"challenge_id\":\"ch_2\",\"expires_in\":600}")
+  (r.settle)()
+  debug_assert(r.b.model.code_sent.get() == 2 && !r.b.model.login_busy.get(), "the new code's countdown starts again")
+}
+
+test "P2-120: while the code is checked the model takes no other code; the refusal frees it for a new one" {
+  let r = sign_in_run()
+  ask_code(r, "lin@example.com")
+  let _ = r.host.respond("POST", LOGIN_PATH, 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}")
+  (r.settle)()
+  r.b.act(comma_app_state::AppAction::TypeCode("123456"))
+  r.b.act(comma_app_state::AppAction::TypeCode("123457"))
+  r.b.act(comma_app_state::AppAction::UseDifferentEmail)
+  debug_assert(times_asked(r, "POST", VERIFY_PATH) == 1 && r.b.model.login.get() == comma_app_state::LoginStage::Code("lin@example.com", "123456"), "one check, the code kept")
+  let _ = r.host.respond("POST", VERIFY_PATH, 400, "{\"error\":\"invalid_verification_code\"}")
+  (r.settle)()
+  debug_assert(!r.b.model.login_busy.get() && trouble_words(r) == "code:" + comma_app::msg("auth_verification_code_invalid"), "refused: \{trouble_words(r)}")
+  r.b.act(comma_app_state::AppAction::TypeCode("123457"))
+  debug_assert(times_asked(r, "POST", VERIFY_PATH) == 2, "the new code checked")
+}
+
+test "P2-206: a 429 with retry-after 30 makes the address wait 30 s; asked again meanwhile the core refuses it itself" {
+  let r = sign_in_run()
+  ask_code(r, "lin@example.com")
+  debug_assert(r.host.respond_with("POST", LOGIN_PATH, 429, [("retry-after", "30")], "{\"error\":\"rate_limited\"}"), "429")
+  (r.settle)()
+  let (addr, secs, _) = r.b.model.login_cooldown.get()
+  debug_assert(addr == "lin@example.com" && secs == 30, "the wait: \{addr} \{secs}")
+  debug_assert(trouble_words(r) == "refused:" + comma_app::msg("auth_rate_limited") && !r.b.model.login_busy.get(), "said: \{trouble_words(r)}")
+  r.b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  r.b.act(comma_app_state::AppAction::SubmitEmail)
+  debug_assert(times_asked(r, "POST", LOGIN_PATH) == 1 && !r.b.model.login_busy.get() && trouble_words(r) == "refused:" + comma_app::msg("auth_rate_limited"), "refused here, said again")
+  r.host.advance(30000L)
+  r.b.act(comma_app_state::AppAction::SubmitEmail)
+  debug_assert(times_asked(r, "POST", LOGIN_PATH) == 2, "asked once the wait is over")
+}
+
+test "P2-328: Continue while another sign-out holds the session says auth_attempt_stale" {
+  let r = signed_in_run()
+  debug_assert(r.host.core.session().phase_name() == "signed_in", "signed in")
+  r.host.vault_slow = true
+  r.b.act(comma_app_state::AppAction::SignOut)
+  (r.settle)()
+  debug_assert(r.host.core.session().phase_name() == "signing_out", "signing out")
+  debug_assert(r.b.model.session_gate.get() == comma_app_state::SessionGate::GateSigningOut, "the page says so")
+  ask_code(r, "lin@example.com")
+  debug_assert(trouble_words(r) == "refused:" + comma_app::msg("auth_attempt_stale") && !r.b.model.login_busy.get(), "stale: \{trouble_words(r)}")
+  // (the same refusal twice is said twice)
+  r.b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  debug_assert(r.b.model.trouble.get() == comma_app_state::LoginTrouble::NoTrouble, "cleared by typing")
+  r.b.act(comma_app_state::AppAction::SubmitEmail)
+  debug_assert(trouble_words(r) == "refused:" + comma_app::msg("auth_attempt_stale"), "said again")
+  r.host.release_vault()
+  (r.settle)()
+  debug_assert(r.b.model.session_gate.get() == comma_app_state::SessionGate::GateOpen, "signed out: the sign-in page")
+}
+
+test "P2-205: an offline sign-out leaves the revocation pending, said on the sign-in page" {
+  let r = signed_in_run()
+  r.b.act(comma_app_state::AppAction::SignOut)
+  (r.settle)()
+  debug_assert(r.host.core.session().phase_name() == "signed_out", "signed out here")
+  let _ = r.host.fail("POST", "/v1/comma/auth/logout", "offline")
+  (r.settle)()
+  debug_assert(r.host.pending_revocations() > 0 && r.b.model.revocation_pending.get(), "pending, and the page knows")
+  debug_assert(r.b.model.session_gate.get() == comma_app_state::SessionGate::GateOpen, "the sign-in page")
+}
+
+test "P1-114: an unreadable credential store shows the problem; Try again reads the store again" {
+  let r = sign_in_run(fault=comma_protocol::ProblemCode::CredentialStoreUnreadable)
+  debug_assert(r.host.core.session().phase_name() == "indeterminate", "indeterminate")
+  debug_assert(r.b.model.session_gate.get() == comma_app_state::SessionGate::GateProblem("credential_store_unreadable"), "the problem shown")
+  let reads = r.host.vault_reads
+  r.host.vault_fault = None
+  r.b.act(comma_app_state::AppAction::RetrySession)
+  (r.settle)()
+  debug_assert(times_sent(r, "RetrySession") == 1 && r.host.vault_reads > reads, "the store read again")
+  debug_assert(r.host.core.session().phase_name() == "signed_out" && r.b.model.session_gate.get() == comma_app_state::SessionGate::GateOpen, "now the sign-in page")
+}
+
+test "P1-053, P2-203, P2-044: a second Google press starts a new sign-in; Google's refusal is Google's; the page's language goes along" {
+  let r = sign_in_run()
+  comma_app::set_locale(comma_i18n::Locale::ZhCn)
+  r.b.act(comma_app_state::AppAction::ContinueWithGoogle)
+  let attempt = "/v1/comma/auth/google/attempt"
+  let _ = r.host.respond("POST", attempt, 200, "{\"attempt_id\":\"ga_1\",\"client_id\":\"cid\",\"nonce\":\"n1\",\"platform\":\"electron\"}")
+  (r.settle)()
+  debug_assert(r.host.google_windows.length() == 1 && r.host.google_locales[0] == "zh-CN", "the browser opened, its return page in Chinese")
+  // (back from the browser: free again; pressed again, a new attempt; the first one's window is closed)
+  r.b.act(comma_app_state::AppAction::GoogleReturned)
+  r.b.act(comma_app_state::AppAction::ContinueWithGoogle)
+  debug_assert(times_sent(r, "SignInWithGoogle") == 2 && times_asked(r, "POST", attempt) == 2, "a second attempt")
+  comma_app::set_locale(comma_i18n::Locale::En)
+  debug_assert(r.host.respond("POST", attempt, 503, "{\"error\":\"google_provider_unavailable\"}"), "Google unavailable")
+  (r.settle)()
+  debug_assert(trouble_words(r) == "google:" + comma_app::msg("auth_temporarily_unavailable") && r.b.model.google_retry.get(), "under Google's button: \{trouble_words(r)}")
+}

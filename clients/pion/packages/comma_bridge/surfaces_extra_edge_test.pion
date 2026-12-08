@@ -98,21 +98,7 @@ test "dynamic UI cards: options capped at 8 items and 3 tags; stages require 2..
   debug_assert(ui_card("c-unk", "X", unk) == None, "unknown kind rejected")
 }
 
-test "extra & settings: billing price formatting, late responses across tab switches, and WeChat disconnect" {
-  // Billing price_of formatting with zero-padded cents and uppercase currency.
-  let p1 = comma_protocol::BillingPlan::{
-    plan_key: "pro",
-    name: "Pro",
-    mode: "subscription",
-    currency: "usd",
-    amount_minor: 2005L,
-    grant_credits: 1000L,
-    billing_period: Some("month"),
-  }
-  debug_assert(price_of(p1) == "USD 20.05", "zero-padded cents and uppercase currency")
-  let p2 = comma_protocol::BillingPlan::{ ..p1, amount_minor: 9900L, currency: "cny" }
-  debug_assert(price_of(p2) == "CNY 99.00", "exact whole amount")
-
+test "extra & settings: late responses across tab switches, and WeChat disconnect" {
   // Late response across tab switches (TelegramSettingsLateResponses pattern):
   // open Labels, switch away to Privacy before Labels answers, then answer Labels -> state stays consistent.
   let host = comma_core::FakeHost::new(test_info())

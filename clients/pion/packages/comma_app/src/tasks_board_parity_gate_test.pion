@@ -1,0 +1,460 @@
+// Tasks and its board, as a person sees them beyond a card's title (TaskWorkspace.tsx, TaskSummaryCard.tsx,
+// useTaskBadges.tsx): a running card's second line saying its Worker's step, shimmering, a new step swapping in; a
+// card's chips, a label's narrowing the Tasks to it and never opening the card; a Loop that does not run standing for
+// its Task; the list's next page read as a column's end is reached, a board of short columns paging on, a failed page
+// offering Retry; the page's own states (no Task, no match, loading, failed, a failed read over Tasks kept); the
+// selection let go by Escape, handed to Comma after what Home's composer holds, archived less the Tasks still running.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn tbp_task(id : String, title : String, state : comma_app_state::TaskState, back~ : Int64 = 0L) -> comma_app_state::TaskItem {
+  comma_app_state::TaskItem::{ id, title, state, assignee: "p-lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - back, report: "" }
+}
+
+fn tbp_model(view_ : comma_app_state::TasksView, tasks : Array[comma_app_state::TaskItem], filter~ : Option[comma_app_state::TaskState] = None) -> comma_app_state::AppModel {
+  comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(view_, filter, None), tasks~)
+}
+
+fn tbp_fed(m : comma_app_state::AppModel, f : comma_app_state::MoreFeed) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f)))
+}
+
+fn tbp_meta(id : String) -> comma_app_state::TaskMeta {
+  comma_app_state::TaskMeta::{ id, activity: "active", labels: [], origin: "", pull: None, repeats: None, together: [], together_count: 0, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" }
+}
+
+fn tbp_paging(m : comma_app_state::AppModel, has_more : Bool, loading_more : Bool) -> Unit {
+  m.act(comma_app_state::AppAction::TasksPaging(comma_app_state::TaskPaging::{ has_more, loading_more }))
+}
+
+fn tbp_card(t : ui::Tester, title : String) -> (Double, Double, Double, Double) {
+  t.get(view::Role::Button, label=title).rect
+}
+
+fn tbp_in(d : view::Drawn, r : (Double, Double, Double, Double)) -> Bool {
+  d.x >= r.0 - 1.0 && d.x + d.w <= r.0 + r.2 + 1.0 && d.y >= r.1 - 12.0 && d.y + d.h <= r.1 + r.3 + 12.0
+}
+
+// (what is drawn of `words` inside `r`: how many, and each one's ink, alpha, x and y)
+fn tbp_drawn_in(t : ui::Tester, r : (Double, Double, Double, Double), words : String) -> Array[(Int64, Double, Double, Double)] {
+  let out : Array[(Int64, Double, Double, Double)] = []
+  for d in t.drawn() {
+    if d.words == words && tbp_in(d, r) {
+      out.push((d.ink, d.alpha, d.x, d.y))
+    }
+  }
+  out
+}
+
+fn tbp_said(t : ui::Tester) -> String {
+  joined(drawn_words(t))
+}
+
+fn tbp_loads(fx : Array[comma_app_state::Effect]) -> Int {
+  let mut n = 0
+  for e in fx {
+    if e == comma_app_state::Effect::LoadMoreTasks {
+      n += 1
+    }
+  }
+  n
+}
+
+test "Tasks P1-023: a running card's second line says its Worker's step, shimmering; a new step rises in as the old leaves upward; reduced motion stills it" {
+  let m = tbp_model(comma_app_state::TasksView::Board, [tbp_task("a", "Task A", comma_app_state::TaskState::InProgress), tbp_task("d", "Task D", comma_app_state::TaskState::Done, back=1000L)])
+  let t = page(m)
+  t.run_shown(300.0)
+  let c = comma_ui::colors()
+  let card = tbp_card(t, "Task A")
+  let rest = tbp_drawn_in(t, card, msg("tasks_in_progress"))
+  debug_assert(rest.length() >= 1, "no step followed: the card says In progress: \{tbp_said(t)}")
+  let mut rest_y = 0.0
+  for x in rest {
+    rest_y = x.3
+  }
+  // (the Worker's step comes: the old line leaves upward, then the new rises in from below)
+  tbp_fed(m, comma_app_state::MoreFeed::TaskSteps([("a", "Running tests")]))
+  t.run_shown(50.0)
+  let line = fn(words : String) -> (Double, Double) {
+    let mut out = (-1.0, 0.0)
+    for x in tbp_drawn_in(t, card, words) {
+      out = (x.1, x.3)
+    }
+    out
+  }
+  let old = line(msg("tasks_in_progress"))
+  debug_assert(old.0 > 0.0 && old.0 < 1.0 && old.1 < rest_y, "50 ms in, the old line fades as it leaves upward: alpha \{old.0}, y \{old.1} from \{rest_y}")
+  debug_assert(line("Running tests").0 <= 0.0, "the new one not yet over it: alpha \{line("Running tests").0}")
+  t.run_shown(100.0)
+  let fresh = line("Running tests")
+  debug_assert(fresh.0 > 0.0 && fresh.0 < 1.0 && fresh.1 > rest_y, "then the new one rises in from below: alpha \{fresh.0}, y \{fresh.1} to \{rest_y}")
+  debug_assert(line(msg("tasks_in_progress")).0 <= 0.01, "the old one gone by then")
+  t.run_shown(400.0)
+  let rested = line("Running tests")
+  debug_assert(rested.0 > 0.99 && (rested.1 - rest_y).abs() <= 0.5 && line(msg("tasks_in_progress")).0 <= 0.01, "after state-swap-enter the step is at rest, the old words gone: \{tbp_said(t)}")
+  // (the shimmer: the line's ink goes toward text-primary and back, each loading-shine)
+  let inks : Array[Int64] = []
+  for i in 0..<32 {
+    ignore(i)
+    let _ = t.frames(1, ms=100.0)
+    for x in tbp_drawn_in(t, card, "Running tests") {
+      if !inks.contains(x.0) {
+        inks.push(x.0)
+      }
+    }
+  }
+  debug_assert(inks.length() > 2 && inks.contains(c.text_quaternary), "the line shimmers between its ink and text-primary: \{inks.length()} inks")
+  // (a card whose work does not run has no second line)
+  debug_assert(tbp_drawn_in(t, tbp_card(t, "Task D"), msg("tasks_done")).length() == 0, "a finished card says no progress")
+  // (Reduce motion: its own ink alone, the words in place)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("reducedMotion", "true"))))
+  t.run_shown(250.0)
+  for i in 0..<16 {
+    ignore(i)
+    let _ = t.frames(1, ms=100.0)
+    for x in tbp_drawn_in(t, card, "Running tests") {
+      debug_assert(x.0 == c.text_quaternary, "reduced motion: no shimmer")
+    }
+  }
+  tbp_fed(m, comma_app_state::MoreFeed::TaskSteps([("a", "Reading the plan")]))
+  t.run_shown(30.0)
+  debug_assert(tbp_drawn_in(t, card, "Reading the plan").length() >= 1, "reduced motion: the new step at once: \{tbp_said(t)}")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("reducedMotion", "false"))))
+  t.run_shown(50.0)
+  t.dispose()
+  ui::set_motion_chosen(None)
+}
+
+test "Tasks P1-024: a card's chips between its words and its date: its label, where it was asked for, its pull request; a label's chip narrows the Tasks to it and never opens the card" {
+  let m = tbp_model(comma_app_state::TasksView::Board, [tbp_task("a", "Task A", comma_app_state::TaskState::Done), tbp_task("b", "Task B", comma_app_state::TaskState::Done, back=1000L)])
+  let fx = effects_of(m)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([comma_app_state::LabelRow::{ id: "l1", name: "Bug", color: "error", description: "", created_ms: 0L, task_count: None }]) })))
+  tbp_fed(m, comma_app_state::MoreFeed::TaskMeta([
+    comma_app_state::TaskMeta::{ ..tbp_meta("a"), labels: ["l1", "gone"], origin: "slack", pull: Some(comma_app_state::TaskPull::{ number: 12, state: "open", url: "https://github.com/example/repo/pull/12" }) },
+    tbp_meta("b"),
+  ]))
+  // (the Tasks narrowed already, by where they were asked for: the chip's narrowing takes its place)
+  m.act(comma_app_state::AppAction::SetTaskFacets(comma_app_state::task_facets_only(comma_app_state::task_by_schedule, "not_scheduled")))
+  let t = page(m)
+  t.run_shown(300.0)
+  let card = tbp_card(t, "Task A")
+  let y_of = fn(words : String) -> Double {
+    let xs = tbp_drawn_in(t, card, words)
+    if xs.length() > 0 { xs[0].3 } else { -1.0 }
+  }
+  let title_y = y_of("Task A")
+  let date_y = y_of(msg("tasks_updated_date", args=[("date", task_date(comma_app_state::fixture_now_ms))]))
+  for words in ["Bug", msg("task_panel_origin_slack"), msg("coding_pr_link", args=[("number", "12")])] {
+    let y = y_of(words)
+    debug_assert(y > title_y && y < date_y && title_y >= 0.0, "the chip \{words} sits between the title (\{title_y}) and the date (\{date_y}): \{y}; \{tbp_said(t)}")
+  }
+  debug_assert(!shows(t, "gone"), "a label the catalog does not know is no chip")
+  // (the label's dot in its colour)
+  let mut dot = false
+  for d in t.drawn() {
+    if d.ground == comma_tokens::palette_error_400 && (d.w - comma_tokens::space_md).abs() <= 0.5 && tbp_in(d, card) {
+      dot = true
+    }
+  }
+  debug_assert(dot, "the label's dot is its colour")
+  // (the other card wears nothing: no chip row)
+  debug_assert(tbp_drawn_in(t, tbp_card(t, "Task B"), "Bug").length() == 0, "a Task without labels wears none")
+  // (a press on the label's chip: the Tasks narrowed to it, the card not opened)
+  let (bx, by) = match t.drawn_of("Bug") { Some(p) => p; None => (0.0, 0.0) }
+  t.tap(bx + 2.0, by + 2.0)
+  t.run_shown(300.0)
+  let want = comma_app_state::task_facets_only(comma_app_state::task_by_label, "l1")
+  debug_assert(m.task_facets.get() == want && fx.contains(comma_app_state::Effect::SetTaskFacets(want)), "the Tasks are narrowed to the label alone")
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), "the card is not opened")
+  // (only the Tasks that carry it show)
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label="Task A") is Some(_) && t.query(view::Role::Button, label="Task B") is None, "only the labelled Task is left")
+  // (the pull request's chip opens it, the card not opened)
+  let (px, py) = match t.drawn_of(msg("coding_pr_link", args=[("number", "12")])) { Some(p) => p; None => (0.0, 0.0) }
+  t.tap(px + 2.0, py + 2.0)
+  t.run_shown(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl("https://github.com/example/repo/pull/12"))), "the pull request opens outside")
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), "and the card stays closed")
+  t.dispose()
+}
+
+test "Tasks P1-025: a Loop paused on an error stands for its Task in red with why; an active one on a schedule shows the calendar, its rule and when it runs next" {
+  let paused = comma_app_state::TaskLoop::{ state: "paused", reason: "failed", cadence: comma_app_state::LoopCadence::EveryMinutes(30), next_run_ms: 0L }
+  // (2026-07-04T01:00Z)
+  let next = 1783126800000L
+  let daily = comma_app_state::TaskLoop::{ state: "active", reason: "", cadence: comma_app_state::LoopCadence::Cron("0 9 * * *", "Asia/Shanghai"), next_run_ms: next }
+  let mp = comma_app_state::TaskMeta::{ ..tbp_meta("p"), repeats: Some(paused) }
+  let ms = comma_app_state::TaskMeta::{ ..tbp_meta("s"), repeats: Some(daily) }
+  // (the Loop's own readings)
+  debug_assert(loop_stop(comma_app_state::TaskState::InProgress, Some(mp)) == Some((msg("task_loop_paused_failed"), true)), "paused on an error: its words, failed")
+  debug_assert(loop_stop(comma_app_state::TaskState::Done, Some(mp)) is None, "a finished Task's Loop says nothing")
+  match loop_standing(comma_app_state::TaskState::Loops, Some(ms)) {
+    Some(x) => {
+      debug_assert(x.glyph == comma_ui::LoopGlyph::LoopScheduled && x.glyph.glyph().svg == comma_icons::outlined_calendar_days.svg, "on a schedule: the calendar")
+      debug_assert(x.text == msg("task_loop_daily", args=[("time", "9:00 AM")]) && x.text.contains("9:00"), "every day at 9:00: \{x.text}")
+      debug_assert(x.next_run == msg("task_loop_next_run", args=[("time", comma_app_state::next_run_stamp(next, false))]), "when it runs next: \{x.next_run}")
+    }
+    None => debug_assert(false, "an active Loop stands between runs")
+  }
+  debug_assert(comma_ui::LoopGlyph::LoopFailed.glyph().svg == comma_icons::outlined_exclamation_triangle.svg && comma_ui::LoopGlyph::LoopFailed.ink() == comma_ui::colors().fg_error_primary, "stopped on an error: the red triangle")
+  debug_assert(cadence_words(comma_app_state::LoopCadence::Cron("15 */2 * * *", "UTC")) == "Every 2 hours at :15", "a stepped hour: \{cadence_words(comma_app_state::LoopCadence::Cron("15 */2 * * *", "UTC"))}")
+  debug_assert(cadence_words(comma_app_state::LoopCadence::Cron("30 8 * * 1-5", "UTC")) == "Every weekday at 8:30 AM", "weekdays")
+  debug_assert(cadence_words(comma_app_state::LoopCadence::Cron("0 9 * * mon,wed", "UTC")) == "Every Mon, Wed at 9:00 AM", "named days: \{cadence_words(comma_app_state::LoopCadence::Cron("0 9 * * mon,wed", "UTC"))}")
+  debug_assert(cadence_words(comma_app_state::LoopCadence::Cron("0 9 1 2 *", "UTC")) == "0 9 1 2 *", "a cron no pattern names is shown as written")
+  debug_assert(cadence_words(comma_app_state::LoopCadence::EveryMinutes(1440)) == "Every day" || cadence_words(comma_app_state::LoopCadence::EveryMinutes(1440)).contains("day"), "every day")
+  // (on the board)
+  let m = tbp_model(comma_app_state::TasksView::Board, [tbp_task("p", "Paused loop", comma_app_state::TaskState::InProgress), tbp_task("s", "Daily loop", comma_app_state::TaskState::Loops, back=1000L)])
+  tbp_fed(m, comma_app_state::MoreFeed::TaskMeta([mp, ms]))
+  let t = page(m)
+  t.run_shown(300.0)
+  let c = comma_ui::colors()
+  let pc = tbp_card(t, "Paused loop")
+  debug_assert(tbp_drawn_in(t, pc, msg("task_loop_paused_failed")).length() == 1, "the paused card says why: \{tbp_said(t)}")
+  let mut red = false
+  let mut turned = false
+  for d in t.drawn() {
+    if tbp_in(d, pc) && (d.w - 18.0).abs() < 0.5 && (d.h - 18.0).abs() < 0.5 {
+      if d.ink == c.fg_error_primary || d.tint == c.fg_error_primary {
+        red = true
+      }
+      if d.turn != 0.0 {
+        turned = true
+      }
+    }
+  }
+  debug_assert(red && !turned, "its glyph is the error's, still: red \{red}, turned \{turned}")
+  let sc = tbp_card(t, "Daily loop")
+  debug_assert(tbp_drawn_in(t, sc, "Every day at 9:00 AM").length() >= 1, "the standing card says its rule: \{tbp_said(t)}")
+  debug_assert(tbp_drawn_in(t, sc, msg("task_loop_next_run", args=[("time", comma_app_state::next_run_stamp(next, false))])).length() == 1, "its footer says when it runs next")
+  debug_assert(tbp_drawn_in(t, sc, msg("task_loop_scheduled")).length() == 1, "its chip names the trigger")
+  // (its Worker runs: the status's glyph turns again, its step shimmers)
+  tbp_fed(m, comma_app_state::MoreFeed::TaskSteps([("s", "Running tests")]))
+  t.run_shown(400.0)
+  debug_assert(tbp_drawn_in(t, sc, "Running tests").length() >= 1, "a run under way says its step: \{tbp_said(t)}")
+  t.dispose()
+}
+
+test "Tasks P1-064: a column scrolled to its end reads the next page by itself, once; a failed page offers Retry and is not asked again unasked" {
+  let tasks = [tbp_task("run", "Running task", comma_app_state::TaskState::InProgress)]
+  for i in 0..<40 {
+    tasks.push(tbp_task("d\{i}", "Done \{i}", comma_app_state::TaskState::Done, back=10000L + i.to_int64() * 1000L))
+  }
+  let m = tbp_model(comma_app_state::TasksView::Board, tasks)
+  let fx = effects_of(m)
+  tbp_paging(m, true, false)
+  let t = page(m)
+  t.run_shown(400.0)
+  debug_assert(tbp_loads(fx) == 0, "a column that scrolls, its end far: nothing asked yet: \{tbp_loads(fx)}")
+  debug_assert(t.query(view::Role::Button, label=msg("common_load_more")) is None, "no Load more button")
+  let area = t.get(view::Role::ScrollArea, label=msg("tasks_done")).rect
+  t.wheel(area.0 + area.2 * 0.5, area.1 + area.3 * 0.5, 100000.0)
+  t.run_shown(600.0)
+  debug_assert(tbp_loads(fx) == 1 && m.task_paging.get().loading_more, "its end reached: the next page asked for once: \{tbp_loads(fx)}")
+  debug_assert(t.query(view::Role::Status, label=msg("common_loading_more")) is Some(_), "the loading mark at the column's end")
+  t.run_shown(600.0)
+  debug_assert(tbp_loads(fx) == 1, "one request while it is read: \{tbp_loads(fx)}")
+  // (the page failed: Retry at the column's end, nothing asked by itself)
+  tbp_fed(m, comma_app_state::MoreFeed::TasksLoad(comma_app_state::TasksLoad::{ loading: false, error: "network", more_failed: true }))
+  tbp_paging(m, true, false)
+  t.run_shown(600.0)
+  debug_assert(tbp_loads(fx) == 1, "a failed page is not asked for again unasked: \{tbp_loads(fx)}")
+  debug_assert(t.query(view::Role::Button, label=msg("common_retry"), within=t.get(view::Role::ScrollArea, label=msg("tasks_done"))) is Some(_), "Retry at the column's end")
+  t.click(view::Role::Button, label=msg("common_retry"), within=t.get(view::Role::ScrollArea, label=msg("tasks_done")))
+  t.run_shown(200.0)
+  debug_assert(tbp_loads(fx) == 2, "Retry asks again: \{tbp_loads(fx)}")
+  t.dispose()
+}
+
+test "Tasks P1-064: a board none of whose columns scrolls pages on by itself until the list ends, one page at a time" {
+  let m = tbp_model(comma_app_state::TasksView::Board, [tbp_task("run", "Running task", comma_app_state::TaskState::InProgress), tbp_task("done", "Done task", comma_app_state::TaskState::Done, back=1000L)])
+  let fx = effects_of(m)
+  tbp_paging(m, true, false)
+  let t = page(m)
+  t.run_shown(400.0)
+  debug_assert(tbp_loads(fx) == 1, "short columns: the next page asked for without a press: \{tbp_loads(fx)}")
+  t.run_shown(600.0)
+  debug_assert(tbp_loads(fx) == 1, "one page at a time: \{tbp_loads(fx)}")
+  // (a page settled, the columns still short: the next)
+  tbp_paging(m, true, false)
+  t.run_shown(400.0)
+  debug_assert(tbp_loads(fx) == 2, "still short: the next page: \{tbp_loads(fx)}")
+  // (the list ended: no more)
+  tbp_paging(m, false, false)
+  t.run_shown(600.0)
+  debug_assert(tbp_loads(fx) == 2, "the list ended: nothing more asked: \{tbp_loads(fx)}")
+  t.dispose()
+}
+
+test "Tasks P1-164: no Task at all: the glyph, No tasks and what to do, Create new task and Chat with Comma; the toolbar offers no second New task" {
+  for view_ in [comma_app_state::TasksView::Board, comma_app_state::TasksView::List] {
+    let m = tbp_model(view_, [])
+    let t = page(m)
+    t.run_shown(300.0)
+    debug_assert(shows(t, msg("tasks_empty")) && shows(t, msg("tasks_empty_description")), "No tasks and what to do: \{tbp_said(t)}")
+    let (tx, ty) = match t.drawn_of(msg("tasks_empty")) { Some(p) => p; None => (0.0, 0.0) }
+    debug_assert((tx - 1440.0 * 0.5).abs() < 400.0 && ty > 300.0 && ty < 600.0, "in the page's middle: \{tx}, \{ty}")
+    let mut glyph = false
+    for d in t.drawn() {
+      if (d.w - 32.0).abs() < 0.5 && (d.h - 32.0).abs() < 0.5 && d.y < ty {
+        glyph = true
+      }
+    }
+    debug_assert(glyph, "the 32 glyph over them")
+    debug_assert(t.all(view::Role::Button, label=msg("tasks_create_new")).length() == 1, "Create new task once: the toolbar's is gone")
+    t.click(view::Role::Button, label=msg("tasks_create_new"))
+    t.run_shown(300.0)
+    debug_assert(m.new_task.get() is Some(_), "Create new task opens New task")
+    m.act(comma_app_state::AppAction::CloseNewTask)
+    t.run_shown(300.0)
+    t.click(view::Role::Button, label=msg("tasks_chat_with_comma"))
+    t.run_shown(300.0)
+    debug_assert(m.route.get() == comma_app_state::Route::Home, "Chat with Comma goes Home")
+    t.dispose()
+  }
+}
+
+test "Tasks P1-165: a status with no Task: No tasks and that none match, on the board and in the list" {
+  for view_ in [comma_app_state::TasksView::Board, comma_app_state::TasksView::List] {
+    let m = tbp_model(view_, [tbp_task("run", "Running task", comma_app_state::TaskState::InProgress)], filter=Some(comma_app_state::TaskState::Cancelled))
+    let t = page(m)
+    t.run_shown(300.0)
+    debug_assert(shows(t, msg("tasks_empty")) && shows(t, msg("tasks_filter_no_matches")), "No tasks, none match: \{tbp_said(t)}")
+    debug_assert(!shows(t, msg("tasks_empty_description")) && t.query(view::Role::Button, label=msg("tasks_chat_with_comma")) is None, "not the empty page's words or buttons")
+    debug_assert(t.query(view::Role::Button, label=msg("tasks_create_new")) is Some(_), "the toolbar keeps New task")
+    t.dispose()
+  }
+}
+
+test "Tasks P1-166: the first read loading: a spinner; failed: Error and Try again, which reads again; a read failed over Tasks kept: a notice, the board kept" {
+  let m = tbp_model(comma_app_state::TasksView::Board, [])
+  let fx = effects_of(m)
+  tbp_fed(m, comma_app_state::MoreFeed::TasksLoad(comma_app_state::TasksLoad::{ loading: true, error: "", more_failed: false }))
+  let t = page(m)
+  t.run_shown(300.0)
+  let spinner = t.get(view::Role::Status, label=msg("tasks_loading")).rect
+  debug_assert((spinner.0 + spinner.2 * 0.5 - 1440.0 * 0.5).abs() < 400.0 && !shows(t, msg("tasks_empty")), "loading: the spinner in the page's middle, not No tasks: \{tbp_said(t)}")
+  // (the read failed)
+  tbp_fed(m, comma_app_state::MoreFeed::TasksLoad(comma_app_state::TasksLoad::{ loading: false, error: "http_500", more_failed: false }))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Alert, label=msg("tasks_error_title")) is Some(_) && shows(t, msg("tasks_error_title")) && shows(t, msg("tasks_error_description")), "failed: Error and why: \{tbp_said(t)}")
+  debug_assert(m.ui.notice.get() is None, "no notice over the error page")
+  t.click(view::Role::Button, label=msg("tasks_try_again"))
+  t.run_shown(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::RefreshHome)), "Try again reads the list again")
+  // (read: its Tasks)
+  tbp_fed(m, comma_app_state::MoreFeed::TasksLoad(comma_app_state::tasks_load_none))
+  m.act(comma_app_state::AppAction::TasksLoaded([tbp_task("run", "Running task", comma_app_state::TaskState::InProgress)]))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label="Running task") is Some(_), "read: the board")
+  // (a later read fails: said in a notice, the board kept)
+  tbp_fed(m, comma_app_state::MoreFeed::TasksLoad(comma_app_state::TasksLoad::{ loading: false, error: "network", more_failed: false }))
+  t.run_shown(300.0)
+  match m.ui.notice.get() {
+    Some(n) => debug_assert(n.tone == comma_app_state::NoticeTone::NoticeFailed && n.title == msg("product_inbox_network_unavailable"), "the failure said: \{n.title}")
+    None => debug_assert(false, "a read failed over Tasks kept is said")
+  }
+  debug_assert(t.query(view::Role::Button, label="Running task") is Some(_) && t.query(view::Role::Alert, label=msg("tasks_error_title")) is None, "and the board stays")
+  t.dispose()
+}
+
+test "Tasks P1-276: Ask Comma names the checked Tasks after what Home's composer already holds" {
+  let m = tbp_model(comma_app_state::TasksView::Board, [tbp_task("t1", "Fix login", comma_app_state::TaskState::Done), tbp_task("t2", "Ship [beta]", comma_app_state::TaskState::Done, back=1000L)])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", "hello"))))
+  let t = page(m)
+  t.run_shown(300.0)
+  t.hold_mods(ui::mod_shift_key)
+  t.click(view::Role::Button, label="Fix login")
+  t.hold_mods(0)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("tasks_ask_comma"))
+  t.run_shown(400.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Home, "Home")
+  let words = match t.query(view::Role::TextField, label=msg("chat_composer_placeholder")) {
+    Some(f) => f.value + m.ui.draft.get().1
+    None => m.ui.draft.get().1
+  }
+  debug_assert(words == "hello [Fix login](comma:task/t1) ", "the draft kept, the Task named after it: \{words}")
+  debug_assert(t.query(view::Role::Toolbar, label=msg("tasks_selection_toolbar")) is None, "the selection let go")
+  debug_assert(comma_app_state::task_mentions_draft([("Fix login", "t1"), ("Ship [beta]", "t2")], "") == "[Fix login](comma:task/t1) [Ship (beta)](comma:task/t2) ", "several, a space between and one after")
+  debug_assert(comma_app_state::task_mentions_draft([("Fix login", "t1")], "hello ") == "hello [Fix login](comma:task/t1) ", "no second space after a draft ending in one")
+  t.dispose()
+}
+
+test "Tasks P2-133: Escape lets go of the selection: the bar leaves, the cards' wash goes, the board stays" {
+  let m = tbp_model(comma_app_state::TasksView::Board, [tbp_task("a", "Task A", comma_app_state::TaskState::Done), tbp_task("b", "Task B", comma_app_state::TaskState::Done, back=1000L)])
+  let t = page(m)
+  t.run_shown(300.0)
+  t.hold_mods(ui::mod_shift_key)
+  t.click(view::Role::Button, label="Task A")
+  t.click(view::Role::Button, label="Task B")
+  t.hold_mods(0)
+  t.run_shown(300.0)
+  let wash = fn() -> Int {
+    let mut n = 0
+    for d in t.drawn() {
+      if d.ground == comma_ui::alpha(comma_ui::colors().utility_brand_50, 0.3) {
+        n += 1
+      }
+    }
+    n
+  }
+  t.move_to(1.0, 1.0)
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("tasks_selected_count", args=[("count", "2")])) && wash() == 2, "two checked, washed: \{wash()}")
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Toolbar, label=msg("tasks_selection_toolbar")) is None && wash() == 0, "Escape: the bar gone, no wash: \{wash()}")
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), "still the board")
+  t.dispose()
+}
+
+test "Tasks P2-365: Archive leaves the Tasks still running in place and says so; all running, it is blocked and says why under the pointer" {
+  let m = tbp_model(comma_app_state::TasksView::Board, [tbp_task("run", "Running task", comma_app_state::TaskState::InProgress), tbp_task("done", "Done task", comma_app_state::TaskState::Done, back=1000L)])
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_shown(300.0)
+  t.hold_mods(ui::mod_shift_key)
+  t.click(view::Role::Button, label="Running task")
+  t.click(view::Role::Button, label="Done task")
+  t.hold_mods(0)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("tasks_archive_selected"))
+  t.run_shown(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::ArchiveTask("done"))) && !fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::ArchiveTask("run"))), "the finished one archived, the running one left")
+  match m.ui.notice.get() {
+    Some(n) => debug_assert(n.title == msg("tasks_archive_selected_skipped", args=[("count", "1"), ("reason", msg("tasks_archive_not_finished"))]), "one left in place, and why: \{n.title}")
+    None => debug_assert(false, "the Task left in place is said")
+  }
+  debug_assert(t.query(view::Role::Toolbar, label=msg("tasks_selection_toolbar")) is None, "the selection let go")
+  // (the core took it: the finished Task leaves, the running one stays)
+  m.act(comma_app_state::AppAction::TasksLoaded([tbp_task("run", "Running task", comma_app_state::TaskState::InProgress)]))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label="Done task") is None && t.query(view::Role::Button, label="Running task") is Some(_), "Done gone, In progress kept")
+  // (only running Tasks checked: blocked at half opacity, a press does nothing, the pointer is told why)
+  fx.clear()
+  t.hold_mods(ui::mod_shift_key)
+  t.click(view::Role::Button, label="Running task")
+  t.hold_mods(0)
+  t.run_shown(300.0)
+  let b = t.get(view::Role::Button, label=msg("tasks_archive_selected")).rect
+  let mut half = false
+  for d in t.drawn() {
+    if d.words == msg("tasks_archive_selected") && (d.alpha - 0.5).abs() < 0.05 {
+      half = true
+    }
+  }
+  debug_assert(half, "blocked: at half opacity")
+  t.click(view::Role::Button, label=msg("tasks_archive_selected"))
+  t.run_shown(200.0)
+  debug_assert(fx.length() == 0 && t.query(view::Role::Toolbar, label=msg("tasks_selection_toolbar")) is Some(_), "a press does nothing, the selection stays")
+  t.move_to(b.0 + b.2 * 0.5, b.1 + b.3 * 0.5)
+  t.run_shown(800.0)
+  debug_assert(t.query(view::Role::Tooltip, label=msg("tasks_archive_not_finished")) is Some(_), "under the pointer: Finish the task before archiving")
+  t.dispose()
+}

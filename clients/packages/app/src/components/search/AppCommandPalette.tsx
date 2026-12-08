@@ -54,6 +54,7 @@ const paletteActions = [
   { icon: "drive", id: "go-drive" },
   { icon: "plugins", id: "go-plugins" },
   { icon: "plus", id: "new-task" },
+  { icon: "sparkles", id: "toggle-comma-chat" },
   { icon: "settings", id: "go-settings" },
   { icon: "layout-left", id: "toggle-left-sidebar" },
   { icon: "layout-right", id: "toggle-right-sidebar" },

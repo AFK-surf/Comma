@@ -6,7 +6,7 @@
 // caption ("Status is Needs review", its × removing it), and every field in one group under "All filters" (the field's
 // glyph 8 before its name). A field opens its options as a second sheet stacked on this one (TaskFilterOptionsPage):
 // its search, its caption, then the options: each its checkbox, status glyph and name. Changes apply to the list
-// behind as they are made. The model holds one status and Unread only (`AppModel::inbox_filter`,
+// behind as they are made. The model holds one status and Unread only (`AppModel::inbox_status`,
 // `inbox_unread_only`), so Status is the one field and its options choose one status.
 
 import "comma_app"
@@ -109,7 +109,7 @@ pub fn inbox_filter_sheet(parent : view::View, m : comma_app_state::AppModel, f 
             })
           })
           // (the applied filters: the status chosen, read as a sentence)
-          b.show(fn() { m.inbox_filter.get() != None }, fn(a : view::View) -> Unit {
+          b.show(fn() { m.inbox_status() != None }, fn(a : view::View) -> Unit {
             caption(a, comma_app::en_zh("Applied filters", "已应用的筛选"))
             applied_row(a, m, fn() { comma_ui::cause(fn() { f.status_open.set(true) }) })
           })
@@ -313,8 +313,8 @@ fn filter_checkbox(parent : view::View, on : () -> Bool) -> Unit {
 fn status_options(rows : view::View, m : comma_app_state::AppModel, states : Array[comma_app_state::TaskState]) -> Unit {
   for s in states {
     let st = s
-    let _ = option_row(rows, bucket_label(st), fn() { m.inbox_filter.get() == Some(st) }, fn() {
-      let now = signals::untracked(fn() { m.inbox_filter.get() })
+    let _ = option_row(rows, bucket_label(st), fn() { m.inbox_status() == Some(st) }, fn() {
+      let now = signals::untracked(fn() { m.inbox_status() })
       m.act(comma_app_state::AppAction::SetInboxFilter(if now == Some(st) { None } else { Some(st) }))
     }, glyph=fn(gl : view::View) { let _ = comma_app::status_glyph_node(gl, st, option_glyph) })
   }
@@ -337,7 +337,7 @@ fn applied_row(parent : view::View, m : comma_app_state::AppModel, open : () -> 
       .ground(view::Live::By(fn() { comma_ui::mix(surface_ink(), held.shown(r), surface()) }))
       let _ = comma_app::words_node(r, status_title, type_body, ink_primary, max_lines=1)
       chip(r, fn(c : view::View) { let _ = comma_app::words_node(c, fn() { comma_app::en_zh("is", "为") }, type_subheadline, ink_quaternary, weight=weight_medium, max_lines=1) })
-      r.switch_by(fn() { m.inbox_filter.get() }, fn(w : view::View, s : Option[comma_app_state::TaskState]) -> Unit {
+      r.switch_by(fn() { m.inbox_status() }, fn(w : view::View, s : Option[comma_app_state::TaskState]) -> Unit {
         match s {
           Some(st) =>
             chip(w, fn(c : view::View) {

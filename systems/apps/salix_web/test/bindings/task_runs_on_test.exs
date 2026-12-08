@@ -50,6 +50,32 @@ defmodule Salix.Bindings.TaskRunsOnTest do
              {:error, :device_offline}
   end
 
+  # A station whose computer is below Full access reports no `tasks`
+  # (`metadataMessage` in systems/station/src/connector/connector.ts). Its user
+  # raises Access; installing a station would change nothing.
+  test "a computer below Full access is refused with how to raise it, not to install a station",
+       %{scope: scope} do
+    for access <- ["read", "off"] do
+      device_id = connect!(scope, "device-#{access}", %{"access" => access})
+      runs_on = %{"kind" => "station", "device_id" => device_id}
+
+      assert {:error, {:device_needs_access, %{"reason" => "device_needs_access"}} = reason} =
+               AgentConversations.runs_on(scope, runs_on)
+
+      message = SalixIM.TaskPlacement.message({:runs_on, reason, :requested})
+      assert message =~ "Access to Full in Comma Settings > Devices"
+      refute message =~ "Install"
+    end
+
+    old_connector = connect!(scope, "device-old-connector", %{})
+
+    assert {:error, {:device_needs_station, _info}} =
+             AgentConversations.runs_on(scope, %{
+               "kind" => "station",
+               "device_id" => old_connector
+             })
+  end
+
   test "a standalone Task accepts a catalog choice without changing its Worker", %{scope: scope} do
     SalixAgent.TestSupport.subscription!(scope.tenant_id, "codex")
     choice = %{"kind" => "catalog", "model" => "gpt-5.6-sol", "reasoning_effort" => "medium"}

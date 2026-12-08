@@ -1,0 +1,1144 @@
+// Pure Session History domain projection and timeline model (zero IO):
+// - 1:1 port of `clients/packages/app/src/components/chat/session-history/model/sessionHistoryLive.ts`,
+//   `sessionHistoryEntries.ts`, `sessionHistoryToolLabel.ts`, and `timeline/sessionHistoryTimelineModel.ts`.
+
+#derive(Eq, Debug)
+pub struct SessionHistoryExecution {
+  pub id : String
+  pub lane : String
+  pub started_at_ms : Int64
+  pub first_token_at_ms : Option[Int64]
+  pub observed_at_ms : Int64
+  pub completed_at_ms : Option[Int64]
+  pub duration_ms : Int64
+  pub live : Bool
+}
+
+#derive(Eq, Debug)
+pub struct SessionHistoryInputSource {
+  pub provider : String
+  pub actor_type : String
+  pub conversation_kind : String
+  pub chat_type : String
+}
+
+#derive(Eq, Debug)
+pub struct SessionHistoryToolCall {
+  pub id : String
+  pub name : String
+  pub summary : String
+  pub operation : String
+  pub dest_id : String
+  pub dest_name : String
+  pub action : String
+}
+
+#derive(Eq, Debug)
+pub struct SessionHistoryModelMetrics {
+  pub model : String
+  pub input_tokens : Option[Int64]
+  pub output_tokens : Option[Int64]
+  pub cache_read_tokens : Option[Int64]
+  pub cache_write_tokens : Option[Int64]
+  pub ttft_ms : Option[Int64]
+}
+
+#derive(Eq, Debug)
+pub struct SessionHistoryRichRecord {
+  pub id : String
+  pub kind : String
+  pub event_kind : String
+  pub summary : String
+  pub summary_code : String
+  pub input_text : String
+  pub input_source : Option[SessionHistoryInputSource]
+  pub timestamp_ms : Int64
+  pub lane : String
+  pub duration_ms : Int64
+  pub live : Bool
+  pub execution : Option[SessionHistoryExecution]
+  pub tool_calls : Array[SessionHistoryToolCall]
+  pub call_id : String
+  pub is_tool_event : Bool
+  pub tool_name : String
+  pub operation : String
+  pub action : String
+  pub dest_id : String
+  pub dest_name : String
+  pub metrics : Option[SessionHistoryModelMetrics]
+  pub raw_json : String
+}
+
+#derive(Eq, Debug)
+pub struct SessionHistoryRichFeed {
+  pub conversation : String
+  pub participant : String
+  pub records : Array[SessionHistoryRichRecord]
+  pub live_records : Array[SessionHistoryRichRecord]
+  pub clock_offset_ms : Int64
+  // "closed" | "connecting" | "reconnecting" | "live"
+  pub stream_status : String
+  pub loading : Bool
+  pub has_more : Bool
+  pub next_before : String
+  // "" | "forbidden" | "unavailable"
+  pub error : String
+}
+
+#derive(Eq, Debug)
+pub struct SessionHistoryEntry {
+  pub id : String
+  pub record : SessionHistoryRichRecord
+  // Projected presentation fields (after call_id folding).
+  pub kind : String
+  pub summary : String
+  pub summary_code : String
+  pub tools : Array[String]
+  pub duration_ms : Int64
+  pub operation : String
+  pub action : String
+  pub dest_id : String
+  pub dest_name : String
+  pub record_ids : Array[String]
+  pub debug_records : Array[SessionHistoryRichRecord]
+  pub tool : Bool
+}
+
+#derive(Eq, Debug)
+pub struct SessionTimelineSpan {
+  pub id : String
+  pub target_id : String
+  pub record_ids : Array[String]
+  // 0 = input/other, 1 = model/thinking, 2 = tool
+  pub lane : Int
+  pub track : Int
+  pub start_ms : Double
+  pub end_ms : Double
+  pub kind : String
+  // "point" | "interval" | "open"
+  pub shape : String
+}
+
+#derive(Eq, Debug)
+pub struct SessionTimelineModel {
+  pub spans : Array[SessionTimelineSpan]
+  pub tracks : Array[Int]
+  pub start_ms : Double
+  pub end_ms : Double
+}
+
+#derive(Eq, Debug)
+pub struct SessionTimelineFold {
+  pub start_ms : Double
+  pub end_ms : Double
+  pub left : Double
+  pub right : Double
+}
+
+#derive(Eq, Debug)
+pub struct SessionTimelineAxis {
+  pub folds : Array[SessionTimelineFold]
+  pub removed_through : Array[Double]
+  pub model_start : Double
+  pub model_end : Double
+  pub duration : Double
+  pub from : Double
+  pub to : Double
+}
+
+#derive(Eq, Debug)
+pub struct SessionIdleMarker {
+  pub start_ms : Double
+  pub end_ms : Double
+  pub position : Double
+  pub duration_ms : Double
+  pub count : Int
+}
+
+pub fn lift_session_history_record(r : SessionHistoryRecord) -> SessionHistoryRichRecord {
+  let ek = if r.kind == "user" {
+    "input"
+  } else if r.kind == "assistant" {
+    "model"
+  } else if r.kind == "tool" || r.kind == "tool_call" || r.lane == "tool" {
+    "result"
+  } else if r.kind == "summary" || r.kind == "system" || r.kind == "developer" {
+    "context"
+  } else {
+    "unknown"
+  }
+  let ex = if r.lane != "" && r.timestamp_ms > 0L {
+    Some(SessionHistoryExecution::{
+      id: r.id,
+      lane: r.lane,
+      started_at_ms: r.timestamp_ms,
+      first_token_at_ms: None,
+      observed_at_ms: r.timestamp_ms + (if r.duration_ms > 0L { r.duration_ms } else { 0L }),
+      completed_at_ms: if r.live { None } else { Some(r.timestamp_ms + (if r.duration_ms > 0L { r.duration_ms } else { 0L })) },
+      duration_ms: r.duration_ms,
+      live: r.live,
+    })
+  } else {
+    None
+  }
+  SessionHistoryRichRecord::{
+    id: r.id,
+    kind: r.kind,
+    event_kind: ek,
+    summary: if r.input_text != "" { r.input_text } else { r.summary },
+    summary_code: "",
+    input_text: r.input_text,
+    input_source: None,
+    timestamp_ms: r.timestamp_ms,
+    lane: r.lane,
+    duration_ms: r.duration_ms,
+    live: r.live,
+    execution: ex,
+    tool_calls: [],
+    call_id: "",
+    is_tool_event: r.kind == "tool" || r.lane == "tool",
+    tool_name: "",
+    operation: "",
+    action: "",
+    dest_id: "",
+    dest_name: "",
+    metrics: None,
+    raw_json: "{\"id\":\"" + r.id + "\",\"kind\":\"" + r.kind + "\",\"summary\":\"" + r.summary + "\"}",
+  }
+}
+
+pub fn lift_session_history_feed(f : SessionHistoryFeed) -> SessionHistoryRichFeed {
+  let rows : Array[SessionHistoryRichRecord] = []
+  for r in f.records {
+    rows.push(lift_session_history_record(r))
+  }
+  SessionHistoryRichFeed::{
+    conversation: f.conversation,
+    participant: f.participant,
+    records: rows,
+    live_records: [],
+    clock_offset_ms: 0L,
+    stream_status: "closed",
+    loading: f.loading,
+    has_more: f.has_more,
+    next_before: f.next_before,
+    error: f.error,
+  }
+}
+
+///|
+/// Format a duration in milliseconds matching React `formatSessionDuration`:
+/// `>= 1000` -> `1.5s` / `2s`, `< 1000` -> `420ms`, `<= 0` -> `""`.
+pub fn format_session_duration(ms : Int64) -> String {
+  if ms <= 0L {
+    return ""
+  }
+  if ms < 1000L {
+    return ms.to_string() + "ms"
+  }
+  let whole = ms / 1000L
+  let rem = ms % 1000L
+  if rem == 0L {
+    return whole.to_string() + "s"
+  }
+  // Up to 3 decimal digits, trimming trailing zeros (like JS `${ms / 1000}s`).
+  let mut frac = rem
+  let mut digits = 3
+  while digits > 0 && frac % 10L == 0L {
+    frac = frac / 10L
+    digits = digits - 1
+  }
+  let pad = if digits == 3 && frac < 10L {
+    "00"
+  } else if (digits == 3 && frac < 100L) || (digits == 2 && frac < 10L) {
+    "0"
+  } else {
+    ""
+  }
+  whole.to_string() + "." + pad + frac.to_string() + "s"
+}
+
+///|
+/// Map a known tool contract name to its `session_action_*` i18n key (1:1 `sessionHistoryToolLabel.ts`).
+pub fn session_tool_label_key(name : String) -> Option[String] {
+  match name {
+    "read" | "read_file" | "fs.read_file" => Some("session_action_read")
+    "write" | "write_file" | "fs.write_file" => Some("session_action_write")
+    "edit" | "apply_patch" | "fs.edit_file" => Some("session_action_edit")
+    "bash" | "exec_command" | "env.exec" => Some("session_action_command")
+    "fs.list_files" => Some("session_action_list")
+    "fs.delete_file" => Some("session_action_delete")
+    "fs.copy_file" | "env.copy" => Some("session_action_copy")
+    "fs.move_file" => Some("session_action_move")
+    "fs.grep" | "fs.glob" | "memory.search" => Some("session_action_search")
+    "im_api.internal.send_message" => Some("session_action_message")
+    _ => None
+  }
+}
+
+///|
+/// Local `HH:MM:SS` (24-hour) timestamp for a session history row (`formatRecordTime(..., short=true)`).
+pub fn session_local_time_short(ms : Int64) -> String {
+  if ms <= 0L {
+    return ""
+  }
+  let local = local_ms(ms)
+  let day_ms = local - day_of(local) * 86400000L
+  let secs_total = day_ms / 1000L
+  let hh = (secs_total / 3600L).to_int()
+  let mm = ((secs_total % 3600L) / 60L).to_int()
+  let ss = (secs_total % 60L).to_int()
+  let p = fn(n : Int) -> String { if n < 10 { "0" + n.to_string() } else { n.to_string() } }
+  p(hh) + ":" + p(mm) + ":" + p(ss)
+}
+
+///|
+/// The ledger clock and ordering start time (`sessionRecordStartTime`).
+pub fn session_record_start_time(r : SessionHistoryRichRecord) -> Option[Int64] {
+  match r.execution {
+    Some(ex) if ex.started_at_ms > 0L => Some(ex.started_at_ms)
+    _ => if r.timestamp_ms > 0L { Some(r.timestamp_ms) } else { None }
+  }
+}
+
+fn sh_entry_order_key(id : String) -> String {
+  let n = id.length()
+  if n == 0 || n > 20 {
+    return id
+  }
+  for i in 0..<n {
+    let c = id.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return id
+    }
+  }
+  let sb = StringBuilder::new()
+  for _ in 0..<(32 - n) {
+    sb.write_char('0')
+  }
+  sb.write_string(id)
+  sb.to_string()
+}
+
+fn sh_mergesort[T](arr : Array[T], cmp : (T, T) -> Int) -> Array[T] {
+  let n = arr.length()
+  if n <= 1 {
+    return arr.copy()
+  }
+  let mid = n / 2
+  let left : Array[T] = []
+  let right : Array[T] = []
+  for i in 0..<mid { left.push(arr[i]) }
+  for i in mid..<n { right.push(arr[i]) }
+  let sl = sh_mergesort(left, cmp)
+  let sr = sh_mergesort(right, cmp)
+  let out : Array[T] = []
+  let mut i = 0
+  let mut j = 0
+  while i < sl.length() && j < sr.length() {
+    if cmp(sl[i], sr[j]) <= 0 {
+      out.push(sl[i])
+      i = i + 1
+    } else {
+      out.push(sr[j])
+      j = j + 1
+    }
+  }
+  while i < sl.length() { out.push(sl[i]); i = i + 1 }
+  while j < sr.length() { out.push(sr[j]); j = j + 1 }
+  out
+}
+
+///|
+/// Combine durable records with live observational overlays (`sessionHistoryLive.ts` `useHistoryRecords`).
+pub fn session_effective_records(
+  records : Array[SessionHistoryRichRecord],
+  live_records : Array[SessionHistoryRichRecord],
+  stream_live : Bool,
+) -> Array[SessionHistoryRichRecord] {
+  if live_records.length() == 0 {
+    return records
+  }
+  let completed : Map[String, Bool] = Map::new()
+  for r in records {
+    match r.execution {
+      Some(ex) if ex.completed_at_ms.is_some() => completed.set(ex.lane + ":" + ex.id, true)
+      _ => ()
+    }
+  }
+  let overlays : Array[SessionHistoryRichRecord] = []
+  for r in live_records {
+    match r.execution {
+      Some(ex) => {
+        let key = ex.lane + ":" + ex.id
+        if !completed.contains(key) {
+          if stream_live {
+            overlays.push(r)
+          } else {
+            overlays.push(SessionHistoryRichRecord::{
+              ..r,
+              live: false,
+              execution: Some(SessionHistoryExecution::{ ..ex, live: false }),
+            })
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  if overlays.length() == 0 {
+    return records
+  }
+  let sorted_overlays = sh_mergesort(overlays, fn(a, b) {
+    let sa = match a.execution { Some(ex) => ex.started_at_ms; None => 0L }
+    let sb = match b.execution { Some(ex) => ex.started_at_ms; None => 0L }
+    if sa < sb { -1 } else if sa > sb { 1 } else { 0 }
+  })
+  let out = records.copy()
+  for r in sorted_overlays {
+    out.push(r)
+  }
+  out
+}
+
+///|
+/// Project loaded records into merged entries, folding tool calls & results by explicit `call_id`
+/// (`sessionHistoryEntries.ts` `projectSessionHistoryEntries`, P2-052).
+pub fn project_session_history_entries(records : Array[SessionHistoryRichRecord]) -> Array[SessionHistoryEntry] {
+  // First pass: index assistant tool_calls by call_id so standalone tool records can borrow call metadata.
+  let call_map : Map[String, SessionHistoryToolCall] = Map::new()
+  for rec in records {
+    if rec.kind == "assistant" {
+      for tc in rec.tool_calls {
+        if tc.id != "" {
+          call_map.set(tc.id, tc)
+        }
+      }
+    }
+  }
+  let entries : Array[SessionHistoryEntry] = []
+  // Map call_id -> index in `entries`.
+  let tool_idx : Map[String, Int] = Map::new()
+  for rec in records {
+    if rec.kind == "assistant" {
+      let has_calls = rec.tool_calls.length() > 0
+      entries.push(SessionHistoryEntry::{
+        id: rec.id,
+        record: rec,
+        kind: rec.event_kind,
+        summary: if has_calls { "" } else { rec.summary },
+        summary_code: if has_calls { "" } else { rec.summary_code },
+        tools: [],
+        duration_ms: rec.duration_ms,
+        operation: "",
+        action: "",
+        dest_id: "",
+        dest_name: "",
+        record_ids: [rec.id],
+        debug_records: [rec],
+        tool: false,
+      })
+      for tc in rec.tool_calls {
+        if tc.id == "" {
+          continue
+        }
+        match tool_idx.get(tc.id) {
+          Some(idx) => {
+            let ex = entries[idx]
+            let dbg : Array[SessionHistoryRichRecord] = [rec]
+            for dr in ex.debug_records {
+              dbg.push(dr)
+            }
+            entries[idx] = SessionHistoryEntry::{ ..ex, debug_records: dbg }
+          }
+          None => {
+            let idx = entries.length()
+            tool_idx.set(tc.id, idx)
+            entries.push(SessionHistoryEntry::{
+              id: "tool:" + tc.id,
+              record: rec,
+              kind: "call",
+              summary: tc.summary,
+              summary_code: "",
+              tools: if tc.name != "" { [tc.name] } else { [] },
+              duration_ms: 0L,
+              operation: tc.operation,
+              action: tc.action,
+              dest_id: tc.dest_id,
+              dest_name: tc.dest_name,
+              record_ids: [],
+              debug_records: [rec],
+              tool: true,
+            })
+          }
+        }
+      }
+      continue
+    }
+    // Resolve borrowed call metadata if this tool record didn't repeat it.
+    let borrowed = if rec.call_id != "" { call_map.get(rec.call_id) } else { None }
+    let tname = if rec.tool_name != "" {
+      rec.tool_name
+    } else {
+      match borrowed {
+        Some(tc) => tc.name
+        None => ""
+      }
+    }
+    let tools = if tname != "" { [tname] } else { [] }
+    let op = if rec.operation != "" {
+      rec.operation
+    } else {
+      match borrowed {
+        Some(tc) => tc.operation
+        None => ""
+      }
+    }
+    let act = if rec.action != "" {
+      rec.action
+    } else {
+      match borrowed {
+        Some(tc) => tc.action
+        None => ""
+      }
+    }
+    let (did, dname) = if rec.dest_id != "" || rec.dest_name != "" {
+      (rec.dest_id, rec.dest_name)
+    } else {
+      match borrowed {
+        Some(tc) => (tc.dest_id, tc.dest_name)
+        None => ("", "")
+      }
+    }
+    let sum = if rec.summary != "" {
+      rec.summary
+    } else if rec.event_kind == "running" || rec.event_kind == "call" {
+      match borrowed {
+        Some(tc) => tc.summary
+        None => ""
+      }
+    } else {
+      ""
+    }
+    if !rec.is_tool_event || rec.call_id == "" {
+      entries.push(SessionHistoryEntry::{
+        id: rec.id,
+        record: rec,
+        kind: rec.event_kind,
+        summary: sum,
+        summary_code: rec.summary_code,
+        tools,
+        duration_ms: rec.duration_ms,
+        operation: op,
+        action: act,
+        dest_id: did,
+        dest_name: dname,
+        record_ids: [rec.id],
+        debug_records: [rec],
+        tool: false,
+      })
+      continue
+    }
+    match tool_idx.get(rec.call_id) {
+      None => {
+        let idx = entries.length()
+        tool_idx.set(rec.call_id, idx)
+        entries.push(SessionHistoryEntry::{
+          id: "tool:" + rec.call_id,
+          record: rec,
+          kind: rec.event_kind,
+          summary: sum,
+          summary_code: rec.summary_code,
+          tools,
+          duration_ms: rec.duration_ms,
+          operation: op,
+          action: act,
+          dest_id: did,
+          dest_name: dname,
+          record_ids: [rec.id],
+          debug_records: [rec],
+          tool: true,
+        })
+      }
+      Some(idx) => {
+        let ex = entries[idx]
+        let rids = ex.record_ids.copy()
+        rids.push(rec.id)
+        let dbg = ex.debug_records.copy()
+        dbg.push(rec)
+        // A delayed receipt cannot replace a terminal result already observed in this window.
+        if ex.record.kind != "assistant" && ex.kind != "running" && ex.kind != "call" && rec.event_kind == "running" {
+          entries[idx] = SessionHistoryEntry::{ ..ex, record_ids: rids, debug_records: dbg }
+        } else {
+          entries[idx] = SessionHistoryEntry::{
+            id: ex.id,
+            record: rec,
+            kind: rec.event_kind,
+            summary: sum,
+            summary_code: rec.summary_code,
+            tools: if tools.length() > 0 { tools } else { ex.tools },
+            duration_ms: rec.duration_ms,
+            operation: if op != "" { op } else { ex.operation },
+            action: if act != "" { act } else { ex.action },
+            dest_id: if did != "" || dname != "" { did } else { ex.dest_id },
+            dest_name: if did != "" || dname != "" { dname } else { ex.dest_name },
+            record_ids: rids,
+            debug_records: dbg,
+            tool: true,
+          }
+        }
+      }
+    }
+  }
+  sh_mergesort(entries, fn(a, b) {
+    let ta = session_record_start_time(a.record)
+    let tb = session_record_start_time(b.record)
+    let cmp_t = match (ta, tb) {
+      (None, None) => 0
+      (None, Some(_)) => -1
+      (Some(_), None) => 1
+      (Some(x), Some(y)) => if x < y { -1 } else if x > y { 1 } else { 0 }
+    }
+    if cmp_t != 0 {
+      cmp_t
+    } else {
+      let ka = sh_entry_order_key(a.id)
+      let kb = sh_entry_order_key(b.id)
+      if ka < kb { -1 } else if ka > kb { 1 } else { 0 }
+    }
+  })
+}
+
+///|
+/// Build the 3-swim-lane timeline model (`sessionHistoryTimelineModel.ts` `sessionTimeline`, P2-220).
+/// Lane 0 = input/other, Lane 1 = model/thinking, Lane 2 = tool.
+pub fn session_timeline(entries : Array[SessionHistoryEntry], now_ms : Int64) -> SessionTimelineModel {
+  let spans : Array[SessionTimelineSpan] = []
+  for entry in entries {
+    let rec = entry.record
+    if entry.tool && rec.kind == "assistant" {
+      continue
+    }
+    let is_model = rec.kind == "assistant" || entry.kind == "model" || entry.kind == "thinking"
+    let lane = if entry.tool || rec.kind == "tool" { 2 } else if is_model { 1 } else { 0 }
+    let rids : Array[String] = [entry.id]
+    for rid in entry.record_ids {
+      if rid != entry.id {
+        rids.push(rid)
+      }
+    }
+    match rec.execution {
+      Some(ex) => {
+        let end_i = if ex.live && now_ms > ex.observed_at_ms { now_ms } else { ex.observed_at_ms }
+        let shape = if ex.completed_at_ms.is_none() { "open" } else { "interval" }
+        spans.push(SessionTimelineSpan::{
+          id: if entry.tool { entry.id } else { "record:" + rec.id },
+          target_id: entry.id,
+          record_ids: rids,
+          lane,
+          track: 0,
+          start_ms: ex.started_at_ms.to_double(),
+          end_ms: end_i.to_double(),
+          kind: entry.kind,
+          shape,
+        })
+      }
+      None =>
+        if rec.timestamp_ms > 0L {
+          let t = rec.timestamp_ms.to_double()
+          spans.push(SessionTimelineSpan::{
+            id: if entry.tool { entry.id } else { "record:" + rec.id },
+            target_id: entry.id,
+            record_ids: rids,
+            lane,
+            track: 0,
+            start_ms: t,
+            end_ms: t,
+            kind: entry.kind,
+            shape: "point",
+          })
+        }
+    }
+  }
+  // Stable interval partitioning per lane.
+  let tracks : Array[Int] = [1, 1, 1]
+  for lane in 0..<3 {
+    let indices : Array[Int] = []
+    for i, sp in spans {
+      if sp.lane == lane {
+        indices.push(i)
+      }
+    }
+    let sorted_idx = sh_mergesort(indices, fn(ia, ib) {
+      let a = spans[ia]
+      let b = spans[ib]
+      if a.start_ms < b.start_ms { -1 } else if a.start_ms > b.start_ms { 1 }
+      else if a.end_ms < b.end_ms { -1 } else if a.end_ms > b.end_ms { 1 } else { 0 }
+    })
+    let ends : Array[(Double, Bool)] = []
+    for idx in sorted_idx {
+      let sp = spans[idx]
+      let mut found = -1
+      for t_i, e in ends {
+        if e.0 < sp.start_ms || (e.0 == sp.start_ms && !e.1) {
+          found = t_i
+          break
+        }
+      }
+      if found < 0 {
+        found = ends.length()
+        ends.push((sp.end_ms, sp.start_ms == sp.end_ms))
+      } else {
+        ends[found] = (sp.end_ms, sp.start_ms == sp.end_ms)
+      }
+      spans[idx] = SessionTimelineSpan::{ ..sp, track: found }
+    }
+    tracks[lane] = if ends.length() > 1 { ends.length() } else { 1 }
+  }
+  if spans.length() == 0 {
+    return SessionTimelineModel::{ spans, tracks, start_ms: 0.0, end_ms: 1.0 }
+  }
+  let mut min_s = spans[0].start_ms
+  let mut max_e = spans[0].end_ms
+  for sp in spans {
+    if sp.start_ms < min_s { min_s = sp.start_ms }
+    if sp.end_ms > max_e { max_e = sp.end_ms }
+  }
+  let end_ms = if max_e > min_s + 1.0 { max_e } else { min_s + 1.0 }
+  SessionTimelineModel::{ spans, tracks, start_ms: min_s, end_ms }
+}
+
+///|
+/// Fold quiet boundaries (>= 1000ms) after a final model response and before a new user input
+/// (`sessionHistoryTimelineModel.ts` `sessionTimelineAxis`).
+pub fn session_timeline_axis(model : SessionTimelineModel) -> SessionTimelineAxis {
+  let gaps : Array[(Double, Double)] = []
+  let input_times : Array[Double] = []
+  for sp in model.spans {
+    if sp.kind == "input" {
+      input_times.push(sp.start_ms)
+    }
+  }
+  let sorted_inputs = sh_mergesort(input_times, fn(a, b) { if a < b { -1 } else if a > b { 1 } else { 0 } })
+  // Deduplicate sorted input times.
+  let inputs : Array[Double] = []
+  for t in sorted_inputs {
+    if inputs.length() == 0 || inputs[inputs.length() - 1] != t {
+      inputs.push(t)
+    }
+  }
+  let by_end = sh_mergesort(model.spans, fn(a, b) { if a.end_ms < b.end_ms { -1 } else if a.end_ms > b.end_ms { 1 } else { 0 } })
+  let by_start = sh_mergesort(model.spans, fn(a, b) { if a.start_ms < b.start_ms { -1 } else if a.start_ms > b.start_ms { 1 } else { 0 } })
+  let mut end_idx = 0
+  let mut start_idx = 0
+  let mut last_end = -1.0e30
+  let mut max_end = -1.0e30
+  let mut final_model = false
+  let mut has_open = false
+  for inp in inputs {
+    while end_idx < by_end.length() && by_end[end_idx].end_ms < inp {
+      let sp = by_end[end_idx]
+      end_idx = end_idx + 1
+      if sp.end_ms != last_end {
+        final_model = false
+      }
+      last_end = sp.end_ms
+      if sp.lane == 1 && sp.kind == "model" {
+        final_model = true
+      }
+    }
+    while start_idx < by_start.length() && by_start[start_idx].start_ms < inp {
+      let sp = by_start[start_idx]
+      start_idx = start_idx + 1
+      if sp.end_ms > max_end {
+        max_end = sp.end_ms
+      }
+      if sp.shape == "open" {
+        has_open = true
+      }
+    }
+    if final_model && inp - last_end >= 1000.0 && !has_open && max_end <= last_end {
+      gaps.push((last_end, inp))
+    }
+  }
+  let mut gap_sum = 0.0
+  for g in gaps {
+    gap_sum = gap_sum + (g.1 - g.0)
+  }
+  let active = model.end_ms - model.start_ms - gap_sum
+  if active <= 0.0 {
+    let folds : Array[SessionTimelineFold] = []
+    for g in gaps {
+      folds.push(SessionTimelineFold::{ start_ms: g.0, end_ms: g.1, left: 0.5, right: 0.5 })
+    }
+    return SessionTimelineAxis::{
+      folds,
+      removed_through: [],
+      model_start: model.start_ms,
+      model_end: model.end_ms,
+      duration: 0.0,
+      from: 0.0,
+      to: 1.0,
+    }
+  }
+  let scale = 1.0 / active
+  let mut folded_dur = 0.0
+  let removed_through : Array[Double] = []
+  let folds : Array[SessionTimelineFold] = []
+  for g in gaps {
+    let left = (g.0 - model.start_ms - folded_dur) * scale
+    folded_dur = folded_dur + (g.1 - g.0)
+    removed_through.push(folded_dur)
+    folds.push(SessionTimelineFold::{ start_ms: g.0, end_ms: g.1, left, right: left })
+  }
+  SessionTimelineAxis::{
+    folds,
+    removed_through,
+    model_start: model.start_ms,
+    model_end: model.end_ms,
+    duration: active,
+    from: 0.0,
+    to: 1.0,
+  }
+}
+
+pub fn SessionTimelineAxis::base_position(self : SessionTimelineAxis, time : Double) -> Double {
+  if self.duration <= 0.0 {
+    return 0.5
+  }
+  let mut lo = 0
+  let mut hi = self.folds.length()
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if self.folds[mid].end_ms < time { lo = mid + 1 } else { hi = mid }
+  }
+  let removed = if lo > 0 && lo - 1 < self.removed_through.length() { self.removed_through[lo - 1] } else { 0.0 }
+  let clamped = if lo < self.folds.length() && time >= self.folds[lo].start_ms && time <= self.folds[lo].end_ms {
+    self.folds[lo].start_ms
+  } else {
+    time
+  }
+  (clamped - self.model_start - removed) / self.duration
+}
+
+pub fn SessionTimelineAxis::position(self : SessionTimelineAxis, time : Double) -> Double {
+  let span = self.to - self.from
+  if span <= 0.0 {
+    return 0.5
+  }
+  (self.base_position(time) - self.from) / span
+}
+
+pub fn SessionTimelineAxis::base_time_at(self : SessionTimelineAxis, fraction : Double) -> Double {
+  if self.duration <= 0.0 {
+    return self.model_end
+  }
+  let mut lo = 0
+  let mut hi = self.folds.length()
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if self.folds[mid].left < fraction { lo = mid + 1 } else { hi = mid }
+  }
+  if lo < self.folds.length() && fraction == self.folds[lo].left {
+    return self.folds[lo].end_ms
+  }
+  let removed = if lo > 0 && lo - 1 < self.removed_through.length() { self.removed_through[lo - 1] } else { 0.0 }
+  self.model_start + fraction * self.duration + removed
+}
+
+pub fn SessionTimelineAxis::time_at(self : SessionTimelineAxis, fraction : Double) -> Double {
+  self.base_time_at(self.from + fraction * (self.to - self.from))
+}
+
+pub fn session_zoom_axis(base : SessionTimelineAxis, start_ms : Double, end_ms : Double) -> SessionTimelineAxis {
+  let f = base.base_position(start_ms)
+  let t = base.base_position(end_ms)
+  if f >= t {
+    return SessionTimelineAxis::{ ..base, from: 0.0, to: 1.0 }
+  }
+  SessionTimelineAxis::{ ..base, from: f, to: t }
+}
+
+///|
+/// Aggregate idle-gap markers within 48px (`sessionHistoryTimelineModel.ts` `sessionIdleMarkers`).
+pub fn session_idle_markers(axis : SessionTimelineAxis, width : Double) -> Array[SessionIdleMarker] {
+  let markers : Array[SessionIdleMarker] = []
+  let span = axis.to - axis.from
+  if span <= 0.0 {
+    return markers
+  }
+  for gap in axis.folds {
+    let pos = (gap.left - axis.from) / span
+    if pos < 0.0 || pos > 1.0 {
+      continue
+    }
+    let dur = gap.end_ms - gap.start_ms
+    let n = markers.length()
+    if n > 0 && (pos - markers[n - 1].position) * width < 48.0 {
+      let prev = markers[n - 1]
+      markers[n - 1] = SessionIdleMarker::{
+        start_ms: prev.start_ms,
+        end_ms: gap.end_ms,
+        position: prev.position,
+        duration_ms: prev.duration_ms + dur,
+        count: prev.count + 1,
+      }
+    } else {
+      markers.push(SessionIdleMarker::{
+        start_ms: gap.start_ms,
+        end_ms: gap.end_ms,
+        position: pos,
+        duration_ms: dur,
+        count: 1,
+      })
+    }
+  }
+  markers
+}
+
+///|
+/// Compute a zoomed/panned window in folded-axis `[0, 1]` coordinates (`sessionWheelWindow`).
+pub fn session_wheel_window(from : Double, to : Double, pointer : Double, delta : Double, pan : Bool) -> (Double, Double) {
+  let size = to - from
+  let next_size = if pan {
+    size
+  } else {
+    let factor = if delta > 0.0 { 1.25 } else if delta < 0.0 { 0.8 } else { 1.0 }
+    let s = size * factor
+    if s > 1.0 { 1.0 } else if s < 0.001 { 0.001 } else { s }
+  }
+  let left = if pan { from + delta * size } else { from + pointer * (size - next_size) }
+  let max_start = 1.0 - next_size
+  let start = if left < 0.0 { 0.0 } else if left > max_start { max_start } else { left }
+  (start, start + next_size)
+}
+
+///|
+/// Structured JSON tree node for on-demand collapsible inspection in Session History (P2-221).
+pub enum JsonTreeNode {
+  JNull
+  JBool(Bool)
+  JNum(String)
+  JStr(String)
+  JArr(Array[JsonTreeNode])
+  JObj(Array[(String, JsonTreeNode)])
+  JRaw(String)
+}
+
+fn jskip(s : String, i0 : Int) -> Int {
+  let mut i = i0
+  let n = s.length()
+  while i < n {
+    let c = s[i]
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  i
+}
+
+fn jhex_digit(c : Int) -> Int {
+  if c >= 48 && c <= 57 {
+    c - 48
+  } else if c >= 65 && c <= 70 {
+    c - 55
+  } else if c >= 97 && c <= 102 {
+    c - 87
+  } else {
+    -1
+  }
+}
+
+fn jparse_hex4(s : String, i : Int) -> Option[Int] {
+  if i + 4 > s.length() {
+    return None
+  }
+  let d0 = jhex_digit(s[i])
+  let d1 = jhex_digit(s[i + 1])
+  let d2 = jhex_digit(s[i + 2])
+  let d3 = jhex_digit(s[i + 3])
+  if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 {
+    return None
+  }
+  Some(d0 * 4096 + d1 * 256 + d2 * 16 + d3)
+}
+
+fn jwrite_cp(sb : StringBuilder, cp : Int) -> Unit {
+  if cp < 0x80 {
+    sb.write_byte(cp.to_byte())
+  } else if cp < 0x800 {
+    sb.write_byte((0xC0 | (cp >> 6)).to_byte())
+    sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  } else if cp < 0x10000 {
+    sb.write_byte((0xE0 | (cp >> 12)).to_byte())
+    sb.write_byte((0x80 | ((cp >> 6) & 0x3F)).to_byte())
+    sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  } else {
+    sb.write_byte((0xF0 | (cp >> 18)).to_byte())
+    sb.write_byte((0x80 | ((cp >> 12) & 0x3F)).to_byte())
+    sb.write_byte((0x80 | ((cp >> 6) & 0x3F)).to_byte())
+    sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  }
+}
+
+fn jparse_str(s : String, i0 : Int) -> Option[(String, Int)] {
+  let n = s.length()
+  if i0 >= n || s[i0] != 34 {
+    return None
+  }
+  let mut i = i0 + 1
+  let sb = StringBuilder::new()
+  while i < n {
+    let c = s[i]
+    if c == 34 {
+      return Some((sb.to_string(), i + 1))
+    }
+    if c == 92 && i + 1 < n {
+      let esc = s[i + 1]
+      match esc {
+        34 => sb.write_char('"')
+        92 => sb.write_char('\\')
+        47 => sb.write_char('/')
+        98 => sb.write_byte(8.to_byte())
+        102 => sb.write_byte(12.to_byte())
+        110 => sb.write_char('\n')
+        114 => sb.write_char('\r')
+        116 => sb.write_char('\t')
+        117 if i + 5 < n => {
+          match jparse_hex4(s, i + 2) {
+            Some(cp) => {
+              if cp >= 0xD800 && cp <= 0xDBFF && i + 11 < n && s[i + 6] == 92 && s[i + 7] == 117 {
+                match jparse_hex4(s, i + 8) {
+                  Some(lo) if lo >= 0xDC00 && lo <= 0xDFFF => {
+                    jwrite_cp(sb, 0x10000 + ((cp - 0xD800) * 1024) + (lo - 0xDC00))
+                    i = i + 12
+                    continue
+                  }
+                  _ => ()
+                }
+              }
+              jwrite_cp(sb, cp)
+              i = i + 6
+              continue
+            }
+            None => {
+              sb.write_string(s.slice(i, i + 6))
+              i = i + 6
+              continue
+            }
+          }
+        }
+        _ => sb.write_string(s.slice(i + 1, i + 2))
+      }
+      i = i + 2
+    } else {
+      sb.write_string(s.slice(i, i + 1))
+      i = i + 1
+    }
+  }
+  None
+}
+
+fn jparse_val(s : String, i0 : Int, depth : Int) -> Option[(JsonTreeNode, Int)] {
+  let i = jskip(s, i0)
+  let n = s.length()
+  if i >= n {
+    return None
+  }
+  if depth > 32 {
+    return Some((JsonTreeNode::JRaw(s.slice(i, n)), n))
+  }
+  let c = s[i]
+  if c == 34 {
+    match jparse_str(s, i) {
+      Some((str_v, nxt)) => Some((JsonTreeNode::JStr(str_v), nxt))
+      None => None
+    }
+  } else if c == 123 {
+    let mut cur = jskip(s, i + 1)
+    let pairs : Array[(String, JsonTreeNode)] = []
+    if cur < n && s[cur] == 125 {
+      return Some((JsonTreeNode::JObj(pairs), cur + 1))
+    }
+    while cur < n {
+      let (k, after_k) = match jparse_str(s, cur) {
+        Some(p) => p
+        None => return None
+      }
+      let colon = jskip(s, after_k)
+      if colon >= n || s[colon] != 58 {
+        return None
+      }
+      let (v, after_v) = match jparse_val(s, colon + 1, depth + 1) {
+        Some(p) => p
+        None => return None
+      }
+      pairs.push((k, v))
+      let sep = jskip(s, after_v)
+      if sep >= n {
+        return None
+      }
+      if s[sep] == 125 {
+        return Some((JsonTreeNode::JObj(pairs), sep + 1))
+      }
+      if s[sep] != 44 {
+        return None
+      }
+      cur = jskip(s, sep + 1)
+    }
+    None
+  } else if c == 91 {
+    let mut cur = jskip(s, i + 1)
+    let items : Array[JsonTreeNode] = []
+    if cur < n && s[cur] == 93 {
+      return Some((JsonTreeNode::JArr(items), cur + 1))
+    }
+    while cur < n {
+      let (v, after_v) = match jparse_val(s, cur, depth + 1) {
+        Some(p) => p
+        None => return None
+      }
+      items.push(v)
+      let sep = jskip(s, after_v)
+      if sep >= n {
+        return None
+      }
+      if s[sep] == 93 {
+        return Some((JsonTreeNode::JArr(items), sep + 1))
+      }
+      if s[sep] != 44 {
+        return None
+      }
+      cur = jskip(s, sep + 1)
+    }
+    None
+  } else if i + 4 <= n && s.slice(i, i + 4) == "true" {
+    Some((JsonTreeNode::JBool(true), i + 4))
+  } else if i + 5 <= n && s.slice(i, i + 5) == "false" {
+    Some((JsonTreeNode::JBool(false), i + 5))
+  } else if i + 4 <= n && s.slice(i, i + 4) == "null" {
+    Some((JsonTreeNode::JNull, i + 4))
+  } else {
+    let mut j = i
+    while j < n {
+      let ch = s[j]
+      if (ch >= 48 && ch <= 57) || ch == 45 || ch == 43 || ch == 46 || ch == 101 || ch == 69 {
+        j = j + 1
+      } else {
+        break
+      }
+    }
+    if j == i { None } else { Some((JsonTreeNode::JNum(s.slice(i, j)), j)) }
+  }
+}
+
+///|
+/// Parse raw JSON text into an expandable `JsonTreeNode` on demand without truncating large payloads.
+pub fn parse_json_tree(raw : String) -> JsonTreeNode {
+  match jparse_val(raw, 0, 0) {
+    Some((node, _)) => node
+    None => JsonTreeNode::JRaw(raw)
+  }
+}

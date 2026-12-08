@@ -1424,7 +1424,7 @@ defmodule SalixMCP.Connection do
     %{
       "protocolVersion" => "2025-06-18",
       "capabilities" => %{"roots" => %{"listChanged" => true}},
-      "clientInfo" => %{"name" => "salix", "version" => "0.1.0"}
+      "clientInfo" => %{"name" => "Salix", "version" => "0.1.0"}
     }
   end
 

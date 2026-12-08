@@ -244,7 +244,7 @@ pub fn SalixMessage::visible_text(self : SalixMessage) -> String {
     let ty = b.get_str("type").unwrap_or("")
     if ty == "question" {
       has_question = true
-    } else if ty == "mac_app_item" {
+    } else if ty == "mac_app_item" && decode_mac_app_item(b) is Some(_) {
       has_mac_app = true
     }
   }
@@ -765,4 +765,171 @@ pub fn compose_message_with_attachments(text : String, files : Array[(String, St
     out.write_string("\n- " + f.0 + " (workspace file: " + f.1 + ")")
   }
   out.to_string()
+}
+
+///|
+/// A Mini App card block carried inside an assistant message
+/// (`conversationChannel.ts:4358-4390`: `{type:"mini_app", version:1, app_id, app_version, name, summary}`).
+#derive(Eq, Debug)
+pub struct MiniAppBlock {
+  pub app_id : String
+  pub version : Int64
+  pub name : String
+  pub summary : String
+}
+
+fn opt_nonempty_str(v : json::Json, key : String) -> Option[String] {
+  match v.get_str(key) {
+    Some(s) if s != "" => Some(s)
+    _ => None
+  }
+}
+
+fn clip_str(s : String, limit : Int) -> String {
+  if s.length() <= limit { s } else { s.slice(0, limit) }
+}
+
+///|
+/// Fallback summary text when a `mini_app` block is malformed or not from an agent (`conversationChannel.ts:4360-4365`).
+pub fn mini_app_block_fallback(v : json::Json) -> String {
+  let raw = match opt_nonempty_str(v, "summary") {
+    Some(s) => s
+    None =>
+      match opt_nonempty_str(v, "text") {
+        Some(s) => s
+        None =>
+          match opt_nonempty_str(v, "name") {
+            Some(s) => s
+            None => "App unavailable"
+          }
+      }
+  }
+  clip_str(raw, 4000)
+}
+
+///|
+/// Decodes a `mini_app` content block (`conversationChannel.ts:4358-4389`):
+/// requires `from_agent` (`sourceAgentId`), schema `version === 1`, `app_id` length 1..=256,
+/// and `app_version` safe integer `> 0`. `name` falls back to `summary`.
+pub fn decode_mini_app_block(v : json::Json, from_agent~ : Bool = true) -> Option[MiniAppBlock] {
+  if !from_agent {
+    return None
+  }
+  let schema_ok = match v.get("version") {
+    Some(json::Json::Int(n)) => n == 1L
+    Some(json::Json::Float(f)) => f == 1.0
+    _ => false
+  }
+  if !schema_ok {
+    return None
+  }
+  let app_id = match opt_nonempty_str(v, "app_id") {
+    Some(s) if s.length() <= 256 => s
+    _ => return None
+  }
+  let max_safe : Int64 = 9007199254740991L
+  let app_version = match v.get("app_version") {
+    Some(json::Json::Int(n)) if n > 0L && n <= max_safe => n
+    Some(json::Json::Float(f)) if f > 0.0 && f <= 9007199254740991.0 && f.floor() == f => f.to_int64()
+    _ => return None
+  }
+  let summary = mini_app_block_fallback(v)
+  let name = clip_str(opt_nonempty_str(v, "name").unwrap_or(summary), 200)
+  Some(MiniAppBlock::{ app_id, version: app_version, name, summary })
+}
+
+fn is_hex_digit(c : Int) -> Bool {
+  (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66)
+}
+
+fn valid_hex_color(s : String) -> String {
+  if s.length() != 7 || s.code_unit_at(0) != 0x23 {
+    return ""
+  }
+  for i in 1..<7 {
+    if !is_hex_digit(s.code_unit_at(i)) {
+      return ""
+    }
+  }
+  s
+}
+
+///|
+/// A Mac app item carried in an assistant message (`chatMacAppItemSchema`: calendar, reminders, notes, contacts, maps).
+#derive(Eq, Debug)
+pub struct MacAppItem {
+  pub app : String
+  pub item_id : String
+  pub title : String
+  pub start : String
+  pub end : String
+  pub all_day : Bool
+  pub calendar : String
+  pub color : String
+  pub location : String
+  pub due : String
+  pub completed : Bool
+  pub list : String
+  pub folder : String
+  pub detail : String
+  pub address : String
+  pub latitude : Option[Double]
+  pub longitude : Option[Double]
+  pub category : String
+}
+
+fn json_opt_num(v : json::Json, key : String) -> Option[Double] {
+  match v.get(key) {
+    Some(json::Json::Float(f)) => Some(f)
+    Some(json::Json::Int(i)) => Some(i.to_double())
+    _ => None
+  }
+}
+
+///|
+/// Decodes a `mac_app_item` content block (`app` in calendar|reminders|notes|contacts|maps, non-empty `title`).
+/// Accepts the item fields either directly on the block or nested under `"item"`.
+pub fn decode_mac_app_item(v : json::Json) -> Option[MacAppItem] {
+  let src = match v.get("item") {
+    Some(inner) =>
+      match inner {
+        json::Json::Object(_) => inner
+        _ => v
+      }
+    None => v
+  }
+  let app = match src.get_str("app") {
+    Some("calendar") => "calendar"
+    Some("reminders") => "reminders"
+    Some("notes") => "notes"
+    Some("contacts") => "contacts"
+    Some("maps") => "maps"
+    _ => return None
+  }
+  let title = match src.get_str("title") {
+    Some(t) if t != "" => t
+    _ => return None
+  }
+  let item_id = src.get_str("item_id").unwrap_or(src.get_str("itemId").unwrap_or(""))
+  let all_day = src.get_bool("all_day").unwrap_or(src.get_bool("allDay").unwrap_or(false))
+  Some(MacAppItem::{
+    app,
+    item_id,
+    title,
+    start: src.get_str("start").unwrap_or(""),
+    end: src.get_str("end").unwrap_or(""),
+    all_day,
+    calendar: src.get_str("calendar").unwrap_or(""),
+    color: valid_hex_color(src.get_str("color").unwrap_or("")),
+    location: src.get_str("location").unwrap_or(""),
+    due: src.get_str("due").unwrap_or(""),
+    completed: src.get_bool("completed").unwrap_or(false),
+    list: src.get_str("list").unwrap_or(""),
+    folder: src.get_str("folder").unwrap_or(""),
+    detail: src.get_str("detail").unwrap_or(""),
+    address: src.get_str("address").unwrap_or(""),
+    latitude: json_opt_num(src, "latitude"),
+    longitude: json_opt_num(src, "longitude"),
+    category: src.get_str("category").unwrap_or(""),
+  })
 }

@@ -1,6 +1,8 @@
 import { countTaskLoopRules, taskLoopRuleKey } from "@comma/core/task-loop-filter";
 import { openTaskTarget } from "./openTaskTarget";
+import { NewStationTaskDialog } from "./station/NewStationTaskDialog";
 import { useNewTaskDialog } from "./station/NewTaskDialogContext";
+import { TaskInboxDetailPane } from "./TaskInboxDetailPane";
 import { useTaskFeed } from "./useTaskFeed";
 import { useTaskLoopRuleFilter } from "./useTaskLoopRuleFilter";
 import {
@@ -66,6 +68,8 @@ import {
 import { isStaleChatSessionError, useChatRegistry } from "../chat/ChatProvider";
 import { useActiveWorkspaceId } from "../activeWorkspace";
 import { resolveWorkspaceChat } from "../chat/useWorkspaceChat";
+import { useOptionalRouterChatFloatingActions } from "../router-floating/RouterChatFloatingContext";
+import { useFloatingLayoutEnabled } from "../home/floatingLayoutPreference";
 import { useCommaUiThemeName } from "../commaUiTheme";
 import { LabelDot } from "./labelColor";
 import { RequestPeople, requestPersonKey, requestPersonOptions } from "./requestPeople";
@@ -86,7 +90,7 @@ import {
 } from "./taskLoopLabels";
 import { taskLoopFilterOptions, useOpenTasksFilter } from "./taskChips";
 import { taskMentionsDraft } from "./taskMentions";
-import { taskSequenceEntry } from "./taskSequence";
+import { taskSequenceEntry, TaskSequenceSourceProvider } from "./taskSequence";
 import { readStoredTaskView, storeTaskView } from "./tasksSearch";
 import { useTaskBadges } from "./useTaskBadges";
 import { useTaskOrder } from "./useTaskOrder";
@@ -146,6 +150,8 @@ function narrowingOnly(
   return options.every((option) => selected.has(option.id)) ? undefined : selected;
 }
 
+const NOOP = () => undefined;
+
 export function TasksRoute() {
   const isDark = useCommaUiThemeName() === "Dark mode";
   const auth = useCommaAuth();
@@ -183,12 +189,23 @@ export function TasksRoute() {
     request: requestParam,
     view: viewParam,
   } = useSearch({ strict: false });
+  const floatingLayoutEnabled = useFloatingLayoutEnabled();
+  const defaultView: TaskView = floatingLayoutEnabled ? "inbox" : "board";
   const [activeView, setActiveView] = useState<TaskView>(
-    () => viewParam ?? readStoredTaskView() ?? "board"
+    () => viewParam ?? readStoredTaskView() ?? defaultView
   );
+  const previousDefaultViewRef = useRef(defaultView);
   useEffect(() => {
-    if (viewParam) setActiveView(viewParam);
-  }, [viewParam]);
+    if (viewParam) {
+      setActiveView(viewParam);
+    } else if (
+      previousDefaultViewRef.current !== defaultView &&
+      !readStoredTaskView()
+    ) {
+      setActiveView(defaultView);
+    }
+    previousDefaultViewRef.current = defaultView;
+  }, [defaultView, viewParam]);
   const changeView = useCallback(
     (view: TaskView) => {
       setActiveView(view);
@@ -267,11 +284,8 @@ export function TasksRoute() {
   const now = useMemo(() => uiClock.now(), [tasks]);
   const loopRules = useMemo(() => countTaskLoopRules(tasks), [tasks]);
   const openTasksFilter = useOpenTasksFilter();
-  const { catalog, catalogById, metaById, renderTaskBadges } = useTaskBadges(
-    activeGroupId,
-    tasks,
-    openTasksFilter
-  );
+  const { catalog, catalogById, metaById, renderTaskBadges, renderTaskPeople } =
+    useTaskBadges(activeGroupId, tasks, openTasksFilter);
   const hasLabels = catalogById.size > 0;
 
   // A deleted label leaves its id on the Tasks it was applied to; only ids
@@ -619,12 +633,29 @@ export function TasksRoute() {
     tasks,
   ]);
 
-  useOptionalRegisterChatSidebarHost(tasksSidebarHost);
+  const [inboxSelection, setInboxSelection] = useState<
+    | {
+        conversationId: string;
+        groupId: string;
+        id?: string | undefined;
+        pendingCreated?: boolean | undefined;
+        workspaceId: string;
+      }
+    | undefined
+  >(undefined);
 
   // A Task runs in Comma's cloud or a cloud sandbox from any app; only the desktop app also reaches the machines,
   // which the dialog offers when they are online.
   const newTask = useNewTaskDialog();
   const shownWorkspace = result?.activeWorkspaceId;
+
+  useEffect(() => {
+    setInboxSelection(undefined);
+  }, [shownWorkspace]);
+
+  useOptionalRegisterChatSidebarHost(
+    activeView === "inbox" && inboxSelection ? undefined : tasksSidebarHost
+  );
   const taskFeed = useTaskFeed({
     attentionOnly: feedAttentionOnly,
     enabled: activeView === "feed",
@@ -872,9 +903,14 @@ export function TasksRoute() {
     },
     [navigate]
   );
+  const routerFloating = useOptionalRouterChatFloatingActions();
   const openCommaHome = useCallback(() => {
+    if (routerFloating?.enabled) {
+      routerFloating.open({ focus: true });
+      return;
+    }
     void navigate({ to: "/" });
-  }, [navigate]);
+  }, [navigate, routerFloating]);
 
   // Hands a selection to the Comma assistant as mentions in the Home draft. The
   // Home conversation is one registry channel keyed by group/conversation, so
@@ -952,7 +988,11 @@ export function TasksRoute() {
           lease.channel.setDraft(
             taskMentionsDraft(selected, lease.channel.getSnapshot().draft)
           );
-          await navigate({ to: "/" });
+          if (routerFloating?.enabled) {
+            routerFloating.open({ focus: true });
+          } else {
+            await navigate({ to: "/" });
+          }
         });
       } catch (error) {
         if (!isStaleChatSessionError(error)) {
@@ -965,53 +1005,162 @@ export function TasksRoute() {
         attempt.release();
       }
     },
-    [activeWorkspaceId, locale, messages, navigate, registry]
+    [activeWorkspaceId, locale, messages, navigate, registry, routerFloating]
   );
+
+  const handleInboxSelectTask = useCallback((task: TaskWorkspaceTask | undefined) => {
+    if (!task) {
+      setInboxSelection(undefined);
+      return;
+    }
+    setInboxSelection({
+      conversationId: task.conversationId,
+      groupId: task.groupId,
+      id: task.id,
+      workspaceId: task.workspaceId,
+    });
+  }, []);
+
+  const handleInlineTaskCreated = useCallback(
+    (task: { conversationId: string; groupId: string }) => {
+      if (!shownWorkspace) return;
+      setInboxSelection({
+        conversationId: task.conversationId,
+        groupId: task.groupId,
+        pendingCreated: true,
+        workspaceId: shownWorkspace,
+      });
+    },
+    [shownWorkspace]
+  );
+
+  const renderInboxDetail = useCallback(
+    (
+      task: TaskWorkspaceTask,
+      context: {
+        onSelectTask: (next: TaskWorkspaceTask | undefined) => void;
+        orderedTasks: readonly TaskWorkspaceTask[];
+      }
+    ) => (
+      <TaskInboxDetailPane
+        conversationId={task.conversationId}
+        groupId={task.groupId}
+        key={task.conversationId}
+        onSelectTask={(next) => context.onSelectTask(next)}
+        orderedTasks={context.orderedTasks}
+        workspaceId={task.workspaceId}
+      />
+    ),
+    []
+  );
+
+  const renderInboxEmpty = useMemo(
+    () =>
+      shownWorkspace
+        ? () => (
+            <div className="flex w-full max-w-[600px] flex-col items-center gap-xl">
+              <header
+                className="comma-inbox-empty-header flex max-w-[600px] flex-col items-center gap-xs text-center"
+                data-testid="tasks-inbox-empty-header"
+              >
+                <h2 className="m-0 text-lg font-semibold text-primary">
+                  {messages.tasks_inbox_new_task_title()}
+                </h2>
+                <p className="m-0 text-sm font-regular text-balance text-tertiary">
+                  {messages.tasks_inbox_new_task_subtitle()}
+                </p>
+              </header>
+              <NewStationTaskDialog
+                inline
+                key={shownWorkspace}
+                onClose={NOOP}
+                onCreated={handleInlineTaskCreated}
+                workspace={shownWorkspace}
+              />
+            </div>
+          )
+        : undefined,
+    [handleInlineTaskCreated, messages, shownWorkspace]
+  );
+
+  const inboxDetailOverride = useMemo(() => {
+    if (
+      activeView !== "inbox" ||
+      !inboxSelection?.pendingCreated ||
+      workspaceTasks.some(
+        (task) =>
+          task.id === inboxSelection.id ||
+          task.conversationId === inboxSelection.conversationId
+      )
+    ) {
+      return undefined;
+    }
+    return (
+      <TaskInboxDetailPane
+        conversationId={inboxSelection.conversationId}
+        groupId={inboxSelection.groupId}
+        key={inboxSelection.conversationId}
+        workspaceId={inboxSelection.workspaceId}
+      />
+    );
+  }, [activeView, inboxSelection, workspaceTasks]);
 
   // Running cards show their Workers' latest steps.
   return (
-    <TaskStepCards active>
-      <TaskWorkspace
-        key={statusParam ?? "all"}
-        feed={feedProps}
-        initialStatus={statusParam as TaskStatusBucket | undefined}
-        initialView={activeView}
-        capabilityState="ready"
-        codeClipboard={nativePlatformClipboard}
-        filterSections={filterSections}
-        hasMore={result?.hasMore === true}
-        isDark={isDark}
-        notice={<SandboxKeepaliveNotice workspaceId={shownWorkspace} />}
-        loadError={taskLoadError ?? taskSyncError}
-        loadMoreError={loadMoreState.error}
-        loadMorePending={loadMoreState.pending}
-        loading={loading}
-        onAskComma={askComma}
-        onChatWithComma={openCommaHome}
-        onLoadMore={loadMore}
-        onOpenTask={openTask}
-        onPrepareView={prepareTaskView}
-        onViewChange={changeView}
-        {...(shownWorkspace
-          ? {
-              onCreateTask: () =>
-                activeView === "feed"
-                  ? newTask.open(shownWorkspace, {
-                      onCreated: () => {
-                        void taskFeed.refresh();
-                      },
-                    })
-                  : newTask.open(shownWorkspace),
-            }
-          : {})}
-        onVisibleTasksChange={prepareVisibleTasks}
-        onRetry={result?.source === "error" ? retryTasks : undefined}
-        onTaskOrderChange={setBucketOrder}
-        renderTaskBadges={renderTaskBadges}
-        taskOrder={orders}
-        tasks={workspaceTasks}
-        userEmail={auth.userEmail}
-      />
-    </TaskStepCards>
+    <TaskSequenceSourceProvider>
+      <TaskStepCards active>
+        <TaskWorkspace
+          key={statusParam ?? "all"}
+          feed={feedProps}
+          inboxDetailOverride={inboxDetailOverride}
+          inboxSelectedTaskId={inboxSelection?.id ?? inboxSelection?.conversationId}
+          initialStatus={statusParam as TaskStatusBucket | undefined}
+          initialView={activeView}
+          capabilityState="ready"
+          codeClipboard={nativePlatformClipboard}
+          filterSections={filterSections}
+          hasMore={result?.hasMore === true}
+          isDark={isDark}
+          notice={<SandboxKeepaliveNotice workspaceId={shownWorkspace} />}
+          loadError={taskLoadError ?? taskSyncError}
+          loadMoreError={loadMoreState.error}
+          loadMorePending={loadMoreState.pending}
+          loading={loading}
+          onAskComma={askComma}
+          onChatWithComma={openCommaHome}
+          onInboxSelectTask={handleInboxSelectTask}
+          onLoadMore={loadMore}
+          onOpenTask={openTask}
+          onPrepareView={prepareTaskView}
+          onViewChange={changeView}
+          {...(shownWorkspace
+            ? {
+                onCreateTask: () =>
+                  activeView === "feed"
+                    ? newTask.open(shownWorkspace, {
+                        onCreated: () => {
+                          void taskFeed.refresh();
+                        },
+                      })
+                    : activeView === "inbox"
+                      ? newTask.open(shownWorkspace, {
+                          onCreated: handleInlineTaskCreated,
+                        })
+                      : newTask.open(shownWorkspace),
+              }
+            : {})}
+          onVisibleTasksChange={prepareVisibleTasks}
+          onRetry={result?.source === "error" ? retryTasks : undefined}
+          onTaskOrderChange={setBucketOrder}
+          renderInboxDetail={renderInboxDetail}
+          renderInboxEmpty={renderInboxEmpty}
+          renderInboxRowBadges={renderTaskPeople}
+          renderTaskBadges={renderTaskBadges}
+          taskOrder={orders}
+          tasks={workspaceTasks}
+          userEmail={auth.userEmail}
+        />
+      </TaskStepCards>
+    </TaskSequenceSourceProvider>
   );
 }

@@ -127,13 +127,16 @@ defmodule BridgeForTeams.Salix.Reconciler do
   @spec settle_aggregate(String.t(), String.t()) ::
           {:ok, non_neg_integer()} | {:error, term()}
   def settle_aggregate(aggregate, aggregate_id) do
+    now_ms = SystemsClock.system_time(:millisecond)
+
     drain_ids(fn ->
       {:ok, ids} =
         Repo.transaction(fn ->
           from(r in ReconcileOutbox,
             where:
               r.status == "pending" and r.aggregate == ^aggregate and
-                r.aggregate_id == ^aggregate_id,
+                r.aggregate_id == ^aggregate_id and
+                fragment("COALESCE((?->>'not_before_ms')::bigint, 0) <= ?", r.payload, ^now_ms),
             order_by: [asc: r.created_at],
             lock: "FOR UPDATE",
             select: r.id
@@ -217,6 +220,7 @@ defmodule BridgeForTeams.Salix.Reconciler do
 
     from(r in ReconcileOutbox,
       where: r.status == "pending",
+      where: fragment("COALESCE((?->>'not_before_ms')::bigint, 0) <= ?", r.payload, ^now_ms),
       # A retried `@backoff_ops` row waits 5 s, doubling to at most 5 min, so a
       # directory or Salix write that keeps failing does not hold the drainer.
       where:
@@ -307,6 +311,12 @@ defmodule BridgeForTeams.Salix.Reconciler do
     base = %{aggregate: row.aggregate, aggregate_id: row.aggregate_id, op: row.op}
 
     case outcome do
+      {:ok, {:reschedule, delay_ms}} when is_integer(delay_ms) and delay_ms > 0 ->
+        CommaLog.log("reconcile_applied", base)
+        mark(row, "done", nil)
+        enqueue_periodic_refresh(row, delay_ms)
+        1
+
       {:ok, _} ->
         CommaLog.log("reconcile_applied", base)
         mark(row, "done", nil)
@@ -536,6 +546,29 @@ defmodule BridgeForTeams.Salix.Reconciler do
       processed_at: SystemsClock.utc_now()
     })
     |> Repo.update()
+  end
+
+  defp enqueue_periodic_refresh(%ReconcileOutbox{} = row, delay_ms) do
+    other_pending? =
+      from(r in ReconcileOutbox,
+        where:
+          r.status == "pending" and r.op == ^row.op and r.aggregate == ^row.aggregate and
+            r.aggregate_id == ^row.aggregate_id and r.id != ^row.id
+      )
+      |> Repo.exists?()
+
+    unless other_pending? do
+      base_payload =
+        row.payload
+        |> normalize()
+        |> Map.drop(["last_tried_at_ms", "gen"])
+        |> Map.put("not_before_ms", SystemsClock.system_time(:millisecond) + delay_ms)
+
+      _ =
+        BridgeForTeams.Outbox.enqueue(row.aggregate, row.aggregate_id, row.op, base_payload)
+    end
+
+    :ok
   end
 
   defp defer(row, reason) do

@@ -40,10 +40,17 @@ pub enum TeamCmd {
   DeclineInvitation(String, Int64)
   // Settings › Team Workspace (workspace, members' limit, offset, query).
   OpenTeamAdmin(String, Int, Int, String)
+  // A page of the member directory alone (workspace, limit, offset, query): a search or another page.
+  ReadTeamMembers(String, Int, Int, String)
   SaveTeamName(String, String)
   SaveTeamSlug(String, String)
   // (workspace, the default locale; None: none)
   SaveTeamLocale(String, Option[String])
+  // (workspace, the icon as an image data URL; None: removed)
+  SaveTeamIcon(String, Option[String])
+  // Settings › Team Workspace › MCP shown (workspace): the Group's servers and the organization's definitions read
+  // (`mcpServers` topic, plugins.ts:407), into what the MCP writes answer (`ConnectorCmd`).
+  ReadTeamMcp(String)
   // (workspace, allowed models, default Router model, default Task model: each JSON as the overview gave it, "" kept)
   SaveTeamModels(String, String, String, String)
   // (workspace, email, role "", Comma email "", cap credits -1 none)
@@ -113,12 +120,15 @@ enum TeamReq {
   Invitations
   Invitation(String, String)
   Overview(String)
-  Members(String)
+  // (workspace) the MCP servers' read for Team › MCP
+  TeamMcp(String)
+  // (workspace, the page asked: limit, offset, query)
+  Members(String, Int, Int, String)
   // (workspace, change key)
   AdminWrite(String, String)
   Leave(String)
   // (workspace/task, read | set | end)
-  Keepalive(String, String)
+  Keepalive(String, String, String, Int)
   // (group, root, load, the page's number from 1)
   SysList(String, String, Int, Int)
   // (group, load)
@@ -171,8 +181,11 @@ struct TeamState {
   // A file read: path, content, hash; a read refused: path, its code.
   sys_reads : Map[String, (String, Option[String])]
   sys_read_failed : Map[String, String]
-  // Each change by its key, and how it went.
+  // Each change by its key, and how it went; what a member write's answer noted (`unchanged`, `pending_sync`).
   changes : Map[String, SendState]
+  write_notes : Map[String, String]
+  // Team › MCP's read by workspace: loading, ready, or the server's code of a failure.
+  mcp_reads : Map[String, String]
   mut ver : Int
 }
 
@@ -203,8 +216,16 @@ fn new_team_state() -> TeamState {
     sys_reads: Map::new(),
     sys_read_failed: Map::new(),
     changes: Map::new(),
+    write_notes: Map::new(),
+    mcp_reads: Map::new(),
     ver: 0,
   }
+}
+
+///|
+/// Whether this core runs on a phone client (iOS/Android), where System theme follows OS appearance directly.
+pub fn Core::is_phone(self : Core) -> Bool {
+  self.info.client_kind == comma_protocol::ClientKind::Ios || self.info.client_kind == comma_protocol::ClientKind::Android
 }
 
 pub fn Core::version_team(self : Core) -> Int {
@@ -293,6 +314,13 @@ pub fn Core::team_overview(self : Core, ws : String) -> Option[comma_protocol::T
 
 pub fn Core::team_members(self : Core, ws : String) -> Option[comma_protocol::TeamMemberPage] {
   self.team.members.get(ws)
+}
+
+///|
+/// Team › MCP's read of workspace `ws`: "" not asked, `loading`, `ready`, else the server's code of its failure (what
+/// was read before stays in the plugins' and connectors' views).
+pub fn Core::team_mcp_read(self : Core, ws : String) -> String {
+  self.team.mcp_reads.get(ws).unwrap_or("")
 }
 
 pub fn Core::task_keepalive(self : Core, ws : String, task : String) -> Option[comma_protocol::TaskKeepalive] {
@@ -404,6 +432,14 @@ pub fn Core::team_change(self : Core, key : String) -> Option[SendState] {
   self.team.changes.get(key)
 }
 
+///|
+/// What a member write's answer noted, by its change key (`teamMembers.ts` `pendingSync`, the invite's `outcome`):
+/// `unchanged` (the invitation was already as asked), `pending_sync` (saved, its billing or workspace side converging
+/// later), both joined by a comma. None: nothing noted.
+pub fn Core::team_change_note(self : Core, key : String) -> Option[String] {
+  self.team.write_notes.get(key)
+}
+
 // --- Commands ----------------------------------------------------------------------------------------------------------------
 
 fn Core::team_request(self : Core, method : String, path : String, body : Option[json::Json], req : TeamReq) -> Bool {
@@ -433,9 +469,28 @@ fn Core::team_refuse(self : Core, key : String, why : String) -> Unit {
 fn Core::admin_write(self : Core, ws : String, what : String, method : String, path : String, body : Result[json::Json, String]) -> Unit {
   let key = "admin:" + ws + ":" + what
   match body {
-    Ok(b) => self.team_change_go(key, method, path, Some(b), TeamReq::AdminWrite(ws, key))
+    Ok(b) => self.admin_go(ws, key, method, path, Some(b))
     Err(_) => self.team_refuse(key, "invalid")
   }
+}
+
+// (a write under way has no note yet: what the last one noted is let go)
+fn Core::admin_go(self : Core, ws : String, key : String, method : String, path : String, body : Option[json::Json]) -> Unit {
+  match self.team.changes.get(key) {
+    Some(SendState::Sending) => ()
+    _ => {
+      self.team.write_notes.remove(key)
+      ()
+    }
+  }
+  self.team_change_go(key, method, path, body, TeamReq::AdminWrite(ws, key))
+}
+
+// The page of members a workspace's Settings show, read: an answer for a page no longer shown is dropped
+// (`TeamReq::Members`).
+fn Core::read_team_members(self : Core, ws : String) -> Unit {
+  let (limit, offset, query) = self.team.pages.get(ws).unwrap_or((50, 0, ""))
+  let _ = self.team_request("GET", comma_protocol::team_members_path(ws, limit, offset, query), None, TeamReq::Members(ws, limit, offset, query))
 }
 
 fn parse_json_or(s : String) -> Option[json::Json] {
@@ -449,9 +504,15 @@ fn parse_json_or(s : String) -> Option[json::Json] {
 }
 
 fn Core::read_team_admin(self : Core, ws : String) -> Unit {
-  let _ = self.team_request("GET", comma_protocol::team_admin_path(ws) + "/overview", None, TeamReq::Overview(ws))
-  let (limit, offset, query) = self.team.pages.get(ws).unwrap_or((50, 0, ""))
-  let _ = self.team_request("GET", comma_protocol::team_members_path(ws, limit, offset, query), None, TeamReq::Members(ws))
+  // (a read under way is no failure: a Retry's page says it loads until the answer)
+  if self.team_request("GET", comma_protocol::team_admin_path(ws) + "/overview", None, TeamReq::Overview(ws)) {
+    match self.team.changes.get("overview:" + ws) {
+      Some(SendState::SendFailed(_)) => self.team.changes.set("overview:" + ws, SendState::Sending)
+      _ => ()
+    }
+    self.bump_team()
+  }
+  self.read_team_members(ws)
 }
 
 fn Core::on_team_cmd(self : Core, cmd : TeamCmd) -> Unit {
@@ -541,9 +602,23 @@ fn Core::on_team_cmd(self : Core, cmd : TeamCmd) -> Unit {
       t.pages.set(ws, (limit, offset, query))
       self.read_team_admin(ws)
     }
-    TeamCmd::SaveTeamName(ws, name) => self.admin_write(ws, "general", "PATCH", comma_protocol::team_admin_path(ws) + "/general", comma_protocol::team_general_body(Some(name), None, None))
-    TeamCmd::SaveTeamSlug(ws, slug) => self.admin_write(ws, "general", "PATCH", comma_protocol::team_admin_path(ws) + "/general", comma_protocol::team_general_body(None, Some(slug), None))
-    TeamCmd::SaveTeamLocale(ws, l) => self.admin_write(ws, "general", "PATCH", comma_protocol::team_admin_path(ws) + "/general", comma_protocol::team_general_body(None, None, Some(l)))
+    TeamCmd::ReadTeamMembers(ws, limit, offset, query) => {
+      t.pages.set(ws, (limit, offset, query))
+      self.read_team_members(ws)
+    }
+    TeamCmd::SaveTeamName(ws, name) => self.admin_write(ws, "general:name", "PATCH", comma_protocol::team_admin_path(ws) + "/general", comma_protocol::team_general_body(Some(name), None, None))
+    TeamCmd::SaveTeamSlug(ws, slug) => self.admin_write(ws, "general:slug", "PATCH", comma_protocol::team_admin_path(ws) + "/general", comma_protocol::team_general_body(None, Some(slug), None))
+    TeamCmd::SaveTeamLocale(ws, l) => self.admin_write(ws, "general:locale", "PATCH", comma_protocol::team_admin_path(ws) + "/general", comma_protocol::team_general_body(None, None, Some(l)))
+    // (its own change: an icon sent does not wait on a name, React's `iconPending` apart from the dialogs')
+    TeamCmd::SaveTeamIcon(ws, icon) => self.admin_write(ws, "icon", "PATCH", comma_protocol::team_admin_path(ws) + "/general", comma_protocol::team_icon_body(icon))
+    TeamCmd::ReadTeamMcp(ws) => {
+      if self.team_request("GET", comma_protocol::mcp_servers_path(ws), None, TeamReq::TeamMcp(ws)) {
+        t.mcp_reads.set(ws, "loading")
+      } else {
+        t.mcp_reads.set(ws, "signed_out")
+      }
+      self.bump_team()
+    }
     TeamCmd::SaveTeamModels(ws, allowed, router, task) => {
       let a = match parse_json_or(allowed) {
         Some(json::Json::Array(xs)) => Some(xs)
@@ -552,23 +627,26 @@ fn Core::on_team_cmd(self : Core, cmd : TeamCmd) -> Unit {
       }
       self.admin_write(ws, "models", "PATCH", comma_protocol::team_admin_path(ws) + "/models", comma_protocol::team_models_body(a, parse_json_or(router), parse_json_or(task)))
     }
+    // (each address its own change: an invitation sent again to one member does not wait on another's)
     TeamCmd::InviteMember(ws, email, role, comma_email, cap) =>
-      self.admin_write(ws, "invite", "POST", comma_protocol::team_admin_path(ws) + "/members", comma_protocol::team_invite_body(email, if role == "" { None } else { Some(role) }, if comma_email == "" { None } else { Some(comma_email) }, if cap < 0L { None } else { Some(cap) }))
+      self.admin_write(ws, "invite:" + email.trim().to_string(), "POST", comma_protocol::team_admin_path(ws) + "/members", comma_protocol::team_invite_body(email, if role == "" { None } else { Some(role) }, if comma_email == "" { None } else { Some(comma_email) }, if cap < 0L { None } else { Some(cap) }))
     TeamCmd::SetMemberRole(ws, m, role) => self.admin_write(ws, "role:" + m, "PATCH", comma_protocol::team_member_path(ws, m) + "/role", comma_protocol::team_role_body(role))
     TeamCmd::SetMemberCap(ws, m, cap) => self.admin_write(ws, "cap:" + m, "PATCH", comma_protocol::team_member_path(ws, m) + "/cap", comma_protocol::team_cap_body(if cap < 0L { None } else { Some(cap) }))
-    TeamCmd::UnbindMember(ws, m) => self.admin_write(ws, "unbind:" + m, "DELETE", comma_protocol::team_member_path(ws, m) + "/binding", Ok(comma_protocol::jobj([])))
-    TeamCmd::RemoveTeamMember(ws, m) => self.admin_write(ws, "remove:" + m, "DELETE", comma_protocol::team_member_path(ws, m), Ok(comma_protocol::jobj([])))
+    // (`teamAdmin.unbindMember`, `teamAdmin.removeMember`: a DELETE with no body)
+    TeamCmd::UnbindMember(ws, m) => self.admin_go(ws, "admin:" + ws + ":unbind:" + m, "DELETE", comma_protocol::team_member_path(ws, m) + "/binding", None)
+    TeamCmd::RemoveTeamMember(ws, m) => self.admin_go(ws, "admin:" + ws + ":remove:" + m, "DELETE", comma_protocol::team_member_path(ws, m), None)
     TeamCmd::LeaveTeam(ws) => self.team_change_go("leave:" + ws, "POST", comma_protocol::team_leave_path(ws), Some(comma_protocol::jobj([])), TeamReq::Leave(ws))
     TeamCmd::ReadTaskKeepalive(ws, task) => {
-      let _ = self.team_request("GET", comma_protocol::task_keepalive_path(ws, task), None, TeamReq::Keepalive(ws + "/" + task, "read"))
+      let ka_gen = self.ws_ka_gen(ws)
+      let _ = self.team_request("GET", comma_protocol::task_keepalive_path(ws, task), None, TeamReq::Keepalive(ws, ws + "/" + task, "read", ka_gen))
     }
     TeamCmd::SetTaskKeepalive(ws, task, days) =>
       match comma_protocol::keepalive_body(if days == 0 { None } else { Some(days) }) {
-        Ok(body) => self.team_change_go("keepalive:" + ws + "/" + task, "PUT", comma_protocol::task_keepalive_path(ws, task), Some(body), TeamReq::Keepalive(ws + "/" + task, "set"))
+        Ok(body) => self.team_change_go("keepalive:" + ws + "/" + task, "PUT", comma_protocol::task_keepalive_path(ws, task), Some(body), TeamReq::Keepalive(ws, ws + "/" + task, "set", self.ws_ka_gen(ws)))
         Err(_) => self.team_refuse("keepalive:" + ws + "/" + task, "invalid")
       }
     TeamCmd::EndTaskKeepalive(ws, task) =>
-      self.team_change_go("keepalive:" + ws + "/" + task, "DELETE", comma_protocol::task_keepalive_path(ws, task), None, TeamReq::Keepalive(ws + "/" + task, "end"))
+      self.team_change_go("keepalive:" + ws + "/" + task, "DELETE", comma_protocol::task_keepalive_path(ws, task), None, TeamReq::Keepalive(ws, ws + "/" + task, "end", self.ws_ka_gen(ws)))
     TeamCmd::LoadSystemFiles =>
       match self.current_ws() {
         // (each load anew: what an earlier one still waits for carries its number and is let go, so a load whose
@@ -803,7 +881,7 @@ fn Core::on_team_answer(self : Core, req : TeamReq, r : Result[json::Json, (Stri
               if self.workspace(created.0.id).is_none() {
                 self.workspaces.push(created.0)
               }
-              self.ws_meta.set(created.0.id, ("team", created.1.name))
+              self.ws_meta.set(created.0.id, ("team", created.1.name, ""))
               self.request_workspaces()
               self.select_workspace(created.0.id)
             }
@@ -866,19 +944,73 @@ fn Core::on_team_answer(self : Core, req : TeamReq, r : Result[json::Json, (Stri
         // (what was read stays shown; record failure so loading surfaces can offer retry)
         Err((c, _)) => t.changes.set("overview:" + ws, SendState::SendFailed(c))
       }
-    TeamReq::Members(ws) =>
+    TeamReq::TeamMcp(ws) =>
       match r {
         Ok(v) =>
-          match comma_protocol::decode_team_members(v, "$") {
-            Ok(p) => t.members.set(ws, p)
-            Err(_) => ()
+          match comma_protocol::decode_mcp_answer(v, "$") {
+            Ok(a) => {
+              t.mcp_reads.set(ws, "ready")
+              // (the Group's servers into the plugins' view, the organization's definitions into the connectors':
+              // what their writes answer into too)
+              let p = self.live.plugins
+              if p.workspace == "" && self.current_workspace() == Some(ws) {
+                p.workspace = ws
+              }
+              if p.workspace == ws {
+                p.mcp = a.servers
+                p.mcp_load = "ready"
+                self.bump_plugins()
+              }
+              if self.conn_ws() == Some(ws) {
+                match a.organization {
+                  Some(o) => self.conn.org_mcp = Some(o)
+                  None => ()
+                }
+                self.bump_conn()
+              }
+            }
+            Err(_) => t.mcp_reads.set(ws, "bad_response")
           }
-        Err(_) => ()
+        Err((c, _)) => t.mcp_reads.set(ws, c)
+      }
+    TeamReq::Members(ws, limit, offset, query) =>
+      // (a search typed on, or another page asked meanwhile: the page now asked for is the one shown, whichever
+      // answer comes last)
+      if t.pages.get(ws).unwrap_or((50, 0, "")) == (limit, offset, query) {
+        match r {
+          Ok(v) =>
+            match comma_protocol::decode_team_members(v, "$") {
+              Ok(p) => t.members.set(ws, p)
+              Err(_) => ()
+            }
+          Err(_) => ()
+        }
       }
     TeamReq::AdminWrite(ws, key) => {
       self.team_done(key, r)
+      match r {
+        Ok(v) => {
+          let notes : Array[String] = []
+          if v.get_str("outcome") == Some("unchanged") {
+            notes.push("unchanged")
+          }
+          if v.get_str("sync") == Some("pending_sync") {
+            notes.push("pending_sync")
+          }
+          if notes.length() > 0 {
+            t.write_notes.set(key, notes.join(","))
+          }
+        }
+        Err(_) => ()
+      }
       // (each write is then read once: the server shapes the answer by the viewer's role)
       self.read_team_admin(ws)
+      // (the organization's name and icon show in the workspace switcher too: its list read again, team-admin.ts
+      // `updateGeneral`)
+      match r {
+        Ok(_) if key.ends_with(":icon") || key.contains(":general:") => self.request_workspaces()
+        _ => ()
+      }
     }
     TeamReq::Leave(ws) => {
       self.team_done("leave:" + ws, r)
@@ -891,8 +1023,11 @@ fn Core::on_team_answer(self : Core, req : TeamReq, r : Result[json::Json, (Stri
         Err(_) => ()
       }
     }
-    TeamReq::Keepalive(k, what) =>
+    TeamReq::Keepalive(ws, k, what, ka_gen) =>
       if what == "read" {
+        if ka_gen < self.ws_ka_gen(ws) {
+          return
+        }
         match r {
           Ok(v) =>
             match comma_protocol::decode_task_keepalive(v, "$") {

@@ -177,11 +177,11 @@ Managed repair runs as the non-root service user. It can restart the existing VM
 
 An Agent model is a Salix model choice. Without one, the Agent follows the platform model of its role.
 Allowed models limit admin choices. An empty list allows every model.
-The AI models page lists the catalog by vendor. Each vendor row shows what serves its models: a subscription plan, pay-per-use API keys, or no account. The row opens to its models.
-While the allowed list is empty, every served model shows as allowed. Unchecking a model starts a list of the models still checked.
-Pay-per-use (`allow_paid` true) is a separate choice for the allowed list and the defaults. It names the key sources that can serve it, and the account pool picks one.
-Models that no account serves cannot be newly allowed. Vendors that no account serves stay behind "More vendors", except the first few. An account change reloads what serves each model.
-The default model menus list the served models in a submenu per vendor.
+The AI models page shows accounts, defaults, then models by vendor; a vendor row opens to its models.
+An empty allowed list allows every served model; unchecking one stores the models still checked.
+A pay-per-use choice (`allow_paid`) runs on a subscription first, then on a key, per request, so a subscription also serves it.
+`pay_per_use_fallback` on the org picks, for a model both serve, the pay-per-use choice in the Swarm picker and the page's stored choices.
+Models no account serves cannot be newly allowed. An account change reloads what serves each model.
 A new Router or internal Worker gets a copy of the org default for its role. An empty default follows the platform.
 Only org tenant Profiles serve catalog models, except a [platform Router](../billing-models.md) (darksky@cue.surf, 2026-11-12). Salix checks choices there and never exposes other tenants' credentials.
 

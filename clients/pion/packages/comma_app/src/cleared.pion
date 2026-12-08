@@ -1,0 +1,255 @@
+// The decisions cleared (packages/app recommendations/RoutinesCleared.tsx, recommendations.css
+// `.comma-routines-cleared`): the celebrate mark, what was cleared and a quieter line under it. Cleared by the reader
+// just now (`celebrate`), the mark pops in from half its size (its opacity on its scale) as the words fade in, and a
+// party popper at each side of the rail throws paper, dots and ribbons up and across it once (`routineConfetti`,
+// `confettiFlight`): a throw spends itself against the air, then the pieces drift down, sway, spin and fade. The same
+// throw every time (a seeded draw); nothing of it with motion reduced.
+
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "dmath"
+import "signals"
+import "ui"
+import "paint"
+import "view"
+
+///|
+/// One piece a popper throws (RoutinesCleared.tsx `ConfettiPiece`): paper (0), a dot (1) or a ribbon (2), its colour,
+/// its popper's side (-1 the left edge, 1 the right), when it leaves (ms after the burst starts) and how long it flies,
+/// how far and how steeply it is thrown, how fast it falls once spent, its sway, its spin and its flip.
+#derive(Eq, Debug)
+pub struct ConfettiPiece {
+  kind : Int
+  tone : Int
+  side : Double
+  delay : Double
+  flight : Double
+  reach : Double
+  angle : Double
+  fall : Double
+  sway : Double
+  sway_rate : Double
+  sway_at : Double
+  turn : Double
+  spin : Double
+  flip : Double
+  flip_at : Double
+}
+
+// (mulberry32 on 32 bits, as RoutinesCleared.tsx `seededDraws`: each draw in [0, 1))
+fn seeded_draws(seed : Int64) -> () -> Double {
+  let state = signals::ref_new(seed & 0xFFFFFFFFL)
+  let imul = fn(a : Int64, b : Int64) -> Int64 {
+    // (Math.imul's low 32 bits, without a product past 64 bits)
+    ((a * (b & 0xFFFFL)) + (((a * (b >> 16)) & 0xFFFFL) << 16)) & 0xFFFFFFFFL
+  }
+  fn() {
+    state.v = (state.v + 0x6D2B79F5L) & 0xFFFFFFFFL
+    let s = state.v
+    let mut mixed = imul(s ^ (s >> 15), 1L | s)
+    mixed = ((mixed + imul(mixed ^ (mixed >> 7), 61L | mixed)) & 0xFFFFFFFFL) ^ mixed
+    (mixed ^ (mixed >> 14)).to_double() / 4294967296.0
+  }
+}
+
+///|
+/// What the two poppers throw (RoutinesCleared.tsx `routineConfetti`): `motion_routine_cleared_pieces` each, paper
+/// mostly with dots and ribbons among it, the left popper's first.
+pub fn routine_confetti() -> Array[ConfettiPiece] {
+  let n = comma_tokens::motion_routine_cleared_pieces.to_int()
+  let draw = seeded_draws(n.to_int64())
+  let within = fn(r : (Double, Double)) { r.0 + (r.1 - r.0) * draw() }
+  let out : Array[ConfettiPiece] = []
+  for popper in 0..<2 {
+    let side = if popper == 0 { -1.0 } else { 1.0 }
+    for index in 0..<n {
+      let kind = if index % 4 == 3 { 2 } else if index % 4 == 1 { 1 } else { 0 }
+      let delay = within(comma_tokens::motion_routine_cleared_delay)
+      let flight = within(comma_tokens::motion_routine_cleared_flight)
+      let reach = within(comma_tokens::motion_routine_cleared_reach)
+      let angle = within(comma_tokens::motion_routine_cleared_angle)
+      let fall = within(comma_tokens::motion_routine_cleared_fall)
+      let sway = within(comma_tokens::motion_routine_cleared_sway)
+      let sway_rate = within(comma_tokens::motion_routine_cleared_sway_rate)
+      let sway_at = draw()
+      let turn = draw()
+      let spin_by = within(comma_tokens::motion_routine_cleared_spin)
+      let spin = spin_by * (if draw() < 0.5 { -1.0 } else { 1.0 })
+      let flip = if kind == 0 { within(comma_tokens::motion_routine_cleared_flip) } else { 0.0 }
+      let flip_at = draw()
+      out.push(ConfettiPiece::{ kind, tone: (index + popper) % 6, side, delay, flight, reach, angle, fall, sway, sway_rate, sway_at, turn, spin, flip, flip_at })
+    }
+  }
+  out
+}
+
+///|
+/// Where piece `p` is `tau` of its way through its flight (0 to 1) over a stage `width` wide from a popper `origin_y`
+/// down its side's edge (RoutinesCleared.tsx `confettiFlight`): (across, down, its turn in degrees, its flip (-1 to 1),
+/// its opacity).
+pub fn confetti_at(p : ConfettiPiece, tau : Double, width : Double, origin_y : Double) -> (Double, Double, Double, Double, Double) {
+  let whole = 2.0 * confetti_pi
+  let limit = comma_tokens::motion_routine_cleared_reach_limit
+  let reach = if p.reach * width < limit { p.reach * width } else { limit }
+  let angle = p.angle * confetti_pi / 180.0
+  let origin_x = if p.side < 0.0 { 0.0 } else { width }
+  let seconds = tau * p.flight / 1000.0
+  let spent = 1.0 - dmath::exp(-comma_tokens::motion_routine_cleared_drag * seconds)
+  let x = origin_x - p.side * dmath::cos(angle) * reach * spent + p.sway * spent * dmath::sin(whole * (p.sway_rate * seconds + p.sway_at))
+  let y = origin_y - dmath::sin(angle) * reach * spent + p.fall * seconds
+  let rotation = 360.0 * (p.turn + p.spin * seconds)
+  let flip = if p.flip != 0.0 { dmath::cos(whole * (p.flip * seconds + p.flip_at)) } else { 1.0 }
+  let fade_from = comma_tokens::motion_routine_cleared_fade_from
+  let opacity = if tau <= fade_from { 1.0 } else { (1.0 - tau) / (1.0 - fade_from) }
+  (x, y, rotation, flip, opacity)
+}
+
+// (π)
+let confetti_pi : Double = 3.141592653589793
+
+// (`.comma-routines-confetti[data-tone]`: blue, pink, warning, success, purple, orange, each its 300)
+fn confetti_tone(tone : Int) -> Int64 {
+  let c = comma_ui::colors()
+  match tone {
+    0 => c.utility_blue_300
+    1 => c.utility_pink_300
+    2 => c.utility_warning_300
+    3 => c.utility_success_300
+    4 => c.utility_purple_300
+    _ => c.utility_orange_300
+  }
+}
+
+// (a ribbon's wave: RoutinesCleared.tsx's `viewBox="0 0 32 12"` path `M2 6c3.5-6 7-6 10.5 0s7 6 10.5 0c2.3-4 4.7-5.3 7-4`,
+// its three curves each drawn through eight points, about the middle of its box; stroked 2.5)
+fn ribbon_wave() -> Array[(Double, Double)] {
+  let curves = [
+    ((2.0, 6.0), (5.5, 0.0), (9.0, 0.0), (12.5, 6.0)),
+    ((12.5, 6.0), (16.0, 12.0), (19.5, 12.0), (23.0, 6.0)),
+    ((23.0, 6.0), (25.3, 2.0), (27.7, 0.7), (30.0, 2.0)),
+  ]
+  let out : Array[(Double, Double)] = [(2.0 - 16.0, 6.0 - 6.0)]
+  for c in curves {
+    let (p0, p1, p2, p3) = c
+    for i in 1..=8 {
+      let t = i.to_double() / 8.0
+      let u = 1.0 - t
+      let x = u * u * u * p0.0 + 3.0 * u * u * t * p1.0 + 3.0 * u * t * t * p2.0 + t * t * t * p3.0
+      let y = u * u * u * p0.1 + 3.0 * u * u * t * p1.1 + 3.0 * u * t * t * p2.1 + t * t * t * p3.1
+      out.push((x - 16.0, y - 6.0))
+    }
+  }
+  out
+}
+
+let ribbon_stroke : Double = 2.5
+
+///|
+/// The decisions cleared in `e` (RoutinesCleared with `title` and `detail`, centred in what holds it), celebrating
+/// once where `celebrate`. The node of its words (`.comma-routines-cleared-copy`).
+pub fn cleared_node(e : view::View, title : String, detail : String, celebrate : Bool) -> view::View {
+  let plays = celebrate && !ui::reduced_motion()
+  // (`.comma-routines-cleared-copy`: the mark 24 tertiary, its title text-sm medium tertiary, its detail text-xs
+  // quaternary `max-w 260px` `-xs` under it, `gap md`)
+  let copy = e.box(fn(c : view::View) -> Unit {
+    let _ = c.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+    let pop = comma_ui::Eased::new(if plays { 0.0 } else { 1.0 })
+    let words = comma_ui::Eased::new(if plays { 0.0 } else { 1.0 })
+    let mark = comma_ui::icon_node(c, ic("CelebrateIcon"), comma_tokens::space_3xl, fn() { comma_ui::colors().text_tertiary })
+    // (`comma-routines-cleared-pop`: from `--motion-scale-routine-cleared-mark`, never seen at that size; the words'
+    // `comma-routines-cleared-fade`; both over routine-cleared-enter on smooth-out: press-recoil's overshoot would draw
+    // the mark bigger than it is laid out and back, which Invar holds a size that does not settle)
+    let from = comma_tokens::motion_scale_routine_cleared_mark
+    let _ = mark.scale(view::Live::By(fn() { from + (1.0 - from) * pop.shown(mark) })).alpha(view::Live::By(fn() { comma_ui::seen_at(from + (1.0 - from) * pop.shown(mark)) }))
+    let _ = c.box(fn(t : view::View) -> Unit {
+      let _ = t.alpha(view::Live::By(fn() { words.shown(t) }))
+      let _ = words_node(t, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium)
+    })
+    let _ = c.box(fn(d : view::View) -> Unit {
+      let _ = d.max_width(view::Live::Is(Some(260.0))).margin(view::Live::Is((0.0, -comma_tokens::space_xs, 0.0, 0.0))).alpha(view::Live::By(fn() { words.shown(d) }))
+      let _ = words_node(d, fn() { detail }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, wrap=true).words_centered(view::Live::Is(true))
+    })
+    if plays {
+      signals::untracked(fn() {
+        pop.go(mark, 1.0, comma_tokens::ms_routine_cleared_enter, comma_tokens::ease_smooth_out)
+        words.go(c, 1.0, comma_tokens::ms_routine_cleared_enter, comma_tokens::ease_smooth_out)
+      })
+    }
+  })
+  if plays {
+    confetti_burst(e, copy)
+  }
+  copy
+}
+
+// (`.comma-routines-cleared-burst`: all of `e`, clipping its pieces and taking no press; the poppers stand
+// `motion_routine_cleared_drop` under `copy`; each piece `.comma-routines-confetti` (paper `sm` by `lg` rounded xxs, a
+// dot `sm` round, a ribbon `4xl` by `lg`) on its flight from when it leaves, the stage let go once the last lands)
+fn confetti_burst(e : view::View, copy : view::View) -> Unit {
+  let pieces = routine_confetti()
+  let mut total = 0.0
+  for p in pieces {
+    if p.delay + p.flight > total {
+      total = p.delay + p.flight
+    }
+  }
+  let clock = comma_ui::Eased::new(0.0)
+  let done = signals::signal(false)
+  e.show(fn() { !done.get() }, fn(stage : view::View) -> Unit {
+    let _ = stage.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).clips(view::Live::Is(true)).points(view::Live::Is(false)).says(view::Live::Is(None))
+    let origin_y = fn() {
+      let (_sx, sy, _sw, _sh) = stage.rect()
+      let (_cx, cy, _cw, ch) = copy.rect()
+      cy + ch - sy + comma_tokens::motion_routine_cleared_drop
+    }
+    // (all of them drawn by the stage itself, as shapes, from one read of the burst's clock a frame: a piece is no node
+    // of its own, nothing laid out for it; its flip how tall it is drawn along its own height)
+    let wave = ribbon_wave()
+    let dot : Array[(Double, Double)] = []
+    for i in 0..<12 {
+      let a = 2.0 * confetti_pi * i.to_double() / 12.0
+      dot.push((dmath::cos(a) * comma_tokens::space_sm / 2.0, dmath::sin(a) * comma_tokens::space_sm / 2.0))
+    }
+    let _ = stage.shapes(view::Live::By(fn() {
+      let elapsed = clock.shown(stage) * total
+      let (_x, _y, sw, _h) = stage.rect()
+      let oy = origin_y()
+      let out : Array[paint::Shape] = []
+      for p in pieces {
+        let tau = (elapsed - p.delay) / p.flight
+        let (x, y, r, flip, o) = confetti_at(p, if tau < 0.0 { 0.0 } else if tau > 1.0 { 1.0 } else { tau }, sw, oy)
+        if o <= 0.0 {
+          continue
+        }
+        let (w, h) = match p.kind {
+          1 => (comma_tokens::space_sm, comma_tokens::space_sm)
+          2 => (comma_tokens::space_4xl, comma_tokens::space_lg)
+          _ => (comma_tokens::space_sm, comma_tokens::space_lg)
+        }
+        // (its middle, and its own across and down, turned by `r` degrees)
+        let (cx, cy) = (x + w / 2.0, y + h / 2.0)
+        let a = r * confetti_pi / 180.0
+        let (ca, sa) = (dmath::cos(a), dmath::sin(a))
+        let place = fn(pts : Array[(Double, Double)]) -> Array[Double] {
+          let flat : Array[Double] = []
+          for q in pts {
+            let (lx, ly) = (q.0, q.1 * flip)
+            flat.push(cx + lx * ca - ly * sa)
+            flat.push(cy + lx * sa + ly * ca)
+          }
+          flat
+        }
+        let ink = comma_ui::alpha(confetti_tone(p.tone), o)
+        match p.kind {
+          2 => out.push(paint::shape_of([(place(wave), false)], stroke=ink, width=ribbon_stroke))
+          1 => out.push(paint::shape_of([(place(dot), true)], fill=ink))
+          _ => out.push(paint::shape_of([(place([(-w / 2.0, -h / 2.0), (w / 2.0, -h / 2.0), (w / 2.0, h / 2.0), (-w / 2.0, h / 2.0)]), true)], fill=ink))
+        }
+      }
+      out
+    }))
+    signals::untracked(fn() { clock.go(stage, 1.0, total, comma_tokens::Bezier::{ x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 }) })
+    let _ = ui::after(stage, total, fn() { done.set(true) })
+  })
+}

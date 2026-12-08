@@ -71,6 +71,8 @@ export interface InboxFilters {
   /** Undefined includes every notification, from a request or not (`InboxRequestCounts`). */
   requests?: ReadonlySet<string> | undefined;
   statuses: ReadonlySet<TaskStatusBucket>;
+  /** Only what still waits for the person: unread Tasks and requests or invitations not yet answered. */
+  unreadOnly?: boolean | undefined;
 }
 
 export const unfilteredInbox = (): InboxFilters => ({
@@ -82,6 +84,7 @@ export const isInboxFiltered = (filters: InboxFilters) =>
   filters.requests !== undefined ||
   filters.schedules !== undefined ||
   filters.loopRule !== undefined ||
+  filters.unreadOnly === true ||
   filters.statuses.size < INBOX_STATUS_BUCKETS.length;
 
 /**

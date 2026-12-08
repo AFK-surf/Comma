@@ -23,25 +23,41 @@ import "view"
 pub let left_rail_width : Double = 68.0
 
 ///|
-/// An item of the rail.
+/// An item of the rail: its name and unread pip read as they change, so a new unread or another language redraws only
+/// those, never the rail.
 pub struct RailItem {
-  label : String
+  label : () -> String
   icon : comma_icons::Icon
-  badge : Bool
+  badge : () -> Bool
   filled : Option[comma_icons::Icon]
+  on_hover : Option[(Bool) -> Unit]
+  on_node : Option[(view::View) -> Unit]
 }
 
 ///|
 /// A rail item: `icon` at rest, `filled` while selected (AppIcon `filled`; `icon` where none).
 pub fn rail_item(label : String, icon : comma_icons::Icon, badge~ : Bool = false, filled? : comma_icons::Icon) -> RailItem {
-  RailItem::{ label, icon, badge, filled }
+  RailItem::{ label: fn() { label }, icon, badge: fn() { badge }, filled, on_hover: None, on_node: None }
+}
+
+///|
+/// A rail item whose name and unread pip are read as they change (`label`, `badge`).
+pub fn rail_item_by(
+  label : () -> String,
+  icon : comma_icons::Icon,
+  badge~ : () -> Bool = fn() { false },
+  filled? : comma_icons::Icon,
+  on_hover? : (Bool) -> Unit,
+  on_node? : (view::View) -> Unit,
+) -> RailItem {
+  RailItem::{ label, icon, badge, filled, on_hover, on_node }
 }
 
 // (one item: `rounded-lg py-sm pl-xs pr-md` column, its icon slot `rounded-sm px-sm py-xs text-sidebar-icon-primary`
 // 20 glyph, `bg-sidebar-bg-item` while selected or hovered (50ms), its label `text-xs font-medium` quaternary, the
 // highlight's while selected; the unread pip `size-[7.2px] bg-utility-brand-400` ringed 1.5 in bg-window)
 fn rail_item_node(parent : view::View, item : RailItem, selected : () -> Bool, press : () -> Unit) -> view::View {
-  headless::button(parent, fn() { item.label }, fn(_v : view::View) { press() }, fn(v : view::View, _b : headless::Button) -> Unit {
+  headless::button(parent, item.label, fn(_v : view::View) { press() }, fn(v : view::View, _b : headless::Button) -> Unit {
     let hand = eased_by(v, fn() { lit(v, fn() { true }) }, 50.0, comma_tokens::ease_smooth_out)
     let _ = v
     .width(view::Live::Is(Some(left_rail_width - comma_tokens::space_md)))
@@ -50,11 +66,19 @@ fn rail_item_node(parent : view::View, item : RailItem, selected : () -> Bool, p
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .gap(view::Live::Is(comma_tokens::space_xxs))
     .cursor(view::Live::By(fn() { interactive_cursor() }))
+    match item.on_node {
+      Some(tell) => tell(v)
+      None => ()
+    }
+    match item.on_hover {
+      Some(tell) => v.reacts(fn() { v.pointed_in() }, tell, at_start=false)
+      None => ()
+    }
     let _ = v.box(fn(slot_host : view::View) -> Unit {
       // (window-chrome.css:96-116: when translucent, cut a 1.5px clear circular gap around the 7.2px unread pip at
       // `(w - 7.6, 5.6)` with radius `3.6 + 1.5 = 5.1` through both the slot fill and glyph, leaving the pip intact;
       // switch_by ensures descendant icon/fill instances rebuild cleanly when the cutout toggles on/off)
-      slot_host.switch_by(fn() { item.badge && window_translucency_translucent_now() }, fn(clip_box : view::View, cut : Bool) -> Unit {
+      slot_host.switch_by(fn() { (item.badge)() && window_translucency_translucent_now() }, fn(clip_box : view::View, cut : Bool) -> Unit {
         if cut {
           let _ = clip_box.clip_out(view::Live::By(fn() {
             let (w, _) = clip_box.laid_size()
@@ -83,26 +107,34 @@ fn rail_item_node(parent : view::View, item : RailItem, selected : () -> Bool, p
           }
         })
       })
-      if item.badge {
-        let _ = slot_host.box(fn(b : view::View) -> Unit {
-          let _ = b
-          .over(view::Live::Is(true), edges=(None, Some(tw(0.5)), Some(tw(1.0)), None))
-          .width(view::Live::Is(Some(7.2)))
-          .height(view::Live::Is(Some(7.2)))
-          .radius(view::Live::Is(3.6))
-          .points(view::Live::Is(false))
-          .ground(view::Live::By(fn() { colors().utility_brand_400 }))
-          .ring(view::Live::By(fn() { if window_translucency_translucent_now() { (0.0, 0.0, 0L) } else { (1.5, 0.0, colors().bg_window) } }))
-        })
-      }
+      slot_host.show(item.badge, at_once=true, fn(b : view::View) -> Unit {
+        let _ = b
+        .over(view::Live::Is(true), edges=(None, Some(tw(0.5)), Some(tw(1.0)), None))
+        .width(view::Live::Is(Some(7.2)))
+        .height(view::Live::Is(Some(7.2)))
+        .radius(view::Live::Is(3.6))
+        .points(view::Live::Is(false))
+        .ground(view::Live::By(fn() { colors().bg_brand_solid }))
+        .ring(view::Live::By(fn() { if window_translucency_translucent_now() { (0.0, 0.0, 0L) } else { (1.5, 0.0, colors().bg_window) } }))
+      })
     })
+    // (notifications-popover.css:98-103: `.comma-sidebar-link-long-label` when label.length > 8:
+    // 10px / tracking -0.015em, width +8 / inline margin -4 so "Notifications" fits without clipping)
+    let long_label = fn() { (item.label)().length() > 8 }
+    let long_role = comma_tokens::TypeRole::{ size: 10.0, line: comma_tokens::type_mini.line, tracking: -0.015 }
     let _ = v.box(fn(w : view::View) -> Unit {
       let _ = w
-      .words(view::Live::Is(item.label), look=words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium))
-      .ink(view::Live::By(fn() {
-        let c = colors()
-        if selected() { c.sidebar_text_highlight } else if window_acrylic_active() { c.text_tertiary } else { c.text_quaternary }
-      }))
+      .margin(view::Live::By(fn() { if long_label() { (-4.0, 0.0, -4.0, 0.0) } else { (0.0, 0.0, 0.0, 0.0) } }))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      w.switch_by(long_label, fn(t : view::View, is_long : Bool) -> Unit {
+        let role = if is_long { long_role } else { comma_tokens::type_mini }
+        let _ = t
+        .words(view::Live::By(item.label), look=words_in(role, weight=comma_tokens::weight_medium, max_lines=1))
+        .ink(view::Live::By(fn() {
+          let c = colors()
+          if selected() { c.sidebar_text_highlight } else if window_acrylic_active() { c.text_tertiary } else { c.text_quaternary }
+        }))
+      })
     })
     ring_node(v, ink=focus_ink_gray())
   })
@@ -152,9 +184,19 @@ pub fn left_rail_of(
 // ---- WindowBar
 
 ///|
-/// ShellIconButton.tsx: a `size-7 p-xs` tertiary-gray icon button, `text-sidebar-icon-primary` (the window bar's
-/// `sidebar-text-secondary`), disabled `sidebar-icon-disabled opacity-80`.
-pub fn shell_icon_button_node(parent : view::View, icon : comma_icons::Icon, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }) -> view::View {
+/// ShellIconButton.tsx: a `size-7 p-xs` tertiary-gray icon button, its glyph `text-sidebar-icon-primary` at rest and
+/// under the pointer, lit on `sidebar-bg-item` (its `--comma-button-hover-bg`); disabled `sidebar-icon-disabled
+/// opacity-80`. Over Windows' acrylic the window bar draws them one step stronger (window-chrome.css: `sidebar-icon-*`
+/// as `sidebar-text-secondary`, disabled `fg-quaternary`). `danger` (its `tone="danger"`, the window's close button):
+/// `bg-error-solid` under the pointer, its glyph `fg-white`, as Windows' own close button.
+pub fn shell_icon_button_node(parent : view::View, icon : comma_icons::Icon, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }, danger~ : Bool = false) -> view::View {
+  shell_icon_button_node_toggle(parent, icon, icon, fn() { false }, label, press, disabled=disabled, danger=danger)
+}
+
+///|
+/// Like `shell_icon_button_node` swapping between `icon_off` and `icon_on` as `active` changes, keeping the button
+/// node and its keyboard focus alive when the glyph swaps (e.g. ChatSidebarToggle outlined ↔ filled).
+pub fn shell_icon_button_node_toggle(parent : view::View, icon_off : comma_icons::Icon, icon_on : comma_icons::Icon, active : () -> Bool, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }, danger~ : Bool = false) -> view::View {
   let out : Array[view::View] = []
   let _ = parent.box(fn(wrap : view::View) -> Unit {
     let _ = wrap.shrink(view::Live::Is(0.0))
@@ -167,11 +209,18 @@ pub fn shell_icon_button_node(parent : view::View, icon : comma_icons::Icon, lab
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .lies_along(view::Live::Is(view::Lies::Middle))
       .radius(view::Live::Is(comma_tokens::radius_sm))
-      .ground(view::Live::By(fn() { alpha(colors().sidebar_bg_item, hand.shown(v)) }))
+      .ground(view::Live::By(fn() { alpha(if danger { colors().bg_error_solid } else { colors().sidebar_bg_item }, hand.shown(v)) }))
       .alpha(view::Live::By(fn() { if disabled() { 0.8 } else { 1.0 } }))
       .cursor(view::Live::By(fn() { interactive_cursor(disabled~) }))
       press_scale(v, comma_tokens::motion_scale_action_pressed, on=fn() { !disabled() })
-      let _ = icon_node(v, icon, tw(5.0), fn() { let c = colors(); if disabled() { c.fg_quaternary } else { c.sidebar_text_secondary } })
+      v.switch_by(active, fn(slot : view::View, is_on : Bool) -> Unit {
+        let _ = icon_node(slot, if is_on { icon_on } else { icon_off }, tw(5.0), fn() {
+          let c = colors()
+          let acrylic = window_acrylic_active()
+          let rest = if acrylic { c.sidebar_text_secondary } else { c.sidebar_icon_primary }
+          if disabled() { if acrylic { c.fg_quaternary } else { c.sidebar_icon_disabled } } else if danger { mix(c.fg_white, hand.shown(v), rest) } else { rest }
+        })
+      })
       ring_node(v, ink=focus_ink_gray())
     })
     out.push(btn)
@@ -188,8 +237,9 @@ pub let window_bar_search_max_width : Double = 400.0
 /// Comma's window bar in `parent` (WindowBar.tsx: `grid items-center gap-lg pb-xs pr-lg pt-sm`, `pl-sm` with traffic
 /// lights else `pl-lg`, 42 high): its leading flank (`h-8 gap-lg`: the 64 wide traffic-light slot on macOS, back and
 /// forward), the search hint in the middle (`rounded-full border-[0.5px] border-primary bg-main-panel-bg px-xs py-xs
-/// text-xs text-placeholder shadow-xs`, up to 400 wide), and `trailing` at its end. The whole row moves the window. The
-/// node.
+/// text-xs text-placeholder shadow-xs`, up to 400 wide), and `trailing` at its end; then, where the window's buttons are
+/// the app's to draw (`window_keys`: Windows and Linux with no title bar of the system's, not full screen), the window's
+/// buttons after a divider (`window_buttons_node`). The whole row moves the window. The node.
 pub fn window_bar_node(
   parent : view::View,
   search_hint : () -> String,
@@ -200,23 +250,47 @@ pub fn window_bar_node(
   can_forward~ : () -> Bool = fn() { false },
   search~ : () -> Unit = fn() { () },
   trailing~ : (view::View) -> Unit = fn(_v : view::View) { () },
+  window_keys~ : () -> Bool = fn() { ui::window_keys_own_now() },
+  loc~ : () -> comma_i18n::Locale = fn() { comma_i18n::Locale::En },
+  layer? : Layer,
+  back_shortcut~ : Array[String] = [],
+  forward_shortcut~ : Array[String] = [],
+  back_shortcut_by? : () -> Array[String],
+  forward_shortcut_by? : () -> Array[String],
 ) -> view::View {
   parent.box(fn(bar : view::View) -> Unit {
+    // (useHasTrafficLights: macOS hides the lights while the window fills the screen; then history leads at the
+    // trailing flank's inset. Read again as the host says the window's buttons moved, which a Mac's window going full
+    // screen and back does)
+    let lights = fn() {
+      let _ = ui::window_inset_now()
+      traffic_lights && !ui::full_screen()
+    }
+    let said = fn(k : comma_i18n::Key) { fn() { comma_i18n::format(loc(), k, []) } }
     let _ = bar
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .gap(view::Live::Is(comma_tokens::space_lg))
-    .padding(view::Live::Is((if traffic_lights { comma_tokens::space_sm } else { comma_tokens::space_lg }, comma_tokens::space_sm, comma_tokens::space_lg, comma_tokens::space_xs)))
+    .padding(view::Live::By(fn() { (if lights() { comma_tokens::space_sm } else { comma_tokens::space_lg }, comma_tokens::space_sm, comma_tokens::space_lg, comma_tokens::space_xs) }))
     .moves_window(view::Live::Is(true))
     let _ = bar.box(fn(lead : view::View) -> Unit {
       let _ = lead.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).height(view::Live::Is(Some(tw(8.0))))
       if traffic_lights {
-        let _ = lead.box(fn(tl : view::View) -> Unit { let _ = tl.width(view::Live::Is(Some(tw(16.0)))).height(view::Live::Is(Some(tw(8.0)))).shrink(view::Live::Is(0.0)) })
+        lead.show(lights, fn(tl : view::View) -> Unit { let _ = tl.width(view::Live::Is(Some(tw(16.0)))).height(view::Live::Is(Some(tw(8.0)))).shrink(view::Live::Is(0.0)) }, at_once=true)
       }
       let _ = lead.box(fn(h : view::View) -> Unit {
         let _ = h.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
-        let _ = shell_icon_button_node(h, comma_icons::outlined_arrow_left, fn() { "Back" }, back, disabled=fn() { !can_back() })
-        let _ = shell_icon_button_node(h, comma_icons::outlined_arrow_right, fn() { "Forward" }, forward, disabled=fn() { !can_forward() })
+        let back_label = said(comma_i18n::m_shell_back)
+        let fwd_label = said(comma_i18n::m_shell_forward)
+        let back_btn = shell_icon_button_node(h, comma_icons::outlined_arrow_left, back_label, back, disabled=fn() { !can_back() })
+        let fwd_btn = shell_icon_button_node(h, comma_icons::outlined_arrow_right, fwd_label, forward, disabled=fn() { !can_forward() })
+        match layer {
+          Some(l) => {
+            tooltip_node(l, back_btn, back_label, side=view::Side::Bottom, shortcut=back_shortcut, shortcut_by?=back_shortcut_by, disabled=fn() { !can_back() })
+            tooltip_node(l, fwd_btn, fwd_label, side=view::Side::Bottom, shortcut=forward_shortcut, shortcut_by?=forward_shortcut_by, disabled=fn() { !can_forward() })
+          }
+          None => ()
+        }
       })
     })
     let _ = bar.box(fn(mid : view::View) -> Unit {
@@ -243,6 +317,65 @@ pub fn window_bar_node(
     let _ = bar.box(fn(tail : view::View) -> Unit {
       let _ = tail.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::End)).gap(view::Live::Is(comma_tokens::space_xs))
       trailing(tail)
+      tail.show(window_keys, fn(keys : view::View) -> Unit { window_buttons_node(keys, loc, layer?=layer) }, at_once=true)
+    })
+  })
+}
+
+///|
+/// WindowBar.tsx WindowButtons: minimize, maximize (restore while maximized) and close for a window whose buttons are the
+/// app's (Windows: the system draws none in a window with no title bar of its own), drawn as the bar's other icon
+/// buttons after a divider (`comma-window-buttons flex gap-xs`; the divider `mx-xs h-4 w-px bg-border-primary`), close
+/// in the danger tone (iconRegistry.ts WindowMinimizeIcon, WindowMaximizeIcon, WindowRestoreIcon, WindowCloseIcon).
+/// Each frame the maximize button's place is told to the host, which makes it the system's there
+/// (Windows 11's Snap Layouts as the pointer rests on it); told none once the buttons go.
+pub fn window_buttons_node(parent : view::View, loc : () -> comma_i18n::Locale, layer? : Layer) -> view::View {
+  parent.box(fn(g : view::View) -> Unit {
+    let _ = g.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
+    let _ = g.box(fn(d : view::View) -> Unit {
+      let _ = d
+      .width(view::Live::Is(Some(comma_tokens::border_width_default)))
+      .height(view::Live::Is(Some(tw(4.0))))
+      .shrink(view::Live::Is(0.0))
+      .margin(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0)))
+      .ground(view::Live::By(fn() { colors().border_primary }))
+    })
+    let said = fn(k : comma_i18n::Key) { fn() { comma_i18n::format(loc(), k, []) } }
+    let min_label = said(comma_i18n::m_shell_window_minimize)
+    let min_btn = shell_icon_button_node(g, comma_icons::outlined_minus_medium, min_label, fn() { ui::window_act(1) })
+    match layer {
+      Some(l) => tooltip_node(l, min_btn, min_label, side=view::Side::Bottom)
+      None => ()
+    }
+    let max_slot = g.box(fn(slot : view::View) -> Unit {
+      let _ = slot.shrink(view::Live::Is(0.0))
+      slot.switch_by(fn() { ui::window_zoomed() }, fn(one : view::View, zoomed : Bool) -> Unit {
+        let max_label = said(if zoomed { comma_i18n::m_shell_window_restore } else { comma_i18n::m_shell_window_maximize })
+        let max_btn = shell_icon_button_node(
+          one,
+          if zoomed { comma_icons::outlined_square_behind_square_6 } else { comma_icons::outlined_square_placeholder },
+          max_label,
+          fn() { ui::window_act(2) },
+        )
+        match layer {
+          Some(l) => tooltip_node(l, max_btn, max_label, side=view::Side::Bottom)
+          None => ()
+        }
+      })
+    })
+    let close_label = said(comma_i18n::m_shell_window_close)
+    let close_btn = shell_icon_button_node(g, comma_icons::outlined_cross_medium, close_label, fn() { ui::window_act(3) }, danger=true)
+    match layer {
+      Some(l) => tooltip_node(l, close_btn, close_label, side=view::Side::Bottom)
+      None => ()
+    }
+    let hook = ui::on_before_frame(fn() {
+      let (x, y, w, h) = max_slot.rect()
+      ui::window_snap(x, y, w, h)
+    })
+    let _ = g.owns(fn() {
+      ui::remove_before_frame(hook)
+      ui::window_snap(0.0, 0.0, 0.0, 0.0)
     })
   })
 }
@@ -468,8 +601,9 @@ pub fn bubble_tail_node(bubble : view::View, side : BubbleSide, ground : () -> I
 
 ///|
 /// Comma's chat bubble in `parent` (`.comma-chat-user-bubble`: `rounded 20px`, `padding 10px 13px`, `min-inline-size
-/// 50px`, text-sm 13/20, wrapping anywhere) saying `words`, at the end of its row when Mine; with its `tail` under its
-/// outer corner (`data-bubble-tail`). The node.
+/// 50px`, at most 500 wide (`.comma-chat-user-bubble-slot`), text-sm 13/20, wrapping anywhere, its words picked with the
+/// pointer where its page picks words) saying `words`, at the end of its row when Mine; with its `tail` under its outer
+/// corner (`data-bubble-tail`). The node.
 pub fn chat_bubble_node(parent : view::View, words : () -> String, side~ : BubbleSide = BubbleSide::Mine, tail~ : Bool = false) -> view::View {
   let ground = fn() { let c = colors(); if side == BubbleSide::Mine { c.bg_brand_solid } else { c.markdown_bg_message } }
   parent.box(fn(row : view::View) -> Unit {
@@ -477,6 +611,7 @@ pub fn chat_bubble_node(parent : view::View, words : () -> String, side~ : Bubbl
     let _ = row.box(fn(b : view::View) -> Unit {
       let _ = b
       .min_width(view::Live::Is(Some(50.0)))
+      .max_width(view::Live::Is(Some(500.0)))
       .shrink(view::Live::Is(1.0))
       .padding(view::Live::Is((13.0, 10.0, 13.0, 10.0)))
       .radius(view::Live::Is(20.0))
@@ -486,7 +621,7 @@ pub fn chat_bubble_node(parent : view::View, words : () -> String, side~ : Bubbl
       }
       let _ = b.box(fn(w : view::View) -> Unit {
         let _ = w
-        .words(view::Live::By(words), look=words_in(comma_tokens::type_small, wrap=true))
+        .words_runs(view::Live::By(fn() { [text::plain(words())] }), look=words_in(comma_tokens::type_small, wrap=true))
         .ink(view::Live::By(fn() { let c = colors(); if side == BubbleSide::Mine { c.text_white } else { c.text_primary } }))
       })
     })
@@ -749,7 +884,7 @@ pub fn task_status_spin(icon : view::View) -> Unit {
 /// tracking-[-0.14px]`, `hover:bg-sidebar-bg-item`, selected `bg-sidebar-bg-item`): its status glyph (`size-[18px]`),
 /// its title (`font-medium text-primary`, one line), `badges`, and its date (`text-quaternary`). A press opens it.
 /// `spins`: in progress, its glyph turns (task_status_spin); `end_room`: more end padding, kept for what its owner lays
-/// over its end. The node.
+/// over its end; `loop_glyph`: its Loop's glyph in its status's place. The node.
 pub fn task_list_item_node(
   parent : view::View,
   title : () -> String,
@@ -761,6 +896,7 @@ pub fn task_list_item_node(
   badges~ : (view::View) -> Unit = fn(_v : view::View) { () },
   spins~ : Bool = false,
   end_room~ : Double = 0.0,
+  loop_glyph? : LoopGlyph,
 ) -> view::View {
   let role = with_tracking(with_line(comma_tokens::type_small, tw(5.0)), -0.14 / comma_tokens::type_small.size)
   headless::button(parent, title, fn(_v : view::View) { press() }, fn(v : view::View, _b : headless::Button) -> Unit {
@@ -776,9 +912,15 @@ pub fn task_list_item_node(
     .cursor(view::Live::By(fn() { interactive_cursor() }))
     let _ = v.box(fn(main : view::View) -> Unit {
       let _ = main.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
-      let glyph = icon_node(main, status.glyph(), 18.0, fn() { status.look().1 })
-      if spins && status == TaskStatus::InProgress {
-        task_status_spin(glyph)
+      // (a Loop that does not run now stands for its Task: taskStatusIcon's `loopStop`, `loopStanding`)
+      match loop_glyph {
+        Some(g) => { let _ = loop_glyph_node(main, g, 18.0) }
+        None => {
+          let glyph = icon_node(main, status.glyph(), 18.0, fn() { status.look().1 })
+          if spins && status == TaskStatus::InProgress {
+            task_status_spin(glyph)
+          }
+        }
       }
       if unread {
         // (taskListItemDot: `size-2 rounded-full bg-utility-brand-400`)

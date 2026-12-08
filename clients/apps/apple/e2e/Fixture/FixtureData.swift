@@ -135,6 +135,10 @@ enum FixtureData {
         if index == 27 {
             return #"{"message_id":"message27","kind":"message","actor_type":"agent","content":[{"type":"text","text":"我已开始注册 Meta 官方 Muse 账号，进度在这里："},{"type":"conversation_ref","conversation_id":"inline-muse","title":"注册 Meta Muse","presentation":"inline","kind":"agent_task","status":"in_progress"},{"type":"text","text":" 完成后告诉你。Also a Latin line with "},{"type":"conversation_ref","conversation_id":"inline-review","title":"Review launch","presentation":"inline","kind":"agent_task","status":"in_progress"},{"type":"text","text":" inline."}]}"#
         }
+        if index == 28, ProcessInfo.processInfo.arguments.contains("--long-share-message") {
+            let longText = "History message 28. 一段用于验证长分享卡片预览与滚动效果的完整内容。\\n\\n第一部分：当用户在对话中选中较长的一段回复并点击分享为图片时，生成的卡片高度往往远超灵动岛下方到系统分享面板顶部的预览区高度。\\n\\n第二部分：如果直接按高度等比缩放，卡片会被压成极窄的细条，正文字号小到几乎无法辨认；而如果直接硬裁切，用户又看不到下半段内容与底部二维码。\\n\\n第三部分：保持卡片的可读宽度、将卡片框限制在上方安全区域内并支持原位上下滚动，同时在仍有隐藏内容的一侧叠加柔和纸面渐隐，这样既能看清每一行正文，又能一路滑到底部核对标题与二维码。\\n\\n第四部分：无论当前停在顶部还是滚动到中间位置，关闭分享面板时卡片都会沿 S 曲线平滑收窄并吸回灵动岛，保持完整一致的空间因果。\\n\\n第五部分：在系统分享面板保持展开的情况下，用户可以直接上下滑动上方预览卡片确认全文排版、上下文渐隐过渡与底部双平台下载码，确认无误后再点复制或保存图片，无需反复退出重来。"
+            return #"{"message_id":"message28","kind":"message","actor_type":"agent","content":[{"type":"text","text":"\#(longText)"}]}"#
+        }
         return #"{"message_id":"message\#(index)","kind":"message","actor_type":"agent","content":[{"type":"text","text":"History message \#(index). This is a reply in the Home conversation."}\#(reference)]}"#
     }
 

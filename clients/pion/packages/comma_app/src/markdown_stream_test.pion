@@ -1,0 +1,221 @@
+// A reply streaming in: at every chunk its blocks are those of the whole source read at once, whatever the source holds
+// and wherever its chunks end; a chunk at the foot of a long reply reads and makes the last of it alone.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "markdown"
+import "ui"
+import "view"
+
+fn mst_inlines(sb : StringBuilder, xs : Array[markdown::Inline]) -> Unit {
+  for x in xs {
+    match x {
+      markdown::Inline::Text(t) => sb.write_string("t<" + t + ">")
+      markdown::Inline::Code(t) => sb.write_string("c<" + t + ">")
+      markdown::Inline::SoftBreak => sb.write_string("s")
+      markdown::Inline::HardBreak => sb.write_string("h")
+      markdown::Inline::Emphasis(i) => { sb.write_string("em("); mst_inlines(sb, i); sb.write_string(")") }
+      markdown::Inline::Strong(i) => { sb.write_string("st("); mst_inlines(sb, i); sb.write_string(")") }
+      markdown::Inline::Strikethrough(i) => { sb.write_string("del("); mst_inlines(sb, i); sb.write_string(")") }
+      markdown::Inline::Link(u, t, i) => { sb.write_string("a<" + u + "|" + t + ">("); mst_inlines(sb, i); sb.write_string(")") }
+      markdown::Inline::Image(u, t, i) => { sb.write_string("img<" + u + "|" + t + ">("); mst_inlines(sb, i); sb.write_string(")") }
+      markdown::Inline::HtmlInline(t) => sb.write_string("html<" + t + ">")
+      _ => sb.write_string("?")
+    }
+  }
+}
+
+fn mst_block(sb : StringBuilder, b : markdown::Block) -> Unit {
+  match b {
+    markdown::Block::Paragraph(i) => { sb.write_string("P("); mst_inlines(sb, i); sb.write_string(")") }
+    markdown::Block::Heading(l, i) => { sb.write_string("H\{l}("); mst_inlines(sb, i); sb.write_string(")") }
+    markdown::Block::BlockQuote(bs) => { sb.write_string("Q("); for x in bs { mst_block(sb, x) }; sb.write_string(")") }
+    markdown::Block::CodeBlock(_, info, code) => sb.write_string("C<" + info + "|" + code + ">")
+    markdown::Block::List(start, _, items) => {
+      sb.write_string("L" + (match start { Some(n) => n.to_string(); None => "-" }) + "(")
+      for it in items {
+        sb.write_string("i" + (match it.checked { Some(true) => "x"; Some(false) => "o"; None => "" }) + "(")
+        for x in it.blocks { mst_block(sb, x) }
+        sb.write_string(")")
+      }
+      sb.write_string(")")
+    }
+    markdown::Block::Table(_, head, rows) => {
+      sb.write_string("T(")
+      for c in head { mst_inlines(sb, c.inlines); sb.write_string("|") }
+      for r in rows { sb.write_string("/"); for c in r { mst_inlines(sb, c.inlines); sb.write_string("|") } }
+      sb.write_string(")")
+    }
+    markdown::Block::ThematicBreak => sb.write_string("HR")
+    markdown::Block::HtmlBlock(t) => sb.write_string("HTML<" + t + ">")
+    _ => sb.write_string("?")
+  }
+}
+
+fn mst_said(bs : Array[markdown::Block]) -> String {
+  let sb = StringBuilder()
+  for b in bs {
+    mst_block(sb, b)
+    sb.write_string("\n")
+  }
+  sb.to_string()
+}
+
+// (the stream's blocks, a list's items put together again)
+fn mst_streamed(bs : Array[StreamBlock]) -> Array[markdown::Block] {
+  let out : Array[markdown::Block] = []
+  for b in bs {
+    match (b.joins, b.block, if out.length() > 0 { Some(out[out.length() - 1]) } else { None }) {
+      (true, markdown::Block::List(_, _, more), Some(markdown::Block::List(start, tight, items))) => {
+        let all = items.copy()
+        // (numbered on from the one before)
+        match (start, b.block) {
+          (Some(n), markdown::Block::List(Some(k), _, _)) => debug_assert(k == n + items.length().to_int64(), "numbered on: \{k}")
+          _ => ()
+        }
+        all.extend(more)
+        out[out.length() - 1] = markdown::Block::List(start, tight, all)
+      }
+      (true, _, _) => debug_assert(false, "an item after none")
+      _ => out.push(b.block)
+    }
+  }
+  out
+}
+
+fn mst_whole(src : String) -> String {
+  mst_said(markdown::parse_document(src, comma_ui::markdown_options()).blocks)
+}
+
+// (`src` in chunks of `step` bytes: the stream's blocks at each against the whole source's)
+fn mst_follows(label : String, src : String, step : Int) -> Unit {
+  let s = MarkdownStream::new()
+  let mut at = 0
+  while at < src.length() {
+    at = if at + step < src.length() { at + step } else { src.length() }
+    let part = src.slice(0, at)
+    let got = mst_streamed(s.blocks(part))
+    debug_assert(mst_said(got) == mst_whole(part), "\{label}: at \{at} of \{src.length()} by \{step}:\n\{part}\n--- streamed\n\{mst_said(got)}\n--- whole\n\{mst_whole(part)}")
+  }
+}
+
+let mst_pieces : Array[String] = [
+  "A paragraph with **bold** and `code`.\n", "# Heading\n", "\n", "\n", "\n", "1. one\n", "2. two\n", "- item\n", "  more of it\n", "    code\n",
+  "```py\n", "```\n", "~~~\n", "  ```\n", "x = a[1]: 2\n", "> quote\n", "lazy\n", "| a | b |\n", "|---|---|\n", "| 1 | [r] |\n", "---\n", "===\n", "***\n",
+  "[r]: https://e.com/a_b \"T \\\" & t\"\n", "see [r] and [R][] and [other]\n", "[other]: <x y>\n", "<div>\n", "</div>\n", "<!-- note\n", "-->\n", "<pre>\n", "</pre>\n",
+  "* star\n", "10) ten\n", "- [x] done\n", "> - in quote\n", "\t tab\n", "1\n", "-\n", "text\r\n", "- ```\n", "中文段落\n", "[r]: /second\n",
+]
+
+test "a reply streaming in: at every chunk its blocks are the whole source's, for sources of every kind of line" {
+  let mut seed = 7
+  let next = fn(n : Int) -> Int {
+    seed = (seed * 1103515 + 12345) & 0x3FFFFFFF
+    (seed >> 8) % n
+  }
+  for i in 0..<400 {
+    let sb = StringBuilder()
+    for _ in 0..<(6 + next(22)) {
+      sb.write_string(mst_pieces[next(mst_pieces.length())])
+    }
+    mst_follows("source \{i}", sb.to_string(), 1 + next(9))
+  }
+}
+
+test "a reply streaming in: words written over, not added to, are read anew" {
+  let s = MarkdownStream::new()
+  for src in ["one\n\ntwo\n\nthree\n\nfour", "one\n\ntwo\n\nthree\n\nfour\n\nfive", "One\n\ntwo\n\nthree", "", "a\n\nb"] {
+    let got = mst_streamed(s.blocks(src))
+    debug_assert(mst_said(got) == mst_whole(src), "read as it is now: " + src)
+  }
+}
+
+// (a long reply of what agents write: prose, lists, code, tables)
+fn mst_long(bytes : Int) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while sb.to_string().length() < bytes {
+    i += 1
+    sb.write_string("## Step \{i}\n\nThe build of step **\{i}** passed on every platform, and [its notes](https://example.com/\{i}) are drafted with `make notes`.\n\n- first point of \{i}\n- second point, a little longer than the first\n- third\n\n```ts\nexport function step\{i}(xs: number[]): number {\n  return xs[\{i}] ?? 0;\n}\n```\n\n| name | value |\n|---|---|\n| a | \{i} |\n| b | 2 |\n\n")
+  }
+  sb.to_string()
+}
+
+// (the words drawn, each with its place)
+fn mst_shown(t : ui::Tester) -> Array[String] {
+  let out : Array[String] = []
+  for d in t.drawn() {
+    if d.words != "" {
+      out.push("\{d.words} \{d.x.round().to_int()} \{d.y.round().to_int()} \{d.w.round().to_int()} \{d.h.round().to_int()}")
+    }
+  }
+  out
+}
+
+test "a chunk at the foot of a 60 KB list reads the last of its items alone" {
+  for ordered in [false, true] {
+    let sb = StringBuilder()
+    for i in 0..<900 {
+      sb.write_string((if ordered { "\{i + 1}. " } else { "- " }) + "point \{i}: the checks ran on every platform and their notes are drafted\n")
+    }
+    let mut src = sb.to_string()
+    let s = MarkdownStream::new()
+    let _ = s.blocks(src)
+    src = src + "x"
+    let _ = s.blocks(src)
+    let before = s.read
+    for k in 0..<60 {
+      src = src + (if k % 4 == 0 { "\n" + (if ordered { "\{900 + k}. " } else { "- " }) } else { " word\{k}" })
+      let _ = s.blocks(src)
+    }
+    debug_assert(s.read - before < 60 * 400, "60 chunks read \{s.read - before} bytes")
+  }
+}
+
+test "a chunk at the foot of a 70 KB reply reads and makes the last of it alone, and the reply ends as one read whole" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let long = mst_long(70000)
+  // (how much is read)
+  let s = MarkdownStream::new()
+  let _ = s.blocks(long)
+  debug_assert(s.read == long.length(), "a reply that stays as it is, read once: \{s.read}")
+  let _ = s.blocks(long + "More")
+  let before = s.read
+  let mut src = long + "More"
+  for k in 0..<40 {
+    src = src + " words of chunk \{k}" + (if k % 8 == 7 { ".\n\nMore" } else { "" })
+    let _ = s.blocks(src)
+  }
+  debug_assert(s.read - before < 40 * 1200, "40 chunks read \{s.read - before} bytes")
+  // (how much is made)
+  let m = comma_app_state::AppModel::new()
+  let load = fn(words : String) {
+    m.act(comma_app_state::AppAction::ChatLoaded("home", [
+      comma_app_state::Message::{ id: "u", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("Go")] },
+      comma_app_state::Message::{ id: "a", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown(words)] },
+    ]))
+  }
+  let page = fn() { ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0) }
+  load(long)
+  let t = page()
+  t.run_shown(800.0)
+  let mut at = 0
+  let end = "More of it.\n\n1. one\n2. two\n\n```sh\nls\n```\n\nThe **end** of the reply.\n"
+  while at < end.length() {
+    at = if at + 5 < end.length() { at + 5 } else { end.length() }
+    let made = md_blocks_made.v
+    load(long + end.slice(0, at))
+    t.run_shown(50.0)
+    debug_assert(md_blocks_made.v - made <= 6, "chunk to \{at} makes \{md_blocks_made.v - made} blocks")
+  }
+  t.run_shown(800.0)
+  let streamed = mst_shown(t)
+  t.dispose()
+  let whole = page()
+  whole.run_shown(1600.0)
+  let at_once = mst_shown(whole)
+  whole.dispose()
+  debug_assert(streamed == at_once, "drawn as one read whole:\n\{streamed.join("\n")}\n---\n\{at_once.join("\n")}")
+}

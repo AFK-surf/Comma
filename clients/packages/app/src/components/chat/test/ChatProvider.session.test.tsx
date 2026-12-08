@@ -63,11 +63,6 @@ vi.mock("../useWorkspaceChat", () => ({
   useWorkspaceChat: () => ({ state: workspaceChat.state }),
 }));
 
-vi.mock("../../home/HomeTasksRail", () => ({
-  HomeTasksRail: () => <div data-testid="home-tasks-section" />,
-  HomeTasksRailLoading: () => <div data-testid="home-tasks-section" />,
-}));
-
 vi.mock("../useWorkspaceSkills", () => ({
   useWorkspaceSkills: () => [],
 }));

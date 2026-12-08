@@ -12,7 +12,6 @@ import { Toaster } from "@comma/ui/components/toast";
 import { createContext, useContext, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { HomeRoute } from "../components/RouteScreens";
-import { setHomeDeskEnabled } from "../components/home/homeDeskPreference";
 import type { ChatMessage } from "@comma/core/chat";
 import {
   ChatSidebarProvider,
@@ -20,6 +19,8 @@ import {
   type ChatSidebarMailPreview,
 } from "../components/chat-sidebar/ChatSidebarContext";
 import { MailPreviewPanel } from "../components/chat-sidebar/MailPreviewPanel";
+import { requestScreenOnHome } from "../components/remote-screen/pendingScreen";
+import { RouterChatFloatingProvider } from "../components/router-floating/RouterChatFloatingContext";
 import { announceOnboardingHandoff } from "../components/onboarding/onboardingHandoff";
 import { useHoldOnboardingOpen } from "../components/onboarding/onboardingPresence";
 
@@ -162,18 +163,10 @@ vi.mock("../components/tasks/useWorkspaceTasks", async (importOriginal) => {
   };
 });
 
-vi.mock("../components/home/HomeTasksRail", () => ({
-  HomeTasksRail: () => (
-    <div data-comma-tasks-rail="live" data-testid="home-tasks-section" />
-  ),
-  HomeTasksRailLoading: () => (
-    <div data-comma-tasks-rail="loading" data-testid="home-tasks-section" />
-  ),
-}));
-
 vi.mock("../components/chat/ChatProvider", () => ({
   isStaleChatSessionError: () => false,
   useChatApi: () => harness.chatApi,
+  useHomeConversationTarget: () => harness.homeConversationTarget,
   useChatRegistry: () => ({
     beginAttempt: () => {
       const leases: { release(): void }[] = [];
@@ -276,7 +269,7 @@ const homeUi = (
 
 describe("HomeRoute startup draft", () => {
   beforeEach(() => {
-    setHomeDeskEnabled(false);
+    window.localStorage.clear();
     harness.activeWorkspace = null;
     analytics.begin.mockClear();
     analytics.finish.mockClear();
@@ -614,8 +607,8 @@ describe("HomeRoute startup draft", () => {
     await userEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(harness.retryWorkspaceChat).toHaveBeenCalledOnce();
     expect(harness.resolveWorkspaceChat).not.toHaveBeenCalled();
-    expect(screen.getByTestId("home-responsive-layout")).toContainElement(
-      screen.getByTestId("home-tasks-section")
+    expect(screen.getByTestId("home-desk-layout")).toContainElement(
+      screen.getByTestId("fp-deck-hemisphere")
     );
     expect(
       screen.queryByRole("heading", { name: "What do you want to do" })
@@ -767,23 +760,19 @@ describe("HomeRoute startup draft", () => {
     render(homeUi());
 
     expect(screen.getByRole("textbox", { name: "AI prompt" })).toBeVisible();
-    expect(screen.getByTestId("home-responsive-layout")).toContainElement(
+    expect(screen.getByTestId("home-desk-layout")).toContainElement(
       screen.getByRole("textbox", { name: "AI prompt" })
     );
   });
 
-  it("renders the complete Home composition while Workspace Chat reloads", () => {
+  it("renders the Two-Hemisphere Home composition while Workspace Chat reloads", () => {
     render(homeUi());
 
-    const homeLayout = screen.getByTestId("home-responsive-layout");
-    expect(homeLayout).toContainElement(screen.getByTestId("home-greet-rail"));
+    const homeLayout = screen.getByTestId("home-desk-layout");
+    expect(homeLayout).toContainElement(screen.getByTestId("fp-router-hemisphere"));
     expect(homeLayout).toContainElement(screen.getByTestId("chat-empty"));
     expect(homeLayout).toContainElement(screen.getByTestId("home-tasks-rail"));
-    expect(homeLayout).toContainElement(screen.getByTestId("home-tasks-section"));
-    expect(screen.getByTestId("home-tasks-section")).toHaveAttribute(
-      "data-comma-tasks-rail",
-      "live"
-    );
+    expect(homeLayout).toContainElement(screen.getByTestId("fp-deck-hemisphere"));
     expect(screen.getByRole("textbox", { name: "AI prompt" })).toBeEnabled();
     expect(
       screen.queryByRole("heading", { name: "What do you want to do" })
@@ -838,12 +827,8 @@ describe("HomeRoute startup draft", () => {
     );
     expect(harness.homeConversationTarget).toBeUndefined();
     expect(screen.getByRole("textbox", { name: "AI prompt" })).toBeVisible();
-    expect(screen.getByTestId("home-responsive-layout")).toContainElement(
-      screen.getByTestId("home-tasks-section")
-    );
-    expect(screen.getByTestId("home-tasks-section")).toHaveAttribute(
-      "data-comma-tasks-rail",
-      "loading"
+    expect(screen.getByTestId("home-desk-layout")).toContainElement(
+      screen.getByTestId("fp-deck-hemisphere")
     );
     expect(await screen.findByTestId("workspace-resolution")).toHaveTextContent(
       "No workspace is available for chat."
@@ -872,15 +857,11 @@ describe("HomeRoute startup draft", () => {
 
     render(homeUi());
 
-    const homeLayout = screen.getByTestId("home-responsive-layout");
-    expect(homeLayout).toContainElement(screen.getByTestId("home-greet-rail"));
+    const homeLayout = screen.getByTestId("home-desk-layout");
+    expect(homeLayout).toContainElement(screen.getByTestId("fp-router-hemisphere"));
     expect(homeLayout).toContainElement(screen.getByTestId("chat-empty"));
     expect(homeLayout).toContainElement(screen.getByTestId("home-tasks-rail"));
-    expect(homeLayout).toContainElement(screen.getByTestId("home-tasks-section"));
-    expect(screen.getByTestId("home-tasks-section")).toHaveAttribute(
-      "data-comma-tasks-rail",
-      state.status === "unauthorized" ? "loading" : "live"
-    );
+    expect(homeLayout).toContainElement(screen.getByTestId("fp-deck-hemisphere"));
     expect(await screen.findByTestId("workspace-resolution")).toHaveTextContent(
       feedback
     );
@@ -923,15 +904,15 @@ describe("HomeRoute startup draft", () => {
       "Chat is temporarily unavailable"
     );
     expect(screen.queryByText("Workspace revalidation failed")).toBeNull();
-    expect(screen.getByTestId("home-responsive-layout")).toContainElement(
-      screen.getByTestId("home-tasks-section")
+    expect(screen.getByTestId("home-desk-layout")).toContainElement(
+      screen.getByTestId("fp-deck-hemisphere")
     );
 
     await userEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(harness.retryWorkspaceChat).toHaveBeenCalledOnce();
   });
 
-  it("renders the complete Home composition before the first message", () => {
+  it("renders the Two-Hemisphere Home composition before the first message", () => {
     harness.chatState = readyState();
     harness.conversationState.status = "ready";
     harness.conversationState.errorKind = undefined;
@@ -940,10 +921,11 @@ describe("HomeRoute startup draft", () => {
 
     render(homeUi());
 
-    const homeLayout = screen.getByTestId("home-responsive-layout");
-    expect(homeLayout).toContainElement(screen.getByTestId("home-greet-rail"));
+    const homeLayout = screen.getByTestId("home-desk-layout");
+    expect(homeLayout).toContainElement(screen.getByTestId("fp-router-hemisphere"));
     expect(homeLayout).toContainElement(screen.getByTestId("chat-empty"));
     expect(homeLayout).toContainElement(screen.getByTestId("home-tasks-rail"));
+    expect(homeLayout).toContainElement(screen.getByTestId("fp-deck-hemisphere"));
     expect(screen.queryByRole("button", { name: "Full-access" })).toBeNull();
     expect(screen.getByRole("button", { name: "Voice input" })).toBeVisible();
     expect(
@@ -951,7 +933,7 @@ describe("HomeRoute startup draft", () => {
     ).toBeNull();
   });
 
-  it("hides the Routine left rail in a Team workspace so Home stays two-column", () => {
+  it("keeps the Two-Hemisphere layout in a Team workspace without personal briefing", () => {
     harness.activeWorkspace = {
       groupId: "grp_team",
       id: "ws_team",
@@ -967,7 +949,7 @@ describe("HomeRoute startup draft", () => {
 
     render(homeUi("ws_team"));
 
-    const homeLayout = screen.getByTestId("home-responsive-layout");
+    const homeLayout = screen.getByTestId("home-desk-layout");
     expect(screen.queryByTestId("home-greet-rail")).toBeNull();
     expect(homeLayout).toContainElement(screen.getByTestId("chat-empty"));
     expect(homeLayout).toContainElement(screen.getByTestId("home-tasks-rail"));
@@ -1039,6 +1021,7 @@ describe("HomeRoute default Two-Hemisphere Home", () => {
     harness.workspaceTasks = null;
     harness.chatState = readyState();
     harness.chatApi = {};
+    harness.homeConversationTarget = undefined;
     harness.homeConversationTarget = undefined;
     harness.conversationState.activity = undefined;
     harness.conversationState.assistantDraft = undefined;
@@ -1448,6 +1431,48 @@ describe("HomeRoute default Two-Hemisphere Home", () => {
         topic: "linkPreview",
         workspace: "wsp_chat",
       });
+    });
+  });
+
+  it("opens a pending device screen on floating Home even before the floating Router has opened", async () => {
+    harness.homeConversationTarget = {
+      conversationId: "cnv_home",
+      groupId: "grp_home",
+      workspaceId: "wsp_chat",
+    };
+    const core = createScriptedCore({
+      values: () => undefined,
+    });
+    let latestScreens: readonly { device: string; workspaceId: string }[] = [];
+    function SidebarScreenObserver() {
+      const screenPages = useChatSidebar().activeSession?.screenPages ?? [];
+      latestScreens = screenPages.map((entry) => ({
+        device: entry.device,
+        workspaceId: entry.workspaceId,
+      }));
+      return null;
+    }
+
+    requestScreenOnHome({
+      apps: ["Finder"],
+      device: "dev_mac_1",
+      target: "display",
+      workspaceId: "wsp_chat",
+    });
+
+    render(
+      core.wrap(
+        <RouterChatFloatingProvider enabled>
+          <ChatSidebarProvider>
+            <HomeRoute workspaceId="wsp_chat" />
+            <SidebarScreenObserver />
+          </ChatSidebarProvider>
+        </RouterChatFloatingProvider>
+      )
+    );
+
+    await waitFor(() => {
+      expect(latestScreens).toEqual([{ device: "dev_mac_1", workspaceId: "wsp_chat" }]);
     });
   });
 });

@@ -141,23 +141,23 @@ describe("SidebarChrome", () => {
   it("re-renders only the two links a page switch moves between", async () => {
     const router = renderRail();
     const home = await screen.findByRole("link", { name: "Home" });
-    const inbox = screen.getByRole("link", { name: "Inbox" });
+    const drive = screen.getByRole("link", { name: "Drive" });
     expect(home).toHaveAttribute("aria-current", "page");
 
     railRenders.length = 0;
-    await act(() => router.navigate({ to: "/inbox" }));
+    await act(() => router.navigate({ to: "/drive" }));
 
-    expect(inbox).toHaveAttribute("aria-current", "page");
+    expect(drive).toHaveAttribute("aria-current", "page");
     expect(home).not.toHaveAttribute("aria-current");
-    expect(new Set(railRenders)).toEqual(new Set(["/", "/inbox"]));
+    expect(new Set(railRenders)).toEqual(new Set(["/", "/drive"]));
   });
 
   it("navigates on a press unless the link is already the current page", async () => {
     const router = renderRail();
-    await act(() => router.navigate({ to: "/inbox" }));
+    await act(() => router.navigate({ to: "/drive" }));
     const navigate = vi.spyOn(router, "navigate");
 
-    await userEvent.click(screen.getByRole("link", { name: "Inbox" }));
+    await userEvent.click(screen.getByRole("link", { name: "Drive" }));
     expect(navigate).not.toHaveBeenCalled();
 
     await userEvent.click(screen.getByRole("link", { name: "Tasks" }));

@@ -2,7 +2,6 @@ import { useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
 import { XIcon } from "@comma/ui/components/icons";
 import { cx } from "@comma/ui/components/utils";
-import { registerToastObstructionTarget } from "@comma/ui/components/toast";
 import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import {
@@ -11,6 +10,7 @@ import {
 } from "../commaClientSettings";
 import { commaDesktopDownloadUrl } from "../DesktopAppPrompt";
 import { OnboardingSwap } from "../onboarding/OnboardingCard";
+import { useCommaSidebar } from "../sidebar/SidebarContext";
 import { openNativePlatformExternalUrl } from "../../nativePlatformActions";
 import { WebIntroMotion, layerPosition, type WebIntroScene } from "./WebIntroMotion";
 
@@ -44,13 +44,11 @@ const tips: readonly WebIntroTip[] = [
 ];
 
 /**
- * The web's first-launch introduction: a small card in the window's
- * bottom-right corner that walks through a few things Comma does, one tip at
- * a time. It takes the place of the desktop onboarding, which the web does
- * not show, and leaves the product usable around it: it rests above the
- * composer's line, so a narrow window or an open right sidebar never puts it
- * over the composer. It shares the toast stack's corner, so it steps left of
- * an open right sidebar the same way.
+ * The web's first-launch introduction: a small card in the content panel's
+ * bottom-left corner (beside the icon rail) that walks through a few things
+ * Comma does, one tip at a time. It takes the place of the desktop onboarding,
+ * which the web does not show, and leaves the product usable around it without
+ * competing with the floating Router or bottom-right toast stack.
  *
  * It shares the onboarding's per-device record: an account that finished
  * either one does not see it, closing it on any tip records it, and the
@@ -60,6 +58,7 @@ const tips: readonly WebIntroTip[] = [
 export function WebIntroCard({ userId }: { userId: string }) {
   const m = useCommaMessages();
   const navigate = useNavigate();
+  const { collapsed: sidebarCollapsed } = useCommaSidebar();
   const { settings, update } = useCommaClientSettings();
   const settingsPending = useCommaClientSettingsPending();
   const [index, setIndex] = useState(0);
@@ -74,14 +73,12 @@ export function WebIntroCard({ userId }: { userId: string }) {
   const completedUserIds = settings.onboardingCompletedUserIds;
   const completed = completedUserIds.includes(userId);
 
-  // Reads the live obstruction through `--comma-toast-obstruction-right` set on
-  // the card (see `toastObstruction`), and remembers where focus came from
-  // each time it enters the card. A callback ref, because the card mounts only
-  // once settings have loaded and unmounts when it is closed.
+  // Remembers where focus came from each time it enters the card. A callback
+  // ref, because the card mounts only once settings have loaded and unmounts
+  // when it is closed.
   const attachCard = useCallback((card: HTMLElement | null) => {
     if (!card) return undefined;
     cardRef.current = card;
-    const release = registerToastObstructionTarget(card);
     const rememberReturn = (event: FocusEvent) => {
       const from = event.relatedTarget;
       if (from instanceof Node && card.contains(from)) return;
@@ -91,7 +88,6 @@ export function WebIntroCard({ userId }: { userId: string }) {
     return () => {
       card.removeEventListener("focusin", rememberReturn);
       cardRef.current = null;
-      release();
     };
   }, []);
 
@@ -147,8 +143,11 @@ export function WebIntroCard({ userId }: { userId: string }) {
       aria-hidden={leaving || undefined}
       aria-label={m.web_intro_label()}
       className={cx(
-        "fixed right-[calc(var(--spacing-3xl)+var(--comma-toast-obstruction-right,0px))] bottom-8xl z-40",
-        "flex w-[var(--container-xxs)] max-w-[calc(100vw-var(--comma-toast-obstruction-right,0px)-var(--spacing-3xl)*2)] flex-col gap-lg",
+        "fixed bottom-3xl z-40",
+        sidebarCollapsed
+          ? "left-3xl max-w-[calc(100vw-var(--spacing-3xl)*2)]"
+          : "left-[calc(68px+var(--spacing-2xl))] max-w-[calc(100vw-68px-var(--spacing-2xl)*2)]",
+        "flex w-[var(--container-xxs)] flex-col gap-lg",
         "comma-web-intro-card rounded-2xl bg-popup-secondary p-md"
       )}
       data-leaving={leaving || undefined}

@@ -17,7 +17,7 @@ import { unreadableDir, unreadableDirMessage } from "../ops/files.ts";
 import { log } from "../ops/log.ts";
 import { formatMemSummary, getOomReader, isOomExitMessage, isProcessOomAttributedMessage, oomKillDelta } from "../ops/oom.ts";
 import { tr, stationLang } from "../ops/i18n.ts";
-import type { PostFrom } from "./chat.ts";
+import type { PostFrom, TurnFailure } from "./chat.ts";
 
 /// How an agent ended its turn (chat_post / chat_state `kind`).
 export type DeclaredState = { kind: "all_done" } | { kind: "need_help" } | { kind: "waiting"; seconds: number };
@@ -1144,11 +1144,11 @@ export class SessionActor {
         if (store.pendingMessages(this.key).length > 0) return this.pump();
         return this.startTurn("resume", GO_ON_AFTER_SPENT);
       }
-      await this.notice(failureNotice(outcome), this.profile);
+      await this.notice(failureNotice(outcome), this.profile, { session: this.key, turnFailed: "rate_limit" });
     } else if (outcome.kind === "failed") {
       this.nudges = 0;
       // A sign-in that failed is its profile's: the notice points there.
-      await this.notice(failureNotice(outcome, oomInfo), outcome.reason === "auth" ? this.profile : null);
+      await this.notice(failureNotice(outcome, oomInfo), outcome.reason === "auth" ? this.profile : null, { session: this.key, turnFailed: turnFailure(outcome, oomInfo) });
     } else if (outcome.kind === "aborted") {
       this.nudges = 0;
       if (stopRequested && !quiet) await this.notice(t("station.notice.stopped"));
@@ -1175,7 +1175,7 @@ export class SessionActor {
       return this.startTurn("nudge", NUDGE);
     }
     this.nudges = 0;
-    await this.notice(`⚠️ ${t("station.notice.noResult")}`);
+    await this.notice(`⚠️ ${t("station.notice.noResult")}`, null, { session: this.key, turnFailed: "no_result" });
   }
 
   /// Stopped while it waits: the wait ends, and so does the work that would bring it back (session.rs `stop_waiting`).
@@ -1306,6 +1306,13 @@ function failureNotice(outcome: TurnOutcome, oom: { memory: string } | null = nu
   }
   const key = outcome.reason === "auth" ? "auth" : outcome.reason === "rate_limit" ? "rateLimit" : outcome.reason === "exited" ? "exited" : "failed";
   return `⚠️ ${t(`station.notice.${key}`, { error: outcome.message })}`;
+}
+
+/// Which way a turn failed, as its notice says it (`failureNotice`), for the Task's host.
+function turnFailure(outcome: TurnOutcome, oom: { memory: string } | null): TurnFailure {
+  if (outcome.kind !== "failed") return "failed";
+  if (outcome.reason === "exited") return oom !== null ? "oom" : "exited";
+  return outcome.reason === "auth" ? "auth" : outcome.reason === "rate_limit" ? "rate_limit" : "failed";
 }
 
 /// Who wrote a message, as a creator reference: their email on the page, canonical person ID on Task surface, or Slack user through its connect.

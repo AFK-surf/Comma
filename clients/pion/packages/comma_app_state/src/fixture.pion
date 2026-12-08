@@ -331,9 +331,36 @@ pub fn stamp(ms : Int64) -> String {
 }
 
 ///|
+/// A Drive file's last change (DriveFileList.tsx: `formatDate(…, { dateStyle: "medium", timeStyle: "short", hourCycle:
+/// "h23" })`) on this machine's clock (`set_local_offset`), with its year: "Dec 7, 2026, 08:30", or in Chinese
+/// "2026年12月7日 08:30".
+pub fn drive_stamp(ms : Int64, zh : Bool) -> String {
+  let local = local_ms(ms)
+  let (y, m, d) = civil(day_of(local))
+  let clock = time_of_day(local, true)
+  if zh {
+    "\{y}年\{m}月\{d}日 " + clock
+  } else {
+    "\{short_date(local)}, \{y}, " + clock
+  }
+}
+
+///|
+/// The same change in the modified column below `@xl` (`dateStyle: "short"`): "12/7/26", or in Chinese "2026/12/7".
+pub fn drive_stamp_short(ms : Int64, zh : Bool) -> String {
+  let (y, m, d) = civil(day_of(local_ms(ms)))
+  if zh {
+    "\{y}/\{m}/\{d}"
+  } else {
+    let yy = y % 100L
+    "\{m}/\{d}/" + (if yy < 10L { "0\{yy}" } else { "\{yy}" })
+  }
+}
+
+///|
 /// A chat message's time label (ConversationTimestamp.tsx, messageTimestamp.ts `formatConversationTimestamp`) on this
 /// machine's clock, `now` the moment it is read at: today "Today 9:46 AM" / "今天 09:46"; another day "Dec 6, 9:46 AM"
-/// / "12月6日 09:46" (and the year where it is not this one's: "Dec 6, 2025, 9:46 AM" / "2025年12月6日 09:46").
+/// / "12月6日 09:46", another year's too (its `formatDate` asks for no year).
 pub fn message_stamp(ms : Int64, now : Int64, zh : Bool) -> String {
   let local = local_ms(ms)
   let today = day_of(local_ms(now))
@@ -342,12 +369,424 @@ pub fn message_stamp(ms : Int64, now : Int64, zh : Bool) -> String {
   if day == today {
     return (if zh { "今天 " } else { "Today " }) + clock
   }
-  let (y, m, d) = civil(day)
-  let (this_year, _, _) = civil(today)
+  let (_y, m, d) = civil(day)
   if zh {
-    (if y != this_year { "\{y}年" } else { "" }) + "\{m}月\{d}日 " + clock
+    "\{m}月\{d}日 " + clock
   } else {
     let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-    "\{names[m - 1]} \{d}, " + (if y != this_year { "\{y}, " } else { "" }) + clock
+    "\{names[m - 1]} \{d}, " + clock
+  }
+}
+
+// --- What a Task's card wears beside its title, and its Loop -----------------------------------------------------------
+
+///|
+/// What wakes a Loop (core contract.ts TaskLoopCadence): every so many minutes, a cron (its five fields, its time
+/// zone) or the events it waits for; `NoCadence` none said, or one this client cannot read.
+#derive(Eq, Debug)
+pub enum LoopCadence {
+  NoCadence
+  EveryMinutes(Int)
+  Cron(String, String)
+  Events(String)
+}
+
+///|
+/// A Loop Task's Loop as its card reads it (core contract.ts TaskLoop): its state (pending | active | paused |
+/// ended), why it is paused or ended where that is known ("" else), what wakes it, and when it runs next (Unix ms; 0
+/// not said).
+#derive(Eq, Debug)
+pub struct TaskLoop {
+  state : String
+  reason : String
+  cadence : LoopCadence
+  next_run_ms : Int64
+}
+
+///|
+/// A coding Task's pull request as its card shows it (taskChips.tsx TaskPullRequest): its number, its state (open |
+/// draft | merged | closed) and the page it opens.
+#derive(Eq, Debug)
+pub struct TaskPull {
+  number : Int
+  state : String
+  url : String
+}
+
+///|
+/// What a Task's card and row wear beside its title (useTaskBadges.tsx LoadedTask, useWorkspaceTasks.ts
+/// TaskViewModel): `activity` its status as the server says it; its label ids; where it was asked for ("" not said);
+/// its pull request; its Loop; the people a Task together was started with (their User ids, the first of them) and
+/// how many it has (0: not one); the Monoid station's workspace it runs on (Some(""): one not named); who sent the
+/// request it came from ("" none) and their User id ("" not said); when it was made (ms since 1970, 0 not said); the
+/// client it was asked from (`client_platform`: macos | windows | linux | ios | android | web | unknown; "" none).
+#derive(Eq, Debug)
+pub struct TaskMeta {
+  id : String
+  activity : String
+  labels : Array[String]
+  origin : String
+  pull : Option[TaskPull]
+  repeats : Option[TaskLoop]
+  together : Array[String]
+  together_count : Int
+  runs_on : Option[String]
+  requested_by : String
+  requested_by_id : String
+  created_ms : Int64
+  client_platform : String
+}
+
+///|
+/// The Task list's read as the Tasks page shows it (TaskWorkspace.tsx `loading`, `loadError`, `loadMoreError`):
+/// `loading` while its first read has nothing to show yet; `error` why its last read failed ("" it did not);
+/// `more_failed` once its next page's read failed, until that is asked again.
+#derive(Eq, Debug)
+pub struct TasksLoad {
+  loading : Bool
+  error : String
+  more_failed : Bool
+}
+
+///|
+/// The list read, nothing failed.
+pub let tasks_load_none : TasksLoad = TasksLoad::{ loading: false, error: "", more_failed: false }
+
+///|
+/// What `id`'s card wears, of `metas`.
+pub fn task_meta(metas : Array[TaskMeta], id : String) -> Option[TaskMeta] {
+  for x in metas {
+    if x.id == id {
+      return Some(x)
+    }
+  }
+  None
+}
+
+///|
+/// A Loop's trigger type (taskLoopLabels.ts taskLoopTriggerType): `event_triggered`, `scheduled`, or `unknown` for a
+/// cadence this client cannot read.
+pub fn loop_trigger(c : LoopCadence) -> String {
+  match c {
+    LoopCadence::Events(_) => "event_triggered"
+    LoopCadence::Cron(_, _) | LoopCadence::EveryMinutes(_) => "scheduled"
+    LoopCadence::NoCadence => "unknown"
+  }
+}
+
+///|
+/// A paused Loop stopped on an error (taskLoopLabels.ts taskLoopStoppedOnError): its program failed or exited, or
+/// its wakes cannot reach the Task; not one paused by a person, a limit or a wait.
+pub fn loop_stopped_on_error(reason : String) -> Bool {
+  reason == "failed" || reason == "exited" || reason == "undeliverable"
+}
+
+///|
+/// How a cron repeats, folded into the plain pattern it is (core contract.ts TaskRecurrencePattern): an interval of
+/// minutes; each hour at a minute; each day, each weekday, the named days of the week (0 Sunday) or a day of the
+/// month at an hour and minute; `Custom` one no pattern names.
+#derive(Eq, Debug)
+pub enum Recurrence {
+  Interval(Int)
+  Hourly(Int)
+  Daily(Int, Int)
+  Weekdays(Int, Int)
+  Weekly(Array[Int], Int, Int)
+  Monthly(Int, Int, Int)
+  Custom
+}
+
+// (the cron's fields: its words apart at spaces and tabs)
+fn cron_fields(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut from = -1
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let space = c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D
+    if space {
+      if from >= 0 {
+        out.push(s.slice(from, i).to_string())
+        from = -1
+      }
+    } else if from < 0 {
+      from = i
+    }
+  }
+  if from >= 0 {
+    out.push(s.slice(from, s.length()).to_string())
+  }
+  out
+}
+
+// (ASCII letters lowered)
+fn lowered(s : String) -> String {
+  let b = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 0x41 && c <= 0x5A {
+      b.write_string(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z"][c - 0x41])
+    } else {
+      b.write_string(s.slice(i, i + 1).to_string())
+    }
+  }
+  b.to_string()
+}
+
+// (`number`: a whole number of one or two digits in `min`…`max`)
+fn cron_number(field : String, min : Int, max : Int) -> Option[Int] {
+  if field.length() < 1 || field.length() > 2 {
+    return None
+  }
+  let mut n = 0
+  for i in 0..<field.length() {
+    let c = field.code_unit_at(i)
+    if c < 0x30 || c > 0x39 {
+      return None
+    }
+    n = n * 10 + (c - 0x30)
+  }
+  if n >= min && n <= max { Some(n) } else { None }
+}
+
+// (`step`: `*` stepped by N where N divides `period` evenly: N)
+fn cron_step(field : String, period : Int) -> Option[Int] {
+  if !field.starts_with("*/") {
+    return None
+  }
+  match cron_number(field.slice(2, field.length()).to_string(), 1, 99) {
+    Some(n) if n < period && period % n == 0 => Some(n)
+    _ => None
+  }
+}
+
+fn cron_weekday(token : String) -> Option[Int] {
+  let names = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+  let t = lowered(token)
+  for i, n in names {
+    if n == t {
+      return Some(i)
+    }
+  }
+  cron_number(token, 0, 7)
+}
+
+// (`weekdays`: days and ranges of days (0 or 7 Sunday, or names), sorted, each once)
+fn cron_weekdays(field : String) -> Option[Array[Int]] {
+  let on = [false, false, false, false, false, false, false]
+  for part in field.split(",") {
+    let bounds = part.to_string().split("-")
+    if bounds.length() > 2 || bounds.length() == 0 {
+      return None
+    }
+    let from = cron_weekday(bounds[0].to_string())?
+    let to = cron_weekday(bounds[bounds.length() - 1].to_string())?
+    if from > to {
+      return None
+    }
+    for d in from..=to {
+      on[d % 7] = true
+    }
+  }
+  let out : Array[Int] = []
+  for d, x in on {
+    if x {
+      out.push(d)
+    }
+  }
+  Some(out)
+}
+
+///|
+/// How `cron` (five fields, or a macro such as `@daily`) repeats (core comma/task-loop.ts cronPattern).
+pub fn cron_recurrence(cron : String) -> Recurrence {
+  let named = match lowered(cron.trim(" ").to_string()) {
+    "@hourly" => "0 * * * *"
+    "@daily" | "@midnight" => "0 0 * * *"
+    "@weekly" => "0 0 * * 0"
+    "@monthly" => "0 0 1 * *"
+    _ => cron
+  }
+  let f = cron_fields(named)
+  if f.length() != 5 || f[3] != "*" {
+    return Recurrence::Custom
+  }
+  let every_day = f[2] == "*" && f[4] == "*"
+  match cron_step(f[0], 60) {
+    Some(n) => return if every_day && f[1] == "*" { Recurrence::Interval(n) } else { Recurrence::Custom }
+    None => ()
+  }
+  let minute = match cron_number(f[0], 0, 59) {
+    Some(n) => n
+    None => return Recurrence::Custom
+  }
+  match (if f[1] == "*" { Some(1) } else { cron_step(f[1], 24) }) {
+    Some(n) => {
+      if !every_day {
+        return Recurrence::Custom
+      }
+      return if n == 1 { Recurrence::Hourly(minute) } else { Recurrence::Interval(n * 60) }
+    }
+    None => ()
+  }
+  let hour = match cron_number(f[1], 0, 23) {
+    Some(n) => n
+    None => return Recurrence::Custom
+  }
+  if f[2] != "*" {
+    // (a day of the month and days of the week both named: either fires, no plain pattern)
+    return match (if f[4] == "*" { cron_number(f[2], 1, 31) } else { None }) {
+      Some(day) => Recurrence::Monthly(day, hour, minute)
+      None => Recurrence::Custom
+    }
+  }
+  let days = if f[4] == "*" {
+    [0, 1, 2, 3, 4, 5, 6]
+  } else {
+    match cron_weekdays(f[4]) {
+      Some(ds) => ds
+      None => return Recurrence::Custom
+    }
+  }
+  if days.length() == 7 {
+    Recurrence::Daily(hour, minute)
+  } else if days == [1, 2, 3, 4, 5] {
+    Recurrence::Weekdays(hour, minute)
+  } else {
+    Recurrence::Weekly(days, hour, minute)
+  }
+}
+
+///|
+/// The minute past the hour of a stepped-hour cron ("15 */2 * * *": 15), 0 where its first field is not one
+/// (taskLoopLabels.ts steppedHourMinute).
+pub fn cron_minute(cron : String) -> Int {
+  let f = cron_fields(cron)
+  if f.length() == 0 {
+    return 0
+  }
+  cron_number(f[0], 0, 59).unwrap_or(0)
+}
+
+///|
+/// A wall clock's time of day as the language spoken writes it (`formatDate(…, { hour: "numeric", minute:
+/// "2-digit" })`): "9:00 AM", or in Chinese "09:00".
+pub fn wall_time(hour : Int, minute : Int, zh : Bool) -> String {
+  time_of_day(hour.to_int64() * 3600000L + minute.to_int64() * 60000L, zh)
+}
+
+///|
+/// "Jul 4, 9:00 AM" for a moment on this machine's clock, or in Chinese "7月4日 09:00": when a Loop runs next
+/// (taskLoopLabels.ts taskLoopStanding `nextRunText`).
+pub fn next_run_stamp(ms : Int64, zh : Bool) -> String {
+  let local = local_ms(ms)
+  if zh {
+    let (_, m, d) = civil(day_of(local))
+    "\{m}月\{d}日 " + time_of_day(local, true)
+  } else {
+    short_date(local) + ", " + time_of_day(local, false)
+  }
+}
+
+///|
+/// An Always-On lease's end with its time (CodingKeepaliveDialog.tsx: `formatDate(…, { month: "short", day: "numeric",
+/// hour: "2-digit", minute: "2-digit" })`) on this machine's clock: "Jan 8, 09:30 AM", or in Chinese "1月8日 09:30".
+pub fn keepalive_stamp(ms : Int64, zh : Bool) -> String {
+  let local = local_ms(ms)
+  if zh {
+    let (_, m, d) = civil(day_of(local))
+    return "\{m}月\{d}日 " + time_of_day(local, true)
+  }
+  let minutes = (local - day_of(local) * 86400000L) / 60000L
+  let h24 = (minutes / 60L).to_int()
+  let mm = (minutes % 60L).to_int()
+  let h12 = if h24 % 12 == 0 { 12 } else { h24 % 12 }
+  short_date(local) + ", " + (if h12 < 10 { "0\{h12}" } else { "\{h12}" }) + ":" + (if mm < 10 { "0\{mm}" } else { "\{mm}" }) + (if h24 < 12 { " AM" } else { " PM" })
+}
+
+///|
+/// The composer's words naming these Tasks (title, conversation id) for the Comma assistant after what it already
+/// holds (taskMentions.ts taskMentionsDraft): a space where the draft does not end in one, a
+/// `[title](comma:task/<id>)` each, a space between, and one after so the person's own words follow on.
+pub fn task_mentions_draft(tasks : Array[(String, String)], draft : String) -> String {
+  if tasks.length() == 0 {
+    return draft
+  }
+  let b = StringBuilder::new()
+  b.write_string(draft)
+  if draft != "" {
+    let last = draft.code_unit_at(draft.length() - 1)
+    if last != 0x20 && last != 0x0A && last != 0x09 && last != 0x0D {
+      b.write_string(" ")
+    }
+  }
+  for i, t in tasks {
+    if i > 0 {
+      b.write_string(" ")
+    }
+    b.write_string(task_mention_text(t.0, t.1))
+  }
+  b.write_string(" ")
+  b.to_string()
+}
+
+///|
+/// The preference the Tasks view last chosen is kept under (tasksSearch.ts `comma.tasks.view`).
+pub let tasks_view_pref : String = "tasksView"
+
+///|
+/// Legacy/React storage key for the Tasks view (`comma.tasks.view`).
+pub let tasks_view_legacy_pref : String = "comma.tasks.view"
+
+///|
+/// A Tasks view as it is kept (`inbox`, `feed`, `list`, `board`).
+pub fn tasks_view_name(v : TasksView) -> String {
+  match v {
+    TasksView::Inbox => "inbox"
+    TasksView::Feed => "feed"
+    TasksView::List => "list"
+    TasksView::Board => "board"
+  }
+}
+
+///|
+/// Parse a persisted or URL Tasks view name (`inbox`, `feed`, `list`, `board`).
+pub fn tasks_view_of(raw : String) -> Option[TasksView] {
+  match raw {
+    "inbox" => Some(TasksView::Inbox)
+    "feed" => Some(TasksView::Feed)
+    "list" => Some(TasksView::List)
+    "board" => Some(TasksView::Board)
+    _ => None
+  }
+}
+
+///|
+/// Whether the preferences contain a valid stored Tasks view (`tasksView` takes precedence over legacy `comma.tasks.view`).
+pub fn tasks_view_stored(prefs : Array[(String, String)]) -> Option[TasksView] {
+  for p in prefs {
+    if p.0 == tasks_view_pref {
+      match tasks_view_of(p.1) {
+        Some(v) => return Some(v)
+        None => ()
+      }
+    }
+  }
+  for p in prefs {
+    if p.0 == tasks_view_legacy_pref {
+      match tasks_view_of(p.1) {
+        Some(v) => return Some(v)
+        None => ()
+      }
+    }
+  }
+  None
+}
+
+///|
+/// The Tasks view the preferences keep, `or` where they keep none.
+pub fn tasks_view_kept(prefs : Array[(String, String)], or : TasksView) -> TasksView {
+  match tasks_view_stored(prefs) {
+    Some(v) => v
+    None => or
   }
 }

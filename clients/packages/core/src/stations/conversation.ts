@@ -53,6 +53,7 @@ import {
   stripCommaProtocolMarkers,
 } from "../chat/model/protocol.ts";
 import { decodeUserMessage, userParts } from "../chat/model/userMessageText.ts";
+import { STATION_RUNTIME_VENDORS } from "../chat/model/taskRunOptions.ts";
 import type {
   ConversationHolder,
   HostedConversations,
@@ -67,6 +68,11 @@ export type ConversationTarget = {
 };
 
 const IMAGE = /\.(png|jpe?g|gif|webp|heic|heif|avif|bmp|tiff?)$/i;
+
+const runtimeVendor = (runtime: string | null | undefined): string | undefined =>
+  runtime && runtime in STATION_RUNTIME_VENDORS
+    ? STATION_RUNTIME_VENDORS[runtime as keyof typeof STATION_RUNTIME_VENDORS]
+    : undefined;
 
 const unsupported = (what: string) =>
   new CoreError("unsupported", `A Task on a machine cannot ${what}.`);
@@ -178,10 +184,15 @@ export class StationConversations
     const chat = this.#chats.value(at);
     const draft = this.#composer.draft(at);
     const account = this.#ctx.session.current();
+    const session = this.#ctx.session.value();
+    const userId =
+      account?.userId ?? (session.phase === "signed_in" ? session.userId : undefined);
     const listed = account
       ? this.#tasks.task(account, target.workspace, target.conversation)
       : null;
-    const messages = chat.messages.flatMap((m) => this.#message(m, chat.messages));
+    const messages = chat.messages.flatMap((m) =>
+      this.#message(m, chat.messages, userId)
+    );
     const open = new Set(
       chat.messages.flatMap((m) => (m.card && !m.cardState?.resolved ? [m.seq] : []))
     );
@@ -255,24 +266,28 @@ export class StationConversations
       ...(chat.runsOn
         ? { taskRun: this.#elsewhere(target.workspace, chat.runsOn) }
         : listed
-          ? {
-              taskRun: {
-                place: {
-                  kind: "station" as const,
-                  deviceId: listed.device ?? listed.station,
-                  ...(listed.machine?.name ? { name: listed.machine.name } : {}),
+          ? (() => {
+              const vendor = runtimeVendor(listed.runtime);
+              return {
+                taskRun: {
+                  place: {
+                    kind: "station" as const,
+                    deviceId: listed.device ?? listed.station,
+                    ...(listed.machine?.name ? { name: listed.machine.name } : {}),
+                  },
+                  ...(listed.model || listed.runtime
+                    ? {
+                        model: {
+                          kind: "runtime" as const,
+                          ...(listed.runtime ? { provider: listed.runtime } : {}),
+                          ...(listed.model ? { name: listed.model } : {}),
+                        },
+                      }
+                    : {}),
+                  ...(vendor ? { vendor } : {}),
                 },
-                ...(listed.model || listed.runtime
-                  ? {
-                      model: {
-                        kind: "runtime" as const,
-                        ...(listed.runtime ? { provider: listed.runtime } : {}),
-                        ...(listed.model ? { name: listed.model } : {}),
-                      },
-                    }
-                  : {}),
-              },
-            }
+              };
+            })()
           : {}),
       unsupported: HOSTED_UNSUPPORTED,
       reply: {
@@ -296,11 +311,27 @@ export class StationConversations
    */
   #message(
     m: StationChatMessage,
-    messages: readonly StationChatMessage[]
+    messages: readonly StationChatMessage[],
+    userId: string | undefined
   ): ChatMessage[] {
     const text = m.text.trim();
     if (text === "" && m.attachments.length === 0) return [];
     const person = m.kind === "person";
+    const agent = m.kind === "agent";
+    const mine =
+      person && (m.mine === true || (userId !== undefined && m.authorId === userId));
+    const createdBy = person
+      ? mine
+        ? (userId ?? "current")
+        : m.authorId || m.author || undefined
+      : undefined;
+    const authorName = person && !mine && m.author ? m.author : undefined;
+    const actorId = agent ? m.authorId || m.author || undefined : undefined;
+    const actorRole: ChatMessage["actorRole"] = agent
+      ? m.request
+        ? "router"
+        : "worker"
+      : undefined;
     const id = `${m.thread}:${m.seq}`;
     const words = person ? stripCommaProtocolMarkers(text) : text;
     const decoded = person ? decodeUserMessage(words) : null;
@@ -318,10 +349,12 @@ export class StationConversations
     if (question) parts.push(question);
     return [
       {
+        ...(actorId !== undefined ? { actorId } : {}),
+        ...(actorRole !== undefined ? { actorRole } : {}),
         messageId: id,
         seq: m.seq,
         role: person ? "user" : "assistant",
-        actorType: person ? "user" : m.kind === "agent" ? "agent" : "system",
+        actorType: person ? "user" : agent ? "agent" : "system",
         // Its files are read from its station (`readAttachment`), as a Salix message's are from Comma's server.
         attachments: m.attachments.map((file, attachmentIndex) => ({
           attachmentIndex,
@@ -331,12 +364,14 @@ export class StationConversations
         })),
         ...(m.sentAs !== undefined ? { clientRequestId: m.sentAs } : {}),
         createdAt: m.createdAt,
-        ...(person ? { createdBy: m.author } : {}),
+        ...(createdBy !== undefined ? { createdBy } : {}),
+        ...(authorName !== undefined ? { authorName } : {}),
         delivery: "sent",
         ...(display ? { display } : {}),
         ...(m.markdown ? { markdown: m.markdown as ChatMessage["markdown"] } : {}),
         parts,
         refs: [],
+        ...(m.request ? { routerRequest: true as const } : {}),
         ...(m.replyTo !== undefined
           ? { replyToMessageId: `${m.thread}:${m.replyTo}` }
           : {}),
@@ -557,6 +592,7 @@ export class StationConversations
   /** A run on another station, as a Task's run names it: that station by its name, with its Session's model. */
   #elsewhere(workspace: string, run: StationChatRun): ChatTaskRun {
     const named = this.#stations.named(workspace).find((s) => s.id === run.station);
+    const vendor = runtimeVendor(run.runtime);
     return {
       place: {
         kind: "station",
@@ -572,6 +608,7 @@ export class StationConversations
             },
           }
         : {}),
+      ...(vendor ? { vendor } : {}),
     };
   }
 

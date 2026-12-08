@@ -58,6 +58,21 @@ it("preserves the installed menu while route commands and focus change", () => {
     checked: true,
     type: "checkbox",
   });
+  // Simulate Electron's built-in synchronous checkbox flip before invoking click:
+  // the menu must keep the renderer's last-published value until an update arrives.
+  const rightSidebarItem = menu.getMenuItemById("toggle-right-sidebar");
+  rightSidebarItem.checked = false;
+  rightSidebarItem.click(rightSidebarItem);
+  expect(dispatch).toHaveBeenCalledWith("toggle-right-sidebar");
+  expect(rightSidebarItem.checked).toBe(true);
+  applicationMenuProvider.update({
+    locale: "en",
+    items: [
+      { id: "toggle-right-sidebar", enabled: true, checked: false },
+      { id: "go-inbox", enabled: true },
+    ],
+  });
+  expect(rightSidebarItem.checked).toBe(false);
   menu.getMenuItemById("go-inbox").click();
   expect(dispatch).toHaveBeenCalledWith("go-inbox");
   host.focused = false;

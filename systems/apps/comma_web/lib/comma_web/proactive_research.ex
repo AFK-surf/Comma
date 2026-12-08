@@ -1,37 +1,57 @@
 defmodule CommaWeb.ProactiveResearch do
   @moduledoc """
-  Bounded single-round read-only research for proactive screening.
+  Bounded multi-round (up to 3 rounds) read-only research for proactive screening.
 
-  When the first screening pass sees a candidate touching the owner's work or
-  products and needs cross-source context to judge or synthesize accurately, it
-  may emit `decision: "investigate"` with 1..3 read-only queries across:
+  When screening sees a candidate tied to the owner's active work or personal
+  matters or interests and needs cross-source or primary-source context to judge
+  or synthesize accurately, it may emit `decision: "investigate"` with 1..3
+  read-only queries per round across:
 
     * `memory` — the owner's personal Router memory (`/memory/semantic/*.md`
       and `/memory/episodes/*.md`, excluding `/memory/scoped/`).
     * `pool` — the owner's current connected-source item pool and recent
       station tasks (zero extra external provider calls).
-    * `web_search` — Exa web search for public product/platform rules or facts.
+    * `web_search` — Exa web search for public official rules, deadlines, or facts.
     * `web_read` — Exa contents read for a single public HTTP(S) URL.
+    * `github_workflow_runs` — recent GitHub Actions runs across ALL statuses
+      (not only failures) via the owner's managed GitHub grant (`owner/repo` or
+      `owner/repo:workflow.yml`).
+    * `github_run_jobs` — bounded job and step summaries for one GitHub Actions
+      run (`owner/repo#run_id`).
+    * `github_file` — size-capped UTF-8 repository file read (workflow YAML or
+      referenced release script) at a commit SHA or ref (`owner/repo@ref:path`
+      or `owner/repo:path`).
 
-  Research runs at most once per matter, is strictly read-only, enforces tight
-  wall-clock and byte budgets, and runs identically against recorded fixtures
-  in `CommaWeb.ProactiveReplay`.
+  Research is strictly read-only, enforces tight per-round and cumulative
+  wall-clock and byte budgets, deduplicates repeated queries across rounds, and
+  runs identically against recorded fixtures in `CommaWeb.ProactiveReplay`.
   """
 
   alias Comma.MemberSourceItems
-  alias CommaWeb.{ProactiveAttentionSource, ProactiveEvidence, ProactiveOwner}
+
+  alias CommaWeb.{
+    ProactiveAttentionSource,
+    ProactiveEvidence,
+    ProactiveOwner,
+    RecommendationOAuthSource
+  }
+
   alias SalixAgent.AgentWorkspace
   alias SalixAgent.Tools.Web
   alias SalixStore.{Blob, ProactiveKernel}
 
-  @sources ~w(memory pool web_search web_read)
+  @sources ~w(memory pool web_search web_read github_workflow_runs github_run_jobs github_file)
+  @max_rounds 3
   @max_queries 3
   @max_query_chars 200
   @max_matches_per_query 3
   @max_snippet_bytes 650
+  @max_github_file_snippet_bytes 3_200
   @max_total_bytes 4_500
+  @max_cumulative_bytes 9_000
   @local_context_bytes 2_000
   @timeout_ms 12_000
+  @total_timeout_ms 30_000
   @memory_semantic_limit 8
   @memory_episode_limit 14
   @episode_fresh_days 14
@@ -59,6 +79,18 @@ defmodule CommaWeb.ProactiveResearch do
 
   @doc "The read-only research sources the screening may query."
   def allowed_sources, do: @sources
+
+  @doc "Maximum investigation rounds allowed per screened matter."
+  def max_rounds, do: @max_rounds
+
+  @doc "Maximum cumulative wall-clock milliseconds allowed across all investigation rounds for one matter."
+  def total_timeout_ms, do: @total_timeout_ms
+
+  @doc "Merges multi-round research findings while enforcing the cumulative byte budget."
+  def merge_findings(prior, fresh, max_bytes \\ @max_cumulative_bytes)
+      when is_list(prior) and is_list(fresh) do
+    bound_findings(prior ++ fresh, max_bytes)
+  end
 
   @doc false
   def episode_path?(path),
@@ -114,6 +146,33 @@ defmodule CommaWeb.ProactiveResearch do
             case ProactiveEvidence.sanitize_public_fetch_url(query) do
               {:ok, clean_url} -> [%{"source" => "web_read", "query" => clean_url}]
               :error -> []
+            end
+
+          source == "github_workflow_runs" ->
+            case parse_github_workflow_runs_query(query) do
+              {:ok, canonical, _parsed} ->
+                [%{"source" => "github_workflow_runs", "query" => canonical}]
+
+              :error ->
+                []
+            end
+
+          source == "github_run_jobs" ->
+            case parse_github_run_jobs_query(query) do
+              {:ok, canonical, _parsed} ->
+                [%{"source" => "github_run_jobs", "query" => canonical}]
+
+              :error ->
+                []
+            end
+
+          source == "github_file" ->
+            case parse_github_file_query(query) do
+              {:ok, canonical, _parsed} ->
+                [%{"source" => "github_file", "query" => canonical}]
+
+              :error ->
+                []
             end
 
           true ->
@@ -210,6 +269,12 @@ defmodule CommaWeb.ProactiveResearch do
     all_pool = snap.pool_docs ++ snap.station_docs
     pool_docs = Enum.reject(all_pool, &(&1["url"] == exclude_url))
 
+    github_source =
+      Enum.find(
+        profile.sources || [],
+        &(&1["kind"] == "managed_oauth" and &1["appId"] == "github" and &1["enabled"] != false)
+      )
+
     build_env(
       snap.memory_docs,
       pool_docs,
@@ -240,7 +305,16 @@ defmodule CommaWeb.ProactiveResearch do
       memory_index: Map.get(snap, :memory_index),
       local_memory_docs: Map.get(snap, :local_memory_docs),
       local_memory_index: Map.get(snap, :local_memory_index),
-      pool_index: Map.get(snap, :pool_index)
+      pool_index: Map.get(snap, :pool_index),
+      github_workflow_runs: fn query ->
+        runtime_github_workflow_runs(workspace, profile.user_id, github_source, query)
+      end,
+      github_run_jobs: fn query ->
+        runtime_github_run_jobs(workspace, profile.user_id, github_source, query)
+      end,
+      github_file: fn query ->
+        runtime_github_file(workspace, profile.user_id, github_source, query)
+      end
     )
   end
 
@@ -287,6 +361,9 @@ defmodule CommaWeb.ProactiveResearch do
 
     web_pages = List.wrap(kase["web"])
     web_searches = List.wrap(kase["web_search"])
+    github_runs = List.wrap(kase["github_runs"])
+    github_jobs = List.wrap(kase["github_jobs"])
+    github_files = List.wrap(kase["github_files"])
 
     build_env(
       memory_docs,
@@ -297,7 +374,10 @@ defmodule CommaWeb.ProactiveResearch do
           %{} = page -> [web_match(page, 900)]
           nil -> []
         end
-      end
+      end,
+      github_workflow_runs: &replay_github_workflow_runs(github_runs, &1),
+      github_run_jobs: &replay_github_run_jobs(github_jobs, &1),
+      github_file: &replay_github_file(github_files, &1)
     )
   end
 
@@ -319,7 +399,7 @@ defmodule CommaWeb.ProactiveResearch do
     end
   end
 
-  defp build_env(memory_docs, pool_docs, web_search_fun, web_read_fun, opts \\ []) do
+  defp build_env(memory_docs, pool_docs, web_search_fun, web_read_fun, opts) do
     memory_index = Keyword.get(opts, :memory_index) || build_doc_index(memory_docs)
 
     local_memory_docs =
@@ -353,7 +433,10 @@ defmodule CommaWeb.ProactiveResearch do
         |> Enum.map(&pool_match/1)
       end,
       web_search: web_search_fun,
-      web_read: web_read_fun
+      web_read: web_read_fun,
+      github_workflow_runs: Keyword.get(opts, :github_workflow_runs, fn _ -> [] end),
+      github_run_jobs: Keyword.get(opts, :github_run_jobs, fn _ -> [] end),
+      github_file: Keyword.get(opts, :github_file, fn _ -> [] end)
     }
   end
 
@@ -614,6 +697,304 @@ defmodule CommaWeb.ProactiveResearch do
     }
     |> Map.reject(fn {_k, v} -> v in [nil, ""] end)
   end
+
+  defp runtime_github_workflow_runs(_workspace, _user_id, nil, _query), do: []
+
+  defp runtime_github_workflow_runs(workspace, user_id, source, query) do
+    with {:ok, _canonical, {owner, repo, workflow}} <- parse_github_workflow_runs_query(query),
+         {:ok, %{"workflow_runs" => runs}} <-
+           RecommendationOAuthSource.github_workflow_runs(
+             workspace,
+             user_id,
+             source,
+             owner,
+             repo,
+             workflow
+           ) do
+      format_github_workflow_runs(runs)
+    else
+      _ -> []
+    end
+  end
+
+  defp runtime_github_run_jobs(_workspace, _user_id, nil, _query), do: []
+
+  defp runtime_github_run_jobs(workspace, user_id, source, query) do
+    with {:ok, _canonical, {owner, repo, run_id}} <- parse_github_run_jobs_query(query),
+         {:ok, %{"jobs" => jobs}} <-
+           RecommendationOAuthSource.github_run_jobs(
+             workspace,
+             user_id,
+             source,
+             owner,
+             repo,
+             run_id
+           ) do
+      format_github_run_jobs(jobs)
+    else
+      _ -> []
+    end
+  end
+
+  defp runtime_github_file(_workspace, _user_id, nil, _query), do: []
+
+  defp runtime_github_file(workspace, user_id, source, query) do
+    with {:ok, _canonical, {owner, repo, ref, path}} <- parse_github_file_query(query),
+         {:ok, file} <-
+           RecommendationOAuthSource.github_file(
+             workspace,
+             user_id,
+             source,
+             owner,
+             repo,
+             path,
+             ref
+           ) do
+      [format_github_file(file, ref)]
+    else
+      _ -> []
+    end
+  end
+
+  defp replay_github_workflow_runs(recorded, query) do
+    with {:ok, _canonical, {owner, repo, workflow}} <- parse_github_workflow_runs_query(query) do
+      repo_down = String.downcase("#{owner}/#{repo}")
+      wf_down = if is_binary(workflow), do: String.downcase(workflow), else: nil
+
+      recorded
+      |> Enum.find_value([], fn entry ->
+        entry_repo = String.downcase(to_string(entry["repo"] || ""))
+
+        entry_wf =
+          if is_binary(entry["workflow"]), do: String.downcase(entry["workflow"]), else: nil
+
+        if entry_repo == repo_down and
+             (is_nil(wf_down) or entry_wf == wf_down or is_nil(entry_wf)) do
+          format_github_workflow_runs(List.wrap(entry["workflow_runs"] || entry["runs"]))
+        end
+      end)
+    else
+      _ -> []
+    end
+  end
+
+  defp replay_github_run_jobs(recorded, query) do
+    with {:ok, _canonical, {owner, repo, run_id}} <- parse_github_run_jobs_query(query) do
+      repo_down = String.downcase("#{owner}/#{repo}")
+      run_str = to_string(run_id)
+
+      recorded
+      |> Enum.find_value([], fn entry ->
+        entry_repo = String.downcase(to_string(entry["repo"] || ""))
+        entry_run = to_string(entry["run_id"] || "")
+
+        if entry_repo == repo_down and entry_run == run_str do
+          format_github_run_jobs(List.wrap(entry["jobs"]))
+        end
+      end)
+    else
+      _ -> []
+    end
+  end
+
+  defp replay_github_file(recorded, query) do
+    with {:ok, _canonical, {owner, repo, ref, path}} <- parse_github_file_query(query) do
+      repo_down = String.downcase("#{owner}/#{repo}")
+
+      recorded
+      |> Enum.find_value([], fn entry ->
+        entry_repo = String.downcase(to_string(entry["repo"] || ""))
+        entry_path = entry["path"]
+        entry_ref = entry["ref"]
+
+        if entry_repo == repo_down and entry_path == path and
+             (is_nil(ref) or is_nil(entry_ref) or entry_ref == ref) do
+          [format_github_file(entry, ref || entry_ref)]
+        end
+      end)
+    else
+      _ -> []
+    end
+  end
+
+  defp format_github_workflow_runs(runs) do
+    runs
+    |> Enum.filter(&is_map/1)
+    |> Enum.take(8)
+    |> Enum.map(fn run ->
+      %{
+        "id" => run["id"],
+        "name" => run["name"],
+        "path" => run["path"],
+        "status" => run["status"],
+        "conclusion" => run["conclusion"],
+        "event" => run["event"],
+        "branch" => run["head_branch"] || run["branch"],
+        "sha" => run["head_sha"] || run["sha"],
+        "attempt" => run["run_attempt"] || run["attempt"],
+        "created_at" => run["created_at"],
+        "updated_at" => run["updated_at"],
+        "url" => run["html_url"] || run["url"]
+      }
+      |> Enum.reject(fn {_k, v} -> v in [nil, ""] end)
+      |> Map.new()
+    end)
+    |> case do
+      [] -> []
+      formatted -> [%{"runs" => formatted}]
+    end
+  end
+
+  defp format_github_run_jobs(jobs) do
+    jobs
+    |> Enum.filter(&is_map/1)
+    |> Enum.take(6)
+    |> Enum.map(fn job ->
+      steps =
+        job["steps"]
+        |> List.wrap()
+        |> Enum.filter(&is_map/1)
+        |> Enum.filter(
+          &(&1["conclusion"] in ~w(failure cancelled timed_out) or &1["status"] != "completed")
+        )
+        |> then(fn interesting ->
+          if interesting == [],
+            do: Enum.take(List.wrap(job["steps"]), -5),
+            else: Enum.take(interesting, 8)
+        end)
+        |> Enum.map(fn step ->
+          %{
+            "name" => slice_utf8(to_string(step["name"] || ""), 120),
+            "status" => step["status"],
+            "conclusion" => step["conclusion"]
+          }
+          |> Enum.reject(fn {_k, v} -> v in [nil, ""] end)
+          |> Map.new()
+        end)
+
+      %{
+        "name" => slice_utf8(to_string(job["name"] || ""), 120),
+        "status" => job["status"],
+        "conclusion" => job["conclusion"],
+        "url" => job["html_url"] || job["url"],
+        "steps" => steps
+      }
+      |> Enum.reject(fn {_k, v} -> v in [nil, "", []] end)
+      |> Map.new()
+    end)
+  end
+
+  defp format_github_file(file, ref) do
+    raw = to_string(file["text"] || "")
+    text = slice_utf8(raw, @max_github_file_snippet_bytes)
+    truncated = byte_size(raw) > byte_size(text)
+
+    %{
+      "path" => file["path"],
+      "ref" => ref || file["ref"],
+      "url" => file["html_url"] || file["url"],
+      "text" => text,
+      "truncated" => truncated
+    }
+    |> Enum.reject(fn {_k, v} -> v in [nil, ""] end)
+    |> Map.new()
+  end
+
+  @doc false
+  def parse_github_workflow_runs_query(query) when is_binary(query) do
+    trimmed = String.trim(query)
+
+    case Regex.run(
+           ~r/^([A-Za-z0-9_.-]{1,100})\/([A-Za-z0-9_.-]{1,100})(?::([A-Za-z0-9_.-]{1,120}))?$/,
+           trimmed
+         ) do
+      [_, owner, repo] when owner not in [".", ".."] and repo not in [".", ".."] ->
+        {:ok, "#{owner}/#{repo}", {owner, repo, nil}}
+
+      [_, owner, repo, workflow]
+      when owner not in [".", ".."] and repo not in [".", ".."] and workflow not in [".", ".."] ->
+        {:ok, "#{owner}/#{repo}:#{workflow}", {owner, repo, workflow}}
+
+      _ ->
+        :error
+    end
+  end
+
+  def parse_github_workflow_runs_query(_), do: :error
+
+  @doc false
+  def parse_github_run_jobs_query(query) when is_binary(query) do
+    trimmed = String.trim(query)
+
+    cond do
+      match =
+          Regex.run(
+            ~r/^([A-Za-z0-9_.-]{1,100})\/([A-Za-z0-9_.-]{1,100})#(\d{1,20})$/,
+            trimmed
+          ) ->
+        [_, owner, repo, run_id] = match
+
+        if owner not in [".", ".."] and repo not in [".", ".."],
+          do: {:ok, "#{owner}/#{repo}##{run_id}", {owner, repo, run_id}},
+          else: :error
+
+      match =
+          Regex.run(
+            ~r/^https:\/\/github\.com\/([A-Za-z0-9_.-]{1,100})\/([A-Za-z0-9_.-]{1,100})\/actions\/runs\/(\d{1,20})/,
+            trimmed
+          ) ->
+        [_, owner, repo, run_id] = match
+
+        if owner not in [".", ".."] and repo not in [".", ".."],
+          do: {:ok, "#{owner}/#{repo}##{run_id}", {owner, repo, run_id}},
+          else: :error
+
+      true ->
+        :error
+    end
+  end
+
+  def parse_github_run_jobs_query(_), do: :error
+
+  @doc false
+  def parse_github_file_query(query) when is_binary(query) do
+    trimmed = String.trim(query)
+
+    case Regex.run(
+           ~r/^([A-Za-z0-9_.-]{1,100})\/([A-Za-z0-9_.-]{1,100})(?:@([A-Za-z0-9_.\/-]{1,80}))?:([^\s]{1,240})$/,
+           trimmed
+         ) do
+      [_, owner, repo, ref, path] ->
+        clean_path = String.trim_leading(path, "/")
+        segments = String.split(clean_path, "/")
+        ref = if ref == "", do: nil, else: ref
+
+        valid_ref? = is_nil(ref) or not String.contains?(ref, "..")
+
+        valid_path? =
+          clean_path != "" and not Enum.any?(segments, &(&1 in ["", ".", ".."])) and
+            not Regex.match?(
+              ~r/(?:^|\/)\.env(?:\.|$)|\.(?:pem|key|p12|jks|keystore|pfx)$/i,
+              clean_path
+            )
+
+        if owner not in [".", ".."] and repo not in [".", ".."] and valid_ref? and valid_path? do
+          canonical =
+            if ref,
+              do: "#{owner}/#{repo}@#{ref}:#{clean_path}",
+              else: "#{owner}/#{repo}:#{clean_path}"
+
+          {:ok, canonical, {owner, repo, ref, clean_path}}
+        else
+          :error
+        end
+
+      _ ->
+        :error
+    end
+  end
+
+  def parse_github_file_query(_), do: :error
 
   # ---------------------------------------------------------------------------
   # Structural anchor matching for automatic `local_context/2`

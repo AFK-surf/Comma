@@ -1290,13 +1290,14 @@ defmodule SalixAgent.Tools.Schemas do
           "type" => "string",
           "format" => "date-time",
           "description" =>
-            "RFC3339 timestamp with timezone for one execution, for example 2026-07-20T09:50:00+08:00. The schedule is deleted after successful delivery. Provide exactly one of run_at, interval_minutes, or cron."
+            "RFC3339 timestamp with timezone for one execution, for example 2026-07-20T09:50:00+08:00. Write it in the asker's own UTC offset. The schedule is deleted after successful delivery. Provide exactly one of run_at, interval_minutes, or cron."
         },
         "timezone" => %{
           "type" => "string",
           "description" =>
-            "IANA timezone name (e.g. 'America/New_York') the cron expression is evaluated in. " <>
-              "Optional, defaults to 'UTC' for cron schedules."
+            "The asker's IANA timezone name (e.g. 'Asia/Shanghai'). Give it with every schedule. " <>
+              "A cron expression is evaluated in it (default 'UTC'); with interval_minutes or run_at " <>
+              "it sets only the timezone the asker's confirmation shows times in."
         },
         "deliver_to" => %{
           "type" => "object",

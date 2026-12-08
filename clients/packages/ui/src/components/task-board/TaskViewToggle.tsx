@@ -1,9 +1,14 @@
 import { useCommaMessages } from "@comma/i18n/react";
 import { useState, type ReactNode } from "react";
-import { BarsThreeIcon, LayoutColumnIcon, ListBulletsIcon } from "../icons";
+import {
+  BarsThreeIcon,
+  LayoutColumnIcon,
+  ListBulletsIcon,
+  PanelLeftIcon,
+} from "../icons";
 import { cx } from "../utils";
 
-export type TaskView = "feed" | "list" | "board";
+export type TaskView = "feed" | "list" | "board" | "inbox";
 
 export interface TaskViewToggleProps {
   value?: TaskView;
@@ -13,6 +18,7 @@ export interface TaskViewToggleProps {
   feedLabel?: string;
   listLabel?: string;
   boardLabel?: string;
+  inboxLabel?: string;
   className?: string;
 }
 
@@ -25,12 +31,13 @@ const optionDisabled = "cursor-not-allowed border-secondary bg-disabled text-dis
 
 export const TaskViewToggle = ({
   value,
-  defaultValue = "board",
+  defaultValue = "inbox",
   onChange,
   disabled = false,
   feedLabel,
   listLabel,
   boardLabel,
+  inboxLabel,
   className,
 }: TaskViewToggleProps) => {
   const messages = useCommaMessages();
@@ -39,6 +46,7 @@ export const TaskViewToggle = ({
   const resolvedFeedLabel = feedLabel ?? messages.tasks_feed_view();
   const resolvedListLabel = listLabel ?? messages.tasks_list_view();
   const resolvedBoardLabel = boardLabel ?? messages.tasks_board_view();
+  const resolvedInboxLabel = inboxLabel ?? messages.tasks_inbox_view();
 
   const handleSelect = (next: TaskView) => {
     if (disabled || next === selected) return;
@@ -72,8 +80,9 @@ export const TaskViewToggle = ({
       className={cx("m-0 inline-flex min-w-0 gap-md border-0 p-0", className)}
       data-slot="task-view-toggle"
     >
-      {renderOption("list", resolvedListLabel, <BarsThreeIcon />)}
+      {renderOption("inbox", resolvedInboxLabel, <PanelLeftIcon />)}
       {renderOption("board", resolvedBoardLabel, <LayoutColumnIcon />)}
+      {renderOption("list", resolvedListLabel, <BarsThreeIcon />)}
       {renderOption("feed", resolvedFeedLabel, <ListBulletsIcon />)}
     </fieldset>
   );

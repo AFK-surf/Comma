@@ -21,7 +21,7 @@ fn opened(tab : comma_app_state::SettingsTab, feed~ : comma_app_state::SettingsF
   // (a dialog or a menu fades in over the page's words, as the pictures allow)
   // (a person's act is a transition's cause now (`AppModel::act`), so a toggle's knob is judged as it stretches: its
   // two edges each on its own curve (check.pion, styles.css `--toggle-*`), the trailing one starting after the leading)
-  t.run_shown(800.0)
+  t.run_shown(300.0)
   (m, t, fx)
 }
 
@@ -50,15 +50,15 @@ test "Settings: every category draws a body of its own (none is blank)" {
     (comma_app_state::SettingsTab::ArchivedTasks, msg("tasks_archive_loading")),
     (comma_app_state::SettingsTab::SharedTasks, msg("task_share_list_loading")),
     (comma_app_state::SettingsTab::TaskRequests, msg("common_loading")),
-    (comma_app_state::SettingsTab::MiniApps, msg("settings_apps_access_empty")),
-    (comma_app_state::SettingsTab::InboundApi, msg("settings_inbound_api_error")),
+    (comma_app_state::SettingsTab::MiniApps, msg("settings_apps_access")),
+    (comma_app_state::SettingsTab::InboundApi, msg("settings_inbound_api_column_name")),
     (comma_app_state::SettingsTab::Devices, msg("settings_devices_unavailable")),
     (comma_app_state::SettingsTab::Tailscale, msg("settings_tailscale_description")),
     (comma_app_state::SettingsTab::About, msg("settings_about_check_updates")),
     (comma_app_state::SettingsTab::CondensedWorkspace, msg("settings_condensed_workspace_enabled")),
     (comma_app_state::SettingsTab::Debug, msg("settings_debug_people")),
     (comma_app_state::SettingsTab::TeamGeneral, msg("team_settings_icon")),
-    (comma_app_state::SettingsTab::TeamMembers, msg("team_settings_invite")),
+    (comma_app_state::SettingsTab::TeamMembers, msg("team_settings_member_list_loading")),
     (comma_app_state::SettingsTab::TeamPermissions, msg("team_settings_cap_appoint_admins")),
     (comma_app_state::SettingsTab::TeamSecurity, msg("team_settings_isolation_title")),
     (comma_app_state::SettingsTab::TeamPlugins, msg("team_settings_plugins_workspace")),
@@ -66,15 +66,17 @@ test "Settings: every category draws a body of its own (none is blank)" {
     (comma_app_state::SettingsTab::TeamUsage, msg("team_settings_my_usage")),
   ]
   debug_assert(expect.length() == comma_app_state::settings_all_tabs().length(), "every category")
+  let (m, t, _) = opened(comma_app_state::SettingsTab::CondensedWorkspace)
   for e in expect {
     let (tab, word) = e
-    let (_, t, _) = opened(tab)
+    m.act(comma_app_state::AppAction::OpenSettings(tab))
+    t.run_shown(250.0)
     debug_assert(shows(t, word), tab.id() + " shows \"" + word + "\": \{joined(drawn_words(t))}")
-    t.dispose()
+    if tab == comma_app_state::SettingsTab::KeyboardShortcuts {
+      debug_assert(shows(t, "⌘") && shows(t, "K"), "the keycaps")
+    }
   }
-  let (_, k, _) = opened(comma_app_state::SettingsTab::KeyboardShortcuts)
-  debug_assert(shows(k, "⌘") && shows(k, "K"), "the keycaps")
-  k.dispose()
+  t.dispose()
 }
 
 test "Settings: the search finds the settings themselves as it is typed, under their category and section" {
@@ -100,8 +102,8 @@ test "Settings: Language lists English and Chinese; choosing Chinese speaks it a
   // (the switch itself, as the menu's row does it: every word of the app re-reads the one locale signal, past the
   // Tester's fan-out bound, so the pages in Chinese are checked built in it)
   choose_language(m, "zh-CN")
-  let switched = locale() == comma_i18n::Locale::ZhCn
-  debug_assert(switched && sent(fx, comma_app_state::SettingsCmd::SetLanguage("zh-CN")), "the locale, and the host keeps it")
+  debug_assert(locale() == comma_i18n::Locale::En && sent(fx, comma_app_state::SettingsCmd::SetLanguage("zh-CN")), "the host told; the pages as they are till the profile has it")
+  set_locale(comma_i18n::Locale::ZhCn)
   let said = msg("settings_reply_style")
   let (_, z, _) = opened(comma_app_state::SettingsTab::General, reset_locale=false)
   let zh = shows(z, said)
@@ -192,7 +194,7 @@ test "Settings: Archived and Shared tasks show the host's rows; Unarchive and St
 test "Settings: Privacy holds its two rows, Usage & billing's portal and Profile's dialogs act" {
   let feed = comma_app_state::SettingsFeed::{
     ..comma_app_state::settings_feed_empty,
-    billing: Some(comma_app_state::BillingView::{ plan: "Pro", status: "active", subscribed: true, credits: 12840L, non_llm: 0L, org: "" }),
+    billing: Some(comma_app_state::BillingView::{ ..comma_app_state::billing_view_none, plan: "Pro", status: "active", subscribed: true, credits: 12840L }),
   }
   let (m, t, fx) = opened(comma_app_state::SettingsTab::Privacy, feed~)
   // DeleteAccount dialog fades in over Profile's sign-in email text during `dialog-enter`, matching :453 & :625.
@@ -224,7 +226,7 @@ test "Settings: Privacy holds its two rows, Usage & billing's portal and Profile
   t.dispose()
 }
 
-test "People: the host's people; Request their Comma sends through their grant; the menu sets their mode" {
+test "People: the host's people; Request their Comma opens a request through their grant; the menu sets their mode" {
   let m = comma_app_state::AppModel::new()
   let fx : Array[comma_app_state::Effect] = []
   m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
@@ -232,7 +234,8 @@ test "People: the host's people; Request their Comma sends through their grant; 
     ..comma_app_state::settings_feed_empty,
     people: Some([comma_app_state::PersonRow::{ id: "u_kai", name: "Kai", email: "kai@example.com", sends: Some(("gr1", false)), receives: "gt1", blocked: false }]),
   })))
-  // (People offered on this device: Debug's choice, as a personal workspace needs it)
+  // (People offered on this device: Debug's choice, as a personal workspace needs it; a request goes from a workspace)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "ws_a", name: "Acme", kind: "standard", org_name: "", icon_hash: "" }], "ws_a")))
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
   let t = page(m)
@@ -242,19 +245,24 @@ test "People: the host's people; Request their Comma sends through their grant; 
   debug_assert(shows(t, "kai@example.com"), "the person")
   t.tap_text(msg("people_send_request"))
   t.run_shown(600.0)
-  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::RequestTo("gt1", "Kai"), "the request dialog")
-  t.tap_text(msg("people_compose_placeholder"))
+  // (the New task window as a request to them, PeopleRoute.tsx:533 `newTask.open(workspace, { requestTo })`)
+  debug_assert(match m.new_task.get() { Some(d) => d.asking && d.recipient == "gt1" && d.recipient_name == "Kai"; None => false }, "the request window")
+  t.tap_text(msg("station_task_first_message"))
   t.type_text("Review the deck")
-  t.tap_text(msg("common_send"))
+  t.run_shown(100.0)
+  t.click(view::Role::Button, label=msg("task_requests_send"))
   t.run_shown(600.0)
-  let mut asked = false
+  let mut asked = ""
   for e in fx {
     match e {
-      comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SendRequest("gt1", _, "Review the deck")) => asked = true
+      comma_app_state::Effect::SendTaskRequest(key, "gt1", "Review the deck") => asked = key
       _ => ()
     }
   }
-  debug_assert(asked, "sent through their grant")
+  debug_assert(asked != "", "sent through their grant")
+  // (the server took it: the window closes)
+  m.act(comma_app_state::AppAction::NewTaskStarted(asked, "rq_1"))
+  t.run_shown(600.0)
   t.click(view::Role::Button, label=msg("people_actions", args=[("name", "Kai")]))
   t.run_shown(400.0)
   t.click(view::Role::MenuItem, label=msg("task_requests_mode_auto"))
@@ -643,7 +651,7 @@ test "Wave 8A: chat_issue_label parity, Session History sidebar entry, Public Ta
   ]))))
   t1.run_shown(250.0)
   debug_assert(shows(t1, kai_hist), "Session history button shown once real participant is known")
-  t1.click(view::Role::Button, label=kai_hist)
+  t1.click(view::Role::Button, label=kai_hist, within=t1.get(view::Role::Group, label=msg("settings_toggle_right_sidebar")))
   t1.run_shown(200.0)
   let mut asked_hist = false
   for c in more_fx {
@@ -661,9 +669,11 @@ test "Wave 8A: chat_issue_label parity, Session History sidebar entry, Public Ta
   })))))
   t1.run_shown(250.0)
   debug_assert(shows(t1, "grep_files") && shows(t1, msg("session_history_start")), "Session history records rendered")
-  t1.click(view::Role::Button, label=msg("session_history_back"))
+  // (its own tab, closed as any: ChatSidebar.tsx's history pages)
+  t1.get(view::Role::Tab, label=msg("session_history_title") + " · Kai", selected=true) |> ignore
+  m1.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyW", mods="cmd"), 0.0, false))
   t1.run_shown(200.0)
-  debug_assert(m1.more.session_history.get().is_none(), "Back closes session history viewer")
+  debug_assert(m1.more.session_history.get().is_none() && more_fx.contains(comma_app_state::MoreCmd::CloseSessionHistory), "closing its tab lets its records go")
   // 5) Desktop Task Requests category maps senders (`sends`) vs targets (`receives`) and formats `people_blocked` with `{name}`.
   m1.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TaskRequests))
   m1.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{

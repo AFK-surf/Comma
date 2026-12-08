@@ -20,7 +20,8 @@
     var(--shadow-lg);
   transition:
     opacity var(--motion-duration-toast-enter) var(--motion-easing-calm-out),
-    translate var(--motion-duration-toast-enter) var(--motion-easing-smooth-out);
+    translate var(--motion-duration-toast-enter) var(--motion-easing-smooth-out),
+    left var(--motion-duration-state-change) var(--motion-easing-smooth-out);
 
   @starting-style {
     opacity: 0;

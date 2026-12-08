@@ -78,6 +78,31 @@ def plan (cursor : Cursor) (mode : Term) (observations : List Term) : Output :=
     (some (.tuple [a "session_revision_plan", cursor.pack, mode, list observations]), .tuple [a "observe", request])
   | .error (.raised reason) => (none, .tuple [a "raised", reason])
 
+def rebaseArchiveCommit (cursor : Cursor) (etag expectedThrough newThrough addedCatalog addedRefs : Term) :
+    KernelM (Option Cursor) := do
+  let working := cursor.candidate.working
+  if !expectedThrough.isInteger || !newThrough.isInteger || !addedCatalog.isList || !addedRefs.isMap then
+    return none
+  let currentThrough := (← field working "archived_through").default (i 0)
+  if currentThrough != expectedThrough then return none
+  if !(← greater newThrough currentThrough) then return none
+  if !(← atMost newThrough ((← field working "last_seq").default (i 0))) then return none
+  let added := wrap addedCatalog
+  if added.isEmpty || !added.all validSegment then return none
+  let existingRefs := (← field working "archive_refs").default empty
+  if !existingRefs.isMap then return none
+  let existingCatalog := wrap ((← field working "segment_catalog").default (list []))
+  let committedBase ← StorageDelta.committedView working
+  let event := Term.map [
+    (b "archived_through", newThrough),
+    (b "segments", list (existingCatalog ++ added))
+  ]
+  let advanced ← archiveAdvance committedBase event
+  let refPairs ← entries addedRefs
+  let mergedRefs := refPairs.foldl (fun acc pair => acc.put pair.1 pair.2) existingRefs
+  let finalState ← write advanced [("archive_refs", mergedRefs)]
+  return some (Cursor.committed finalState etag)
+
 def resident (current : Option Term) (operation args : Term) : Output :=
   match operation, current with
   | .atom "fresh", some state =>
@@ -108,16 +133,25 @@ def resident (current : Option Term) (operation args : Term) : Output :=
       | .atom "metadata", _ =>
         (some saved, .tuple [a "metadata", list cursor.candidate.events, cursor.candidate.hwm])
       | .atom "delta", _ =>
+        let archiveChanged := cursor.candidate.events.any (fun event =>
+          event.get (b "type") == b "archive_advance")
         match StorageDelta.project cursor.candidate.baseline cursor.candidate.working
-            (cursor.candidate.revision == nil) cursor.candidate.dedupeAdded [] with
+            (cursor.candidate.revision == nil) cursor.candidate.dedupeAdded archiveChanged [] with
         | .ok (delta, []) => (some saved, .tuple [a "value", delta])
         | .error (.raised reason) => (none, .tuple [a "raised", reason])
         | _ => invalid
-      | .atom "commit_delta", .tuple [.integer revision, refs] =>
+      | .atom "commit_delta", .integer revision =>
         match (do
             let state ← StorageDelta.committedView cursor.candidate.working
-            write state [("archive_refs", refs)]) [] with
+            if (state.get (a "archive_refs")).isMap then pure state
+            else write state [("archive_refs", empty)]) [] with
         | .ok (state, []) => (some (Cursor.committed state (i revision)).pack, .tuple [a "done"])
+        | .error (.raised reason) => (none, .tuple [a "raised", reason])
+        | _ => invalid
+      | .atom "rebase_archive_commit", .tuple [.integer revision, expectedThrough, newThrough, addedCatalog, addedRefs] =>
+        match rebaseArchiveCommit cursor (i revision) expectedThrough newThrough addedCatalog addedRefs [] with
+        | .ok (some next, []) => (some next.pack, .tuple [a "done"])
+        | .ok (none, []) => (some saved, .tuple [a "fallback"])
         | .error (.raised reason) => (none, .tuple [a "raised", reason])
         | _ => invalid
       | .atom "input_hits", .list hits =>

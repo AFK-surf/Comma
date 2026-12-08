@@ -77,6 +77,7 @@ test "Settings extensions: Usage/Briefing/Labels/Models/Voice/Archived/Shared + 
   let feed = comma_app_state::SettingsFeed::{
     ..comma_app_state::settings_feed_empty,
     billing: Some(comma_app_state::BillingView::{
+      ..comma_app_state::billing_view_none,
       plan: "Pro",
       status: "active",
       subscribed: true,
@@ -85,7 +86,7 @@ test "Settings extensions: Usage/Briefing/Labels/Models/Voice/Archived/Shared + 
       org: "Smoke Workspace",
     }),
     plans: [
-      comma_app_state::BillingPlanRow::{ key: "pro", name: "Pro", price: "$20", credits: 10000L, period: "month" },
+      comma_app_state::BillingPlanRow::{ key: "pro", name: "Pro", mode: "subscription", currency: "usd", amount_minor: 2000L, credits: 10000L, period: "month", package_code: "pro", package_version: "1" },
     ],
     briefing: Some(comma_app_state::BriefingView::{
       member: true,
@@ -136,10 +137,10 @@ test "Settings extensions: Usage/Briefing/Labels/Models/Voice/Archived/Shared + 
   debug_assert(shows(t, "12,500"), "formatted credits shown")
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
     ..feed,
-    failed: Some(("billing:redeem", "invalid_code")),
+    failed: Some(("billing:redeem", "redeem_code_expired")),
   })))
   t.run_shown(200.0)
-  debug_assert(shows(t, "That code could not be redeemed."), "Usage & Billing shows async redeem failure banner")
+  debug_assert(shows(t, "That redeem code has expired."), "Usage & Billing shows async redeem failure banner")
   // Briefing: loaded schedule + async schedule failure banner renders reactively
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Briefing))
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{

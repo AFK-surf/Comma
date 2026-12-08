@@ -2,6 +2,7 @@ import { expect, test } from "./electron-test";
 import { setElectronWindowContentSize } from "./electron-operations";
 import { startElectronTestServer } from "./electron-test-server";
 import { startChatSmokeStub } from "../../../e2e/p0/chat-stub";
+import { openFloatingRouter } from "../../../e2e/helpers/floating-router";
 
 // The sidebar browser is a `WebContentsView`, which the compositor paints above
 // the renderer's entire DOM — a toast at the window's bottom-right corner is
@@ -22,7 +23,7 @@ test(
         email: "toast-native-surface@comma.local",
         userId: apiStub.userId,
       });
-      const content = appWindow.getByRole("region", { name: "Content" });
+      const content = await openFloatingRouter(appWindow);
       const composer = content.locator(".comma-chat-composer");
       await composer
         .getByRole("textbox", { name: "AI prompt" })

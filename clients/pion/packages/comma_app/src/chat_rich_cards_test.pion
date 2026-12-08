@@ -1,0 +1,322 @@
+// End-to-end UI, Effect, and cleanup tests for Wave E-22A:
+// - P1-036: Floating selection quote bar ("Add to chat", ⌘/L keycaps, 160x80 quote card, SendMessage, restore on fail)
+// - P1-094: Chat Mini App card (240px cover + 64px chrome footer + overflow menu + viewport probe + gone block)
+// - P1-095: Publish App Version dialog (real review_version, visibility options, Team Workspace cap, immediate close + toast)
+// - P1-203: Chat Mac Apps item cards (ISO date formatting, #RRGGBB color, completed aria, macOS Open vs non-macOS hidden)
+// - P1-302: Credit warning watch + personal toast-only + CTA dismiss + Team stop bar + cleanup on workspace switch / sign-out
+
+import "comma_app_state"
+import "comma_i18n"
+import "ui"
+import "view"
+
+fn rich_test_page(m : comma_app_state::AppModel) -> (ui::Tester, Array[comma_app_state::Effect]) {
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let t = page(m, w=1280.0, h=860.0)
+  (t, fx)
+}
+
+test "P1-036: selection quote bar stages 160x80 quote chip, composes via SendMessage, and restores on failure" {
+  set_locale(comma_i18n::Locale::En)
+  let now = comma_app_state::fixture_now_ms
+  let msgs = [
+    comma_app_state::Message::{
+      id: "m-1",
+      from: "Comma",
+      at_ms: now - 60000L,
+      parts: [comma_app_state::Part::Markdown("Deploy release candidate 4 after all tests pass.")],
+    },
+  ]
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q1")),
+    tasks=[comma_app_state::TaskItem::{ ..comma_app_state::fixture_tasks()[0], id: "t-q1", title: "Release QA" }],
+    threads=[("t-q1", msgs)],
+    platform=comma_app_state::Platform::MacOS,
+  )
+  let (t, fx) = rich_test_page(m)
+  let excerpt = "Deploy release candidate 4 after all tests pass."
+  m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::AddQuote("t-q1", excerpt)))
+  t.run_shown(300.0)
+  debug_assert(m.quotes_for("t-q1").length() == 1, "quote staged for t-q1")
+  let quoted_aria = msg("ui_ai_quoted_text_named", args=[("text", excerpt)])
+  debug_assert(t.query(view::Role::Button, label=quoted_aria).is_some(), "quote tile has ui_ai_quoted_text_named aria")
+  // No bottom "Quoted text" icon footer row inside the staged chip (P1-14).
+  debug_assert(!shows(t, msg("ui_ai_quoted_text")), "no bottom Quoted text footer inside staged tile")
+
+  // Compose & send through the compact composer.
+  t.click(view::Role::TextField)
+  t.type_text("Please double-check staging.")
+  t.key(ui::key_enter)
+  t.run_shown(300.0)
+  debug_assert(m.quotes_for("t-q1").length() == 0, "staged quotes cleared after send")
+  let mut sent_ok = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendMessage(th, body) =>
+        if th == "t-q1" && body.contains("Quoted from this conversation:") && body.contains("> " + excerpt) && body.contains("Please double-check staging.") {
+          sent_ok = true
+        }
+      _ => ()
+    }
+  }
+  debug_assert(sent_ok, "SendMessage received explicit thread and blockquote-encoded text")
+
+  // If send fails, RestoreLastQuotes restores the staged quote (P1-14).
+  m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::RestoreLastQuotes("t-q1")))
+  debug_assert(m.quotes_for("t-q1").length() == 1 && m.quotes_for("t-q1")[0].text == excerpt, "RestoreLastQuotes restores quote after send failure")
+
+  // Removing a staged quote removes it cleanly.
+  let qid = m.quotes_for("t-q1")[0].id
+  m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::RemoveQuote(qid)))
+  debug_assert(m.quotes_for("t-q1").length() == 0, "RemoveQuote clears staged quote")
+}
+
+test "P1-094: mini app message card auto-probes, opens pinned version, shows overflow menu with real review_version, and swaps to gone block" {
+  set_locale(comma_i18n::Locale::En)
+  let now = comma_app_state::fixture_now_ms
+  let card = comma_app_state::MiniAppCard::{
+    id: "mini-app:m-app:a-standup:3",
+    app_id: "a-standup",
+    version: 3L,
+    name: "Standup Board",
+    summary: "Daily standup tracker",
+    conversation_id: "t-app",
+    group_id: "g-1",
+    review_version: 7L,
+    collab_group: "",
+    collab_task: "",
+    gone: "",
+  }
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-app")),
+    tasks=[comma_app_state::TaskItem::{ ..comma_app_state::fixture_tasks()[0], id: "t-app", title: "Build Standup", state: comma_app_state::TaskState::NeedsReview }],
+    threads=[("t-app", [comma_app_state::Message::{ id: "m-app", from: "Worker", at_ms: now - 5000L, parts: [comma_app_state::Part::Card(comma_app_state::Card::MiniApp(card))] }])],
+  )
+  let (t, fx) = rich_test_page(m)
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Standup Board"), "mini app card name visible")
+  debug_assert(shows(t, msg("mini_app_cover_version", args=[("version", "3")])), "preview version subtitle visible")
+
+  // Viewport auto-probe fired on mount (P1-8).
+  let mut probed = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::ProbeMiniAppCard(aid, ver, cg, ct) if aid == "a-standup" && ver == 3L && cg == "" && ct == "" => probed = true
+      _ => ()
+    }
+  }
+  debug_assert(probed, "ProbeMiniAppCard fired automatically on mount")
+
+  // Clicking card opens pinned version 3.
+  t.click(view::Role::Button, label=msg("mini_app_open_beside_chat"))
+  t.run_shown(200.0)
+  let mut opened_v3 = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::RunMiniAppVersion(aid, ver, conv, cg, ct) if aid == "a-standup" && ver == 3L && conv == "t-app" && cg == "" && ct == "" => opened_v3 = true
+      _ => ()
+    }
+  }
+  debug_assert(opened_v3, "clicking mini app card emitted RunMiniAppVersion(a-standup, 3)")
+
+  // Overflow `...` menu contains Settings, Publish (real review_version=7), and Report (P1-9).
+  t.click(view::Role::Button, label=msg("mini_app_actions"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("mini_app_settings")), "overflow menu shows Settings")
+  debug_assert(shows(t, msg("mini_app_publish")), "overflow menu shows Publish for NeedsReview task with review_version=7")
+  debug_assert(shows(t, msg("mini_app_report")), "overflow menu always shows Report")
+
+  // Refusal guard: OpenPublishDialog with review_version=0 does NOT fabricate 1L (P0-2).
+  m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenPublishDialog("a-standup", "Standup Board", 3L, "g-1", "t-app", 0L)))
+  debug_assert(m.publish_dialog_now().is_none(), "review_version=0 refuses to open publish dialog")
+
+  // Marking card unavailable swaps to GoneMiniAppCard.
+  m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::MarkMiniAppGone("a-standup", 3L, "unavailable")))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("mini_app_gone_title")), "gone card title shown")
+  debug_assert(shows(t, msg("mini_app_gone_unavailable", args=[("name", "Standup Board")])), "unavailable detail shown")
+}
+
+test "P1-095: publish app version dialog enforces publicShares visibility, closes immediately on confirm, and toasts settlement" {
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-pub")),
+    tasks=[comma_app_state::TaskItem::{ ..comma_app_state::fixture_tasks()[0], id: "t-pub", state: comma_app_state::TaskState::NeedsReview }],
+    threads=[("t-pub", [])],
+  )
+  let (t, fx) = rich_test_page(m)
+  m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenPublishDialog("a-pub", "Budget Tracker", 4L, "g-9", "t-pub", 5L)))
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("mini_app_publish_title", args=[("name", "Budget Tracker")])), "publish dialog title visible")
+  debug_assert(shows(t, msg("mini_app_visibility_private")), "private option visible")
+  debug_assert(shows(t, msg("mini_app_visibility_workspace")), "workspace option visible")
+  debug_assert(shows(t, msg("mini_app_visibility_link")), "link option visible in personal workspace")
+
+  // Team Workspace hides link option (publicShares = false) and shows hint.
+  m.workspace_team.set(true)
+  t.run_shown(200.0)
+  debug_assert(!shows(t, msg("mini_app_visibility_link")), "link option hidden in team workspace")
+  debug_assert(shows(t, msg("team_workspace_public_link_unavailable")), "team workspace hint visible")
+  m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::SetPublishVisibility("link")))
+  match m.publish_dialog_now() {
+    Some(d) => debug_assert(d.visibility == "workspace", "team workspace rejects link visibility")
+    None => debug_assert(false, "publish dialog still open")
+  }
+
+  // Confirm closes dialog immediately (P2-17) and emits PublishMiniAppVersion with real review_version=5.
+  t.click(view::Role::Button, label=msg("mini_app_publish"))
+  t.run_shown(200.0)
+  debug_assert(m.publish_dialog_now().is_none(), "dialog closes immediately on confirm")
+  let mut count = 0
+  for e in fx {
+    match e {
+      comma_app_state::Effect::PublishMiniAppVersion(aid, gid, conv, rv, ver, vis) if aid == "a-pub" && gid == "g-9" && conv == "t-pub" && rv == 5L && ver == 4L && vis == "workspace" => count = count + 1
+      _ => ()
+    }
+  }
+  debug_assert(count == 1, "exactly one PublishMiniAppVersion emitted")
+
+  // Failure shows toast only (dialog stays closed, no double error).
+  m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::PublishSettled("a-pub", false, "stale review")))
+  t.run_shown(300.0)
+  debug_assert(m.publish_dialog_now().is_none(), "dialog stays closed on publish error")
+  debug_assert(shows(t, msg("mini_app_publish_failed", args=[("reason", "stale review")])), "failure toast shown")
+}
+
+test "P1-203: mac app item cards format ISO dates, render completed aria, emit Open on macOS, and hide Open on non-macOS" {
+  set_locale(comma_i18n::Locale::En)
+  let now = comma_app_state::fixture_now_ms
+  let cal = comma_app_state::MacAppItemCard::{
+    id: "mac:1", app: "calendar", item_id: "ev-1", title: "Design Sync",
+    start: "2026-12-10T10:00:00Z", end: "2026-12-10T11:00:00Z", all_day: false,
+    calendar: "Work", color: "#3b82f6", location: "Room 4",
+    due: "", completed: false, list: "", folder: "", detail: "", address: "",
+    latitude: None, longitude: None, category: "",
+  }
+  let rem = comma_app_state::MacAppItemCard::{
+    id: "mac:2", app: "reminders", item_id: "550e8400-e29b-41d4-a716-446655440000", title: "Ship notarized build",
+    start: "", end: "", all_day: false, calendar: "", color: "#f97316", location: "",
+    due: "2026-12-11T09:00:00Z", completed: true, list: "Release",
+    folder: "", detail: "", address: "", latitude: None, longitude: None, category: "",
+  }
+  let m_mac = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-mac")),
+    tasks=[comma_app_state::TaskItem::{ ..comma_app_state::fixture_tasks()[0], id: "t-mac" }],
+    threads=[("t-mac", [comma_app_state::Message::{ id: "m-mac", from: "Comma", at_ms: now - 1000L, parts: [comma_app_state::Part::Card(comma_app_state::Card::MacAppItem(cal)), comma_app_state::Part::Card(comma_app_state::Card::MacAppItem(rem))] }])],
+    platform=comma_app_state::Platform::MacOS,
+  )
+  let (t_mac, fx_mac) = rich_test_page(m_mac)
+  t_mac.run_shown(300.0)
+  debug_assert(shows(t_mac, "Design Sync"), "calendar item title visible")
+  debug_assert(shows(t_mac, "Thu, Dec 10 · 10:00 – 11:00 AM"), "calendar ISO date formatted 1:1")
+  debug_assert(shows(t_mac, "Work · Room 4"), "calendar meta uses middle-dot separator")
+  debug_assert(t_mac.query(view::Role::Image, label=msg("chat_mac_item_completed")).is_some(), "completed reminder carries chat_mac_item_completed aria")
+  let open_cal = msg("chat_mac_item_open", args=[("app", msg("plugins_mac_app_calendar"))])
+  t_mac.click(view::Role::Button, label=open_cal)
+  let mut opened = false
+  for e in fx_mac {
+    match e {
+      comma_app_state::Effect::OpenMacAppItem(it) if it.id == "mac:1" => opened = true
+      _ => ()
+    }
+  }
+  debug_assert(opened, "macOS emits Effect::OpenMacAppItem without fake receipt text")
+
+  // On non-macOS, Open button is hidden and no hardcoded "macOS only" label is shown (P1-12).
+  let m_lin = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-mac")),
+    tasks=[comma_app_state::TaskItem::{ ..comma_app_state::fixture_tasks()[0], id: "t-mac" }],
+    threads=[("t-mac", [comma_app_state::Message::{ id: "m-mac", from: "Comma", at_ms: now - 1000L, parts: [comma_app_state::Part::Card(comma_app_state::Card::MacAppItem(cal))] }])],
+    platform=comma_app_state::Platform::Linux,
+  )
+  let (t_lin, _fx_lin) = rich_test_page(m_lin)
+  t_lin.run_shown(300.0)
+  debug_assert(t_lin.query(view::Role::Button, label=open_cal).is_none(), "non-macOS hides Open button")
+  debug_assert(!shows(t_lin, "macOS only"), "non-macOS does not show hardcoded macOS only label")
+
+  // Local timezone conversion (UTC+8 = +480m): both same-day and cross-midnight rollover.
+  comma_app_state::set_local_offset(fn(_ms : Int64) { 480 })
+  let cal_tz = comma_app_state::MacAppItemCard::{
+    ..cal,
+    id: "mac:tz1",
+    start: "2026-12-10T02:00:00Z",
+    end: "2026-12-10T03:00:00Z",
+  }
+  let cal_midnight = comma_app_state::MacAppItemCard::{
+    ..cal,
+    id: "mac:tz2",
+    start: "2026-12-09T20:00:00Z",
+    end: "",
+  }
+  let rem_midnight = comma_app_state::MacAppItemCard::{
+    ..rem,
+    id: "mac:tz3",
+    due: "2026-12-09T20:00:00Z",
+  }
+  let cal_day_only = comma_app_state::MacAppItemCard::{
+    ..cal,
+    id: "mac:tz4",
+    start: "2026-12-10",
+    end: "",
+    all_day: true,
+  }
+  debug_assert(mac_time_summary(cal_tz) == "Thu, Dec 10 · 10:00 – 11:00 AM", "UTC+8 converts 02:00-03:00Z to 10:00-11:00 AM: \{mac_time_summary(cal_tz)}")
+  debug_assert(mac_time_summary(cal_midnight) == "Thu, Dec 10 · 4:00 AM", "UTC+8 rolls 2026-12-09T20:00:00Z across midnight to Thu, Dec 10 · 4:00 AM: \{mac_time_summary(cal_midnight)}")
+  debug_assert(mac_format_datetime(rem_midnight.due) == "Thu, Dec 10, 4:00 AM", "UTC+8 rolls reminder due across midnight to Thu, Dec 10, 4:00 AM: \{mac_format_datetime(rem_midnight.due)}")
+  debug_assert(mac_time_summary(cal_day_only).starts_with("Thu, Dec 10"), "date-only YYYY-MM-DD stays local calendar day: \{mac_time_summary(cal_day_only)}")
+  comma_app_state::set_local_offset(fn(_ms : Int64) { 0 })
+}
+
+test "P1-302: personal credit warning is toast-only with dismiss CTA, team stop shows bar, and workspace switch / sign-out cleans up" {
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-cred")),
+    tasks=[comma_app_state::TaskItem::{ ..comma_app_state::fixture_tasks()[0], id: "t-cred" }],
+    threads=[("t-cred", [])],
+  )
+  let (t, fx) = rich_test_page(m)
+  t.run_shown(200.0)
+  let mut watched = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::WatchCreditWarning(true) => watched = true
+      _ => ()
+    }
+  }
+  debug_assert(watched, "chat mount emits WatchCreditWarning(true)")
+
+  // Personal 10% warning: toast ONLY (no above-composer status bar), CTA dismisses + opens Usage & billing (P1-10).
+  m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::SetCreditWarning(Some(comma_app_state::CreditWarningState::{ threshold: 10, percent: 8, exhaustion_scope: "" }))))
+  t.run_shown(400.0)
+  let title = msg("billing_low_credits_title", args=[("percent", "8")])
+  debug_assert(shows(t, title), "personal low-credit toast shown")
+  debug_assert(!shows(t, msg("chat_view_usage")), "personal warning does NOT draw above-composer TeamCreditsNotice bar")
+  t.click(view::Role::Button, label=msg("chat_add_credits"))
+  t.run_shown(200.0)
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::UsageBilling), "CTA opens Settings › Usage & billing")
+  let mut dismissed = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::DismissCreditWarning => dismissed = true
+      _ => ()
+    }
+  }
+  debug_assert(dismissed, "clicking personal credit toast CTA dispatches DismissCreditWarning")
+
+  // Team Workspace stop shows TeamCreditsNotice bar above composer.
+  m.act(comma_app_state::AppAction::CloseSettings)
+  m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::SetCreditWarning(Some(comma_app_state::CreditWarningState::{ threshold: 0, percent: 0, exhaustion_scope: "team_member_cap" }))))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Status, label=msg("billing_team_member_cap_title")).is_some(), "TeamCreditsNotice status bar rendered above composer")
+
+  // Workspace switch clears credit warning, quotes, and publish dialog.
+  m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::AddQuote("t-cred", "Keep this")))
+  m.act(comma_app_state::AppAction::WorkspaceSwitched)
+  debug_assert(m.credit_warning().is_none() && m.quotes_for("t-cred").length() == 0, "WorkspaceSwitched clears rich card state")
+
+  // SignedOut also clears state.
+  m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::SetCreditWarning(Some(comma_app_state::CreditWarningState::{ threshold: 5, percent: 4, exhaustion_scope: "" }))))
+  m.act(comma_app_state::AppAction::SignedOut)
+  debug_assert(m.credit_warning().is_none(), "SignedOut clears credit warning")
+}

@@ -94,6 +94,8 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ITSAppUsesNonExemptEncryption: false
+        # Allow ProMotion iPhones to drive 120 Hz CADisplayLink transitions in lockstep with system sheets.
+        CADisableMinimumFrameDurationOnPhone: true
         COMMA_API_BASE_URL: $(COMMA_API_BASE_URL)
         COMMA_PUSH_ENVIRONMENT: $(COMMA_PUSH_ENVIRONMENT)
         # Where the share extension reads the Workspace, recent Tasks and backend the app last showed.

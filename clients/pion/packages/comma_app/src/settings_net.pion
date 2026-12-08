@@ -1,0 +1,681 @@
+// Settings › Inbound API, Settings › Tailscale and Settings › Apps (packages/app inbound-api/RouterApiKeysSettings.tsx
+// + useRouterApiKeysCategory.tsx, tailscale/useTailscaleCategory.tsx, apps/useMiniAppsSettingsCategory.tsx):
+// - Inbound API: the keys' table (TaskLabelsSettings' `.comma-task-labels-*` grammar: Name, Key, Status, Created, Last
+//   used, Expires and each row's actions), a key renamed in place, turned on or off and deleted after a confirmation,
+//   a new key's secret shown once with its `curl`, and what failed said in the table;
+// - Tailscale: the node as an integration row (its state, what it says, its devices, its login link while it waits),
+//   its connection settings as a page of their own, Disconnect after a confirmation;
+// - Apps: the capabilities granted to each app, taken back here, and the apps added from elsewhere, removed here.
+// The keys come from the model's `more.channels` (the core's connectors), the node and the apps from its
+// `settings_net`; what a person does goes to the host as a `MoreCmd` or a `SettingsCmd`.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+// --- Inbound API ------------------------------------------------------------------------------------------------------
+
+///|
+/// The `curl` a person pastes to try a key just made (RouterApiKeysSettings.tsx `routerApiKeyExample`): it posts to
+/// the URL the server gave with the key.
+pub fn router_key_example(secret : String, url : String) -> String {
+  [
+    "curl -X POST " + url + " \\",
+    "  -H 'Authorization: Bearer " + secret + "' \\",
+    "  -H 'Content-Type: application/json' \\",
+    "  -d '{\"text\": \"Hello from an external service\", \"source_message_id\": \"example-1\"}'",
+  ].join("\n")
+}
+
+// (words in Geist Mono: `<code>` / `<pre>`)
+fn mono_words(parent : view::View, words : String, role : comma_tokens::TypeRole, ink : () -> Int64, wrap~ : Bool = false) -> Unit {
+  let _ = parent.box(fn(w : view::View) -> Unit {
+    if wrap {
+      let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    }
+    let _ = w.words_runs(view::Live::Is([text::Run::{ ..text::plain(words), mono: true }]), look=comma_ui::words_in(role, wrap=wrap, max_lines=if wrap { 0 } else { 1 })).ink(view::Live::By(ink)).says(view::Live::Is(Some(view::said(view::Role::Text, label=words))))
+  })
+}
+
+// (CreatedSecretPanel.tsx + .css: `flex-col gap-md p-lg`, a border-secondary rule round it, `rounded-lg
+// bg-secondary`; the warning sm pill "Shown once" beside the key's name (text-sm medium), what to do (text-sm
+// text-tertiary), the secret and the `curl` each `px-md py-sm rounded-md bg-primary` in Geist Mono text-xs, then Copy
+// (secondary-gray sm, Copied once copied) and Done (primary sm))
+fn created_secret_panel(parent : view::View, m : comma_app_state::AppModel, x : comma_app_state::CreatedKey) -> Unit {
+  let copied = signals::signal(false)
+  let _ = parent.box(fn(p : view::View) -> Unit {
+    let _ = p.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg))).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("settings_inbound_api_created_title")))))
+    comma_ui::face(p, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) })
+    let _ = p.box(fn(h : view::View) -> Unit {
+      let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+      let _ = comma_ui::badge_node(h, fn() { msg("settings_inbound_api_shown_once") }, tone=comma_ui::Tone::Warning)
+      let _ = words_node(h, fn() { x.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+    })
+    let _ = words_node(p, fn() { msg("settings_inbound_api_created_description") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+    let well = fn(words : String) {
+      let _ = p.box(fn(w : view::View) -> Unit {
+        let _ = w.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+        comma_ui::face(w, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().bg_primary })
+        for line in words.split("\n") {
+          mono_words(w, line.to_string(), comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, wrap=true)
+        }
+      })
+    }
+    well(x.secret)
+    if x.url != "" {
+      well(router_key_example(x.secret, x.url))
+    }
+    let _ = p.box(fn(b : view::View) -> Unit {
+      let _ = b.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_sm))).gap(view::Live::Is(comma_tokens::space_sm))
+      let _ = comma_ui::button_node(b, fn() { if copied.get() { msg("common_copied") } else { msg("common_copy") } }, fn() {
+        channels_copy(m, x.secret)
+        copied.set(true)
+      }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("CopyIcon"))
+      let _ = comma_ui::button_node(b, fn() { msg("settings_inbound_api_done") }, fn() {
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ForgetCreatedKey)))
+      }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm)
+    })
+  })
+}
+
+// The keys' table's columns, the same boxes in the head and in every row so each cell sits under its head
+// (`.comma-task-labels-cell`: `px-md py-sm`, the first `pl-xs`): Name keeps 30 (`min-w` of a name worth reading) and
+// takes 48 where there is room, Key at least `spacing-11xl` (`:nth-child(2)`), Status the rest (`:nth-child(3)` `w-full`),
+// the three dates and the actions as narrow as their words (`.comma-task-labels-num`, `-actions`: `w-[1%]
+// whitespace-nowrap`).
+fn key_cell(r : view::View, col : Int, body : (view::View) -> Unit) -> Unit {
+  let _ = r.box(fn(x : view::View) -> Unit {
+    let _ = x.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).min_width(view::Live::Is(Some(0.0)))
+    .padding(view::Live::Is((if col == 0 { comma_tokens::space_xs } else { comma_tokens::space_md }, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+    match col {
+      0 => { let _ = x.basis(view::Live::Is(Some(comma_ui::tw(48.0)))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(comma_ui::tw(30.0)))) }
+      1 => { let _ = x.basis(view::Live::Is(Some(comma_tokens::space_11xl))).shrink(view::Live::Is(0.0)) }
+      2 => { let _ = x.width(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0)) }
+      // (`Last used` in its widest language, its date beneath)
+      3 | 4 | 5 => { let _ = x.width(view::Live::Is(Some(comma_ui::tw(22.0)))).shrink(view::Live::Is(0.0)) }
+      // (the actions: the sm icon button (`size-9`) in its padding)
+      _ => { let _ = x.width(view::Live::Is(Some(comma_ui::tw(9.0) + 2.0 * comma_tokens::space_md))).shrink(view::Live::Is(0.0)) }
+    }
+    body(x)
+  })
+}
+
+// (an Inbound key's date as the table prints it: `toLocaleDateString(locale, { month: "short", day: "numeric" })`, —
+// where there is none)
+fn key_date(ms : Int64) -> String {
+  if ms <= 0L { "—" } else { comma_app_state::task_short_date(ms, locale() == comma_i18n::Locale::ZhCn) }
+}
+
+// (a row of the keys' table: the name a button that opens its editor in place (InlineTextEditor: Enter or leaving it
+// renames, Escape keeps the name), the key's prefix in Geist Mono text-xs text-secondary, its state a sm pill (success
+// active, gray disabled), its dates, and its actions' menu (tertiary-gray sm …): Rename, Enable or Disable, Delete)
+fn key_row(s : view::View, f : Frame, key : comma_app_state::InboundKey, held : Bool, ask_delete : (String, String) -> Unit) -> Unit {
+  let m = f.model
+  let more = fn(x : comma_app_state::MoreCmd) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(x))) }
+  let kid = key.id
+  let editing = signals::signal(false)
+  let menu_open = signals::signal(false)
+  let name = ui::Field::new()
+  let start = fn() {
+    if !held {
+      name.set(key.name)
+      comma_ui::cause(fn() { editing.set(true) })
+    }
+  }
+  let finish = fn(keep : Bool) {
+    if !editing.untracked() {
+      return
+    }
+    comma_ui::cause(fn() { editing.set(false) })
+    let n = name.text().trim(" \t\r\n").to_string()
+    if keep && n != "" && n != key.name.trim(" \t\r\n").to_string() {
+      more(comma_app_state::MoreCmd::RenameKey(kid, n))
+    }
+  }
+  let _ = s.box(fn(r : view::View) -> Unit {
+    let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, comma_tokens::border_width_default, 0.0, 0.0)))
+    // (`.comma-task-labels-row`: a border-secondary rule over it; bg-secondary under a mouse)
+    let _ = r.ground(view::Live::By(fn() { if ui::pointing() == ui::Pointing::Mouse && (r.pointed() || r.pointed_in()) { comma_ui::colors().bg_secondary } else { 0L } }))
+    let _ = r.box(fn(rule : view::View) -> Unit {
+      let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::border_width_default))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+    })
+    key_cell(r, 0, fn(x : view::View) {
+      x.switch_by(fn() { editing.get() }, fn(e : view::View, on : Bool) -> Unit {
+        let _ = e.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        if on {
+          let input = comma_ui::input_node(e, name, placeholder=msg("settings_inbound_api_name_placeholder"), label=msg("settings_inbound_api_rename"), size=comma_ui::ControlSize::ControlSm, submitted=fn(_s : String) { finish(true) })
+          let _ = e.on_focused_key_first(fn(k : view::Key) -> Bool {
+            if k.code == ui::key_escape && k.mods == 0 && !name.composing() {
+              finish(false)
+              return true
+            }
+            false
+          })
+          // (leaving the editor renames too)
+          e.reacts(fn() { input.focused() }, fn(now : Bool) { if !now { finish(true) } }, at_start=false)
+          name.focus()
+        } else {
+          let _ = plain_button(e, fn() { key.name }, start, fn(b : view::View) {
+            let _ = b.min_width(view::Live::Is(Some(0.0)))
+            let _ = words_node(b, fn() { key.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+          }, disabled=fn() { held })
+        }
+      })
+    })
+    key_cell(r, 1, fn(x : view::View) { mono_words(x, key.prefix + "…", comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }) })
+    key_cell(r, 2, fn(x : view::View) {
+      let _ = comma_ui::badge_node(x, fn() { if key.active { msg("settings_inbound_api_status_active") } else { msg("settings_inbound_api_status_disabled") } }, tone=if key.active { comma_ui::Tone::Success } else { comma_ui::Tone::Gray })
+    })
+    for i, ms in [key.created_ms, key.last_used_ms, key.expires_ms] {
+      let words = key_date(ms)
+      key_cell(r, 3 + i, fn(x : view::View) { let _ = words_node(x, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1) })
+    }
+    key_cell(r, 6, fn(x : view::View) {
+      let _ = x.lies_along(view::Live::Is(view::Lies::End))
+      let trigger = comma_ui::icon_button_node(x, ic("MoreHorizontalIcon"), fn() { msg("settings_inbound_api_actions") }, fn() { comma_ui::cause(fn() { menu_open.set(!menu_open.untracked()) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm, disabled=fn() { held })
+      // (its menu made in Settings' own layer the first time it opens: that layer is made after the page)
+      let made = [false]
+      trigger.reacts(fn() { menu_open.get() }, fn(on : Bool) {
+        if on && !made[0] {
+          made[0] = true
+          comma_ui::menu_node(f.layer, trigger, menu_open, fn() {
+            [
+              comma_ui::menu_item(msg("settings_inbound_api_rename"), start, icon=ic("EditBigIcon")),
+              comma_ui::menu_item(if key.active { msg("settings_inbound_api_disable") } else { msg("settings_inbound_api_enable") }, fn() { more(comma_app_state::MoreCmd::SetKeyActive(kid, !key.active)) }),
+              comma_ui::menu_item(msg("settings_inbound_api_delete"), fn() { ask_delete(kid, key.name) }, danger=true, divided=true, icon=ic("TrashCanIcon")),
+            ]
+          }, label=msg("settings_inbound_api_actions"), width=comma_ui::tw(48.0), along=view::Along::End)
+        }
+      })
+    })
+  })
+}
+
+// (a band where the table has no rows to show: `.comma-task-labels-state` (`h-[11xl + 8xl]`, text-quaternary, in the
+// middle), its words over a Retry (secondary-gray sm `h-7 px-lg`) where one is offered)
+fn key_band(parent : view::View, body : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(e : view::View) -> Unit {
+    let _ = e.min_height(view::Live::Is(Some(comma_tokens::space_11xl + comma_tokens::space_8xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_md))
+    body(e)
+  })
+}
+
+///|
+/// What the Inbound API's table says over its rows: the keys' read failed (`settings_inbound_api_error`), else a
+/// change of a key failed (`settings_inbound_api_save_failed`, the keys as they were), else nothing.
+pub fn inbound_error(feed : comma_app_state::ChannelsFeed) -> String {
+  if feed.keys_failed {
+    msg("settings_inbound_api_error")
+  } else {
+    match feed.failed {
+      Some((ch, _)) => if ch == "inbound" { msg("settings_inbound_api_save_failed") } else { "" }
+      None => ""
+    }
+  }
+}
+
+fn inbound_api_category(c : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let more = fn(x : comma_app_state::MoreCmd) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(x))) }
+  let creating = signals::signal(false)
+  let name = ui::Field::new()
+  let deleting = signals::signal(false)
+  let doomed : signals::Signal[(String, String)] = signals::signal(("", ""))
+  let ask_delete = fn(id : String, n : String) {
+    doomed.set((id, n))
+    comma_ui::cause(fn() { deleting.set(true) })
+  }
+  let busy_any = fn() {
+    for w in m.more.busy.get() {
+      if w.starts_with("key:") {
+        return true
+      }
+    }
+    false
+  }
+  let _ = c.box(fn(page : view::View) -> Unit {
+    let _ = page.gap(view::Live::Is(comma_tokens::space_3xl))
+    // (the key just made, until Done)
+    page.switch_by(fn() { (m.more.channels.get().created, locale()) }, fn(s : view::View, k : (Option[comma_app_state::CreatedKey], comma_i18n::Locale)) -> Unit {
+      match k.0 {
+        Some(x) => created_secret_panel(s, m, x)
+        None => ()
+      }
+    })
+    // (`.comma-task-labels-toolbar`: New key at its end, primary sm `h-auto px-lg py-xs` with its +)
+    let _ = page.box(fn(r : view::View) -> Unit {
+      let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::End))
+      let _ = comma_ui::button_node(r, fn() { msg("settings_inbound_api_new") }, fn() {
+        name.set("")
+        comma_ui::cause(fn() { creating.set(true) })
+      }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, leading=ic("PlusIcon"), compact=(comma_tokens::space_lg, comma_tokens::space_xs), disabled=fn() {
+        let feed = m.more.channels.get()
+        busy_any() || creating.get() || feed.keys == None || feed.workspace == ""
+      })
+    })
+    page.switch_by(fn() { (m.more.channels.get(), m.more.busy.get(), locale()) }, fn(tb : view::View, k : (comma_app_state::ChannelsFeed, Array[String], comma_i18n::Locale)) -> Unit {
+      let (feed, waits, _) = k
+      let error = inbound_error(feed)
+      // (no keys at all: no table, the words in the band it would take)
+      match feed.keys {
+        Some(ks) =>
+          if ks.length() == 0 && error == "" {
+            key_band(tb, fn(e : view::View) { let _ = words_node(e, fn() { msg("settings_inbound_api_none") }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }) })
+            return
+          }
+        None => ()
+      }
+      // (the head: text-tertiary on the table's text-sm)
+      let _ = tb.box(fn(h : view::View) -> Unit {
+        let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        let heads = ["settings_inbound_api_column_name", "settings_inbound_api_column_prefix", "settings_inbound_api_column_status", "settings_inbound_api_column_created", "settings_inbound_api_column_last_used", "settings_inbound_api_column_expires"]
+        for i, key in heads {
+          key_cell(h, i, fn(x : view::View) { let _ = words_node(x, fn() { msg(key) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, max_lines=1) })
+        }
+        key_cell(h, 6, fn(_x : view::View) { () })
+      })
+      if error != "" {
+        key_band(tb, fn(e : view::View) {
+          let _ = e.says(view::Live::Is(Some(view::said(view::Role::Status, label=error))))
+          let _ = words_node(e, fn() { error }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true)
+          let _ = comma_ui::button_node(e, fn() { msg("common_retry") }, fn() { more(comma_app_state::MoreCmd::OpenChannel("inbound")) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, compact=(comma_tokens::space_lg, (comma_ui::tw(7.0) - comma_tokens::type_small.line) * 0.5), disabled=fn() { waits.contains("channel:inbound") })
+        })
+      } else if feed.keys == None {
+        key_band(tb, fn(e : view::View) { apps_loading(e, msg("settings_inbound_api_loading")) })
+      }
+      for key in feed.keys.unwrap_or([]) {
+        key_row(tb, f, key, waits.contains("key:" + key.id), ask_delete)
+      }
+    })
+  })
+  // (New key: the service's name (at most 80), Create; and a key's deletion confirmed by its name; each made in
+  // Settings' own layer the first time it opens)
+  let made = [false, false]
+  c.reacts(fn() { creating.get() }, fn(on : Bool) {
+    if on && !made[0] {
+      made[0] = true
+      comma_ui::dialog_node(f.layer, creating, fn() { msg("settings_inbound_api_new") }, description=fn() { msg("settings_inbound_api_new_description") }, body=fn(b : view::View) {
+        let _ = comma_ui::input_field_node(b, name, label=msg("settings_inbound_api_name_label"), placeholder=msg("settings_inbound_api_name_placeholder"), width=comma_tokens::dialog_width_default - 2.0 * comma_tokens::space_xl)
+      }, actions=fn(a : view::View) {
+        let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { comma_ui::cause(fn() { creating.set(false) }) })
+        let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_inbound_api_create") }, fn() {
+          let n = name.text().trim(" \t\r\n").to_string()
+          if n != "" {
+            more(comma_app_state::MoreCmd::CreateKey(n))
+            name.set("")
+            comma_ui::cause(fn() { creating.set(false) })
+          }
+        }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { name.text().trim(" \t\r\n").to_string() == "" })
+      })
+    }
+  })
+  c.reacts(fn() { deleting.get() }, fn(on : Bool) {
+    if on && !made[1] {
+      made[1] = true
+      comma_ui::dialog_node(f.layer, deleting, fn() { msg("settings_inbound_api_delete_title") }, description=fn() { msg("settings_inbound_api_delete_description", args=[("name", doomed.get().1)]) }, actions=fn(a : view::View) {
+        let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { comma_ui::cause(fn() { deleting.set(false) }) })
+        let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_inbound_api_delete") }, fn() {
+          let id = doomed.untracked().0
+          comma_ui::cause(fn() { deleting.set(false) })
+          if id != "" {
+            doomed.set(("", ""))
+            more(comma_app_state::MoreCmd::DeleteKey(id))
+          }
+        }, hierarchy=comma_ui::Hierarchy::Destructive)
+      })
+    }
+  })
+}
+
+// --- Tailscale --------------------------------------------------------------------------------------------------------
+// Tailscale's connection settings subpage lives on the unified Settings subpage stack (`SettingsSubpage::TailscaleEdit`).
+
+///|
+/// Tags as typed in one field (useTailscaleCategory.tsx `tailnetTags`): comma- or space-separated, empty ones dropped.
+pub fn tailnet_tags(typed : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut from = 0
+  for i in 0..<(typed.length() + 1) {
+    let u = if i == typed.length() { 0x20 } else { typed.code_unit_at(i) }
+    if u == 0x2C || u == 0x20 || u == 0x09 || u == 0x0A || u == 0x0D {
+      if i > from {
+        out.push(typed.slice(from, i).to_string())
+      }
+      from = i + 1
+    }
+  }
+  out
+}
+
+fn tailnet_waiting(state : String) -> Bool {
+  state == "starting" || state == "needs_login" || state == "needs_approval"
+}
+
+fn tailnet_state_words(state : String) -> String {
+  match state {
+    "idle" => msg("settings_tailscale_state_idle")
+    "starting" => msg("settings_tailscale_state_starting")
+    "needs_login" => msg("settings_tailscale_state_needs_login")
+    "needs_approval" => msg("settings_tailscale_state_needs_approval")
+    "running" => msg("settings_tailscale_state_running")
+    "error" => msg("settings_tailscale_state_error")
+    _ => msg("settings_tailscale_state_disabled")
+  }
+}
+
+///|
+/// Tailscale's badge (useTailscaleCategory.tsx `badge`): the error's (warning) where the read or the last change failed
+/// or the node is in error, Loading while not read, blue while the node waits, success while it is on, else gray.
+pub fn tailnet_badge(n : comma_app_state::SettingsNet) -> (String, comma_ui::Tone) {
+  let error = (msg("settings_tailscale_state_error"), comma_ui::Tone::Warning)
+  if n.tailnet_failed || n.tailnet_refused {
+    return error
+  }
+  match n.tailnet {
+    None => (msg("settings_telegram_loading"), comma_ui::Tone::Gray)
+    Some(t) =>
+      if t.state == "error" {
+        error
+      } else if tailnet_waiting(t.state) {
+        (tailnet_state_words(t.state), comma_ui::Tone::Blue)
+      } else {
+        (tailnet_state_words(t.state), if t.enabled { comma_ui::Tone::Success } else { comma_ui::Tone::Gray })
+      }
+  }
+}
+
+///|
+/// What Tailscale's row says under its name (useTailscaleCategory.tsx `description`).
+pub fn tailnet_description(n : comma_app_state::SettingsNet) -> String {
+  if n.tailnet_failed {
+    return msg("settings_tailscale_error")
+  }
+  if n.tailnet_refused {
+    return msg("settings_tailscale_save_failed")
+  }
+  match n.tailnet {
+    None => msg("settings_telegram_loading")
+    Some(t) =>
+      if t.error_code == "tailnet_mismatch" && t.tailnet != "" {
+        msg("settings_tailscale_mismatch", args=[("tailnet", t.tailnet), ("expected", if t.expected == "" { "—" } else { t.expected })])
+      } else if t.state == "error" || t.error_code != "" {
+        msg("settings_tailscale_node_error", args=[("code", if t.error_code == "" { "tailnet_unavailable" } else { t.error_code })])
+      } else if t.state == "running" && t.tailnet != "" {
+        msg("settings_tailscale_running_description", args=[("tailnet", t.tailnet), ("node", if t.node_name == "" { "—" } else { t.node_name })])
+      } else if t.state == "idle" && t.tailnet != "" {
+        msg("settings_tailscale_idle_description", args=[("tailnet", t.tailnet)])
+      } else if t.state == "needs_approval" {
+        msg("settings_tailscale_needs_approval_description")
+      } else if t.state == "needs_login" {
+        msg("settings_tailscale_login_note")
+      } else {
+        msg("settings_tailscale_description")
+      }
+  }
+}
+
+fn tailscale_category(c : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let more = fn(x : comma_app_state::MoreCmd) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(x))) }
+  let net = fn() { m.settings_net.get() }
+  // (a page shown anew starts on its rows)
+  let confirming = signals::signal(false)
+  // (Disconnect asked: its button stays busy until the core answered, so one press is one DELETE)
+  let leaving = signals::signal(false)
+  c.reacts(fn() { net().tailnet_busy }, fn(busy : Bool) {
+    if !busy && leaving.untracked() {
+      leaving.set(false)
+      if !net().tailnet_refused {
+        comma_ui::cause(fn() { confirming.set(false) })
+      }
+    }
+  }, at_start=false)
+  c.switch_by(fn() { settings_subpage_now(comma_app_state::SettingsTab::Tailscale) == Some(SettingsSubpage::TailscaleEdit) }, fn(page : view::View, editing : Bool) -> Unit {
+    if editing {
+      tailscale_settings_page(page, m)
+      return
+    }
+    section(page, "", fn(card : view::View) {
+      integration_row(card, "", msg("settings_tailscale"), fn() { tailnet_badge(net()) }, fn() { tailnet_description(net()) }, fn(x : view::View) {
+        x.switch_by(fn() { let n = net(); (n.tailnet_failed || (match n.tailnet { Some(t) => tailnet_waiting(t.state); None => false }), match n.tailnet { Some(t) => t.enabled; None => false }) }, fn(b : view::View, k : (Bool, Bool)) -> Unit {
+          if k.0 {
+            row_button(b, fn() { msg("settings_tailscale_refresh") }, fn() { more(comma_app_state::MoreCmd::RefreshChannel("tailnet")) }, busy=fn() { net().tailnet_busy })
+          } else {
+            row_button(b, fn() { if k.1 { msg("settings_tailscale_settings") } else { msg("settings_tailscale_connect") } }, fn() { settings_push_subpage(comma_app_state::SettingsTab::Tailscale, SettingsSubpage::TailscaleEdit) }, busy=fn() { let n = net(); n.tailnet_busy || n.tailnet == None })
+          }
+        })
+      }, details=fn() {
+        let out : Array[(String, String, Option[() -> Unit])] = []
+        match net().tailnet {
+          Some(t) => {
+            if t.node_name != "" {
+              out.push((msg("settings_tailscale_node"), t.node_name, None))
+            }
+            if t.addresses.length() > 0 {
+              out.push((msg("settings_tailscale_addresses"), t.addresses.join(", "), None))
+            }
+          }
+          None => ()
+        }
+        out
+      }, content=fn(body : view::View) { tailscale_content(body, m, confirming) }, note=fn() { msg("settings_tailscale_description") }, loading=fn() { let n = net(); !n.tailnet_failed && n.tailnet == None })
+    })
+  })
+  // (Disconnect's confirmation: Cancel, and Disconnect (destructive) held while the change is under way)
+  let made = [false]
+  c.reacts(fn() { confirming.get() }, fn(on : Bool) {
+    if on && !made[0] {
+      made[0] = true
+      comma_ui::dialog_node(f.layer, confirming, fn() { msg("settings_tailscale_disconnect_title") }, description=fn() { msg("settings_tailscale_disconnect_body") }, actions=fn(a : view::View) {
+        let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_tailscale_cancel") }, fn() { comma_ui::cause(fn() { confirming.set(false) }) })
+        let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_tailscale_disconnect") }, fn() {
+          if leaving.untracked() || net().tailnet_busy {
+            return
+          }
+          leaving.set(true)
+          more(comma_app_state::MoreCmd::DisconnectTailnet)
+        }, hierarchy=comma_ui::Hierarchy::Destructive, disabled=fn() { leaving.get() || net().tailnet_busy })
+      })
+    }
+  })
+}
+
+// (what the node's row holds under its details (useTailscaleCategory.tsx `content`, `flex-col gap-xl`): the login link
+// while it waits for one (its title text-sm, its note and the link text-xs, Open (primary sm) and Copy link
+// (secondary-gray sm)), when its key ends, the tailnet's devices (each its name over its addresses, system and routes,
+// online or offline at its end) and Disconnect (secondary-gray sm))
+fn tailscale_content(body : view::View, m : comma_app_state::AppModel, confirming : signals::Signal[Bool]) -> Unit {
+  body.switch_by(fn() { let n = m.settings_net.get(); (n.tailnet, n.peers, locale()) }, fn(col : view::View, k : (Option[comma_app_state::TailnetNode], Array[comma_app_state::TailnetPeerRow], comma_i18n::Locale)) -> Unit {
+    let t = match k.0 {
+      Some(t) => t
+      None => return
+    }
+    let _ = col.gap(view::Live::Is(comma_tokens::space_xl))
+    if t.state == "needs_login" && t.login_url != "" {
+      let url = t.login_url
+      let _ = col.box(fn(l : view::View) -> Unit {
+        let _ = l.gap(view::Live::Is(comma_tokens::space_md)).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("settings_tailscale_login_title")))))
+        let _ = words_node(l, fn() { msg("settings_tailscale_login_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
+        let _ = words_node(l, fn() { msg("settings_tailscale_login_note") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+        mono_words(l, url, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, wrap=true)
+        let _ = l.box(fn(b : view::View) -> Unit {
+          let _ = b.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_sm))).gap(view::Live::Is(comma_tokens::space_sm))
+          let _ = comma_ui::button_node(b, fn() { msg("settings_tailscale_login_open") }, fn() { channels_open(m, url) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm)
+          let _ = comma_ui::button_node(b, fn() { msg("settings_tailscale_login_copy") }, fn() { channels_copy(m, url) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+        })
+      })
+    }
+    if t.enabled && t.state != "error" && (t.tailnet != "" || t.state == "running") {
+      let expiry = comma_app_state::long_date(comma_app_state::iso_ms(t.key_expiry), locale() == comma_i18n::Locale::ZhCn)
+      let _ = words_node(col, fn() { if expiry != "" { msg("settings_tailscale_key_expiry", args=[("date", expiry)]) } else { msg("settings_tailscale_key_never") } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+    }
+    if k.1.length() > 0 {
+      let _ = col.box(fn(list : view::View) -> Unit {
+        let _ = list.gap(view::Live::Is(comma_tokens::space_md)).says(view::Live::Is(Some(view::said(view::Role::List, label=msg("settings_tailscale_devices")))))
+        for p in k.1 {
+          let about : Array[String] = []
+          if p.ips.length() > 0 {
+            about.push(p.ips.join(", "))
+          }
+          if p.os != "" {
+            about.push(p.os)
+          }
+          for r in p.routes {
+            about.push(r)
+          }
+          let _ = list.box(fn(row : view::View) -> Unit {
+            let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).wraps(view::Live::Is(Some(comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_md))
+            let _ = row.box(fn(w : view::View) -> Unit {
+              let _ = w.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(comma_ui::tw(40.0)))).min_width(view::Live::Is(Some(0.0)))
+              let _ = words_node(w, fn() { if p.dns_name != "" { p.dns_name } else { p.name } }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
+              let _ = words_node(w, fn() { about.join(" · ") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+            })
+            let _ = words_node(row, fn() { if p.online { msg("settings_tailscale_device_online") } else { msg("settings_tailscale_device_offline") } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+          })
+        }
+      })
+    }
+    if t.enabled {
+      let _ = col.box(fn(b : view::View) -> Unit {
+        let _ = b.row(view::Live::Is(true))
+        row_button(b, fn() { msg("settings_tailscale_disconnect") }, fn() { comma_ui::cause(fn() { confirming.set(true) }) }, busy=fn() { m.settings_net.get().tailnet_busy })
+      })
+    }
+  })
+}
+
+// (the connection settings' page (SettingsDetailView, useTailscaleCategory.tsx `detail`): Back to Tailscale
+// (link-gray sm with its chevron), the title (text-xl medium) and what it does (text-sm text-tertiary); the tags (`tag:
+// comma-agent` for a node not yet on), the tailnet expected and Accept routes; Save, or Connect for a node not yet on
+// (primary sm at the end), held while the change is under way; a refusal said and the page kept)
+fn tailscale_settings_page(page : view::View, m : comma_app_state::AppModel) -> Unit {
+  let n = m.settings_net.untracked()
+  let (enabled, tags0, expected0, routes0) = match n.tailnet {
+    Some(t) => (t.enabled, if t.enabled { t.tags } else { ["tag:comma-agent"] }, t.expected, t.accept_routes)
+    None => (false, ["tag:comma-agent"], "", false)
+  }
+  let tags = ui::Field::new()
+  tags.set(tags0.join(", "))
+  let expected = ui::Field::new()
+  expected.set(expected0)
+  let routes = signals::signal(routes0)
+  let saving = signals::signal(false)
+  let back = fn() { let _ = settings_pop_subpage() }
+  let save = fn() {
+    if saving.untracked() || m.settings_net.untracked().tailnet_busy {
+      return
+    }
+    saving.set(true)
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ConnectTailnet(tailnet_tags(tags.text()), routes.untracked(), expected.text().trim(" \t\r\n").to_string()))))
+  }
+  // (done once the core answered: a refusal keeps the page and says so)
+  page.reacts(fn() { let x = m.settings_net.get(); (x.tailnet_busy, x.tailnet_refused) }, fn(k : (Bool, Bool)) {
+    if saving.untracked() && !k.0 {
+      saving.set(false)
+      if !k.1 {
+        back()
+      }
+    }
+  }, at_start=false)
+  let width = 640.0 - 4.0 * comma_tokens::space_xl
+  let _ = page.box(fn(p : view::View) -> Unit {
+    let _ = p.gap(view::Live::Is(comma_tokens::space_3xl)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("settings_tailscale_title")))))
+    let _ = p.box(fn(h : view::View) -> Unit {
+      let _ = h.gap(view::Live::Is(comma_tokens::space_xl))
+      let _ = h.box(fn(b : view::View) -> Unit {
+        let _ = b.row(view::Live::Is(true)).margin(view::Live::Is((-comma_tokens::space_xs, 0.0, 0.0, 0.0)))
+        let _ = comma_ui::button_node(b, fn() { msg("settings_tailscale") }, back, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm, leading=ic("ChevronLeftSmallIcon"))
+      })
+      let _ = h.box(fn(t : view::View) -> Unit {
+        let _ = t.gap(view::Live::Is(comma_tokens::space_xxs))
+        let _ = words_node(t, fn() { msg("settings_tailscale_title") }, comma_tokens::type_scale_text_xl, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+        let _ = words_node(t, fn() { msg("settings_tailscale_description") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+      })
+    })
+    let _ = p.box(fn(form : view::View) -> Unit {
+      let _ = form.gap(view::Live::Is(comma_tokens::space_lg))
+      let refused = fn() { m.settings_net.get().tailnet_refused }
+      let _ = comma_ui::input_field_node(form, tags, label=msg("settings_tailscale_tags"), hint=msg("settings_tailscale_tags_hint"), placeholder="tag:comma-agent", width=width, invalid=refused)
+      form.show(refused, fn(e : view::View) -> Unit {
+        let _ = words_node(e, fn() { msg("settings_tailscale_save_failed") }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+      })
+      let _ = comma_ui::input_field_node(form, expected, label=msg("settings_tailscale_expected"), hint=msg("settings_tailscale_expected_hint"), placeholder="example.com", width=width)
+      let _ = comma_ui::check_node(form, fn() { routes.get() }, fn(on : Bool) { routes.set(on) }, fn() { msg("settings_tailscale_accept_routes") }, show_label=true)
+    })
+    let _ = p.box(fn(a : view::View) -> Unit {
+      let _ = a.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End))
+      let _ = comma_ui::button_node(a, fn() { if enabled { msg("settings_tailscale_save") } else { msg("settings_tailscale_connect") } }, save, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, disabled=fn() { saving.get() || m.settings_net.get().tailnet_busy })
+    })
+  })
+}
+
+// --- Apps -------------------------------------------------------------------------------------------------------------
+
+///|
+/// A Mini App capability's words (MiniAppSheets.tsx `miniAppCapabilityLabel`): its message, else its own name.
+pub fn capability_label(capability : String) -> String {
+  let key = "mini_app_capability_" + capability.split(".").join("_")
+  match comma_i18n::key_named(key) {
+    Some(_) => msg(key)
+    None => capability
+  }
+}
+
+fn mini_apps_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
+  c.switch_by(fn() { (m.settings_net.get().apps, m.settings_net.get().apps_failed, m.settings_net.get().apps_busy, locale()) }, fn(s : view::View, k : (Option[Array[comma_app_state::AppAccessRow]], Bool, Array[String], comma_i18n::Locale)) -> Unit {
+    let (apps, failed, busy, _) = k
+    let _ = s.gap(view::Live::Is(comma_tokens::space_3xl))
+    // (not read yet: Loading, its circle turning; a read that failed says so; else what is empty)
+    let status = fn(card : view::View, empty : String) {
+      if apps == None && !failed {
+        row(card, msg("mini_apps_loading"), "", fn(x : view::View) { apps_loading(x, msg("mini_apps_loading")) }, last=true)
+      } else if failed {
+        note_row(card, msg("mini_apps_load_failed"))
+      } else {
+        note_row(card, empty)
+      }
+    }
+    let all = apps.unwrap_or([])
+    let granted : Array[comma_app_state::AppAccessRow] = []
+    let added : Array[comma_app_state::AppAccessRow] = []
+    for a in all {
+      if a.grants.length() > 0 {
+        granted.push(a)
+      }
+      if a.installed {
+        added.push(a)
+      }
+    }
+    section(s, msg("settings_apps_access"), fn(card : view::View) {
+      if granted.length() == 0 {
+        status(card, msg("settings_apps_access_empty"))
+      }
+      for i, a in granted {
+        let id = a.id
+        let words : Array[String] = []
+        for g in a.grants {
+          words.push(capability_label(g))
+        }
+        row(card, a.name, msg("settings_apps_allowed", args=[("capabilities", words.join(", "))]), fn(x : view::View) {
+          row_button(x, fn() { msg("settings_apps_revoke") }, fn() { act_do(m, comma_app_state::SettingsCmd::RevokeAppGrants(id)) }, busy=fn() { busy.length() > 0 })
+        }, last=i == granted.length() - 1)
+      }
+    })
+    section(s, msg("settings_apps_installed"), fn(card : view::View) {
+      if added.length() == 0 {
+        status(card, msg("settings_apps_installed_empty"))
+      }
+      for i, a in added {
+        let id = a.id
+        row(card, a.name, msg("mini_app_by_author", args=[("author", a.author)]), fn(x : view::View) {
+          let _ = comma_ui::button_node(x, fn() { msg("mini_app_remove") }, fn() { act_do(m, comma_app_state::SettingsCmd::RemoveApp(id)) }, hierarchy=comma_ui::Hierarchy::Destructive, size=comma_ui::Size::Sm, disabled=fn() { busy.length() > 0 })
+        }, last=i == added.length() - 1)
+      }
+    })
+  })
+}

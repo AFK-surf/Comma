@@ -139,20 +139,24 @@ test "model shortcuts & modals: Escape closes palette > new_task > settings > op
   let _ = m.dispatch(AppAction::Key(key("Escape"), 40.0, false))
   debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, None), "Escape 4 closes task")
 
-  // Inbox M/K blocked while settings, new_task, palette, or typing is active.
+  // Inbox M/K blocked while settings, new_task, palette, or typing is active; nothing open, they do nothing
+  // (TaskSequenceNavigator is the open notification's).
   let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Inbox)))
+  let _ = m.dispatch(AppAction::Key(key("KeyM"), 45.0, false))
+  debug_assert(m.route.get() == Route::Place(Nav::Inbox), "M with nothing open does nothing")
+  let _ = m.dispatch(AppAction::Navigate(Route::InboxOpen("t-smoke")))
   let _ = m.dispatch(AppAction::OpenSettings(SettingsTab::General))
   let _ = m.dispatch(AppAction::Key(key("KeyM"), 50.0, false))
-  debug_assert(m.route.get() == Route::Place(Nav::Inbox), "M blocked while Settings open")
+  debug_assert(m.route.get() == Route::InboxOpen("t-smoke"), "M blocked while Settings open")
   let _ = m.dispatch(AppAction::CloseSettings)
   let _ = m.dispatch(AppAction::OpenNewTask)
   let _ = m.dispatch(AppAction::Key(key("KeyM"), 60.0, false))
-  debug_assert(m.route.get() == Route::Place(Nav::Inbox), "M blocked while NewTask open")
+  debug_assert(m.route.get() == Route::InboxOpen("t-smoke"), "M blocked while NewTask open")
   let _ = m.dispatch(AppAction::CloseNewTask)
   let _ = m.dispatch(AppAction::Key(key("KeyM"), 70.0, true))
-  debug_assert(m.route.get() == Route::Place(Nav::Inbox), "M blocked while typing")
+  debug_assert(m.route.get() == Route::InboxOpen("t-smoke"), "M blocked while typing")
   let _ = m.dispatch(AppAction::Key(key("KeyM"), 80.0, false))
-  debug_assert(m.route.get() == Route::InboxOpen("t-smoke"), "M steps Inbox when clear")
+  debug_assert(m.route.get() == Route::InboxOpen("t-q4"), "M steps Inbox when clear")
 
   // Signed-out AuthGate guard (P1-3): G I, Cmd+K, Cmd+,, OpenPalette, OpenSettings all blocked on Route::Login.
   let out = AppModel::new(route=Route::Login, platform=Platform::MacOS)

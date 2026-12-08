@@ -597,10 +597,14 @@ export class Stations {
     return { state: "connecting" };
   }
 
-  /** The viewer as stations know them (their email), once the control plane said. */
+  /** The viewer as stations know them (their email), from `stations/me` or the signed-in session. */
   viewer(): Viewer | null {
     const me = this.#ctx.session.current()?.doc<Me>(ME_DOC)?.value;
-    return me ? { email: me.user.email } : null;
+    if (me) return { email: me.user.email };
+    const lifecycle = this.#ctx.session.value().lifecycle;
+    return lifecycle?.phase === "signed_in" && lifecycle.principal.email
+      ? { email: lifecycle.principal.email }
+      : null;
   }
 
   #value(topic: Topic): StationsValue {

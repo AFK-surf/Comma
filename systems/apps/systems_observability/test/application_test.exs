@@ -39,7 +39,9 @@ defmodule SystemsObservability.ApplicationTest do
           ~s(salix_sandbox_ends_total{state="lost"} 0),
           ~s(salix_station_tasks_stalled_total{kind="sandbox",phase="vm_not_ready"} 0),
           ~s(salix_station_tasks_first_reply_seconds_count{kind="sandbox"} 0),
-          ~s(salix_station_tasks_lost_thread_total{kind="sandbox"} 0)
+          ~s(salix_station_tasks_lost_thread_total{kind="sandbox"} 0),
+          ~s(salix_tasks_interrupted_total{kind="sandbox",reason="sandbox_lost"} 0),
+          ~s(salix_tasks_interrupted_total{kind="worker",reason="model_failed"} 0)
         ] do
       assert scrape =~ series
     end
@@ -51,7 +53,17 @@ defmodule SystemsObservability.ApplicationTest do
       outcome: :failed
     })
 
+    for reason <- [:sandbox_lost, "cnv_1 lost its disk"] do
+      SystemsRuntime.Telemetry.execute([:salix, :task, :interrupted], %{count: 1}, %{
+        kind: :sandbox,
+        reason: reason
+      })
+    end
+
     scrape = SystemsObservability.scrape()
+    assert scrape =~ ~s(salix_tasks_interrupted_total{kind="sandbox",reason="sandbox_lost"} 1)
+    assert scrape =~ ~s(salix_tasks_interrupted_total{kind="sandbox",reason="other"} 1)
+    refute scrape =~ "cnv_1"
     assert scrape =~ ~s(salix_sandbox_ends_total{state="lost"} 1)
     refute scrape =~ ~s(salix_sandbox_ends_total{state="lost"} 0)
 

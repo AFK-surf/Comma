@@ -13,7 +13,7 @@ import {
   type TaskStatusBucket,
 } from "@comma/i18n";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
-import { Button } from "@comma/ui/components/Button";
+import { Button, ButtonGroup } from "@comma/ui/components/Button";
 import { Dialog } from "@comma/ui/components/dialog";
 import {
   ChevronTriangleDownSmallIcon,
@@ -29,11 +29,14 @@ import { TaskListItem } from "@comma/ui/components/TaskListItem";
 import { taskRequestAcceptBillingFailure } from "../billing/billingError";
 import { toast } from "@comma/ui/components/toast";
 import { cx } from "@comma/ui/components/utils";
-import { Button as AriaButton } from "react-aria-components";
 import { useNavigate } from "@tanstack/react-router";
 import { useContext, useMemo, useState, type ReactNode } from "react";
 import { useWorkspacePreference } from "../activeWorkspace";
 import { CommaAuthContext } from "../auth-context";
+import {
+  peopleSidebarHost,
+  useOptionalChatSidebarActions,
+} from "../chat-sidebar/ChatSidebarContext";
 import { formatCompactRelative } from "../inbox/InboxGroup";
 import { sentStatusLabel } from "../inbox/TaskRequestInbox";
 import { openTaskTarget } from "../tasks/openTaskTarget";
@@ -98,6 +101,7 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
   const locale = useCommaLocale();
   const call = useCall();
   const navigate = useNavigate();
+  const sidebar = useOptionalChatSidebarActions();
   const own = useWorkspacePreference();
   const { tasks } = useWorkspaceTasks();
   const collaborations = useTopic({ topic: "collaborations" }).value?.items ?? [];
@@ -173,6 +177,8 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
           badge: (
             <AvatarStack
               max={3}
+              size="compact"
+              surface="row"
               // The account hosts it: its face first, then everyone it was started with.
               people={faces(
                 [auth?.userId, ...(task.together ?? [])]
@@ -210,6 +216,8 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
           badge: (
             <AvatarStack
               max={3}
+              size="compact"
+              surface="row"
               people={faces(
                 [
                   item.host,
@@ -259,7 +267,13 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
           bucket: task?.bucket ?? (ended ? "cancelled" : undefined),
           waiting: request.status === "pending",
           at: task?.at ?? (request.created_at ?? 0) * 1000,
-          badge: <AvatarStack people={faces([known(person.id)])} />,
+          badge: (
+            <AvatarStack
+              people={faces([known(person.id)])}
+              size="compact"
+              surface="row"
+            />
+          ),
           word:
             request.status === "declined"
               ? m.task_requests_status_declined()
@@ -316,7 +330,13 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
           waiting: false,
           asked: sent.status === "pending",
           at: (sent.task_updated_at ?? sent.decided_at ?? sent.created_at ?? 0) * 1000,
-          badge: <AvatarStack people={faces([known(person.id)])} />,
+          badge: (
+            <AvatarStack
+              people={faces([known(person.id)])}
+              size="compact"
+              surface="row"
+            />
+          ),
           word:
             sent.status === "declined" ||
             sent.status === "expired" ||
@@ -411,6 +431,17 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
 
   const openRow = (row: Row) => {
     if (row.taskEntry) {
+      // In the right sidebar first, beside the person; its expand button opens the Task's own page.
+      if (sidebar && own) {
+        sidebar.openChat(peopleSidebarHost(own), {
+          conversationId: row.taskEntry.conversationId,
+          groupId: row.taskEntry.groupId,
+          kind: "agent_task",
+          title: row.title,
+          workspaceId: row.taskEntry.workspaceId,
+        });
+        return;
+      }
       void navigate({
         ...openTaskTarget(row.taskEntry),
         ...(taskSequence.length > 0 ? { state: { taskSequence } } : {}),
@@ -439,33 +470,18 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
           </span>
         </h3>
         {both ? (
-          // A compact segmented control: a quiet track, the chosen part raised.
-          <fieldset
+          <ButtonGroup
             aria-label={m.people_detail_tasks()}
-            className="m-0 flex min-w-0 items-center gap-xxs rounded-lg border-0 bg-secondary p-xxs"
-          >
-            {(
-              [
-                ["all", m.people_tasks_all()],
-                ["together", m.people_task_together()],
-                ["request", m.people_tasks_requests()],
-              ] as const
-            ).map(([id, label]) => (
-              <AriaButton
-                aria-pressed={filter === id}
-                className={cx(
-                  "rounded-md px-sm py-xxs text-xs font-medium outline-none focus-visible:shadow-focus-gray",
-                  filter === id
-                    ? "bg-primary text-primary shadow-xs"
-                    : "text-tertiary hover:text-primary"
-                )}
-                key={id}
-                onPress={() => setFilter(id)}
-              >
-                {label}
-              </AriaButton>
-            ))}
-          </fieldset>
+            items={[
+              { id: "all", label: m.people_tasks_all() },
+              { id: "together", label: m.people_task_together() },
+              { id: "request", label: m.people_tasks_requests() },
+            ]}
+            onChange={(id) => setFilter(id as typeof filter)}
+            size="sm"
+            value={filter}
+            variant="segmented"
+          />
         ) : null}
       </div>
       {orderedGroups.map((group) => {
@@ -481,6 +497,7 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
               icon={group.icon}
               layout="sidebar"
               onClick={() => setFolds((all) => ({ ...all, [group.id]: !open }))}
+              onMouseDown={(event) => event.preventDefault()}
               tail={
                 <ChevronTriangleDownSmallIcon
                   className={cx("size-[18px] text-quaternary", !open && "rotate-180")}
@@ -556,7 +573,11 @@ function PersonTaskRow({
     <TaskListItem
       as="button"
       badges={<span className="flex w-16 justify-end">{row.badge}</span>}
-      className={action ? "min-w-0 flex-1" : undefined}
+      className={cx(
+        // The faces' cut-out ring follows the row's own fill, so no light halo shows on a filled row.
+        "[--comma-face-ring:var(--color-main-panel-bg)] hover:[--comma-face-ring:var(--color-sidebar-bg-item)] data-[context-menu-open=true]:[--comma-face-ring:var(--color-sidebar-bg-item)] data-[selected=true]:[--comma-face-ring:var(--color-sidebar-bg-item)]",
+        action && "min-w-0 flex-1"
+      )}
       {...(action && menuItem
         ? {
             contextMenu: {
@@ -580,6 +601,9 @@ function PersonTaskRow({
       }
       layout="sidebar"
       onClick={onOpen}
+      // A press opens the Task beside the list and leaves no pressed look on the row: the mouse does not focus it,
+      // so no focus ring stays on it (Tab still does).
+      onMouseDown={(event) => event.preventDefault()}
       selected={menuOpen}
       tail={
         // A word (waiting, declined) is a state, not a time: a quiet pill, apart from the times beside it.

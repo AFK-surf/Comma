@@ -822,17 +822,6 @@
    "dir": "out",
    "data": {
     "id": 27,
-    "call": "tasks.focus",
-    "params": {
-     "workspace": "ws-smoke"
-    }
-   }
-  },
-  {
-   "at": 50,
-   "dir": "out",
-   "data": {
-    "id": 28,
     "subscribe": {
      "topic": "taskRequests",
      "prefer": "ws-smoke"
@@ -843,7 +832,7 @@
    "at": 50,
    "dir": "out",
    "data": {
-    "id": 29,
+    "id": 28,
     "subscribe": {
      "topic": "router",
      "workspace": "ws-smoke",
@@ -855,7 +844,7 @@
    "at": 50,
    "dir": "out",
    "data": {
-    "id": 30,
+    "id": 29,
     "call": "tasks.focus",
     "params": {
      "workspace": "ws-smoke"
@@ -1108,7 +1097,7 @@
    "at": 50,
    "dir": "out",
    "data": {
-    "id": 31,
+    "id": 30,
     "call": "profile.update",
     "params": {
      "locale": "en"
@@ -1129,21 +1118,13 @@
   },
   {
    "at": 50,
-   "dir": "in",
-   "data": {
-    "id": 27,
-    "ok": null
-   }
-  },
-  {
-   "at": 50,
    "dir": "rest"
   },
   {
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 30,
+    "id": 29,
     "ok": null
    }
   },
@@ -1203,7 +1184,7 @@
    "at": 50,
    "dir": "out",
    "data": {
-    "id": 32,
+    "id": 31,
     "subscribe": {
      "topic": "chatView",
      "workspace": "ws-smoke",
@@ -1238,7 +1219,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 28,
+    "id": 27,
     "value": {
      "workspace": null,
      "incoming": null,
@@ -1257,7 +1238,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 29,
+    "id": 28,
     "value": null
    }
   },
@@ -1285,7 +1266,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 31,
+    "id": 30,
     "ok": {
      "avatar_id": null,
      "email": "smoke@comma.local",
@@ -1376,7 +1357,7 @@
    "at": 50,
    "dir": "out",
    "data": {
-    "id": 33,
+    "id": 32,
     "call": "taskFiles.list",
     "params": {
      "group": "grp-smoke",
@@ -1388,7 +1369,7 @@
    "at": 50,
    "dir": "out",
    "data": {
-    "id": 34,
+    "id": 33,
     "subscribe": {
      "topic": "taskSummaries",
      "group": "grp-smoke",
@@ -1400,7 +1381,7 @@
    "at": 50,
    "dir": "out",
    "data": {
-    "id": 35,
+    "id": 34,
     "subscribe": {
      "topic": "agentRequests",
      "group": "grp-smoke",
@@ -1412,7 +1393,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 28,
+    "id": 27,
     "delta": [
      {
       "path": [
@@ -1433,7 +1414,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "value": {
      "session": {
       "sessionId": "e2e-session:smoke@comma.local",
@@ -1492,7 +1473,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -1530,7 +1511,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 34,
+    "id": 33,
     "value": {
      "summaries": [
       {
@@ -1551,7 +1532,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 35,
+    "id": 34,
     "value": {
      "requests": [],
      "loading": true,
@@ -1567,7 +1548,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 33,
+    "id": 32,
     "ok": {
      "status": "ready",
      "files": [],
@@ -1594,7 +1575,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -1629,7 +1610,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 35,
+    "id": 34,
     "delta": [
      {
       "path": [
@@ -1679,7 +1660,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 34,
+    "id": 33,
     "delta": [
      {
       "path": [
@@ -1745,7 +1726,7 @@
    "at": 50,
    "dir": "out",
    "data": {
-    "id": 36,
+    "id": 35,
     "subscribe": {
      "topic": "sessionBrowser",
      "workspace": "ws-smoke",
@@ -1758,7 +1739,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -1777,7 +1758,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 36,
+    "id": 35,
     "value": null
    }
   },
@@ -1789,7 +1770,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 36,
+    "id": 35,
     "value": {
      "browser": null
     }
@@ -1858,7 +1839,7 @@
    "at": 3050,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -1892,7 +1873,7 @@
    "at": 3050,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -1942,7 +1923,7 @@
    "at": 6050,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -1976,7 +1957,7 @@
    "at": 6050,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -2022,7 +2003,7 @@
    "at": 9050,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -2056,7 +2037,7 @@
    "at": 9050,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -2083,7 +2064,7 @@
    "at": 10100,
    "dir": "in",
    "data": {
-    "id": 36,
+    "id": 35,
     "delta": [
      {
       "path": [
@@ -2110,7 +2091,7 @@
    "at": 10160,
    "dir": "out",
    "data": {
-    "id": 37,
+    "id": 36,
     "subscribe": {
      "topic": "browserView",
      "workspace": "ws-smoke",
@@ -2128,7 +2109,7 @@
    "at": 10160,
    "dir": "in",
    "data": {
-    "id": 37,
+    "id": 36,
     "value": {
      "tabs": [],
      "tab": "",
@@ -2148,7 +2129,7 @@
    "at": 10160,
    "dir": "in",
    "data": {
-    "id": 37,
+    "id": 36,
     "delta": [
      {
       "path": [
@@ -2187,7 +2168,7 @@
    "at": 10160,
    "dir": "in",
    "data": {
-    "id": 37,
+    "id": 36,
     "delta": [
      {
       "path": [
@@ -2237,7 +2218,7 @@
    "at": 10320,
    "dir": "out",
    "data": {
-    "id": 38,
+    "id": 37,
     "call": "browserView.command",
     "params": {
      "workspace": "ws-smoke",
@@ -2256,7 +2237,7 @@
    "at": 10320,
    "dir": "in",
    "data": {
-    "id": 37,
+    "id": 36,
     "delta": [
      {
       "path": [
@@ -2275,7 +2256,7 @@
    "at": 10320,
    "dir": "in",
    "data": {
-    "id": 38,
+    "id": 37,
     "ok": {
      "closed": false
     }
@@ -2285,7 +2266,7 @@
    "at": 10320,
    "dir": "in",
    "data": {
-    "id": 37,
+    "id": 36,
     "delta": [
      {
       "path": [
@@ -2310,7 +2291,7 @@
    "at": 10368,
    "dir": "out",
    "data": {
-    "id": 39,
+    "id": 38,
     "call": "browserView.input",
     "params": {
      "workspace": "ws-smoke",
@@ -2337,7 +2318,7 @@
    "at": 10368,
    "dir": "in",
    "data": {
-    "id": 39,
+    "id": 38,
     "ok": null
    }
   },
@@ -2349,7 +2330,7 @@
    "at": 10384,
    "dir": "out",
    "data": {
-    "id": 40,
+    "id": 39,
     "call": "browserView.input",
     "params": {
      "workspace": "ws-smoke",
@@ -2376,7 +2357,7 @@
    "at": 10384,
    "dir": "in",
    "data": {
-    "id": 40,
+    "id": 39,
     "ok": null
    }
   },
@@ -2388,7 +2369,7 @@
    "at": 10400,
    "dir": "out",
    "data": {
-    "id": 41,
+    "id": 40,
     "call": "browserView.input",
     "params": {
      "workspace": "ws-smoke",
@@ -2415,7 +2396,7 @@
    "at": 10400,
    "dir": "in",
    "data": {
-    "id": 41,
+    "id": 40,
     "ok": null
    }
   },
@@ -2431,7 +2412,7 @@
    "at": 10410,
    "dir": "in",
    "data": {
-    "id": 37,
+    "id": 36,
     "delta": [
      {
       "path": [
@@ -2457,7 +2438,7 @@
    "at": 10416,
    "dir": "out",
    "data": {
-    "id": 42,
+    "id": 41,
     "call": "browserView.input",
     "params": {
      "workspace": "ws-smoke",
@@ -2478,7 +2459,7 @@
    "at": 10416,
    "dir": "out",
    "data": {
-    "id": 43,
+    "id": 42,
     "call": "browserView.input",
     "params": {
      "workspace": "ws-smoke",
@@ -2503,7 +2484,7 @@
    "at": 10416,
    "dir": "in",
    "data": {
-    "id": 42,
+    "id": 41,
     "ok": null
    }
   },
@@ -2511,7 +2492,7 @@
    "at": 10416,
    "dir": "in",
    "data": {
-    "id": 43,
+    "id": 42,
     "ok": null
    }
   },
@@ -2523,7 +2504,7 @@
    "at": 10464,
    "dir": "out",
    "data": {
-    "id": 44,
+    "id": 43,
     "call": "browserView.input",
     "params": {
      "workspace": "ws-smoke",
@@ -2544,7 +2525,7 @@
    "at": 10464,
    "dir": "out",
    "data": {
-    "id": 45,
+    "id": 44,
     "call": "browserView.input",
     "params": {
      "workspace": "ws-smoke",
@@ -2565,7 +2546,7 @@
    "at": 10464,
    "dir": "out",
    "data": {
-    "id": 46,
+    "id": 45,
     "call": "browserView.input",
     "params": {
      "workspace": "ws-smoke",
@@ -2586,7 +2567,7 @@
    "at": 10464,
    "dir": "out",
    "data": {
-    "id": 47,
+    "id": 46,
     "call": "browserView.input",
     "params": {
      "workspace": "ws-smoke",
@@ -2611,6 +2592,14 @@
    "at": 10464,
    "dir": "in",
    "data": {
+    "id": 43,
+    "ok": null
+   }
+  },
+  {
+   "at": 10464,
+   "dir": "in",
+   "data": {
     "id": 44,
     "ok": null
    }
@@ -2633,21 +2622,13 @@
   },
   {
    "at": 10464,
-   "dir": "in",
-   "data": {
-    "id": 47,
-    "ok": null
-   }
-  },
-  {
-   "at": 10464,
    "dir": "rest"
   },
   {
    "at": 10528,
    "dir": "out",
    "data": {
-    "id": 48,
+    "id": 47,
     "call": "browserView.input",
     "params": {
      "workspace": "ws-smoke",
@@ -2669,7 +2650,7 @@
    "at": 10528,
    "dir": "in",
    "data": {
-    "id": 48,
+    "id": 47,
     "ok": null
    }
   },
@@ -2945,7 +2926,7 @@
    "at": 10608,
    "dir": "out",
    "data": {
-    "id": 49,
+    "id": 48,
     "call": "browserView.command",
     "params": {
      "workspace": "ws-smoke",
@@ -2964,7 +2945,7 @@
    "at": 10608,
    "dir": "in",
    "data": {
-    "id": 37,
+    "id": 36,
     "delta": [
      {
       "path": [
@@ -2983,7 +2964,7 @@
    "at": 10608,
    "dir": "in",
    "data": {
-    "id": 49,
+    "id": 48,
     "ok": {
      "closed": false
     }
@@ -2993,7 +2974,7 @@
    "at": 10608,
    "dir": "in",
    "data": {
-    "id": 37,
+    "id": 36,
     "delta": [
      {
       "path": [
@@ -3028,7 +3009,7 @@
    "at": 10660,
    "dir": "in",
    "data": {
-    "id": 37,
+    "id": 36,
     "delta": [
      {
       "path": [
@@ -3054,7 +3035,7 @@
    "at": 10688,
    "dir": "out",
    "data": {
-    "id": 37,
+    "id": 36,
     "unsubscribe": true
    }
   },
@@ -3242,7 +3223,7 @@
    "at": 11264,
    "dir": "out",
    "data": {
-    "id": 50,
+    "id": 49,
     "subscribe": {
      "topic": "browserView",
      "workspace": "ws-smoke",
@@ -3260,7 +3241,7 @@
    "at": 11264,
    "dir": "in",
    "data": {
-    "id": 50,
+    "id": 49,
     "value": {
      "tabs": [],
      "tab": "",
@@ -3280,7 +3261,7 @@
    "at": 11264,
    "dir": "in",
    "data": {
-    "id": 50,
+    "id": 49,
     "delta": [
      {
       "path": [
@@ -3319,7 +3300,7 @@
    "at": 11264,
    "dir": "in",
    "data": {
-    "id": 50,
+    "id": 49,
     "delta": [
      {
       "path": [
@@ -3359,7 +3340,7 @@
    "at": 11514,
    "dir": "in",
    "data": {
-    "id": 50,
+    "id": 49,
     "delta": [
      {
       "path": [
@@ -3379,7 +3360,7 @@
    "at": 11536,
    "dir": "out",
    "data": {
-    "id": 51,
+    "id": 50,
     "call": "browserView.command",
     "params": {
      "workspace": "ws-smoke",
@@ -3398,7 +3379,7 @@
    "at": 11536,
    "dir": "in",
    "data": {
-    "id": 50,
+    "id": 49,
     "delta": [
      {
       "path": [
@@ -3417,7 +3398,7 @@
    "at": 11536,
    "dir": "in",
    "data": {
-    "id": 51,
+    "id": 50,
     "ok": {
      "closed": true
     }
@@ -3427,7 +3408,7 @@
    "at": 11536,
    "dir": "out",
    "data": {
-    "id": 52,
+    "id": 51,
     "call": "sessionBrowser.refresh",
     "params": {
      "workspace": "ws-smoke",
@@ -3440,7 +3421,7 @@
    "at": 11536,
    "dir": "in",
    "data": {
-    "id": 50,
+    "id": 49,
     "delta": [
      {
       "path": [
@@ -3459,7 +3440,7 @@
    "at": 11536,
    "dir": "in",
    "data": {
-    "id": 52,
+    "id": 51,
     "ok": null
    }
   },
@@ -3475,7 +3456,7 @@
    "at": 11586,
    "dir": "in",
    "data": {
-    "id": 36,
+    "id": 35,
     "delta": [
      {
       "path": [
@@ -3490,7 +3471,7 @@
    "at": 11586,
    "dir": "out",
    "data": {
-    "id": 50,
+    "id": 49,
     "unsubscribe": true
    }
   },
@@ -3531,7 +3512,7 @@
    "at": 12050,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -3565,7 +3546,7 @@
    "at": 12050,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -3607,7 +3588,7 @@
    "at": 15050,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -3641,7 +3622,7 @@
    "at": 15050,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -3687,7 +3668,7 @@
    "at": 18050,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -3721,7 +3702,7 @@
    "at": 18050,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -3771,7 +3752,7 @@
    "at": 21050,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -3805,7 +3786,7 @@
    "at": 21050,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 31,
     "delta": [
      {
       "path": [
@@ -3832,7 +3813,7 @@
    "at": 21586,
    "dir": "in",
    "data": {
-    "id": 36,
+    "id": 35,
     "delta": [
      {
       "path": [
@@ -3859,7 +3840,7 @@
    "at": 21648,
    "dir": "out",
    "data": {
-    "id": 53,
+    "id": 52,
     "subscribe": {
      "topic": "browserView",
      "workspace": "ws-smoke",
@@ -3877,7 +3858,7 @@
    "at": 21648,
    "dir": "in",
    "data": {
-    "id": 53,
+    "id": 52,
     "value": {
      "tabs": [],
      "tab": "",
@@ -3897,7 +3878,7 @@
    "at": 21648,
    "dir": "in",
    "data": {
-    "id": 53,
+    "id": 52,
     "delta": [
      {
       "path": [
@@ -3936,7 +3917,7 @@
    "at": 21648,
    "dir": "in",
    "data": {
-    "id": 53,
+    "id": 52,
     "delta": [
      {
       "path": [
@@ -3976,7 +3957,7 @@
    "at": 21898,
    "dir": "in",
    "data": {
-    "id": 53,
+    "id": 52,
     "delta": [
      {
       "path": [
@@ -4092,7 +4073,7 @@
    "at": 22148,
    "dir": "in",
    "data": {
-    "id": 53,
+    "id": 52,
     "delta": [
      {
       "path": [
@@ -4116,7 +4097,7 @@
    "at": 22398,
    "dir": "in",
    "data": {
-    "id": 53,
+    "id": 52,
     "delta": [
      {
       "path": [
@@ -4228,7 +4209,7 @@
    "at": 22648,
    "dir": "in",
    "data": {
-    "id": 53,
+    "id": 52,
     "delta": [
      {
       "path": [
@@ -4252,7 +4233,7 @@
    "at": 22898,
    "dir": "in",
    "data": {
-    "id": 53,
+    "id": 52,
     "delta": [
      {
       "path": [
@@ -4272,7 +4253,7 @@
    "at": 23120,
    "dir": "out",
    "data": {
-    "id": 54,
+    "id": 53,
     "call": "browserView.command",
     "params": {
      "workspace": "ws-smoke",
@@ -4291,7 +4272,7 @@
    "at": 23120,
    "dir": "in",
    "data": {
-    "id": 53,
+    "id": 52,
     "delta": [
      {
       "path": [
@@ -4310,7 +4291,7 @@
    "at": 23120,
    "dir": "in",
    "data": {
-    "id": 54,
+    "id": 53,
     "ok": {
      "closed": true
     }
@@ -4320,7 +4301,7 @@
    "at": 23120,
    "dir": "out",
    "data": {
-    "id": 55,
+    "id": 54,
     "call": "sessionBrowser.refresh",
     "params": {
      "workspace": "ws-smoke",
@@ -4333,7 +4314,7 @@
    "at": 23120,
    "dir": "in",
    "data": {
-    "id": 53,
+    "id": 52,
     "delta": [
      {
       "path": [
@@ -4352,7 +4333,7 @@
    "at": 23120,
    "dir": "in",
    "data": {
-    "id": 55,
+    "id": 54,
     "ok": null
    }
   },
@@ -4456,7 +4437,7 @@
    "at": 23148,
    "dir": "in",
    "data": {
-    "id": 36,
+    "id": 35,
     "delta": [
      {
       "path": [
@@ -4471,7 +4452,7 @@
    "at": 23148,
    "dir": "in",
    "data": {
-    "id": 53,
+    "id": 52,
     "delta": [
      {
       "path": [
@@ -4487,7 +4468,7 @@
    "at": 23148,
    "dir": "out",
    "data": {
-    "id": 53,
+    "id": 52,
     "unsubscribe": true
    }
   },

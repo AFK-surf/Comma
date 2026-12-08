@@ -9,6 +9,7 @@ import {
   choiceProblem,
   filterSchedules,
   formFromChoice,
+  groupSchedules,
   mergeOrgPages,
   noScheduleFilters,
   scheduleCreators,
@@ -76,6 +77,37 @@ describe("schedule filters", () => {
     expect(keep({ kind: "personal" })).toBe(1);
     expect(keep({ source: "dashboard" })).toBe(0);
     expect(keep({ status: "active" })).toBe(0);
+  });
+
+  it("groups repeating, then one-off running rows, then stopped ones, private last", () => {
+    // A Loop not started yet is about to run, not stopped.
+    const [masked, reminder, pending] = swarmSchedulesSchema.parse({
+      project: { id: "p", name: "P", role: "user" },
+      status: "ok",
+      schedules: [
+        { id: "x", kind: "personal", private: true, creator: null },
+        { id: "d", recurrence: "Once", href: "/d", once: true, status: "active" },
+        {
+          id: "e",
+          type: "loop",
+          recurrence: "On events",
+          href: "/e",
+          status: "pending",
+        },
+      ],
+    }).schedules;
+    if (!masked || !reminder || !pending) throw new Error("no row");
+    expect(
+      groupSchedules([masked, reminder, pending, ...schedules]).map((group) => [
+        group.id,
+        group.rows.map((row) => row.id),
+      ])
+    ).toEqual([
+      ["recurring", ["e", "c"]],
+      ["once", ["d"]],
+      ["stopped", ["a", "b"]],
+      ["private", ["x"]],
+    ]);
   });
 
   it("lists each creator once, by name and email, an unnamed one by kind", () => {

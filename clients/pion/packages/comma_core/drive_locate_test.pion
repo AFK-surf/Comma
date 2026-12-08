@@ -1,0 +1,34 @@
+// A Drive locate request (`/drive?space=comma-drive&path=a/b.md`) found in the core (drive.pion `drive_reveal`): the
+// file at that path in that space, by the id the listing and the model share; a bad path, a space the core does not
+// serve or a path no file is at fails, said.
+
+fn dl_core_list(h : FakeHost) -> Unit {
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, "{\"entries\":[{\"path\":\"a\",\"name\":\"a\",\"kind\":\"dir\"},{\"path\":\"a/b.md\",\"name\":\"b.md\",\"kind\":\"file\",\"size\":2,\"modified_at\":100},{\"path\":\"b.md\",\"name\":\"b.md\",\"kind\":\"file\",\"size\":3,\"modified_at\":100}],\"truncated\":false}"), "the tree asked")
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/task-files", 200, "{\"data\":[],\"next_cursor\":null}")
+}
+
+test "P2-315 core: a locate request finds the file at its path in the hosted space" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenDrive)
+  dl_core_list(h)
+  debug_assert(h.core.drive_reveal("comma-drive", "a/b.md") == Ok("synch:comma-drive:a/b.md"), "a/b.md in its folder")
+  debug_assert(h.core.drive_reveal("comma-drive", "b.md") == Ok("synch:comma-drive:b.md"), "b.md at the top, not a/b.md")
+  // (the id is the one the model's Drive lists: the space the core serves it in, not a workspace's or a Task's id)
+  for f in h.core.drive().files {
+    if f.name == "b.md" {
+      debug_assert(f.space_id == "comma-drive", "listed in comma-drive")
+    }
+  }
+}
+
+test "P2-315 core: a locate request that names no file, or no file of a space served, fails" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenDrive)
+  dl_core_list(h)
+  debug_assert(h.core.drive_reveal("comma-drive", "a/missing.md") == Err("not_found"), "no such file")
+  debug_assert(h.core.drive_reveal("comma-drive", "a") == Err("not_found"), "a folder is not a file")
+  debug_assert(h.core.drive_reveal("s-other", "a/b.md") == Err("not_found"), "a space the core does not serve")
+  debug_assert(h.core.drive_reveal("comma-drive", "/a/b.md") == Err("invalid"), "an absolute path")
+  debug_assert(h.core.drive_reveal("comma-drive", "a/../b.md") == Err("invalid"), "a dot step")
+  debug_assert(h.core.drive_reveal("comma-drive", "a//b.md") == Err("invalid"), "an empty part")
+}

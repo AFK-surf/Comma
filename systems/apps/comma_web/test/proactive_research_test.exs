@@ -1141,9 +1141,8 @@ defmodule CommaWeb.ProactiveResearchTest do
     refute "游戏" in targets["terms"]
     refute "mail.google.com" in targets["terms"]
 
-    # Slack and Web Radar receive work terms only; Gmail receives work + interest terms.
+    # Slack receives primary terms only; Gmail receives primary + interest terms.
     now = ~U[2026-11-27 03:05:00Z]
-    assert MemberPortrait.web_radar_terms(statements) == ["Medalsmith"]
 
     assert %{"memberTargets" => %{"channels" => ["eng"], "terms" => ["Medalsmith"]}} =
              MemberPortrait.with_targets(%{"appId" => "slack"}, targets, now)
@@ -1158,32 +1157,7 @@ defmodule CommaWeb.ProactiveResearchTest do
       %{"text" => "关于你 · 不归你：屏蔽 Steam 促销 · 2026-11-27 · watch: term: Steam"}
     ]
 
-    assert MemberPortrait.web_radar_terms(fullwidth_statements) == ["Medalsmith"]
     assert MemberPortrait.targets(fullwidth_statements)["terms"] == ["Medalsmith"]
-
-    # Web Radar drops filenames, date/numeric tokens, sentence-length phrases, and
-    # ubiquitous third-party tools even when they appear before valid product names,
-    # while keeping distinctive product names and domain-style names like still.fail.
-    noisy_statements = [
-      %{
-        "text" =>
-          "About you · duty: Maintains launch-plan.md and 2026-12-04 checklist in Notion with Codex · 2026-12-04 · watch: term:launch-plan.md, term:2026-12-04, term:Notion, term:Codex"
-      },
-      %{
-        "text" =>
-          "About you · ongoing: Bộ skill phân tích thị trường cho bot AI · 2026-12-04 · watch: term:Bộ skill phân tích thị trường cho bot AI, term:Figma"
-      },
-      %{
-        "text" =>
-          "About you · duty: Ships Medalsmith, still.fail, and Comma AI · 2026-12-04 · watch: term:Medalsmith, term:still.fail, term:Comma AI"
-      }
-    ]
-
-    assert MemberPortrait.web_radar_terms(noisy_statements) == [
-             "Medalsmith",
-             "still.fail",
-             "Comma AI"
-           ]
 
     # Interest entries persist past the 60-day expiration window like exclusions and preferences.
     later_input = MemberPortrait.input([], [], statements, "kai")
@@ -1537,6 +1511,18 @@ defmodule CommaWeb.ProactiveResearchTest do
         "decision" => %{"decision" => "notify"},
         "task_id" => nil,
         "schedule_id" => nil,
+        "changed_at" => now_ms - 55 * hour_ms
+      },
+      "k2b" => %{
+        "automatic" => true,
+        "account_id" => "ca-slack",
+        "state" => "active",
+        "subject" => "Staging deploy finished #103",
+        "channel" => "#deploy-bot",
+        "source_url" => "https://acme.slack.com/archives/C1/p2b",
+        "decision" => %{"decision" => "notify"},
+        "task_id" => nil,
+        "schedule_id" => nil,
         "changed_at" => now_ms - 50 * hour_ms
       },
       # Isolated single ignored mention must NOT appear in feedbackSignals.
@@ -1605,7 +1591,7 @@ defmodule CommaWeb.ProactiveResearchTest do
     assert Enum.any?(
              signals,
              &(&1["signal"] == "ignored_automatic" and &1["channel"] == "#deploy-bot" and
-                 &1["count"] == 2)
+                 &1["count"] == 3)
            )
 
     refute Enum.any?(signals, &(&1["channel"] == "#core-eng"))
@@ -1913,5 +1899,226 @@ defmodule CommaWeb.ProactiveResearchTest do
     assert "/memory/episodes/2026-12-01.md" in paths
     assert "/memory/semantic/team.md" in paths
     refute "/memory/episodes/2026-10-28.md" in paths
+  end
+
+  test "ProactiveResearch normalizes GitHub investigation queries and rejects traversal or secret paths" do
+    valid =
+      ProactiveResearch.normalize_queries([
+        %{"source" => "github_workflow_runs", "query" => "AFK-surf/Cue:ios-testflight.yml"},
+        %{
+          "source" => "github_run_jobs",
+          "query" => "https://github.com/AFK-surf/Cue/actions/runs/47910001"
+        },
+        %{
+          "source" => "github_file",
+          "query" => "AFK-surf/Cue@a1b2c3d4:.github/workflows/ios-testflight.yml"
+        }
+      ])
+
+    assert valid == [
+             %{"source" => "github_workflow_runs", "query" => "AFK-surf/Cue:ios-testflight.yml"},
+             %{"source" => "github_run_jobs", "query" => "AFK-surf/Cue#47910001"},
+             %{
+               "source" => "github_file",
+               "query" => "AFK-surf/Cue@a1b2c3d4:.github/workflows/ios-testflight.yml"
+             }
+           ]
+
+    rejected =
+      ProactiveResearch.normalize_queries([
+        %{"source" => "github_file", "query" => "AFK-surf/Cue@main:../etc/passwd"},
+        %{"source" => "github_file", "query" => "AFK-surf/Cue@main:.env.production"},
+        %{"source" => "github_file", "query" => "AFK-surf/Cue@main:certs/release.pem"},
+        %{"source" => "github_workflow_runs", "query" => "../bad/repo"},
+        %{"source" => "github_run_jobs", "query" => "AFK-surf/Cue#notanumber"}
+      ])
+
+    assert rejected == []
+  end
+
+  test "ProactiveReplay executes bounded <=3-round GitHub investigation for Benchmark B first half and caps repeated or excessive rounds" do
+    kase =
+      "fixtures/proactive_replay/testflight_release_blocker_2026_12_07.json"
+      |> Path.expand(__DIR__)
+      |> CommaWeb.ProactiveReplay.load!()
+
+    judge = fn messages ->
+      [content] = for %{role: "user", content: c} <- messages, do: c
+      payload = Jason.decode!(content)
+      [candidate] = payload["candidates"]
+      research = payload["research"] || []
+      round = payload["investigationRound"] || 1
+      decisions = get_in(payload, ["contentSchema", "properties", "decision", "enum"]) || []
+
+      answer =
+        cond do
+          candidate["id"] == "ordinary_ci_flake" or
+              String.contains?(candidate["title"] || "", "Client Checks") ->
+            %{
+              "id" => candidate["id"],
+              "repeats" => false,
+              "code" => false,
+              "role" => "reference",
+              "link" => "portrait",
+              "cost" => "",
+              "due" => nil,
+              "reversible" => true,
+              "decision" => "briefing",
+              "reason" => "Ordinary PR CI test timeout with no non-obvious release pitfall.",
+              "message" => nil
+            }
+
+          round == 1 ->
+            assert "investigate" in decisions
+
+            %{
+              "id" => candidate["id"],
+              "repeats" => false,
+              "code" => false,
+              "role" => "act",
+              "link" => "account",
+              "cost" => "TestFlight release blocked",
+              "due" => nil,
+              "reversible" => true,
+              "decision" => "investigate",
+              "reason" => "Inspect recent runs and failed job steps before advising.",
+              "message" => nil,
+              "queries" => [
+                %{
+                  "source" => "github_workflow_runs",
+                  "query" => "AFK-surf/Cue:ios-testflight.yml"
+                },
+                %{
+                  "source" => "github_run_jobs",
+                  "query" => "AFK-surf/Cue#47910001"
+                }
+              ]
+            }
+
+          round == 2 ->
+            assert "investigate" in decisions
+            assert Enum.any?(research, &(&1["source"] == "github_workflow_runs"))
+            assert Enum.any?(research, &(&1["source"] == "github_run_jobs"))
+
+            %{
+              "id" => candidate["id"],
+              "repeats" => false,
+              "code" => false,
+              "role" => "act",
+              "link" => "account",
+              "cost" => "TestFlight release blocked",
+              "due" => nil,
+              "reversible" => true,
+              "decision" => "investigate",
+              "reason" => "Read ios-testflight.yml at run SHA to verify retry vs bump behavior.",
+              "message" => nil,
+              "queries" => [
+                %{
+                  "source" => "github_file",
+                  "query" => "AFK-surf/Cue@a1b2c3d4:.github/workflows/ios-testflight.yml"
+                },
+                %{
+                  "source" => "github_file",
+                  "query" =>
+                    "AFK-surf/Cue@a1b2c3d4:clients/apps/apple/scripts/testflight-release.py"
+                }
+              ]
+            }
+
+          true ->
+            # Round 3 is the hard terminal round: schema must forbid further investigate.
+            refute "investigate" in decisions
+            wf_finding = Enum.find(research, &(&1["source"] == "github_file"))
+            assert wf_finding != nil
+            assert Jason.encode!(wf_finding) =~ "version_bump"
+
+            %{
+              "id" => candidate["id"],
+              "repeats" => false,
+              "code" => false,
+              "role" => "act",
+              "link" => "account",
+              "cost" => "Comma 1.0.5 (27) TestFlight upload rejected by Apple",
+              "due" => nil,
+              "reversible" => true,
+              "decision" => "signal",
+              "reason" =>
+                "ios-testflight.yml restores 1.0.5 (27) on Re-run; fresh workflow_dispatch with version_bump=patch is required.",
+              "message" =>
+                "Comma 1.0.5 (27) 上传 TestFlight 被 Apple 拒收（build 27 已被占用）。不要直接点 GitHub Re-run（workflow 会在 retry 时恢复旧版本上下文），改为手动触发新一次 iOS TestFlight 并传 `version_bump=patch`。"
+            }
+        end
+
+      {:ok, Jason.encode!(answer)}
+    end
+
+    [blocker, ordinary_ci] = CommaWeb.ProactiveReplay.run(kase, judge)
+
+    assert Enum.all?(blocker["checks"], & &1["pass"])
+    assert blocker["judgment"]["outcome"] == "routed"
+    assert blocker["judgment"]["decision"] == "signal"
+    assert blocker["judgment"]["research"]["rounds"] == 3
+    assert length(blocker["judgment"]["research"]["queries"]) == 4
+
+    assert Enum.all?(ordinary_ci["checks"], & &1["pass"])
+    assert ordinary_ci["judgment"]["outcome"] == "quiet"
+    assert ordinary_ci["judgment"]["decision"] == "briefing"
+
+    # Negative control: when workflow files are unreadable, screening receives empty
+    # findings and settles briefing without inventing fix advice.
+    unreadable_kase = Map.put(kase, "github_files", [])
+
+    unreadable_judge = fn messages ->
+      [content] = for %{role: "user", content: c} <- messages, do: c
+      payload = Jason.decode!(content)
+      [candidate] = payload["candidates"]
+      research = payload["research"] || []
+
+      answer =
+        if research == [] and String.contains?(candidate["title"] || "", "1.0.5") do
+          %{
+            "id" => candidate["id"],
+            "repeats" => false,
+            "code" => false,
+            "role" => "act",
+            "link" => "account",
+            "cost" => "TestFlight rejected",
+            "due" => nil,
+            "reversible" => true,
+            "decision" => "investigate",
+            "reason" => "Try reading workflow file.",
+            "message" => nil,
+            "queries" => [
+              %{
+                "source" => "github_file",
+                "query" => "AFK-surf/Cue@a1b2c3d4:.github/workflows/ios-testflight.yml"
+              }
+            ]
+          }
+        else
+          %{
+            "id" => candidate["id"],
+            "repeats" => false,
+            "code" => false,
+            "role" => "reference",
+            "link" => "account",
+            "cost" => "",
+            "due" => nil,
+            "reversible" => true,
+            "decision" => "briefing",
+            "reason" => "Workflow file unreadable; state facts only without inventing fix.",
+            "message" => nil
+          }
+        end
+
+      {:ok, Jason.encode!(answer)}
+    end
+
+    [unreadable_report | _] = CommaWeb.ProactiveReplay.run(unreadable_kase, unreadable_judge)
+    assert unreadable_report["judgment"]["outcome"] == "quiet"
+    assert unreadable_report["judgment"]["decision"] == "briefing"
+
+    assert [%{"source" => "github_file", "matches" => []}] =
+             unreadable_report["judgment"]["research"]["findings"]
   end
 end

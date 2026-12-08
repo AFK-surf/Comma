@@ -135,6 +135,7 @@ export const pluginInstallResultSchema = lazySchema(() =>
       authorization: pluginAuthorizationSchema.nullable(),
       configuration: pluginCredentialSetupSchema.optional(),
       registration: pluginRegistrationSchema.optional(),
+      reauthorized: z.boolean().optional(),
     })
     .strip()
 );
@@ -244,6 +245,7 @@ export const pluginPersonalSourcesSchema = lazySchema(() =>
           "needs_reauthorization",
         ]),
         selectedAccountId: z.string().nullable().optional(),
+        accountLabels: z.array(z.string()).optional(),
         candidates: z.array(z.object({ id: z.string() })),
         mcpIds: z.array(z.string()).optional(),
         /** The scopes a member's own Lark or Feishu bot lacks; Reconnect scans again to update the app. */

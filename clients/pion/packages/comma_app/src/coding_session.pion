@@ -1,0 +1,1336 @@
+// A coding Task in its details and in the sidebar (app/src/components/chat/tasks/CodingSession.tsx,
+// CodingChangesPanel.tsx, CodingPullRequestDialogs.tsx, CodingPullRequestPrompt.tsx; styles/coding-task.css,
+// coding-changes.css): its sandbox and where it stands, its repository and branch with what to do with them, its terminal
+// and screen; its changes and pull request as a line of the details, or the pull request's card; the branch's diff file
+// by file beside its commits as a tab of the sidebar; and the prompt over its composer that offers the pull request.
+//
+// What a surface shows was read by any of the Task's: it reads again as it comes to show, as its Agent ends a turn, as the
+// sandbox comes up or goes, and on Refresh, never on a timer (a watched pull request's checks are the core's to follow).
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+fn ask_work(m : comma_app_state::AppModel, c : comma_app_state::WorkCmd) -> Unit {
+  m.ask_work(c)
+}
+
+fn open_outside(m : comma_app_state::AppModel, url : String) -> Unit {
+  if url != "" {
+    m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(url)))
+  }
+}
+
+// (`words` on the clipboard, said by a toast: `said` its message)
+fn copy_saying(m : comma_app_state::AppModel, words : String, said : String) -> Unit {
+  ui::clipboard_set(words)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(said, "", comma_app_state::NoticeTone::NoticeDone)))
+}
+
+// (a count as `formatNumber` writes it in both of the app's languages)
+fn counted(n : Int) -> String {
+  credits_words(n.to_int64())
+}
+
+// (`.comma-task-panel-feedback` in warning, `.comma-task-panel-muted` in tertiary: `text-xs`, wrapped)
+fn panel_note(parent : view::View, words : () -> String, warns~ : Bool = false) -> Unit {
+  let _ = parent.box(fn(p : view::View) -> Unit {
+    if warns {
+      let _ = p.says(view::Live::By(fn() { Some(view::said(view::Role::Alert, label=words())) }))
+    }
+    let _ = words_node(p, words, comma_tokens::type_mini, fn() { let c = comma_ui::colors(); if warns { c.text_warning_primary } else { c.text_tertiary } }, wrap=true)
+  })
+}
+
+// (`.comma-task-coding-more`: `size-3xl rounded-sm`, its 16 glyph text-quaternary, under the pointer or while `on`
+// bg-quaternary-hover and text-secondary)
+fn more_button(parent : view::View, icon : String, label : () -> String, press : () -> Unit, on~ : () -> Bool = fn() { false }, disabled~ : () -> Bool = fn() { false }) -> view::View {
+  plain_button(parent, label, press, fn(b : view::View) {
+    let lit = fn() { on() || comma_ui::lit(b, fn() { !disabled() }) }
+    let hand = comma_ui::eased_by(b, lit, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = b.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_quaternary_hover, hand.shown(b)) }))
+    .alpha(view::Live::By(fn() { if disabled() { comma_tokens::opacity_disabled } else { 1.0 } }))
+    let _ = comma_ui::icon_node(b, ic(icon), comma_tokens::space_xl, fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_secondary, hand.shown(b), c.text_quaternary) })
+  }, disabled~)
+}
+
+// (a `…` button with its menu, `rows` made as it opens)
+fn more_menu(parent : view::View, layer : comma_ui::Layer, label : () -> String, rows : () -> Array[comma_ui::MenuRow], disabled~ : () -> Bool = fn() { false }) -> view::View {
+  let open = signals::signal(false)
+  let b = more_button(parent, "MoreHorizontalIcon", label, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, on=fn() { open.get() }, disabled~)
+  comma_ui::menu_node(layer, b, open, rows, label=signals::untracked(label), width=comma_ui::tw(56.0), along=view::Along::End, ground_first=true)
+  b
+}
+
+// (`.comma-task-coding-action`: `py-xxs px-lg rounded-full border border-primary bg-fg-button shadow-xs`, `text-sm
+// font-medium text-primary`. `blocked`: why it cannot be pressed now ("" it can): it stays, dimmed, and says so as its
+// tooltip)
+fn coding_action(parent : view::View, layer : comma_ui::Layer, words : () -> String, press : () -> Unit, blocked~ : () -> String = fn() { "" }) -> view::View {
+  let b = plain_button(parent, words, fn() { if signals::untracked(blocked) == "" { press() } }, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { blocked() == "" }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xxs, comma_tokens::space_lg, comma_tokens::space_xxs)))
+    .alpha(view::Live::By(fn() { if blocked() != "" { comma_tokens::opacity_disabled } else { 1.0 } }))
+    comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_quaternary_hover, hand.shown(b), c.fg_button) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    comma_ui::press_scale(b, comma_tokens::motion_scale_tactile_pressed)
+    let _ = words_node(b, words, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+  })
+  b.show(fn() { blocked() != "" }, at_once=true, fn(t : view::View) -> Unit {
+    let _ = t.over(view::Live::Is(true)).points(view::Live::Is(false))
+    comma_ui::tooltip_node(layer, b, blocked)
+  })
+  b
+}
+
+// (`.comma-task-coding-counts`: `+n` in success, `−n` in error, `gap-xs`)
+fn line_counts(parent : view::View, additions : Int, deletions : Int, role~ : comma_tokens::TypeRole = comma_tokens::type_mini, weight~ : Int = comma_tokens::weight_regular) -> Unit {
+  let _ = parent.box(fn(c : view::View) -> Unit {
+    let _ = c.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).gap(view::Live::Is(comma_tokens::space_xs))
+    let _ = words_node(c, fn() { "+" + counted(additions) }, role, fn() { comma_ui::colors().text_success_primary }, weight~)
+    let _ = words_node(c, fn() { "−" + counted(deletions) }, role, fn() { comma_ui::colors().text_error_primary }, weight~)
+  })
+}
+
+///|
+/// A path's name and the folder it is in ("" none).
+pub fn path_parts(path : String) -> (String, String) {
+  let mut at = -1
+  for i in 0..<path.length() {
+    if path.code_unit_at(i) == 0x2F {
+      at = i
+    }
+  }
+  if at < 0 { (path, "") } else { (path.slice(at + 1, path.length()), path.slice(0, at)) }
+}
+
+// (`.comma-task-coding-file`: its name first, then its folder, which gives way first)
+fn file_name_node(parent : view::View, path : String, weight~ : Int = comma_tokens::weight_regular) -> Unit {
+  let (name, dir) = path_parts(path)
+  let _ = parent.box(fn(f : view::View) -> Unit {
+    let _ = f.row(view::Live::Is(true)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xs))
+    let _ = f.box(fn(n : view::View) -> Unit {
+      let _ = n.shrink(view::Live::Is(if dir == "" { 1.0 } else { 0.0 })).min_width(view::Live::Is(Some(0.0)))
+      let _ = words_node(n, fn() { name }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, weight~, max_lines=1)
+    })
+    if dir != "" {
+      let _ = f.box(fn(d : view::View) -> Unit {
+        let _ = d.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = words_node(d, fn() { dir }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight~, max_lines=1)
+      })
+    }
+  })
+}
+
+// (`codingFileStatus`: where a file is not simply modified; "" it is)
+fn file_status_words(status : String) -> String {
+  match status {
+    "added" => msg("coding_file_added")
+    "deleted" | "removed" => msg("coding_file_deleted")
+    "renamed" => msg("coding_file_renamed")
+    _ => ""
+  }
+}
+
+// --- A diff (`.comma-diff`) -----------------------------------------------------------------------------------------
+
+// (a run of a diff's lines: `font-mono text-xs`; the gutter `w-[4xl+md]`, its number at its end; a line's ground by what
+// it is, wrapped to the width where `wrap`)
+fn diff_lines(parent : view::View, rows : Array[comma_app_state::DiffRow], from : Int, to : Int, numbered : Bool, wrap : Bool) -> Unit {
+  let _ = ui::words_picked(parent)
+  for i in from..<to {
+    let row = rows[i]
+    let ground = fn() {
+      let c = comma_ui::colors()
+      match row.kind { "add" => c.utility_success_50; "del" => c.utility_error_50; "hunk" => c.utility_blue_50; _ => 0L }
+    }
+    let ink = fn() {
+      let c = comma_ui::colors()
+      match row.kind { "add" => c.utility_success_700; "del" => c.utility_error_700; "hunk" => c.utility_blue_700; "meta" => c.text_tertiary; _ => c.text_secondary }
+    }
+    let _ = parent.box(fn(l : view::View) -> Unit {
+      let _ = l.row(view::Live::Is(true)).ground(view::Live::By(ground))
+      if numbered {
+        let _ = l.box(fn(g : view::View) -> Unit {
+          let _ = g.width(view::Live::Is(Some(comma_tokens::space_4xl + comma_tokens::space_md))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_xs, 0.0))).lines_up(view::Live::Is(Some(view::Along::End)))
+          if row.number > 0 {
+            let _ = g.box(fn(w : view::View) -> Unit {
+              let _ = w.words_runs(view::Live::Is([text::Run::{ ..text::plain("\{row.number}"), mono: true }]), look=comma_ui::words_in(comma_tokens::type_mini)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
+            })
+          }
+        })
+      }
+      let _ = l.box(fn(c : view::View) -> Unit {
+        let _ = c.grow(view::Live::Is(1.0)).padding(view::Live::Is((if numbered { comma_tokens::space_sm } else { comma_tokens::space_lg }, 0.0, comma_tokens::space_lg, 0.0)))
+        if wrap {
+          let _ = c.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        }
+        let _ = c.box(fn(w : view::View) -> Unit {
+          let _ = w.words_runs(view::Live::Is([text::Run::{ ..text::plain(if row.text == "" { " " } else { row.text }), mono: true }]), look=comma_ui::words_in(comma_tokens::type_mini, wrap~)).ink(view::Live::By(ink))
+        })
+      })
+    })
+  }
+}
+
+// (a diff's lines a block of the list holds: a long file is made as it comes to show; not wrapped, a file is one block,
+// scrolled across as one)
+let DIFF_BLOCK : Int = 40
+
+fn diff_blocks(rows : Int, wrap : Bool) -> Int {
+  if rows == 0 { 0 } else if wrap { (rows + DIFF_BLOCK - 1) / DIFF_BLOCK } else { 1 }
+}
+
+// (a fold's chevron, down while open, turning over disclosure-turn)
+fn fold_button(parent : view::View, label : String, open : () -> Bool, press : () -> Unit) -> Unit {
+  let b = plain_button(parent, fn() { label }, press, fn(b : view::View) {
+    let way = comma_ui::eased_by(b, fn() { !open() }, comma_tokens::ms_disclosure_turn, comma_tokens::ease_smooth_out)
+    let lit = fn() { comma_ui::lit(b, fn() { true }) }
+    let _ = b.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_xs)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { if lit() { comma_ui::colors().bg_quaternary_hover } else { 0L } }))
+    let g = comma_ui::icon_node(b, ic("ChevronDownSmallIcon"), comma_tokens::space_xl, fn() { let c = comma_ui::colors(); if lit() { c.text_secondary } else { c.fg_quaternary } })
+    let _ = g.turn(view::Live::By(fn() { -1.5707963267948966 * way.shown(g) }))
+  })
+  let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=label, expanded=open())) }))
+}
+
+///|
+/// A list of changed files, each its header over its diff (`.comma-coding-changes-file`: `rounded-md border
+/// border-secondary`, the header `bg-secondary` held at the top while its file scrolls), `gap-md` apart, made as they
+/// come to show: the Changes tab's, and a change's review. `head` stands over them; `tags` after a file's status; `open`
+/// where a file opens on GitHub ("" nowhere); `place` brings a file to the top.
+fn changed_files_node(
+  parent : view::View,
+  files : () -> Array[comma_app_state::ChangedFile],
+  folded : signals::Signal[Array[String]],
+  wrap : () -> Bool,
+  place : view::ListPlace[String],
+  head~ : (view::View) -> Unit = fn(_v : view::View) { () },
+  tags~ : (comma_app_state::ChangedFile) -> String = fn(_f : comma_app_state::ChangedFile) { "" },
+  omitted~ : (comma_app_state::ChangedFile) -> String = fn(_f : comma_app_state::ChangedFile) { msg("coding_changes_truncated") },
+  open~ : (String) -> Unit = fn(_p : String) { () },
+  opens~ : () -> Bool = fn() { false },
+  inset~ : (Double, Double, Double, Double) = (comma_tokens::space_xl, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_3xl),
+  label~ : String = "",
+) -> view::View {
+  // (each file's lines, worked out once as its diff is first needed)
+  let parsed : Map[String, (String, Array[comma_app_state::DiffRow], Bool)] = Map::new()
+  let rows_of = fn(f : comma_app_state::ChangedFile) -> (Array[comma_app_state::DiffRow], Bool) {
+    let patch = match f.patch { Some(p) if !f.binary => p; _ => "" }
+    if patch == "" {
+      return ([], false)
+    }
+    match parsed.get(f.path) {
+      Some((of, rows, numbered)) => if of == patch { return (rows, numbered) }
+      None => ()
+    }
+    let rows = comma_app_state::diff_rows(patch)
+    let mut numbered = false
+    for r in rows {
+      if r.number > 0 {
+        numbered = true
+        break
+      }
+    }
+    parsed.set(f.path, (patch, rows, numbered))
+    (rows, numbered)
+  }
+  let file_at = fn(path : String) -> Option[comma_app_state::ChangedFile] {
+    for f in files() {
+      if f.path == path {
+        return Some(f)
+      }
+    }
+    None
+  }
+  let scroll = view::Scroll::new()
+  // (slices of a file: its header, then its lines, or why it has none; a cut one says so last)
+  let slices = fn(path : String) -> Int {
+    if folded.get().contains(path) {
+      return 1
+    }
+    match file_at(path) {
+      Some(f) => {
+        let (rows, _) = rows_of(f)
+        if rows.length() == 0 { 2 } else { 1 + diff_blocks(rows.length(), wrap()) + (if f.truncated { 1 } else { 0 }) }
+      }
+      None => 1
+    }
+  }
+  parent.box(fn(a : view::View) -> Unit {
+    let _ = a.fill().clips(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::ScrollArea, label=label))))
+    let _ = a.scrolls_window(
+      scroll,
+      fn() {
+        let out : Array[String] = []
+        for f in files() {
+          out.push(f.path)
+        }
+        out
+      },
+      fn(_v : view::View, _k : String) { () },
+      est=comma_tokens::space_3xl + 2.0 * comma_tokens::space_xs,
+      gap=comma_tokens::space_md,
+      place~,
+      at_once=true,
+      slop=ui::touch_slop(),
+      bar=ui::tree_scroll_bar(),
+      head=fn(h : view::View) {
+        let _ = h.padding(view::Live::Is((inset.0, inset.1, inset.2, comma_tokens::space_md)))
+        head(h)
+      },
+      foot=fn(t : view::View) { let _ = gap_node(t, h=inset.3) },
+      slices~,
+      keep_first_slice=fn(_k : String) { true },
+      make_slice=fn(v : view::View, path : String, n : Int) {
+        let _ = v.padding(view::Live::Is((inset.0, 0.0, inset.2, 0.0)))
+        let is_open = fn() { !folded.get().contains(path) }
+        let last = fn() { n == slices(path) - 1 }
+        let round = fn(top : Bool) {
+          let r = comma_tokens::radius_md
+          let foot = if last() { r } else { 0.0 }
+          if top { Some((r, r, foot, foot)) } else { Some((0.0, 0.0, foot, foot)) }
+        }
+        if n == 0 {
+          // (its header, held at the top of the tab while its file goes by)
+          let _ = v.box(fn(h : view::View) -> Unit {
+            let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_xs)))
+            .corners(view::Live::By(fn() { round(true) })).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary })).edge(view::Live::By(fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) }))
+            .sticky(view::Live::By(fn() { if is_open() { Some(0.0) } else { None } }))
+            let (name, _) = path_parts(path)
+            fold_button(h, msg("coding_changes_fold_file", args=[("name", name)]), is_open, fn() {
+              let now = signals::untracked(fn() { folded.get() })
+              let next : Array[String] = []
+              for p in now {
+                if p != path {
+                  next.push(p)
+                }
+              }
+              if next.length() == now.length() {
+                next.push(path)
+              }
+              comma_ui::cause(fn() { folded.set(next) })
+            })
+            file_name_node(h, path, weight=comma_tokens::weight_medium)
+            h.switch_by(fn() { match file_at(path) { Some(f) => Some((f.status, f.additions, f.deletions, tags(f))); None => None } }, fn(e : view::View, k : Option[(String, Int, Int, String)]) -> Unit {
+              let (status, additions, deletions, tag) = match k { Some(x) => x; None => return }
+              let _ = e.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(0.0))
+              let words = file_status_words(status)
+              if words != "" {
+                let _ = words_node(e, fn() { words }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+              }
+              if tag != "" {
+                // (`.comma-snapshot-pr-tag`: `px-xs rounded-xs bg-tertiary text-tertiary`)
+                let _ = e.box(fn(t : view::View) -> Unit {
+                  let _ = t.padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0))).radius(view::Live::Is(comma_tokens::radius_xs)).ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
+                  let _ = words_node(t, fn() { tag }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+                })
+              }
+              if additions >= 0 && deletions >= 0 {
+                line_counts(e, additions, deletions, weight=comma_tokens::weight_medium)
+              }
+            })
+            h.show(opens, at_once=true, fn(o : view::View) -> Unit {
+              let _ = o.alpha(view::Live::By(fn() { if h.pointed_in() || o.focus_within() || ui::pointing() == ui::Pointing::Finger { 1.0 } else { 0.0 } }))
+              let _ = more_button(o, "ArrowUpRightIcon", fn() { name + " · " + msg("coding_repo_open") }, fn() { open(path) })
+            })
+          })
+          return
+        }
+        // (its lines, the card's sides on them, its foot rounded under the last)
+        let _ = v.box(fn(b : view::View) -> Unit {
+          let _ = b.clips(view::Live::Is(true)).corners(view::Live::By(fn() { round(false) }))
+          let edge = fn() { comma_ui::colors().border_secondary }
+          b.switch_by(fn() { (file_at(path), wrap()) }, fn(c : view::View, k : (Option[comma_app_state::ChangedFile], Bool)) -> Unit {
+            let f = match k.0 { Some(f) => f; None => return }
+            let (rows, numbered) = rows_of(f)
+            let blocks = diff_blocks(rows.length(), k.1)
+            if n <= blocks {
+              let first = if n == 1 { comma_tokens::space_sm } else { 0.0 }
+              let _ = c.padding(view::Live::By(fn() { (0.0, first, 0.0, if last() { comma_tokens::space_sm } else { 0.0 }) }))
+              if k.1 {
+                let from = (n - 1) * DIFF_BLOCK
+                diff_lines(c, rows, from, if from + DIFF_BLOCK < rows.length() { from + DIFF_BLOCK } else { rows.length() }, numbered, true)
+              } else {
+                let _ = c.box(fn(port : view::View) -> Unit {
+                  let _ = port.clips(view::Live::Is(true)).scrolls(view::Scroll::across(), fn(g : view::View) {
+                    let _ = g.box(fn(col : view::View) -> Unit {
+                      let _ = col.min_width(view::Live::By(fn() { match port.laid_size_told() { Some((w, _)) => Some(w); None => None } }))
+                      diff_lines(col, rows, 0, rows.length(), numbered, false)
+                    })
+                  })
+                })
+              }
+            } else {
+              // (`.comma-coding-changes-omitted`)
+              let _ = c.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+              let _ = words_node(c, fn() { omitted(f) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+            }
+          })
+          for side in [(Some(0.0), None), (None, Some(0.0))] {
+            let _ = b.box(fn(r : view::View) -> Unit {
+              let _ = r.over(view::Live::Is(true), edges=(side.0, Some(0.0), side.1, Some(0.0))).width(view::Live::Is(Some(comma_tokens::border_width_default))).points(view::Live::Is(false)).ground(view::Live::By(edge))
+            })
+          }
+          b.show(last, at_once=true, fn(r : view::View) -> Unit {
+            let _ = r.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_default))).points(view::Live::Is(false)).ground(view::Live::By(edge))
+          })
+        })
+      },
+    )
+  })
+}
+
+// --- The pull request ------------------------------------------------------------------------------------------------
+
+// (`pullRequestName`)
+fn pull_name(p : comma_app_state::PullView) -> String {
+  if p.number > 0L { msg("coding_pr_link", args=[("number", p.number.to_string())]) } else { msg("coding_pr") }
+}
+
+// (`checksText`; "" none known)
+fn pull_checks_words(p : comma_app_state::PullView) -> String {
+  match p.checks {
+    Some(c) => if c.failed > 0 { msg("coding_pr_checks_failed", args=[("failed", c.failed.to_string()), ("total", c.total.to_string())]) } else { msg("coding_pr_checks", args=[("passed", c.passed.to_string()), ("total", c.total.to_string())]) }
+    None => ""
+  }
+}
+
+fn pull_glyph_name(p : comma_app_state::PullView) -> String {
+  if p.conflicting() { "MergeConflictIcon" } else if p.state == "merged" { "MergedIcon" } else if p.state == "closed" { "PullRequestClosedIcon" } else { "PullRequestIcon" }
+}
+
+// (GitHub's colours: green open, gray draft, purple merged, red closed; amber where an open one has conflicts)
+fn pull_ink(p : comma_app_state::PullView) -> Int64 {
+  let c = comma_ui::colors()
+  if p.conflicting() {
+    return c.fg_warning_primary
+  }
+  match p.state { "draft" => c.fg_quaternary; "merged" => c.utility_purple_700; "closed" => c.fg_error_primary; _ => c.fg_success_primary }
+}
+
+fn joined_by_dots(parts : Array[String]) -> String {
+  let sb = StringBuilder::new()
+  let mut any = false
+  for p in parts {
+    if p != "" {
+      sb.write_string((if any { " · " } else { "" }) + p)
+      any = true
+    }
+  }
+  sb.to_string()
+}
+
+// (a Task's pull request as its surfaces know it: the core's once it read one, else what the server kept of it)
+fn pull_of(c : comma_app_state::CodingTask) -> Option[comma_app_state::PullView] {
+  if c.pull_known { c.pull } else { match c.sandbox { Some(s) => s.pull; None => None } }
+}
+
+// (`pullRequestBlock`: why a pull request cannot be made now; "" it can)
+fn pull_blocked(m : comma_app_state::AppModel, task : String) -> String {
+  match m.coding_task(task) {
+    Some(c) => if c.working { msg("coding_pr_wait_turn") } else if c.busy { msg("coding_pr_opening") } else { "" }
+    None => ""
+  }
+}
+
+// (what a surface's dialogs show of the Task's pull request: it edited, or the one a merge was asked of as it was then)
+struct PullDialogs {
+  editing : signals::Signal[Bool]
+  merging : signals::Signal[Bool]
+  target : signals::Signal[Option[comma_app_state::PullView]]
+}
+
+// (`usePullRequestActions`: the menu's rows on an open pull request: edited, a draft marked ready, a ready one merged)
+fn pull_rows(m : comma_app_state::AppModel, task : String, d : PullDialogs) -> Array[comma_ui::MenuRow] {
+  let out : Array[comma_ui::MenuRow] = []
+  signals::untracked(fn() {
+    let c = match m.coding_task(task) { Some(c) => c; None => return }
+    let p = match c.pull { Some(p) if p.live() => p; _ => return }
+    out.push(comma_ui::menu_item(msg("coding_pr_edit"), fn() { comma_ui::cause(fn() { d.editing.set(true) }) }, divided=true, disabled=c.busy))
+    if p.state == "draft" {
+      out.push(comma_ui::menu_item(msg("coding_pr_ready"), fn() { ask_work(m, comma_app_state::WorkCmd::UpdatePull(task, "", None, true)) }, disabled=c.busy))
+    } else {
+      out.push(comma_ui::menu_item(msg("coding_pr_merge"), fn() {
+        comma_ui::cause(fn() {
+          d.target.set(Some(p))
+          d.merging.set(true)
+        })
+      }, disabled=c.busy || !p.mergeable_now(), shortcut=if p.conflicting() { msg("coding_pr_conflicting") } else { "" }))
+    }
+  })
+  out
+}
+
+// (the two dialogs, made beside what opens them: PullRequestEditDialog, PullRequestMergeDialog)
+fn pull_dialogs(owner : view::View, layer : comma_ui::Layer, m : comma_app_state::AppModel, task : String) -> PullDialogs {
+  let d = PullDialogs::{ editing: signals::signal(false), merging: signals::signal(false), target: signals::signal(None) }
+  let busy = fn() { match m.coding_task(task) { Some(c) => c.busy; None => false } }
+  // (done, the one that asked closes; refused, it stays with what was written)
+  owner.reacts(fn() { m.more.work.ended.get().0 }, fn(_n : Int) {
+    match signals::untracked(fn() { m.more.work.ended.get().1 }) {
+      Some(e) if e.ok && e.task == task =>
+        if e.op == "pull_update" {
+          comma_ui::cause(fn() { d.editing.set(false) })
+        } else if e.op == "pull_merge" {
+          comma_ui::cause(fn() { d.merging.set(false) })
+        }
+      _ => ()
+    }
+  }, at_start=false)
+  let title = ui::Field::new()
+  let body = ui::Field::new()
+  let typed = signals::signal(("", ""))
+  let was = signals::signal(("", ""))
+  owner.reacts(fn() { d.editing.get() }, fn(on : Bool) {
+    if on {
+      let now = match signals::untracked(fn() { m.coding_task(task) }) { Some(c) => match c.pull { Some(p) => (p.title, p.body); None => ("", "") }; None => ("", "") }
+      was.set(now)
+      typed.set(now)
+      title.set(now.0)
+      body.set(now.1)
+    }
+  })
+  let savable = fn() { !busy() && typed.get().0.trim(" ").to_string() != "" && typed.get() != was.get() }
+  let save = fn() {
+    if signals::untracked(savable) {
+      let t = signals::untracked(fn() { typed.get() })
+      ask_work(m, comma_app_state::WorkCmd::UpdatePull(task, t.0.trim(" ").to_string(), Some(t.1), false))
+    }
+  }
+  comma_ui::dialog_node(layer, d.editing, fn() { msg("coding_pr_edit_title") }, body=fn(b : view::View) {
+    let _ = b.gap(view::Live::Is(comma_tokens::space_md)).on_key(fn(k : view::Key) -> Bool {
+      // (⌘↵ saves from either field)
+      if k.code == ui::key_enter && (k.mods == ui::mod_cmd || k.mods == ui::mod_ctrl) {
+        save()
+        true
+      } else {
+        false
+      }
+    })
+    let _ = comma_ui::input_node(b, title, placeholder=msg("coding_pr_field_title"), label=msg("coding_pr_field_title"), disabled=busy, edited=fn(s : String) { typed.set((s, signals::untracked(fn() { typed.get() }).1)) })
+    let _ = comma_ui::input_node(b, body, placeholder=msg("coding_pr_body_placeholder"), label=msg("coding_pr_field_body"), lines=8, disabled=busy, edited=fn(s : String) { typed.set((signals::untracked(fn() { typed.get() }).0, s)) })
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("coding_pr_cancel") }, fn() { comma_ui::cause(fn() { d.editing.set(false) }) })
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("coding_pr_save") }, save, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { !savable() })
+  }, width=comma_tokens::dialog_width_wide)
+  comma_ui::dialog_node(layer, d.merging, fn() {
+    match d.target.get() {
+      Some(p) if p.number > 0L => msg("coding_pr_merge_confirm", args=[("number", p.number.to_string())])
+      _ => msg("coding_pr_merge_confirm_unnamed")
+    }
+  }, description=fn() {
+    match d.target.get() {
+      Some(p) => {
+        let note = match p.checks {
+          Some(c) =>
+            if c.failed > 0 {
+              msg("coding_pr_checks_failed", args=[("failed", c.failed.to_string()), ("total", c.total.to_string())])
+            } else if c.passed < c.total {
+              msg("coding_pr_checks_running", args=[("running", (c.total - c.passed).to_string()), ("total", c.total.to_string())])
+            } else {
+              ""
+            }
+          None => ""
+        }
+        joined_by_dots([p.title, note])
+      }
+      None => ""
+    }
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("coding_pr_cancel") }, fn() { comma_ui::cause(fn() { d.merging.set(false) }) })
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("coding_pr_merge_action") }, fn() {
+      match signals::untracked(fn() { d.target.get() }) {
+        Some(p) => ask_work(m, comma_app_state::WorkCmd::MergePull(task, p.number, p.head))
+        None => ()
+      }
+    }, hierarchy=comma_ui::Hierarchy::Primary, disabled=busy)
+  })
+  d
+}
+
+// (what a surface of the Task's work reads, and when: as it comes to show (`again` counts what else shows it again), as
+// its Agent ends a turn, as the sandbox comes up or goes, as another scope is chosen)
+fn reads_changes(v : view::View, m : comma_app_state::AppModel, task : String, of~ : () -> String = fn() { "" }, again~ : () -> Int = fn() { 0 }) -> Unit {
+  let working = fn() { match m.coding_task(task) { Some(c) => c.working; None => false } }
+  let place = fn() { match m.coding_task(task) { Some(c) => match c.sandbox { Some(s) => s.state; None => "" }; None => "" } }
+  let read = fn() { ask_work(m, comma_app_state::WorkCmd::ReadChanges(task, signals::untracked(of))) }
+  let was = signals::ref_new(signals::untracked(fn() { (working(), place(), of(), again()) }))
+  let _ = v.at_moment(0.0, read)
+  v.reacts(fn() { (working(), place(), of(), again()) }, fn(now : (Bool, String, String, Int)) {
+    let before = was.v
+    was.v = now
+    if (before.0 && !now.0) || before.1 != now.1 || before.2 != now.2 || before.3 != now.3 {
+      read()
+    }
+  }, at_start=false)
+}
+
+// --- In the Task's details: its Environment -------------------------------------------------------------------------
+
+// (a sandbox's state in a word; one this client does not know as its own word)
+fn sandbox_state_words(state : String) -> String {
+  match state {
+    "starting" => msg("coding_state_starting")
+    "stopped" => msg("coding_state_stopped")
+    "lost" => msg("coding_state_lost")
+    "failed" => msg("coding_state_failed")
+    "ended" => msg("coding_state_ended")
+    _ => state
+  }
+}
+
+// (CodingSandboxRow: the sandbox, and at the row's end where it stands; running is the normal state and says nothing)
+fn sandbox_row(sec : view::View, s : comma_app_state::SandboxView) -> Unit {
+  let _ = sec.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
+    let _ = panel_pill(row, fn(g : view::View) { pill_glyph(g, "CloudIcon") }, fn() { msg("coding_session_place") })
+    if s.state != "ready" && s.state != "" {
+      let words = sandbox_state_words(s.state)
+      let _ = spring_node(row)
+      let _ = row.box(fn(st : view::View) -> Unit {
+        let _ = st.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(0.0)).says(view::Live::Is(Some(view::said(view::Role::Status, label=words))))
+        if s.state == "starting" {
+          spins(comma_ui::icon_node(st, ic("LoaderIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_quaternary }))
+        } else {
+          let _ = st.box(fn(dot : view::View) -> Unit {
+            let _ = dot.width(view::Live::Is(Some(comma_tokens::space_sm))).height(view::Live::Is(Some(comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { let c = comma_ui::colors(); match s.state { "lost" => c.fg_warning_primary; "failed" => c.fg_error_primary; _ => c.fg_quaternary } }))
+          })
+        }
+        let _ = words_node(st, fn() { words }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+      })
+    }
+  })
+}
+
+// (RowMenu: a pill that opens a menu of what to do with it; `note` ends the menu on what the row's thing is now)
+fn menu_pill(sec : view::View, layer : comma_ui::Layer, lead : (view::View) -> Unit, words : String, rows : () -> Array[comma_ui::MenuRow], note~ : String = "") -> Unit {
+  let open = signals::signal(false)
+  let pill = panel_pill(sec, lead, fn() { words }, press=fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, on=fn() { open.get() })
+  comma_ui::menu_node(layer, pill, open, rows, label=words, width=comma_ui::tw(60.0), ground_first=true, foot?=if note == "" {
+    None
+  } else {
+    Some(fn(f : view::View) {
+      // (`.comma-task-coding-menu-note`: `pt-xs px-[sm+md] pb-xxs text-xs text-tertiary`)
+      let _ = f.padding(view::Live::Is((comma_tokens::space_sm + comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_sm + comma_tokens::space_md, comma_tokens::space_xxs)))
+      let _ = words_node(f, fn() { note }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+    })
+  })
+}
+
+// (a pill that opens something, its affordance `icon` after its words while the pointer or the keys are on it)
+fn opening_pill(sec : view::View, icon : String, words : String, affordance : String, press : () -> Unit, busy : () -> Bool) -> Unit {
+  let _ = sec.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).alpha(view::Live::By(fn() { if busy() { comma_tokens::opacity_disabled } else { 1.0 } }))
+    let pill = panel_pill(row, fn(g : view::View) { pill_glyph(g, icon) }, fn() { words }, press=fn() { if !signals::untracked(busy) { press() } })
+    let a = comma_ui::icon_node(row, ic(affordance), comma_tokens::space_xl, fn() { comma_ui::colors().fg_quaternary })
+    let seen = comma_ui::eased_by(a, fn() { comma_ui::lit(pill, fn() { true }) || pill.focus_shown() }, comma_tokens::ms_state_change, comma_tokens::ease_calm_out)
+    let _ = a.alpha(view::Live::By(fn() { seen.shown(a) })).points(view::Live::Is(false))
+  })
+}
+
+// (CodingSandboxRows, after the model: the repository (opens on GitHub, its link copied), the session branch (its name
+// copied) with the branch it starts from, its terminal and its screen while the sandbox runs, and while it does not, a
+// line on what to do)
+fn sandbox_rows(sec : view::View, f : Frame, id : String, s : comma_app_state::SandboxView) -> Unit {
+  let m = f.model
+  let repo = s.repo()
+  let opening = fn() { match m.coding_task(id) { Some(c) => c.opening != ""; None => false } }
+  let terminal = fn() { ask_work(m, comma_app_state::WorkCmd::OpenTerminal(id)) }
+  // (opening the terminal needs the sandbox running)
+  let with_terminal = fn(rows : Array[comma_ui::MenuRow]) -> Array[comma_ui::MenuRow] {
+    if s.state == "ready" {
+      rows.push(comma_ui::menu_item(msg("coding_open_in_terminal"), terminal, divided=true))
+    }
+    rows
+  }
+  let (hint_key, why) = comma_app_state::sandbox_hint(s)
+  let hint = if hint_key == "" { "" } else if why != "" { msg("coding_hint_failed", args=[("reason", why)]) } else { msg(hint_key) }
+  // (an ended session's line is about its branch: it ends the branch's menu instead)
+  let in_menu = s.branch != "" && s.state == "ended"
+  if repo != "" {
+    let url = "https://github.com/" + repo
+    menu_pill(sec, f.layer, fn(g : view::View) { let _ = comma_ui::icon_node(g, ic("GithubBrandIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary }) }, repo, fn() {
+      with_terminal([
+        comma_ui::menu_item(msg("coding_repo_open"), fn() { open_outside(m, url) }),
+        comma_ui::menu_item(msg("coding_copy_link"), fn() { copy_saying(m, url, msg("coding_link_copied")) }),
+      ])
+    })
+  }
+  if s.branch != "" {
+    let _ = sec.box(fn(row : view::View) -> Unit {
+      let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+      let _ = row.box(fn(p : view::View) -> Unit {
+        let _ = p.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        menu_pill(p, f.layer, fn(g : view::View) { pill_glyph(g, "BranchIcon") }, s.branch, fn() {
+          with_terminal([comma_ui::menu_item(msg("coding_copy_branch"), fn() { copy_saying(m, s.branch, msg("coding_branch_copied")) })])
+        }, note=if in_menu { hint } else { "" })
+      })
+      if s.base != "" {
+        let _ = row.box(fn(b : view::View) -> Unit {
+          let _ = b.shrink(view::Live::Is(0.0))
+          let _ = words_node(b, fn() { msg("coding_branch_base", args=[("branch", s.base)]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary })
+        })
+      }
+    })
+  }
+  if s.state == "ready" {
+    opening_pill(sec, "ConsoleSimpleIcon", msg("coding_terminal_open"), if browser_hosted() { "ChevronRightSmallIcon" } else { "ArrowUpRightIcon" }, terminal, opening)
+    // (its screen is offered to the Task's owner alone: the server answers no one else)
+    if s.screen_owner != "" && s.screen_owner == signals::untracked(fn() { m.user_id() }) {
+      opening_pill(sec, "MacbookIcon", msg("coding_screen_open"), "ChevronRightSmallIcon", fn() { ask_work(m, comma_app_state::WorkCmd::OpenScreen(id)) }, opening)
+    }
+  }
+  if hint != "" && !in_menu {
+    panel_note(sec, fn() { hint }, warns=s.state == "failed")
+  }
+}
+
+// --- In the Task's details: its changes -------------------------------------------------------------------------------
+
+fn open_changes(m : comma_app_state::AppModel, task : String, file : String) -> Unit {
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenChanges(task, file)))
+}
+
+// (the checks by outcome, as the chip's card lists them: failed, running, passed, skipped, those there are any of)
+fn checks_card(card : view::View, m : comma_app_state::AppModel, p : comma_app_state::PullView, c : comma_app_state::PullChecks) -> Unit {
+  let _ = card.padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xxs, comma_tokens::space_sm, comma_tokens::space_sm))).gap(view::Live::Is(comma_tokens::space_xs))
+  let _ = card.box(fn(h : view::View) -> Unit {
+    let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+    let _ = words_node(h, fn() { msg("coding_pr_checks_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+    let _ = spring_node(h)
+    let _ = more_button(h, "ArrowUpRightIcon", fn() { msg("coding_pr_checks_open") }, fn() { open_outside(m, p.url + "/checks") })
+  })
+  for x in [("CircleXIcon", msg("coding_pr_checks_row_failed"), c.failed, 0), ("", msg("coding_pr_checks_row_running"), c.total - c.passed - c.failed, 1), ("CircleCheckIcon", msg("coding_pr_checks_row_passed"), c.passed - c.skipped, 2), ("", msg("coding_pr_checks_row_skipped"), c.skipped, 3)] {
+    let (icon, words, n, kind) = x
+    if n <= 0 {
+      continue
+    }
+    let _ = card.box(fn(r : view::View) -> Unit {
+      let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+      let _ = r.box(fn(g : view::View) -> Unit {
+        let _ = g.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        if icon != "" {
+          let _ = comma_ui::icon_node(g, ic(icon), comma_tokens::space_xl, fn() { let k = comma_ui::colors(); if kind == 0 { k.fg_error_primary } else { k.fg_success_primary } })
+        } else {
+          let _ = g.box(fn(d : view::View) -> Unit {
+            let _ = d.width(view::Live::Is(Some(comma_tokens::space_sm))).height(view::Live::Is(Some(comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_full))
+            if kind == 1 {
+              let _ = d.ground(view::Live::By(fn() { comma_ui::colors().fg_quaternary }))
+            } else {
+              let _ = d.edge(view::Live::By(fn() { (comma_tokens::border_width_default, comma_ui::colors().fg_quaternary) }))
+            }
+          })
+        }
+      })
+      let _ = r.box(fn(w : view::View) -> Unit {
+        let _ = w.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = words_node(w, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
+      })
+      let _ = words_node(r, fn() { n.to_string() }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+    })
+  }
+}
+
+// (PullRequestChecks: how the checks of an open pull request stand: how many failed, in red, else a dot and how many
+// passed of all; it opens them on GitHub, and its card lists them by outcome)
+fn checks_chip(parent : view::View, f : Frame, p : comma_app_state::PullView) -> Unit {
+  let standing = p.checks_standing()
+  let c = match p.checks { Some(c) if standing != "" && p.live() => c; _ => return }
+  let running = c.total - c.passed - c.failed
+  let said = match standing {
+    "failed" => msg("coding_pr_checks_failed", args=[("failed", c.failed.to_string()), ("total", c.total.to_string())])
+    "pending" => msg("coding_pr_checks_running", args=[("running", running.to_string()), ("total", c.total.to_string())])
+    _ => msg("coding_pr_checks", args=[("passed", c.passed.to_string()), ("total", c.total.to_string())])
+  }
+  let chip = plain_button(parent, fn() { said }, fn() { open_outside(f.model, p.url + "/checks") }, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xxs, comma_tokens::space_md, comma_tokens::space_xxs))).radius(view::Live::Is(comma_tokens::radius_sm))
+    .ground(view::Live::By(fn() { let k = comma_ui::colors(); comma_ui::mix(k.bg_quaternary_hover, hand.shown(b), k.bg_secondary) }))
+    if standing != "failed" {
+      let _ = b.box(fn(d : view::View) -> Unit {
+        let _ = d.width(view::Live::Is(Some(comma_tokens::space_sm))).height(view::Live::Is(Some(comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { let k = comma_ui::colors(); if standing == "passed" { k.fg_success_primary } else { k.fg_quaternary } }))
+      })
+    }
+    let words = if standing == "failed" { msg("coding_pr_checks_failing", args=[("failed", c.failed.to_string())]) } else { "\{c.passed}/\{c.total}" }
+    let _ = words_node(b, fn() { words }, comma_tokens::type_small, fn() { let k = comma_ui::colors(); if standing == "failed" { k.text_error_primary } else { comma_ui::mix(k.text_secondary, hand.shown(b), k.text_tertiary) } })
+  })
+  comma_ui::hover_card_node(f.layer, chip, fn(card : view::View) { checks_card(card, f.model, p, c) }, label=msg("coding_pr_checks_title"), end=true, width=comma_tokens::width_xxs - comma_tokens::space_6xl)
+}
+
+///|
+/// A coding Task's changes in its details (CodingChangesSection, `coding_changes`): how many lines its branch added and
+/// removed over every file, which open the Changes tab, and Create PR while nothing proposes them; with a pull request,
+/// its card: its glyph and title (opens it on GitHub), then its number, the lines and how its checks stand. Its `…` menu,
+/// or a right press, views the changes, opens or copies where they are on GitHub, makes a draft, and edits, marks ready
+/// or merges an open pull request.
+pub fn coding_changes_section(p : view::View, f : Frame, id : String) -> Unit {
+  let m = f.model
+  p.show(fn() { match m.coding_task(id) { Some(c) => match c.sandbox { Some(s) => s.repo() != ""; None => false }; None => false } }, at_once=true, fn(v : view::View) -> Unit {
+    reads_changes(v, m, id)
+    let dialogs = pull_dialogs(v, f.layer, m, id)
+    panel_section(v, fn() { msg("coding_changes") }, fn(sec : view::View) {
+      sec.show(fn() { match m.coding_task(id) { Some(c) => c.failed; None => false } }, at_once=true, fn(n : view::View) -> Unit { panel_note(n, fn() { msg("coding_changes_failed") }, warns=true) })
+      // (until the changes are read, what the server kept of them stands in; what the line offers to do waits for the read)
+      let shown = fn() {
+        match m.coding_task(id) {
+          Some(c) => {
+            let totals = match c.changes {
+              Some(x) => {
+                let (a, d) = comma_app_state::changed_lines(x.files)
+                Some((x.files.length(), a, d))
+              }
+              None => match c.sandbox { Some(s) => s.totals; None => None }
+            }
+            (totals, pull_of(c), c.changes is Some(_) && comma_app_state::pull_proposable(c.pull), locale())
+          }
+          None => (None, None, false, locale())
+        }
+      }
+      sec.switch_by(shown, fn(body : view::View, k : (Option[(Int, Int, Int)], Option[comma_app_state::PullView], Bool, comma_i18n::Locale)) -> Unit {
+        let (totals, pull, proposable, _) = k
+        let (files, additions, deletions) = match totals { Some(t) => t; None => (0, 0, 0) }
+        if totals is None && pull is None {
+          return
+        }
+        if files == 0 && pull is None {
+          let _ = words_node(body, fn() { msg("coding_changes_none") }, comma_tokens::type_small, fn() { comma_ui::colors().text_disabled })
+          return
+        }
+        let where_ = match signals::untracked(fn() { m.coding_task(id) }) {
+          Some(c) => match c.sandbox { Some(s) => comma_app_state::changes_address(pull, s.repo(), "", s.branch); None => "" }
+          None => ""
+        }
+        let rows = fn() {
+          let out = [
+            comma_ui::menu_item(msg("coding_view_changes"), fn() { open_changes(m, id, "") }),
+            comma_ui::menu_item(msg("coding_repo_open"), fn() { open_outside(m, where_) }),
+            comma_ui::menu_item(msg("coding_copy_link"), fn() { copy_saying(m, where_, msg("coding_link_copied")) }),
+          ]
+          if proposable && files > 0 {
+            out.push(comma_ui::menu_item(msg("coding_create_draft_pr"), fn() { ask_work(m, comma_app_state::WorkCmd::OpenPull(id, true)) }, divided=true, disabled=signals::untracked(fn() { pull_blocked(m, id) }) != ""))
+          }
+          for r in pull_rows(m, id, dialogs) {
+            out.push(r)
+          }
+          out
+        }
+        let counts = fn(row : view::View, glyph : Bool) {
+          let said = msg("coding_changes_totals", args=[("additions", counted(additions)), ("deletions", counted(deletions))]) + " · " + msg("coding_view_changes")
+          let b = plain_button(row, fn() { said }, fn() { open_changes(m, id, "") }, fn(b : view::View) {
+            let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+            let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_quaternary_hover, hand.shown(b)) }))
+            .margin(view::Live::Is((if glyph { -(comma_tokens::space_xs + comma_tokens::space_xxs) } else { 0.0 }, 0.0, 0.0, 0.0))).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xxs, if glyph { comma_tokens::space_md } else { comma_tokens::space_xs }, comma_tokens::space_xxs)))
+            comma_ui::press_scale(b, comma_tokens::motion_scale_tactile_pressed)
+            if glyph {
+              let _ = comma_ui::icon_node(b, ic("DifferenceModifiedIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().text_quaternary })
+            }
+            line_counts(b, additions, deletions, role=comma_tokens::type_small, weight=comma_tokens::weight_medium)
+          })
+          comma_ui::tooltip_node(f.layer, b, fn() { msg("coding_view_changes") }, side=view::Side::Bottom)
+        }
+        let propose = fn(row : view::View) {
+          if proposable && files > 0 {
+            let _ = coding_action(row, f.layer, fn() { msg("coding_create_pr") }, fn() { ask_work(m, comma_app_state::WorkCmd::OpenPull(id, false)) }, blocked=fn() { pull_blocked(m, id) })
+          }
+        }
+        let menu = fn(row : view::View) { let _ = more_menu(row, f.layer, fn() { msg("coding_changes_menu") }, rows) }
+        let line = fn(row : view::View) { let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).min_height(view::Live::Is(Some(comma_tokens::space_3xl))) }
+        let card = body.box(fn(c : view::View) -> Unit {
+          match pull {
+            Some(p) => {
+              let _ = c.box(fn(head : view::View) -> Unit {
+                line(head)
+                let _ = head.gap(view::Live::Is(comma_tokens::space_xs))
+                let name = pull_name(p)
+                let standing = msg(p.standing_key())
+                let checks = pull_checks_words(p)
+                let _ = head.box(fn(t : view::View) -> Unit {
+                  let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                  let pill = panel_pill(t, fn(g : view::View) { let _ = comma_ui::icon_node(g, ic(pull_glyph_name(p)), comma_tokens::space_xl, fn() { pull_ink(p) }) }, fn() { if p.title != "" { p.title } else { name } }, press=fn() { open_outside(m, p.url) }, label=joined_by_dots([p.title, name, standing, checks]))
+                  comma_ui::tooltip_node(f.layer, pill, fn() { joined_by_dots([standing, checks]) }, side=view::Side::Bottom)
+                })
+                menu(head)
+              })
+              let _ = c.box(fn(meta : view::View) -> Unit {
+                line(meta)
+                let _ = meta.gap(view::Live::Is(comma_tokens::space_xs))
+                if p.number > 0L {
+                  let _ = words_node(meta, fn() { "#" + p.number.to_string() }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+                }
+                // (a branch merged into its base has nothing left to compare: no lines)
+                if files > 0 {
+                  counts(meta, false)
+                }
+                let _ = spring_node(meta)
+                propose(meta)
+                checks_chip(meta, f, p)
+              })
+            }
+            None => {
+              let _ = c.box(fn(row : view::View) -> Unit {
+                line(row)
+                let _ = row.gap(view::Live::Is(comma_tokens::space_sm))
+                counts(row, true)
+                let _ = spring_node(row)
+                menu(row)
+                propose(row)
+              })
+            }
+          }
+        })
+        // (the same menu from a right press, at the pointer)
+        let cm = comma_ui::ContextMenu::new()
+        let _ = comma_ui::context_menu_on(card, cm)
+        comma_ui::context_menu_node(f.layer, card, cm, fn() {
+          let out : Array[comma_ui::ContextEntry] = []
+          for r in rows() {
+            out.push(comma_ui::context_row(r))
+          }
+          out
+        }, label=msg("coding_changes_menu"))
+      })
+    })
+  })
+}
+
+// --- The Changes tab (CodingChangesPanel) ----------------------------------------------------------------------------
+
+// (PullRequestLink, for the bar: its glyph, its number, its checks passed; it opens it on GitHub)
+fn pull_link(parent : view::View, f : Frame, p : comma_app_state::PullView) -> Unit {
+  let name = pull_name(p)
+  let standing = msg(p.standing_key())
+  let b = plain_button(parent, fn() { joined_by_dots([name, standing, pull_checks_words(p)]) }, fn() { open_outside(f.model, p.url) }, fn(b : view::View) {
+    let lit = fn() { comma_ui::lit(b, fn() { true }) }
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xxs, comma_tokens::space_xs, comma_tokens::space_xxs))).radius(view::Live::Is(comma_tokens::radius_sm)).ground(view::Live::By(fn() { if lit() { comma_ui::colors().bg_quaternary_hover } else { 0L } }))
+    let ink = fn() { let c = comma_ui::colors(); if lit() { c.text_primary } else { c.text_secondary } }
+    let _ = comma_ui::icon_node(b, ic(pull_glyph_name(p)), comma_tokens::space_xl, fn() { pull_ink(p) })
+    let _ = words_node(b, fn() { name }, comma_tokens::type_mini, ink, weight=comma_tokens::weight_medium)
+    match p.checks {
+      Some(c) => { let _ = words_node(b, fn() { "\{c.passed}/\{c.total}" }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium) }
+      None => ()
+    }
+    let _ = comma_ui::icon_node(b, ic("ArrowUpRightIcon"), comma_tokens::space_xl, ink)
+  })
+  comma_ui::tooltip_node(f.layer, b, fn() { joined_by_dots([p.title, standing]) }, side=view::Side::Bottom)
+}
+
+// (a row of the files or of the commits: `rounded-md px-md py-xs`)
+fn changes_rail_row(parent : view::View, label : String, press : () -> Unit, on : () -> Bool, body : (view::View) -> Unit) -> Unit {
+  let b = plain_button(parent, fn() { label }, press, fn(b : view::View) {
+    let _ = b.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_md))
+    .ground(view::Live::By(fn() { let c = comma_ui::colors(); if on() { c.bg_quaternary } else if comma_ui::lit(b, fn() { true }) { c.bg_quaternary_hover } else { 0L } }))
+    body(b)
+  })
+  let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label~, selected=on())) }))
+}
+
+// (a handle between two parts of the tab that drags the height of one: up or down by `sign`, neither under 6xl; the arrow
+// keys by xl; a second press in quick succession gives the part its share back)
+fn pane_splitter(parent : view::View, label : String, height : signals::Signal[Option[Double]], now : () -> Double, slack : () -> Double, sign : Double) -> Unit {
+  let _ = parent.box(fn(h : view::View) -> Unit {
+    let held = signals::signal(false)
+    let from = signals::ref_new((0.0, 0.0, 0.0))
+    let lit = fn() { held.get() || h.pointed_in() }
+    let _ = h.height(view::Live::Is(Some(comma_tokens::border_width_default))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { let c = comma_ui::colors(); if lit() { c.border_primary } else { c.border_secondary } }))
+    .says(view::Live::Is(Some(view::said(view::Role::Separator, label~))))
+    let keep = fn(want : Double, most : Double) {
+      let least = comma_tokens::space_6xl
+      height.set(Some(if want < least { least } else if want > most { most } else { want }))
+    }
+    let _ = h.tab_stop(view::Live::Is(true)).on_key(fn(k : view::Key) -> Bool {
+      if k.mods == 0 && (k.code == ui::key_code_up || k.code == ui::key_code_down) {
+        let at = signals::untracked(now)
+        let rest = signals::untracked(slack)
+        keep(at + sign * (if k.code == ui::key_code_down { comma_tokens::space_xl } else { -comma_tokens::space_xl }), if rest > comma_tokens::space_6xl { at + rest - comma_tokens::space_6xl } else { at })
+        true
+      } else {
+        false
+      }
+    })
+    let _ = h.box(fn(grip : view::View) -> Unit {
+      let _ = grip.over(view::Live::Is(true), edges=(Some(0.0), Some(-comma_tokens::space_xs), Some(0.0), Some(-comma_tokens::space_xs))).cursor(view::Live::Is(Some(view::Cursor::ResizeY)))
+      .on_drag(fn(d : view::Drag) {
+        match d.kind {
+          view::DragIs::Down => {
+            if grip.twice(d) {
+              height.set(None)
+              return
+            }
+            let at = signals::untracked(now)
+            let rest = signals::untracked(slack)
+            from.v = (d.wy, at, if at + rest - comma_tokens::space_6xl > at { at + rest - comma_tokens::space_6xl } else { at })
+            held.set(true)
+          }
+          view::DragIs::Moved => if signals::untracked(fn() { held.get() }) { keep(from.v.1 + sign * (d.wy - from.v.0), from.v.2) }
+          _ => held.set(false)
+        }
+      })
+    })
+  })
+}
+
+// (the branch's commits under a heading that folds them: all the changes, what is not committed yet, then each commit by
+// its first line and its short sha, author and age; the one pressed is what the diffs show)
+fn commits_pane(parent : view::View, m : comma_app_state::AppModel, known : () -> Option[comma_app_state::ChangesView], of : signals::Signal[String], open : signals::Signal[Bool]) -> Unit {
+  let head = plain_button(parent, fn() { msg("coding_changes_commits_fold") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(b : view::View) {
+    let ink = fn() { let c = comma_ui::colors(); if comma_ui::lit(b, fn() { true }) { c.text_primary } else { c.text_secondary } }
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_sm + comma_tokens::space_md, comma_tokens::space_sm)))
+    let g = comma_ui::icon_node(b, ic("ChevronDownSmallIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_quaternary })
+    let _ = g.turn(view::Live::By(fn() { if open.get() { 0.0 } else { -1.5707963267948966 } }))
+    let _ = words_node(b, fn() { msg("coding_changes_commits") }, comma_tokens::type_mini, ink, weight=comma_tokens::weight_medium)
+    let _ = spring_node(b)
+    let _ = words_node(b, fn() { match known() { Some(c) => counted(c.commits.length()); None => "" } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+  })
+  let _ = head.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=msg("coding_changes_commits_fold"), expanded=open.get())) }))
+  parent.show(fn() { open.get() }, at_once=true, fn(list : view::View) -> Unit {
+    let _ = list.shrink(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0)))
+    let _ = comma_ui::scroll_area_node(list, fn(s : view::View) {
+      s.switch_by(fn() { (known(), m.clock.get() / 60000L, locale()) }, fn(v : view::View, k : (Option[comma_app_state::ChangesView], Int64, comma_i18n::Locale)) -> Unit {
+        let c = match k.0 { Some(c) => c; None => return }
+        let _ = v.gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, comma_tokens::space_sm)))
+        let row = fn(key : String, title : String, meta : String) {
+          let on = fn() { of.get() == key }
+          changes_rail_row(v, title, fn() { comma_ui::cause(fn() { of.set(key) }) }, on, fn(b : view::View) {
+            let _ = b.gap(view::Live::Is(comma_tokens::space_xxs))
+            b.switch_by(on, fn(t : view::View, now : Bool) -> Unit { let _ = words_node(t, fn() { title }, comma_tokens::type_mini, fn() { let k2 = comma_ui::colors(); if now { k2.text_primary } else { k2.text_secondary } }, weight=if now { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, max_lines=1) })
+            if meta != "" {
+              let _ = words_node(b, fn() { meta }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+            }
+          })
+        }
+        row("", msg("coding_changes_all"), "")
+        if c.uncommitted {
+          row("uncommitted", msg("coding_changes_uncommitted"), "")
+        }
+        for x in c.commits {
+          row(x.sha, x.title, joined_by_dots([if x.sha.length() > 7 { x.sha.slice(0, 7) } else { x.sha }, x.author, if x.at_ms > 0L { relative_words(x.at_ms, k.1 * 60000L) } else { "" }]))
+        }
+      })
+    }, label=msg("coding_changes_commits"))
+  })
+}
+
+///|
+/// A coding Task's changes as a tab of the sidebar (CodingChangesPanel): a bar that names what is compared (the base, then
+/// the session branch) and holds its pull request or the one to make, the files-and-commits switch and the tab's menu;
+/// under it how much changed, then each file's diff under a header that stays while it scrolls and folds it. Beside the
+/// diffs, or over them in a tab narrower than `--container-md`, the files (pressed, brought into view) and the branch's
+/// commits, whose changes the diffs then show; handles between them drag their heights.
+pub fn coding_changes_panel(parent : view::View, f : Frame, page : () -> comma_app_state::ChangesTab) -> Unit {
+  let m = f.model
+  let first = signals::untracked(page)
+  let id = first.task
+  // (the whole "", what is not committed, or one commit)
+  let of = signals::signal("")
+  let folded : signals::Signal[Array[String]] = signals::signal([])
+  let wrap = signals::signal(true)
+  let rail = signals::signal(true)
+  let commits_open = signals::signal(true)
+  let files_height : signals::Signal[Option[Double]] = signals::signal(None)
+  let commits_height : signals::Signal[Option[Double]] = signals::signal(None)
+  let place : view::ListPlace[String] = view::ListPlace::new()
+  let work = fn() { m.coding_task(id) }
+  // (the changes of what is shown, None while they are read; and the last ones known, whose commits stay meanwhile)
+  let changes = fn() -> Option[comma_app_state::ChangesView] {
+    match work() {
+      Some(c) => if of.get() == "" { c.changes } else { match c.scoped { Some((s, x)) if s == of.get() => Some(x); _ => None } }
+      None => None
+    }
+  }
+  let known = fn() -> Option[comma_app_state::ChangesView] {
+    match work() {
+      Some(c) => match c.changes { Some(x) => Some(x); None => match c.scoped { Some((_, x)) => Some(x); None => None } }
+      None => None
+    }
+  }
+  let files = fn() { match changes() { Some(c) => c.files; None => [] } }
+  let failed = fn() { match work() { Some(c) => if of.get() == "" { c.failed } else { c.scope_failed == of.get() }; None => false } }
+  let base = fn() { match known() { Some(c) if c.base != "" => c.base; _ => page().base } }
+  let branch = fn() { match known() { Some(c) if c.branch != "" => c.branch; _ => page().branch } }
+  let pull = fn() { match work() { Some(c) => c.pull; None => None } }
+  let proposable = fn() {
+    match known() {
+      Some(c) => (c.commits.length() > 0 || c.uncommitted || c.files.length() > 0) && comma_app_state::pull_proposable(pull())
+      None => false
+    }
+  }
+  reads_changes(parent, m, id, of=fn() { of.get() }, again=fn() { page().revision })
+  // (a commit no longer on the branch: back to all the changes)
+  parent.reacts(fn() { match work() { Some(c) => c.scope_gone; None => "" } }, fn(gone : String) { if gone != "" && gone == signals::untracked(fn() { of.get() }) { of.set("") } })
+  let bring = fn(path : String) {
+    let keep : Array[String] = []
+    for p in signals::untracked(fn() { folded.get() }) {
+      if p != path {
+        keep.push(p)
+      }
+    }
+    folded.set(keep)
+    place.bring(path)
+  }
+  // (the file the tab was opened at comes into view once the changes show it, once per opening)
+  let brought = signals::ref_new(0)
+  parent.reacts(fn() { let p = page(); (p.revision, p.file, p.file != "" && (match changes() { Some(c) => { let mut there = false; for x in c.files { if x.path == p.file { there = true } }; there }; None => false })) }, fn(k : (Int, String, Bool)) {
+    if k.2 && brought.v != k.0 {
+      brought.v = k.0
+      bring(k.1)
+    }
+  })
+  let dialogs = pull_dialogs(parent, f.layer, m, id)
+  let wide = fn() { match parent.laid_size_told() { Some((w, _)) => w >= comma_tokens::width_md; None => false } }
+  let _ = parent.says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("coding_changes")))))
+  let _ = parent.box(fn(bar : view::View) -> Unit {
+    let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_sm, comma_tokens::space_lg, comma_tokens::space_sm)))
+    let _ = bar.box(fn(r : view::View) -> Unit {
+      let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let quiet = fn() { comma_ui::colors().fg_quaternary }
+      let _ = comma_ui::icon_node(r, ic("BranchIcon"), comma_tokens::space_xl, quiet)
+      r.show(fn() { base() != "" }, at_once=true, fn(b : view::View) -> Unit {
+        let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
+        let _ = words_node(b, base, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+        let _ = comma_ui::icon_node(b, ic("ArrowRightIcon"), comma_tokens::space_xl, quiet)
+      })
+      let _ = r.box(fn(w : view::View) -> Unit {
+        let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = words_node(w, branch, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+      })
+    })
+    let _ = bar.box(fn(e : view::View) -> Unit {
+      let _ = e.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(0.0))
+      e.switch_by(fn() { (pull(), locale()) }, fn(l : view::View, k : (Option[comma_app_state::PullView], comma_i18n::Locale)) -> Unit { match k.0 { Some(p) => pull_link(l, f, p); None => () } })
+      e.show(proposable, at_once=true, fn(c : view::View) -> Unit { let _ = coding_action(c, f.layer, fn() { msg("coding_create_pr") }, fn() { ask_work(m, comma_app_state::WorkCmd::OpenPull(id, false)) }, blocked=fn() { pull_blocked(m, id) }) })
+      let _ = more_button(e, "ListBulletsIcon", fn() { msg("coding_changes_show_files") }, fn() { comma_ui::cause(fn() { rail.set(!signals::untracked(fn() { rail.get() })) }) }, on=fn() { rail.get() })
+      let _ = more_menu(e, f.layer, fn() { msg("coding_changes_menu") }, fn() {
+        signals::untracked(fn() {
+          let out : Array[comma_ui::MenuRow] = []
+          let at = comma_app_state::changes_address(pull(), page().repo, base(), branch())
+          if at != "" {
+            out.push(comma_ui::menu_item(msg("coding_repo_open"), fn() { open_outside(m, at) }))
+            out.push(comma_ui::menu_item(msg("coding_copy_link"), fn() { copy_saying(m, at, msg("coding_link_copied")) }))
+          }
+          if proposable() {
+            out.push(comma_ui::menu_item(msg("coding_create_draft_pr"), fn() { ask_work(m, comma_app_state::WorkCmd::OpenPull(id, true)) }, disabled=pull_blocked(m, id) != ""))
+          }
+          for r in pull_rows(m, id, dialogs) {
+            out.push(r)
+          }
+          let all = files()
+          out.push(comma_ui::menu_item(msg("coding_changes_expand_all"), fn() { comma_ui::cause(fn() { folded.set([]) }) }, divided=out.length() > 0, disabled=folded.get().length() == 0))
+          out.push(comma_ui::menu_item(msg("coding_changes_collapse_all"), fn() {
+            let every : Array[String] = []
+            for x in all {
+              every.push(x.path)
+            }
+            comma_ui::cause(fn() { folded.set(every) })
+          }, disabled=all.length() == 0 || folded.get().length() == all.length()))
+          out.push(comma_ui::menu_item(msg("coding_changes_wrap"), fn() { comma_ui::cause(fn() { wrap.set(!signals::untracked(fn() { wrap.get() })) }) }, divided=true, checked=wrap.get()))
+          out.push(comma_ui::menu_item(msg("coding_changes_refresh"), fn() { ask_work(m, comma_app_state::WorkCmd::ReadChanges(id, signals::untracked(fn() { of.get() }))) }, divided=true))
+          out
+        })
+      })
+    })
+  })
+  let _ = parent.box(fn(rule : view::View) -> Unit {
+    let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_default))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+  })
+  let diffs = fn(v : view::View) {
+    let _ = changed_files_node(v, files, folded, fn() { wrap.get() }, place, head=fn(h : view::View) {
+      let _ = h.gap(view::Live::Is(comma_tokens::space_md))
+      h.switch_by(fn() { (of.get(), match changes() { Some(c) => Some((c.files.length(), comma_app_state::changed_lines(c.files), c.github)); None => None }, failed(), locale()) }, fn(s : view::View, k : (String, Option[(Int, (Int, Int), Bool)], Bool, comma_i18n::Locale)) -> Unit {
+        let _ = s.gap(view::Live::Is(comma_tokens::space_md))
+        match k.1 {
+          Some((n, (a, d), github)) => {
+            let _ = s.box(fn(line : view::View) -> Unit {
+              let _ = line.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0)))
+              if k.0 != "" {
+                let scope_words = if k.0 == "uncommitted" { msg("coding_changes_uncommitted") } else if k.0.length() > 7 { k.0.slice(0, 7) } else { k.0 }
+                let _ = words_node(line, fn() { scope_words }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+              }
+              let _ = words_node(line, fn() { msg("coding_changes_files", args=[("count", counted(n))]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+              if n > 0 {
+                line_counts(line, a, d)
+              }
+              if github {
+                let _ = words_node(line, fn() { msg("coding_changes_pushed") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+              }
+            })
+            if n == 0 {
+              let _ = words_node(s, fn() { msg("coding_changes_none") }, comma_tokens::type_small, fn() { comma_ui::colors().text_disabled })
+            }
+          }
+          None => ()
+        }
+        if k.2 {
+          panel_note(s, fn() { msg("coding_changes_failed") }, warns=true)
+        } else if k.1 is None {
+          let _ = s.box(fn(l : view::View) -> Unit {
+            let _ = l.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, comma_tokens::space_3xl, 0.0, comma_tokens::space_3xl))).says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("common_loading")))))
+            spins(comma_ui::icon_node(l, ic("LoadingCircleIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().text_quaternary }))
+          })
+        }
+      })
+    }, open=fn(path : String) { open_outside(m, "https://github.com/" + signals::untracked(page).repo + "/blob/" + signals::untracked(branch) + "/" + path) }, opens=fn() { page().repo != "" && branch() != "" }, label=msg("coding_changes"))
+  }
+  let index = fn(v : view::View) {
+    let _ = comma_ui::scroll_area_node(v, fn(s : view::View) {
+      let _ = s.padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))
+      s.each(files, fn(x : comma_app_state::ChangedFile) { x.path }, fn(r : view::View, item : signals::Signal[comma_app_state::ChangedFile]) -> Unit {
+        let path = signals::untracked(fn() { item.get() }).path
+        changes_rail_row(r, path, fn() { bring(path) }, fn() { false }, fn(b : view::View) {
+          let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+          file_name_node(b, path)
+          b.switch_by(fn() { (item.get().additions, item.get().deletions) }, fn(c : view::View, n : (Int, Int)) -> Unit { line_counts(c, n.0, n.1) })
+        })
+      }, at_once=true)
+    }, label=msg("coding_changes_rail"))
+  }
+  let has_commits = fn() { match known() { Some(c) => c.commits.length() > 0 || c.uncommitted; None => false } }
+  let tall = fn(v : view::View) { match v.laid_size_told() { Some((_, h)) => h; None => 0.0 } }
+  // (the files, then the commits under them, with the handles that share the height: over the diffs each at most 30% of
+  // the tab; beside them the commits at most half, the files what is left)
+  parent.switch_by(fn() { (rail.get(), wide()) }, fn(main : view::View, k : (Bool, Bool)) -> Unit {
+    let _ = main.fill()
+    if !k.0 {
+      diffs(main)
+      return
+    }
+    let beside = k.1
+    if beside {
+      let _ = main.row(view::Live::Is(true))
+    }
+    let body : signals::Signal[Double] = signals::signal(0.0)
+    let panes = fn(v : view::View) {
+      let files_pane = signals::ref_new(v)
+      let _ = v.box(fn(p : view::View) -> Unit {
+        files_pane.v = p
+        if beside {
+          let _ = p.fill()
+        } else {
+          let _ = p.shrink(view::Live::Is(0.0)).height(view::Live::By(fn() { files_height.get() })).max_height(view::Live::By(fn() { if files_height.get() is None { Some(tall(main) * 0.3) } else { None } }))
+        }
+        index(p)
+      })
+      v.show(has_commits, at_once=true, fn(c : view::View) -> Unit {
+        let _ = c.shrink(view::Live::Is(0.0))
+        let pane = signals::ref_new(c)
+        let grip = fn() {
+          if beside {
+            pane_splitter(c, msg("coding_changes_resize_commits"), commits_height, fn() { tall(pane.v) }, fn() { tall(files_pane.v) }, -1.0)
+          } else {
+            pane_splitter(c, msg("coding_changes_resize_files"), files_height, fn() { tall(files_pane.v) }, fn() { body.get() }, 1.0)
+          }
+        }
+        grip()
+        let _ = c.box(fn(p : view::View) -> Unit {
+          pane.v = p
+          let _ = p.height(view::Live::By(fn() { if commits_open.get() { commits_height.get() } else { None } })).max_height(view::Live::By(fn() { if commits_open.get() && commits_height.get() is None { Some(tall(main) * (if beside { 0.5 } else { 0.3 })) } else { None } }))
+          commits_pane(p, m, known, of, commits_open)
+        })
+        if !beside {
+          pane_splitter(c, msg("coding_changes_resize_commits"), commits_height, fn() { tall(pane.v) }, fn() { body.get() }, 1.0)
+        }
+      })
+      if !beside {
+        v.show(fn() { !has_commits() }, at_once=true, fn(c : view::View) -> Unit { pane_splitter(c, msg("coding_changes_resize_files"), files_height, fn() { tall(files_pane.v) }, fn() { body.get() }, 1.0) })
+      }
+    }
+    if !beside {
+      let _ = main.box(fn(v : view::View) -> Unit {
+        let _ = v.shrink(view::Live::Is(0.0))
+        panes(v)
+      })
+    }
+    let _ = main.box(fn(d : view::View) -> Unit {
+      let _ = d.fill().min_width(view::Live::Is(Some(0.0)))
+      d.reacts(fn() { tall(d) }, fn(h : Double) { body.set(h) })
+      diffs(d)
+    })
+    if beside {
+      let _ = main.box(fn(rule : view::View) -> Unit {
+        let _ = rule.width(view::Live::Is(Some(comma_tokens::border_width_default))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+      })
+      let _ = main.box(fn(v : view::View) -> Unit {
+        // (`min(36%, --container-xxs)`)
+        let _ = v.shrink(view::Live::Is(0.0)).width(view::Live::By(fn() { let w = match main.laid_size_told() { Some((w, _)) => w * 0.36; None => comma_tokens::width_xxs }; Some(if w < comma_tokens::width_xxs { w } else { comma_tokens::width_xxs }) }))
+        panes(v)
+      })
+    }
+  })
+}
+
+// --- The prompt over the composer (CodingPullRequestPrompt) ------------------------------------------------------------
+
+// (the device preference that keeps the prompts closed, by Task, or by Task and the merged pull request a new one would
+// follow: `codingPullRequestPromptDismissed`; the latest ones)
+let pull_prompt_pref : String = "codingPullRequestPromptDismissed"
+
+fn prompt_key(task : String, p : Option[comma_app_state::PullView]) -> String {
+  match p {
+    Some(x) if x.state == "merged" && x.number > 0L => task + "@" + x.number.to_string()
+    _ => task
+  }
+}
+
+fn prompts_closed(m : comma_app_state::AppModel) -> Array[String] {
+  let out : Array[String] = []
+  for x in m.pref(pull_prompt_pref, "").split(" ") {
+    if x.to_string() != "" {
+      out.push(x.to_string())
+    }
+  }
+  out
+}
+
+///|
+/// Over a coding Task's composer once it is in review or done (CodingPullRequestPrompt): the branch has changes and nothing
+/// proposes them, so the one decision left is offered: the pull request, or the draft its menu switches it to, and a close
+/// kept on this device.
+pub fn coding_pull_prompt(parent : view::View, f : Frame, id : String) -> Unit {
+  let m = f.model
+  let due = fn() {
+    let state = match comma_app_state::find_task(m.tasks.get(), id) { Some(t) => Some(t.state); None => None }
+    let coding = match m.coding_task(id) { Some(c) => match c.sandbox { Some(s) => s.repo() != ""; None => false }; None => false }
+    coding && (state == Some(comma_app_state::TaskState::NeedsReview) || state == Some(comma_app_state::TaskState::Done)) && !prompts_closed(m).contains(prompt_key(id, match m.coding_task(id) { Some(c) => c.pull; None => None }))
+  }
+  parent.show(due, fn(v : view::View) -> Unit {
+    reads_changes(v, m, id)
+    v.show(fn() { match m.coding_task(id) { Some(c) => (match c.changes { Some(x) => x.files.length() > 0; None => false }) && comma_app_state::pull_proposable(c.pull); None => false } }, fn(slot : view::View) -> Unit {
+      let _ = slot.padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_md)))
+      let draft = signals::signal(false)
+      let _ = slot.box(fn(card : view::View) -> Unit {
+        let branch = fn() { match m.coding_task(id) { Some(c) => match c.sandbox { Some(s) => s.branch; None => "" }; None => "" } }
+        let words = fn() { if branch() != "" { msg("coding_pr_prompt", args=[("branch", branch())]) } else { msg("coding_pr_prompt_no_branch") } }
+        let _ = card.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm))).says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=words())) }))
+        comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+        let _ = comma_ui::icon_node(card, ic("PullRequestIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_success_primary })
+        let _ = card.box(fn(w : view::View) -> Unit {
+          let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = words_node(w, words, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
+        })
+        let _ = coding_action(card, f.layer, fn() { msg(if draft.get() { "coding_create_draft_pr" } else { "coding_create_pr" }) }, fn() { ask_work(m, comma_app_state::WorkCmd::OpenPull(id, signals::untracked(fn() { draft.get() }))) }, blocked=fn() { pull_blocked(m, id) })
+        let open = signals::signal(false)
+        let caret = more_button(card, "ChevronDownSmallIcon", fn() { msg("coding_pr_prompt_menu") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, on=fn() { open.get() })
+        comma_ui::menu_node(f.layer, caret, open, fn() {
+          let on = signals::untracked(fn() { draft.get() })
+          [comma_ui::menu_item(msg("coding_create_pr"), fn() { comma_ui::cause(fn() { draft.set(false) }) }, checked=!on), comma_ui::menu_item(msg("coding_create_draft_pr"), fn() { comma_ui::cause(fn() { draft.set(true) }) }, checked=on)]
+        }, label=msg("coding_pr_prompt_menu"), width=comma_ui::tw(56.0), along=view::Along::End, ground_first=true)
+        let _ = more_button(card, "XIcon", fn() { msg("coding_pr_prompt_dismiss") }, fn() {
+          let now = signals::untracked(fn() { prompts_closed(m) })
+          now.push(prompt_key(id, signals::untracked(fn() { match m.coding_task(id) { Some(c) => c.pull; None => None } })))
+          let sb = StringBuilder::new()
+          let from = if now.length() > 64 { now.length() - 64 } else { 0 }
+          for i, k in now {
+            if i >= from {
+              sb.write_string((if i > from { " " } else { "" }) + k)
+            }
+          }
+          m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(pull_prompt_pref, sb.to_string()))))
+        })
+      })
+    })
+  })
+}

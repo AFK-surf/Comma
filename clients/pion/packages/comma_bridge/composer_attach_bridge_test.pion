@@ -89,7 +89,7 @@ test "bridge attachments: a failed upload, pasted or picked, is sent again with 
   debug_assert(sent(r, "UploadGroupFile") == 5 && stage(1) == comma_app_state::AttachStage::Attaching, "uploading again")
   debug_assert(r.app.host.find("POST", attach_route) is Some(q) && q.req.body is Some(body) && body.contains("other") && !body.contains("first"), "the refused one's own bytes")
   attach_answer(r, 201, "{\"path\":\"/uploads/other.txt\",\"name\":\"a.txt\",\"size\":5}")
-  r.b.act(comma_app_state::AppAction::Send("Read these"))
+  r.b.act(comma_app_state::AppAction::SendTo("home", "Read these"))
   debug_assert(home.length() == 1 && home[0].contains("/uploads/first.txt") && home[0].contains("/uploads/other.txt"), "both go with the message: " + home.join("|"))
   debug_assert(r.b.more.kept.length() == 0, "sent: their bytes let go")
 }
@@ -116,7 +116,7 @@ test "bridge attachments: the pictures a composer holds reach the model, and lea
 test "bridge commands: `/compact` as the composer writes it is the Router chat's message as it stands, shown /compact" {
   let (r, home) = attach_run()
   let command = "<salix-command>compact</salix-command>"
-  r.b.act(comma_app_state::AppAction::Send(command))
+  r.b.act(comma_app_state::AppAction::SendTo("home", command))
   debug_assert(home == [command], "SendHomeMessage's words: " + home.join("|"))
   let mut shown = false
   for msg_ in signals::untracked(fn() { r.b.model.chat.get() }) {

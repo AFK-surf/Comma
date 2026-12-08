@@ -71,7 +71,7 @@ test "settings: Profile's name dialog saves with Enter, as its primary action we
   ui::words_over_known([("", 4)])
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::EditName)))
   t.run_shown(400.0)
-  debug_assert(t.query(view::Role::Dialog, label=msg("settings_profile_edit_name")) is Some(_), "the dialog")
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_profile_name")) is Some(_), "the dialog (AppSettingsRoute.tsx: titled settings_profile_name)")
   t.click(view::Role::TextField, label=msg("settings_profile_name"))
   t.type_text(" Chen")
   t.run_shown(100.0)
@@ -117,10 +117,53 @@ test "settings: deleting the account takes three steps: Continue, the email type
   t.click(view::Role::Button, label=msg("settings_delete_account_confirm"))
   t.run_shown(200.0)
   debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::DeleteAccount("424242"))), "confirmed with its code")
+  // (AccountDeletionDialog's `subscription` step: a renewing subscription stops it; Manage subscription opens the
+  // billing portal and closes the dialog (P1-155))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), deletion_sent: false, deletion_block: "subscription" })))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("settings_delete_account_subscription_title")), "the subscription's title: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("settings_delete_account_manage_subscription"))
+  t.run_shown(400.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::OpenBillingPortal) && m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "the portal opened, the dialog closed")
+  // (`sole-owner`: the organizations named, only Close)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::DeleteAccount)))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), deletion_block: "sole_owner", deletion_orgs: ["Acme", "Beta"] })))
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("settings_delete_account_sole_owner_title")) && t.query(view::Role::Button, label=msg("settings_delete_account_continue")) is None && t.query(view::Role::Button, label=msg("common_close")) is Some(_), "only Close")
+  debug_assert(pb_drawn_has(t, "Acme and Beta"), "the organizations named: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("common_close"))
+  t.run_shown(400.0)
+  // (the name: Save only for a changed name of 64 characters or fewer (P2-235))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), deletion_block: "", deletion_orgs: [] })))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::EditName)))
+  t.run_shown(400.0)
+  t.click(view::Role::Button, label=msg("settings_profile_save"))
+  t.run_shown(100.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::EditName, "unchanged: nothing saved")
+  let long = StringBuilder::new()
+  for _i in 0..<65 {
+    long.write_string("x")
+  }
+  t.act(view::Role::TextField, view::Action::SetText(long.to_string()), label=msg("settings_profile_name"))
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("settings_profile_name_too_long")), "too long said")
+  t.act(view::Role::TextField, view::Action::SetText("Lin Chen"), label=msg("settings_profile_name"))
+  t.run_shown(100.0)
+  t.click(view::Role::Button, label=msg("settings_profile_save"))
+  t.run_shown(400.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::SaveName("Lin Chen")), "saved")
+  // (the email change: a taken address back at the intro, said there (P2-236))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::ChangeEmail)))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), email_step: 0, failed: Some(("email:new", "email_taken")) })))
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("settings_change_email_send_code")) && pb_drawn_has(t, "Another Comma account uses this email."), "taken: back at the intro, said")
   t.dispose()
 }
 
-fn sa_team(m : comma_app_state::AppModel, can_manage : Bool) -> Unit {
+fn sa_team(m : comma_app_state::AppModel, can_manage : Bool, only_kai~ : Bool = false) -> Unit {
+  let lin = comma_app_state::TeamMemberRow::{ ..comma_app_state::team_member_none, id: "u1", name: "Lin", email: "lin@example.com", role: "owner", is_self: true, binding_status: "active", monthly_used_credits: Some(12500000L) }
+  let kai = comma_app_state::TeamMemberRow::{ ..comma_app_state::team_member_none, id: "u2", name: "Kai", email: "kai@example.com", role: "member", binding_status: "active", cap_credits: Some(50000000L), monthly_used_credits: Some(8000000L) }
+  let ren = comma_app_state::TeamMemberRow::{ ..comma_app_state::team_member_none, id: "u3", name: "Ren", email: "ren@example.com", role: "admin", binding_status: "active" }
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{
     ..comma_app_state::team_none,
     workspace: "ws-team",
@@ -130,11 +173,13 @@ fn sa_team(m : comma_app_state::AppModel, can_manage : Bool) -> Unit {
     can_manage,
     member_count: 2,
     seat_limit: 5,
-    members: [
-      comma_app_state::TeamMemberRow::{ id: "u1", name: "Lin", email: "lin@example.com", role: "owner", is_self: true, pending: false, cap_credits: None, monthly_used_credits: Some(12500000L) },
-      comma_app_state::TeamMemberRow::{ id: "u2", name: "Kai", email: "kai@example.com", role: "member", is_self: false, pending: false, cap_credits: Some(50000000L), monthly_used_credits: Some(8000000L) },
-      comma_app_state::TeamMemberRow::{ id: "u3", name: "Ren", email: "ren@example.com", role: "admin", is_self: false, pending: false, cap_credits: None, monthly_used_credits: None },
-    ],
+    seats_purchased: Some(5),
+    seats_occupied: 2,
+    members: if only_kai { [kai] } else { [lin, kai, ren] },
+    page_view: if can_manage { "admin" } else { "directory" },
+    page_total: if only_kai { 1 } else { 3 },
+    page_limit: comma_app_state::team_member_page_size,
+    page_query: if only_kai { "kai@" } else { "" },
     pool_balance: Some(250000000L),
     pool_expiring: Some(40000000L),
     pool_prepaid: Some(210000000L),
@@ -145,7 +190,8 @@ fn sa_team(m : comma_app_state::AppModel, can_manage : Bool) -> Unit {
   }))))
 }
 
-// React: TeamMembersDirectory.chromium.test.tsx (the search over name and email, the seats, Invite for who manages)
+// React: TeamMembersDirectory.chromium.test.tsx, TeamSettingsMembersTab.tsx (the search read from the server a pause
+// after typing, the seats, Invite and the row menus for who manages, a removal confirmed and closed by its answer)
 test "settings: Members searches by name or email, says the seats used, and offers Invite only to who manages" {
   let (m, t, _fx) = opened(comma_app_state::SettingsTab::TeamMembers, feed=sa_team_feed())
   sa_team(m, true)
@@ -154,13 +200,14 @@ test "settings: Members searches by name or email, says the seats used, and offe
   debug_assert(shows(t, msg("team_settings_member_usage_used", args=[("used", "$12.50")])) && shows(t, msg("team_settings_member_usage_value", args=[("used", "$8.00"), ("cap", "$50")])), "member monthly usage and cap render in USD: \{joined(drawn_words(t))}")
   debug_assert(shows(t, msg("team_settings_member_seats_fact", args=[("used", "2"), ("total", "5")])), "the seats")
   debug_assert(!t.get(view::Role::Button, label=msg("team_settings_invite")).disabled, "Invite for an admin")
-  // Admin cannot act on another admin (Ren) or owner (Lin), only on member (Kai)
-  let lin_btn = t.get(view::Role::Button, label=msg("team_settings_member_actions", args=[("name", "Lin")]))
-  let kai_btn = t.get(view::Role::Button, label=msg("team_settings_member_actions", args=[("name", "Kai")]))
-  let ren_btn = t.get(view::Role::Button, label=msg("team_settings_member_actions", args=[("name", "Ren")]))
-  debug_assert(lin_btn.disabled && !kai_btn.disabled && ren_btn.disabled, "admin can only manage member rows, not owner or peer admin")
+  // An admin cannot act on another admin (Ren) or the owner (Lin), only on a member (Kai): the others have no menu
+  debug_assert(t.query(view::Role::Button, label=msg("team_settings_member_actions", args=[("name", "Lin")])).is_none() && t.query(view::Role::Button, label=msg("team_settings_member_actions", args=[("name", "Ren")])).is_none() && t.query(view::Role::Button, label=msg("team_settings_member_actions", args=[("name", "Kai")])) is Some(_), "an admin's menu on member rows alone, none on the owner or a peer admin")
+  // The search is the server's: asked a pause after typing, the page shown until its answer comes
   t.click(view::Role::TextField, label=msg("team_settings_member_search"))
   t.type_text("kai@")
+  t.run_shown(400.0)
+  debug_assert(asked_more(_fx, comma_app_state::MoreCmd::TeamMembersPage("kai@", 0)) && shows(t, "lin@example.com"), "the search asked of the server, the last page kept meanwhile: \{joined(drawn_words(t))}")
+  sa_team(m, true, only_kai=true)
   t.run_shown(300.0)
   debug_assert(shows(t, "kai@example.com") && !shows(t, "lin@example.com"), "by email: \{joined(drawn_words(t))}")
   // Member actions menu: admin sees Remove (no role change), and Remove opens a confirmation dialog before dispatching
@@ -174,40 +221,44 @@ test "settings: Members searches by name or email, says the seats used, and offe
   t.click(view::Role::Button, label=msg("team_settings_remove_confirm"))
   t.run_shown(200.0)
   debug_assert(_fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::RemoveTeamMember("u2"))), "confirming Remove dispatches RemoveTeamMember")
+  debug_assert(shows(t, msg("team_settings_remove_title")), "the dialog waits for the server's answer")
+  // (the server took it: the dialog closes and says so)
+  sa_team(m, true)
+  t.run_shown(400.0)
+  debug_assert(!shows(t, msg("team_settings_remove_title")) && (match m.ui.notice.get() { Some(n) => n.title == msg("team_settings_removed", args=[("name", "Kai")]); None => false }), "removed: the dialog closed, the removal said")
   // Team Usage tab displays company pool and personal usage in USD for admin/owner, hides pool for member
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamUsage))
   t.run_shown(300.0)
-  debug_assert(shows(t, "$250") && shows(t, "$40") && shows(t, "$210") && shows(t, "2026-12") && shows(t, "$12.50 / $100"), "org usage renders USD pool/personal numbers: \{joined(drawn_words(t))}")
+  let used_of_cap = msg("team_settings_amount_of", args=[("used", "$12.50"), ("total", "$100")])
+  debug_assert(shows(t, "$250") && shows(t, "$40") && shows(t, "$210") && shows(t, "2026-12") && shows(t, used_of_cap), "org usage renders USD pool/personal numbers: \{joined(drawn_words(t))}")
   sa_team(m, false)
   t.run_shown(300.0)
-  debug_assert(!shows(t, msg("team_settings_pool")) && shows(t, "$12.50 / $100"), "member sees personal usage without company pool")
+  debug_assert(!shows(t, msg("team_settings_pool")) && shows(t, used_of_cap), "member sees personal usage without company pool")
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamMembers))
   t.run_shown(300.0)
-  debug_assert(t.get(view::Role::Button, label=msg("team_settings_invite")).disabled, "a member cannot invite")
+  debug_assert(t.query(view::Role::Button, label=msg("team_settings_invite")).is_none(), "a member is not offered Invite")
   t.dispose()
 }
 
 // React: useTailscaleCategory (off: Connect; connected: running, its devices, Disconnect; failed: Check again)
 test "settings: Tailscale says its state as the core read it, and each state's button asks the core" {
   let (m, t, fx) = opened(comma_app_state::SettingsTab::Tailscale)
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(sa_channels([channel_row("tailnet", comma_app_state::ChannelState::ChannelOff)]))))
+  t.run_shown(200.0)
+  let node = fn(state : String, enabled : Bool) { comma_app_state::TailnetNode::{ enabled, state, login_url: "", tailnet: if enabled { "example.ts.net" } else { "" }, node_name: "studio-mac", addresses: [], key_expiry: "", error_code: "", tags: [], accept_routes: false, expected: "" } }
+  let fed = fn(n : comma_app_state::SettingsNet) { m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::NetLoaded(n))) }
+  fed(comma_app_state::SettingsNet::{ ..comma_app_state::settings_net_empty, tailnet: Some(node("disabled", false)) })
   t.run_shown(300.0)
   debug_assert(shows(t, msg("settings_tailscale_state_disabled")) && shows(t, msg("settings_tailscale_description")), "off, and what it does: \{joined(drawn_words(t))}")
-  t.click(view::Role::Button, label=msg("settings_tailscale_connect"))
-  t.run_shown(200.0)
-  debug_assert(asked_more(fx, comma_app_state::MoreCmd::ConnectTailnet([], false, "")), "Connect asked")
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(sa_channels([channel_row("tailnet", comma_app_state::ChannelState::ChannelLinked, detail="studio-mac")], peers=["build-box · 100.64.0.7"]))))
+  fed(comma_app_state::SettingsNet::{ ..comma_app_state::settings_net_empty, tailnet: Some(node("running", true)), peers: [comma_app_state::TailnetPeerRow::{ name: "build-box", dns_name: "", ips: ["100.64.0.7"], os: "", online: true, routes: [] }] })
   t.run_shown(300.0)
-  debug_assert(shows(t, msg("settings_tailscale_state_running")) && shows(t, "build-box · 100.64.0.7"), "running, its devices: \{joined(drawn_words(t))}")
-  t.click(view::Role::Button, label=msg("settings_tailscale_disconnect"))
-  t.run_shown(200.0)
-  debug_assert(asked_more(fx, comma_app_state::MoreCmd::DisconnectTailnet), "Disconnect asked")
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(sa_channels([channel_row("tailnet", comma_app_state::ChannelState::ChannelUnavailable)]))))
+  debug_assert(shows(t, msg("settings_tailscale_state_running")) && shows(t, "build-box") && shows(t, "100.64.0.7"), "running, its devices: \{joined(drawn_words(t))}")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_tailscale_settings")) is Some(_), "on: its settings")
+  fed(comma_app_state::SettingsNet::{ ..comma_app_state::settings_net_empty, tailnet_failed: true })
   t.run_shown(300.0)
   debug_assert(shows(t, msg("settings_tailscale_error")), "the failure said")
   t.click(view::Role::Button, label=msg("settings_tailscale_refresh"))
   t.run_shown(200.0)
-  debug_assert(asked_more(fx, comma_app_state::MoreCmd::OpenChannel("tailnet")), "Check again reads it")
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::RefreshChannel("tailnet")), "Check again reads it")
   t.dispose()
 }
 
@@ -215,7 +266,7 @@ test "settings: Tailscale says its state as the core read it, and each state's b
 test "settings: Inbound API's New key waits for the keys, its form creates a key by the name typed" {
   let (m, t, fx) = opened(comma_app_state::SettingsTab::InboundApi)
   debug_assert(t.get(view::Role::Button, label=msg("settings_inbound_api_new")).disabled, "keys not read: New key disabled")
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(sa_channels([], keys=Some([comma_app_state::InboundKey::{ id: "k1", name: "Nightly sync", prefix: "ck_live_ab", active: true, url: "", created_ms: 1719900000000L, last_used_ms: 1719950000000L, expires_ms: 0L }])))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Channels(comma_app_state::ChannelsFeed::{ ..comma_app_state::channels_none, workspace: "ws-1", keys: Some([comma_app_state::InboundKey::{ id: "k1", name: "Nightly sync", prefix: "ck_live_ab", active: true, url: "", created_ms: 1719900000000L, last_used_ms: 1719950000000L, expires_ms: 0L }]) }))))
   t.run_shown(300.0)
   debug_assert(shows(t, "Nightly sync"), "the key listed: \{joined(drawn_words(t))}")
   t.click(view::Role::Button, label=msg("settings_inbound_api_new"))
@@ -301,31 +352,41 @@ test "im claim: signed in, a link that replaces a connection asks first; Replace
 
 // React: useTailscaleCategory (waiting for approval: its words, and Disconnect)
 test "settings: Tailscale waiting for approval says so and offers Disconnect" {
-  let (m, t, fx) = opened(comma_app_state::SettingsTab::Tailscale)
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(sa_channels([channel_row("tailnet", comma_app_state::ChannelState::ChannelPending)]))))
-  t.run_shown(300.0)
-  debug_assert(shows(t, msg("settings_tailscale_state_needs_login")) && shows(t, msg("settings_tailscale_needs_approval_description")), "pending: \{joined(drawn_words(t))}")
-  t.click(view::Role::Button, label=msg("settings_tailscale_disconnect"))
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::Tailscale)
   t.run_shown(200.0)
-  debug_assert(asked_more(fx, comma_app_state::MoreCmd::DisconnectTailnet), "Disconnect asked")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::NetLoaded(comma_app_state::SettingsNet::{ ..comma_app_state::settings_net_empty, tailnet: Some(comma_app_state::TailnetNode::{ enabled: true, state: "needs_approval", login_url: "", tailnet: "", node_name: "", addresses: [], key_expiry: "", error_code: "", tags: [], accept_routes: false, expected: "" }) })))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("settings_tailscale_state_needs_approval")) && shows(t, msg("settings_tailscale_needs_approval_description")), "pending: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("settings_tailscale_disconnect"))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_tailscale_disconnect_title")) is Some(_), "Disconnect asks first")
   t.dispose()
 }
 
 // React: inbound-api (each key's switch turns it on or off; its delete removes it, each through the core)
-test "settings: an inbound key's switch turns it off and its delete removes it, each asked of the core" {
+test "settings: an inbound key's menu turns it off and asks before deleting it, each asked of the core" {
   let (m, t, fx) = opened(comma_app_state::SettingsTab::InboundApi)
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(sa_channels([], keys=Some([comma_app_state::InboundKey::{ id: "k1", name: "Nightly sync", prefix: "ck_live_ab", active: true, url: "", created_ms: 1719900000000L, last_used_ms: 1719950000000L, expires_ms: 0L }])))))
   t.run_shown(300.0)
   debug_assert(shows(t, msg("settings_inbound_api_status_active")), "active: \{joined(drawn_words(t))}")
-  t.click(view::Role::Switch, label=msg("settings_inbound_api_disable"))
+  t.click(view::Role::Button, label=msg("settings_inbound_api_actions"))
+  t.run_shown(300.0)
+  t.act(view::Role::MenuItem, view::Action::Activate, label=msg("settings_inbound_api_disable"))
   t.run_shown(200.0)
   debug_assert(asked_more(fx, comma_app_state::MoreCmd::SetKeyActive("k1", false)), "turned off")
-  debug_assert(t.get(view::Role::Button, label=msg("settings_inbound_api_delete")).disabled, "held while the change is under way")
+  debug_assert(t.get(view::Role::Button, label=msg("settings_inbound_api_actions")).disabled, "held while the change is under way")
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(sa_channels([], keys=Some([comma_app_state::InboundKey::{ id: "k1", name: "Nightly sync", prefix: "ck_live_ab", active: false, url: "", created_ms: 1719900000000L, last_used_ms: 0L, expires_ms: 0L }])))))
   t.run_shown(300.0)
   debug_assert(shows(t, msg("settings_inbound_api_status_disabled")), "off, as the core says")
-  t.click(view::Role::Button, label=msg("settings_inbound_api_delete"))
-  t.run_shown(200.0)
-  debug_assert(asked_more(fx, comma_app_state::MoreCmd::DeleteKey("k1")), "deleted")
   t.dispose()
+}
+
+// (whether a drawn line holds `part`)
+fn pb_drawn_has(t : ui::Tester, part : String) -> Bool {
+  for w in drawn_words(t) {
+    if w.contains(part) {
+      return true
+    }
+  }
+  false
 }

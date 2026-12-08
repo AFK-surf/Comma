@@ -37,6 +37,8 @@ import type { SessionLease } from "./host.ts";
 export const WORKSPACES_DOC = "workspaces";
 /** The account's meta key for the workspace the app works in (`workspace.select`). */
 export const ACTIVE_WORKSPACE_META = "activeWorkspace";
+/** Persisted kind ("standard" | "team") of `ACTIVE_WORKSPACE_META` for cold-start storage isolation before the list loads. */
+export const ACTIVE_WORKSPACE_KIND_META = "activeWorkspaceKind";
 /**
  * The account's meta key for the team workspace the app worked in when it left the list (`WorkspaceSummary`), kept
  * until another workspace is selected. While the selection still names it, nothing falls back to another workspace:
@@ -330,8 +332,14 @@ export class Workspaces {
     if (this.#switching?.workspace !== workspace) this.#endSwitch();
     const wasLost = account.meta<WorkspaceSummary>(LOST_WORKSPACE_META) !== null;
     const changed = account.meta<string>(ACTIVE_WORKSPACE_META) !== workspace;
+    const selectedWs = this.list(account)?.find((w) => w.id === workspace);
     if (wasLost) account.setMeta(LOST_WORKSPACE_META, null);
     if (changed) account.setMeta(ACTIVE_WORKSPACE_META, workspace);
+    if (selectedWs)
+      account.setMeta(
+        ACTIVE_WORKSPACE_KIND_META,
+        selectedWs.kind === "team" ? "team" : "standard"
+      );
     if (wasLost || changed) this.#changed();
   }
 
@@ -356,12 +364,36 @@ export class Workspaces {
   }
 
   /**
+   * The workspace the person has chosen for `account`, including a workspace switch still preloading
+   * (`#switching`), or `undefined` when the workspace list has not loaded yet. Returns `null` when the
+   * active workspace is lost and no switch away from it is in flight.
+   */
+  targetForAccount(account: Account): Workspace | null | undefined {
+    const list = this.list(account);
+    if (!list) return undefined;
+    if (this.#switching && this.#ctx.session.current() === account) {
+      const switching = list.find((w) => w.id === this.#switching!.workspace);
+      if (switching) return switching;
+    }
+    return this.#pick(account, list, "", false);
+  }
+
+  /**
    * The team workspace the app worked in, gone from the account's list, while the selection still names it; null
    * otherwise. Every resolution without a matching `prefer` is then null instead of another workspace.
    */
   lost(account: Account): WorkspaceSummary | null {
     const list = this.list(account);
     return list ? this.#lostIn(account, list) : null;
+  }
+
+  /** Like `lost(account)`, but returns null once the person has initiated a switch to a valid workspace. */
+  lostTarget(account: Account): WorkspaceSummary | null {
+    if (this.#switching && this.#ctx.session.current() === account) {
+      const list = this.list(account);
+      if (list?.some((w) => w.id === this.#switching!.workspace)) return null;
+    }
+    return this.lost(account);
   }
 
   #lostIn(account: Account, list: readonly Workspace[]): WorkspaceSummary | null {

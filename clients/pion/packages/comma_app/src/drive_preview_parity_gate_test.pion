@@ -1,0 +1,463 @@
+// Drive's rows, selection and previews held to the React sources they follow (DriveFileList.tsx, DriveFileName.tsx,
+// DriveRoute.tsx, DriveSpaceRail.tsx, DriveToolbar.tsx, FilePreviewContent.tsx, FilePreviewPanel.tsx): a row's
+// hover Download and its menu, the rail's menu, a read-only space's Add files, a folder's checkbox over its files, Ask
+// Comma Agent's attachments and limit, a press joining a selection, a selection kept per space, the dates and sizes,
+// the names losing their middle, the thumbnails read two at a time, a notebook's, an archive's and a JSON document's
+// previews, a chat's documents and pictures in the Chat Sidebar, a picture's menu and the Download menu's Open in.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ooxml_zip"
+import "signals"
+import "ui"
+import "view"
+
+fn dpp_file(id : String, name : String, kind~ : comma_app_state::FileKind = comma_app_state::FileKind::KindOther, size~ : Int64 = 2048L, path~ : Array[String] = [], space~ : String = "s-smoke") -> comma_app_state::DriveFile {
+  comma_app_state::DriveFile::{ id, space, path, name, folder: false, size, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind, body: "" }
+}
+
+fn dpp_drive(files~ : Array[comma_app_state::DriveFile] = [], w~ : Double = 1440.0) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  if files.length() > 0 {
+    let all = m.files.get().copy()
+    for f in files {
+      all.push(f)
+    }
+    m.act(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), all))
+  }
+  let fx = effects_of(m)
+  let t = page(m, w~)
+  m.act(comma_app_state::AppAction::Resized(w, 900.0, 0.0))
+  t.run_shown(400.0)
+  (m, fx, t)
+}
+
+// (a row's checkbox, seen as the pointer is on its row: `opacity-0 group-hover:opacity-100`)
+fn dpp_check(t : ui::Tester, name : String) -> Unit {
+  let r = t.get(view::Role::Button, label=name).rect
+  t.move_to(r.0 + 60.0, r.1 + r.3 / 2.0)
+  t.run_shown(200.0)
+  t.click(view::Role::Checkbox, label=msg("drive_select_file", args=[("fileName", name)]))
+  t.run_shown(300.0)
+}
+
+fn dpp_saved(fx : Array[comma_app_state::Effect], id : String) -> Bool {
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::SaveFile(_, x, _)) => if x == id { return true }
+      _ => ()
+    }
+  }
+  false
+}
+
+fn dpp_attached(fx : Array[comma_app_state::Effect], id : String) -> Bool {
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::AttachDriveFile("home", x, _)) => if x == id { return true }
+      _ => ()
+    }
+  }
+  false
+}
+
+fn dpp_right_click(t : ui::Tester, label : String) -> Unit {
+  let r = t.get(view::Role::Button, label~).rect
+  t.right_click(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  t.run_shown(300.0)
+}
+
+fn dpp_writer(deleted : Array[String], made : Array[String]) -> Unit {
+  set_drive_writer(Some(DriveWriter::{
+    delete: fn(ids : Array[String]) {
+      for i in ids {
+        deleted.push(i)
+      }
+    },
+    new_folder: fn(space : String, path : Array[String], name : String) { made.push(space + ":" + path.join("/") + ":" + name) },
+  }))
+}
+
+test "Drive rows: sizes as React writes them, the dates with their year in the locale, a long name losing its middle" {
+  // P2-029 (driveStore.ts formatDriveFileSize)
+  debug_assert(comma_app_state::drive_size_label(1048576L) == "1 MB" && comma_app_state::drive_size_label(12902400L) == "12 MB" && comma_app_state::drive_size_label(2147483648L) == "2 GB", "whole units: \{comma_app_state::drive_size_label(12902400L)}")
+  debug_assert(comma_app_state::drive_size_label(2140L) == "2.1 KB" && comma_app_state::drive_size_label(412L) == "412 B", "one decimal below 10")
+  // P1-013: on Asia/Shanghai's clock (+8), Dec 7 2026 00:30 UTC
+  comma_app_state::set_local_offset(fn(_ms : Int64) { 480 })
+  let at = 1796603400000L
+  debug_assert(comma_app_state::drive_stamp(at, true) == "2026年12月7日 08:30", "zh-CN: \{comma_app_state::drive_stamp(at, true)}")
+  debug_assert(comma_app_state::drive_stamp(at, false) == "Dec 7, 2026, 08:30", "en: \{comma_app_state::drive_stamp(at, false)}")
+  debug_assert(comma_app_state::drive_stamp_short(at, false) == "12/7/26" && comma_app_state::drive_stamp_short(at, true) == "2026/12/7", "the short date")
+  comma_app_state::set_local_offset(fn(_ms : Int64) { 0 })
+  // P2-030 (DriveFileName.tsx splitDriveFileName)
+  let (head, tail) = comma_app_state::split_drive_file_name("Screenshot 2026-08-29 at 10.47.png")
+  debug_assert(head == "Screenshot 2026-08-29 " && tail == "at 10.47.png", "head and tail: [\{head}] [\{tail}]")
+  let (h2, t2) = comma_app_state::split_drive_file_name("季度报告最终版本第二稿.docx")
+  debug_assert(h2 + t2 == "季度报告最终版本第二稿.docx" && t2.ends_with(".docx") && t2 != ".docx", "a CJK name split between characters: [\{h2}] [\{t2}]")
+}
+
+test "Drive rows P1-013 P2-030: the modified column shows the full stamp at @xl and the short date at 120; a long name shows its tail" {
+  let long = dpp_file("f-long", "Screenshot 2026-08-29 at 10.47.png", kind=comma_app_state::FileKind::KindImage)
+  let (_m, _fx, t) = dpp_drive(files=[long])
+  debug_assert(shows(t, comma_app_state::drive_stamp(comma_app_state::fixture_now_ms, false)), "the full stamp at @xl: \{joined(drawn_words(t))}")
+  t.dispose()
+  // (a window whose list is under @xl (768) but past @lg (640): the modified column 120, the short date, whole)
+  let (_m2, _fx2, t2) = dpp_drive(files=[long], w=1100.0)
+  let short = comma_app_state::drive_stamp_short(comma_app_state::fixture_now_ms, false)
+  debug_assert(shows(t2, short), "the short date: \{joined(drawn_words(t2))}")
+  match t2.rect_of(short) {
+    Some(r) => debug_assert(r.2 <= 120.0, "not cut: \{r.2}")
+    None => debug_assert(false, "drawn")
+  }
+  t2.dispose()
+  // (a narrow list: the name loses its middle, its tail whole)
+  let (_m3, _fx3, t3) = dpp_drive(files=[long], w=700.0)
+  debug_assert(shows(t3, "at 10.47.png") && !shows(t3, "Screenshot 2026-08-29 at 10.47.png"), "its tail whole, not the whole name: \{joined(drawn_words(t3))}")
+  debug_assert(t3.query(view::Role::Group, label="Screenshot 2026-08-29 at 10.47.png") is Some(_), "read out whole")
+  t3.dispose()
+}
+
+test "Drive rows P1-044: a file row's hover Download puts it in the transfers and opens no preview; its … opens the row's menu" {
+  let (m, fx, t) = dpp_drive()
+  let before = m.ui.transfers.get().length()
+  let r = t.get(view::Role::Button, label="smoke-brief.md").rect
+  t.move_to(r.0 + 40.0, r.1 + r.3 / 2.0)
+  t.run_shown(200.0)
+  let dl = t.get(view::Role::Button, label=msg("drive_row_download", args=[("fileName", "smoke-brief.md")]))
+  debug_assert(dl.rect.2 == 20.0 && dl.rect.3 == 20.0, "20 × 20: \{dl.rect.2}×\{dl.rect.3}")
+  t.click(view::Role::Button, label=msg("drive_row_download", args=[("fileName", "smoke-brief.md")]))
+  t.run_shown(300.0)
+  debug_assert(dpp_saved(fx, "f-brief") && m.ui.transfers.get().length() == before + 1, "in the transfers")
+  debug_assert(m.drive.get().preview == None, "no preview opened")
+  t.move_to(r.0 + 40.0, r.1 + r.3 / 2.0)
+  t.run_shown(200.0)
+  t.click(view::Role::Button, label=msg("drive_row_more_actions", args=[("fileName", "smoke-brief.md")]))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("drive_ask_comma_agent")) is Some(_) && t.query(view::Role::MenuItem, label=msg("drive_file_menu_download")) is Some(_), "the row's menu")
+  t.dispose()
+}
+
+test "Drive rows P1-045: a row's secondary press opens Ask Comma Agent and Download, Delete where the space takes it; a selected row's acts on the selection; the rail's New folder and Upload folder" {
+  let deleted : Array[String] = []
+  let made : Array[String] = []
+  let (m, fx, t) = dpp_drive()
+  dpp_right_click(t, "greet.ts")
+  debug_assert(t.query(view::Role::MenuItem, label=msg("drive_file_menu_download")) is Some(_) && t.query(view::Role::MenuItem, label=msg("drive_file_menu_delete")) is None, "no Delete without a host that deletes")
+  t.click(view::Role::MenuItem, label=msg("drive_file_menu_download"))
+  t.run_shown(300.0)
+  debug_assert(dpp_saved(fx, "f-greet"), "Download")
+  dpp_writer(deleted, made)
+  // (two files checked: a right press on one of them acts on both)
+  dpp_check(t, "greet.ts")
+  dpp_check(t, "smoke-brief.md")
+  dpp_right_click(t, "greet.ts")
+  debug_assert(t.query(view::Role::MenuItem, label=msg("drive_download_all")) is Some(_), "the selection's menu")
+  t.click(view::Role::MenuItem, label=msg("drive_delete_selected"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("drive_delete_title_many", args=[("count", "2")])), "asked first: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("drive_delete_confirm"))
+  t.run_shown(300.0)
+  debug_assert(deleted.contains("f-greet") && deleted.contains("f-brief") && deleted.length() == 2, "both deleted by the host: \{deleted.join(",")}")
+  // (the rail's blank space)
+  let rail = t.get(view::Role::Group, label=msg("drive_spaces")).rect
+  t.right_click(rail.0 + rail.2 / 2.0, rail.1 + rail.3 - 40.0)
+  t.run_shown(300.0)
+  t.click(view::Role::MenuItem, label=msg("drive_rail_menu_upload_folder"))
+  t.run_shown(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFiles(comma_app_state::PickFor::PickUploadFolder))), "Upload folder asks the picker for a folder")
+  t.right_click(rail.0 + rail.2 / 2.0, rail.1 + rail.3 - 40.0)
+  t.run_shown(300.0)
+  t.click(view::Role::MenuItem, label=msg("drive_rail_menu_new_folder"))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("drive_new_folder_create"))
+  t.run_shown(300.0)
+  debug_assert(made == ["s-smoke::" + msg("drive_new_folder_default_name")], "made where the list is: \{made.join(",")}")
+  let _ = m
+  set_drive_writer(None)
+  t.dispose()
+}
+
+test "Drive P1-099: a read-only space greys Add files and its empty folder's Upload, neither asking; a writable space's Upload folder asks the picker" {
+  let docs_only = dpp_file("f-x", "x.md", kind=comma_app_state::FileKind::KindMarkdown, space="s-docs", path=["deep"])
+  let (m, fx, t) = dpp_drive(files=[docs_only])
+  m.act(comma_app_state::AppAction::OpenDriveSpace("s-docs"))
+  t.run_shown(400.0)
+  t.click(view::Role::Button, label=msg("drive_toolbar_add_files"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("drive_add_menu_upload_folder")) is None, "no menu in a read-only space")
+  // (an empty folder of it)
+  m.act(comma_app_state::AppAction::OpenDrivePath(["empty"]))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("drive_empty_folder_upload"))
+  t.run_shown(300.0)
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFiles(_)) => debug_assert(false, "no picker asked")
+      _ => ()
+    }
+  }
+  m.act(comma_app_state::AppAction::OpenDriveSpace("s-smoke"))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("drive_toolbar_add_files"))
+  t.run_shown(300.0)
+  t.click(view::Role::MenuItem, label=msg("drive_add_menu_upload_folder"))
+  t.run_shown(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFiles(comma_app_state::PickFor::PickUploadFolder))), "a folder asked for")
+  t.dispose()
+}
+
+test "Drive P1-217 P2-032: a folder counts every file under it; its checkbox checks them all, mixed while some are; Download all takes them" {
+  let extra = [
+    comma_app_state::DriveFile::{ ..dpp_file("d-2026", "2026", path=["reports"]), folder: true, size: 0L },
+    comma_app_state::DriveFile::{ ..dpp_file("d-q4", "q4", path=["reports", "2026"]), folder: true, size: 0L },
+    dpp_file("f-r2", "notes.txt", path=["reports", "2026"]),
+    dpp_file("f-r3", "deck.pptx", path=["reports", "2026", "q4"]),
+  ]
+  let (_m, fx, t) = dpp_drive(files=extra)
+  debug_assert(shows(t, msg("drive_folder_items", args=[("count", "3")])), "reports holds 3 files, its subfolders' too: \{joined(drawn_words(t))}")
+  let fr = t.get(view::Role::Button, label=msg("drive_folder_row_open", args=[("name", "reports")])).rect
+  t.move_to(fr.0 + 60.0, fr.1 + fr.3 / 2.0)
+  t.run_shown(200.0)
+  t.click(view::Role::Checkbox, label=msg("drive_select_folder", args=[("name", "reports")]))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("drive_selected_count", args=[("count", "3")])), "3 selected")
+  t.tap_text("reports")
+  t.run_shown(400.0)
+  dpp_check(t, "Q4-report.docx")
+  match t.get(view::Role::Checkbox, label=msg("drive_select_folder", args=[("name", "2026")])).check {
+    Some(view::Check::On) => ()
+    _ => debug_assert(false, "2026's files all checked still")
+  }
+  match t.get(view::Role::Checkbox, label=msg("drive_select_all")).check {
+    Some(view::Check::Mixed) => ()
+    _ => debug_assert(false, "select all mixed")
+  }
+  t.click(view::Role::Button, label=msg("drive_download_all"))
+  t.run_shown(300.0)
+  debug_assert(dpp_saved(fx, "f-r2") && dpp_saved(fx, "f-r3") && !dpp_saved(fx, "f-q4"), "the checked files under it downloaded")
+  t.dispose()
+}
+
+test "Drive P1-218: Ask Comma Agent attaches the files to Home's composer, its draft untouched; one past 10 MB is left out and said; none within it stays" {
+  let big = dpp_file("f-big", "big.mov", size=11000000L)
+  let (m, fx, t) = dpp_drive(files=[big])
+  dpp_check(t, "big.mov")
+  t.click(view::Role::Button, label=msg("drive_ask_comma_agent"))
+  t.run_shown(300.0)
+  debug_assert(!dpp_attached(fx, "f-big") && m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Drive), "only an 11 MB file: nothing attached, still in Drive")
+  debug_assert(shows(t, msg("drive_ask_comma_skipped", args=[("count", "1")])), "said: \{joined(drawn_words(t))}")
+  dpp_check(t, "greet.ts")
+  let draft = m.ui.draft.get()
+  t.click(view::Role::Button, label=msg("drive_ask_comma_agent"))
+  t.run_shown(300.0)
+  debug_assert(dpp_attached(fx, "f-greet") && !dpp_attached(fx, "f-big"), "greet.ts attached, big.mov not")
+  // (the composer's words never written: the files go as attachments, old: "@greet.ts" put in the draft)
+  debug_assert(m.route.get() == comma_app_state::Route::Home && m.ui.draft.get() == draft, "on Home, its draft as it was")
+  t.dispose()
+}
+
+test "Drive P2-109 P2-314: a press on a row joins a selection under way; cleared, it opens; each space keeps its own selection; a file gone leaves it" {
+  let (m, _fx, t) = dpp_drive()
+  dpp_check(t, "greet.ts")
+  t.click(view::Role::Button, label="smoke-brief.md")
+  t.run_shown(300.0)
+  debug_assert(m.drive.get().preview == None && shows(t, msg("drive_selected_count", args=[("count", "2")])), "joined, not opened")
+  m.act(comma_app_state::AppAction::OpenDriveSpace("s-docs"))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Toolbar, label=msg("drive_selection_toolbar")) is None, "another space: no bar")
+  m.act(comma_app_state::AppAction::OpenDriveSpace("s-smoke"))
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("drive_selected_count", args=[("count", "2")])), "back: the selection as it was")
+  // (the server deleted greet.ts: the next listing without it)
+  let keep : Array[comma_app_state::DriveFile] = []
+  for f in m.files.get() {
+    if f.id != "f-greet" {
+      keep.push(f)
+    }
+  }
+  m.act(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), keep))
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("drive_selected_count", args=[("count", "1")])), "the gone file left the selection")
+  t.click(view::Role::Button, label=msg("drive_clear_selection"))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label="smoke-brief.md")
+  t.run_shown(300.0)
+  debug_assert(m.drive.get().preview == Some("f-brief"), "cleared: a press opens it")
+  t.dispose()
+}
+
+test "Drive P2-031: the pictures in sight ask for their thumbnails two at a time, the next as one comes; then drawn 24 × 24" {
+  let pics : Array[comma_app_state::DriveFile] = []
+  for i in 0..<5 {
+    pics.push(dpp_file("img-\{i}", "pic-\{i}.png", kind=comma_app_state::FileKind::KindImage))
+  }
+  let asked : Array[String] = []
+  set_file_asker(Some(fn(id : String) { asked.push(id) }))
+  let bytes : Map[String, Bytes] = Map::new()
+  set_file_reader(Some(fn(id : String) -> Option[Result[Bytes, String]] { match bytes.get(id) { Some(b) => Some(Ok(b)); None => None } }))
+  let (m, _fx, t) = dpp_drive(files=pics)
+  t.run_shown(300.0)
+  let mut images = 0
+  for a in asked {
+    if a.starts_with("img-") || a == "f-shot" {
+      images += 1
+    }
+  }
+  debug_assert(asked.length() == 2, "two at once: \{asked.join(",")}")
+  bytes.set(asked[0], png_of(32, 32, fn(_x : Int, _y : Int) { 0x3366CC }))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FilesRead))
+  t.run_shown(300.0)
+  debug_assert(asked.length() == 3, "the next once one came: \{asked.join(",")}")
+  let thumb = t.get(view::Role::Group, label="drive-thumbnail:" + asked[0]).rect
+  debug_assert(thumb.2 == 24.0 && thumb.3 == 24.0, "24 × 24: \{thumb.2}×\{thumb.3}")
+  let _ = images
+  set_file_asker(None)
+  set_file_reader(None)
+  t.dispose()
+}
+
+test "Drive P2-031: a picture scrolled out of sight asks for no thumbnail" {
+  let files : Array[comma_app_state::DriveFile] = []
+  for i in 0..<60 {
+    files.push(dpp_file("a-\{i}", "a-\{i}.md", kind=comma_app_state::FileKind::KindMarkdown))
+  }
+  files.push(dpp_file("z-pic", "zz-far.png", kind=comma_app_state::FileKind::KindImage))
+  let asked : Array[String] = []
+  set_file_asker(Some(fn(id : String) { asked.push(id) }))
+  let (m, _fx, t) = dpp_drive(files~)
+  m.act(comma_app_state::AppAction::OpenDriveSpace("s-smoke"))
+  t.run_shown(400.0)
+  debug_assert(!asked.contains("z-pic"), "the row far down asks nothing: \{asked.join(",")}")
+  let list = t.get(view::Role::ScrollArea, label=msg("drive_files")).rect
+  t.wheel(list.0 + list.2 / 2.0, list.1 + list.3 / 2.0, 6000.0)
+  t.run_shown(600.0)
+  debug_assert(asked.contains("z-pic"), "in sight, asked: \{asked.join(",")}")
+  set_file_asker(None)
+  t.dispose()
+}
+
+fn dpp_zip(parts : Array[(String, String)]) -> Bytes {
+  let z = ooxml_zip::ZipWriter::new()
+  for p in parts {
+    match z.add_file_stored(p.0, p.1.to_bytes()) {
+      Ok(_) => ()
+      Err(_) => ()
+    }
+  }
+  match z.finish() {
+    Ok(b) => b
+    Err(_) => Bytes::new(0)
+  }
+}
+
+test "Preview P1-180: a notebook's cells, an archive's entries, a JSON document laid out, a CSV's table; none said unavailable" {
+  let nb = "{\"cells\":[{\"cell_type\":\"markdown\",\"source\":[\"# Revenue\\n\",\"By region.\"]},{\"cell_type\":\"code\",\"execution_count\":3,\"source\":\"print(42)\",\"outputs\":[{\"output_type\":\"stream\",\"text\":[\"42\\n\"]}]}],\"metadata\":{\"kernelspec\":{\"language\":\"python\"}},\"nbformat\":4}"
+  let files = [
+    dpp_file("p-nb", "analysis.ipynb"),
+    dpp_file("p-zip", "bundle.zip"),
+    dpp_file("p-csv", "regions.csv"),
+    comma_app_state::DriveFile::{ ..dpp_file("p-json", "config.json", kind=comma_app_state::FileKind::KindCode), body: "{\"name\":\"comma\",\"tags\":[1,2]}" },
+  ]
+  let bytes : Map[String, Bytes] = Map::new()
+  bytes.set("p-nb", nb.to_bytes())
+  bytes.set("p-zip", dpp_zip([("docs/readme.md", "# hi"), ("docs/", ""), ("data.csv", "a,b\n1,2\n")]))
+  bytes.set("p-csv", "Region,Q4\nNorth,1200\n".to_bytes())
+  set_file_reader(Some(fn(id : String) -> Option[Result[Bytes, String]] { match bytes.get(id) { Some(b) => Some(Ok(b)); None => None } }))
+  let (m, _fx, t) = dpp_drive(files~)
+  m.act(comma_app_state::AppAction::PreviewFile(Some("p-nb")))
+  t.run_shown(600.0)
+  debug_assert(shows(t, "Revenue") && shows(t, "In [3]") && shows(t, "42\n"), "the notebook's cells: \{joined(drawn_words(t))}")
+  m.act(comma_app_state::AppAction::PreviewFile(Some("p-zip")))
+  t.run_shown(600.0)
+  debug_assert(t.query(view::Role::ListItem, label="docs/readme.md") is Some(_) && t.query(view::Role::ListItem, label="data.csv") is Some(_), "the archive's entries")
+  m.act(comma_app_state::AppAction::PreviewFile(Some("p-csv")))
+  t.run_shown(600.0)
+  debug_assert(shows(t, "North") && shows(t, "1200"), "the table")
+  m.act(comma_app_state::AppAction::PreviewFile(Some("p-json")))
+  t.run_shown(600.0)
+  debug_assert(!shows(t, msg("file_preview_unavailable")), "none unavailable")
+  debug_assert(json_pretty("{\"name\":\"comma\",\"tags\":[1,2]}") == Some("{\n  \"name\": \"comma\",\n  \"tags\": [\n    1,\n    2\n  ]\n}"), "laid out as JSON.stringify(v, null, 2)")
+  debug_assert(json_pretty("{\"a\":\"\\u4e2d\"}") == Some("{\n  \"a\": \"中\"\n}") && json_pretty("{oops") == None, "escapes read, a broken one not laid out")
+  set_file_reader(None)
+  t.dispose()
+}
+
+test "Preview P2-156: a picture's secondary press offers Add to Context, Copy image and Save image; the Download menu's Open in lists the host's apps" {
+  let pic = dpp_file("p-pic", "wide.png", kind=comma_app_state::FileKind::KindImage)
+  let bytes : Map[String, Bytes] = Map::new()
+  bytes.set("p-pic", png_of(160, 120, fn(_x : Int, _y : Int) { 0x3366CC }))
+  set_file_reader(Some(fn(id : String) -> Option[Result[Bytes, String]] { match bytes.get(id) { Some(b) => Some(Ok(b)); None => None } }))
+  let opened : Array[String] = []
+  set_open_with(Some(OpenWith::{ apps: fn(_name : String) { [("app.preview", "Preview"), ("app.photos", "Photos")] }, open: fn(file : String, app : String) { opened.push(file + ">" + app) } }))
+  let (m, fx, t) = dpp_drive(files=[pic])
+  m.act(comma_app_state::AppAction::PreviewFile(Some("p-pic")))
+  t.run_shown(600.0)
+  let r = t.get(view::Role::Group, label="wide.png").rect
+  t.right_click(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  t.run_shown(300.0)
+  for l in [msg("image_context_add"), msg("drive_preview_copy_image"), msg("image_context_save")] {
+    debug_assert(t.query(view::Role::MenuItem, label=l) is Some(_), "\{l} offered")
+  }
+  t.click(view::Role::MenuItem, label=msg("image_context_save"))
+  t.run_shown(300.0)
+  debug_assert(dpp_saved(fx, "p-pic"), "Save image downloads it")
+  t.click(view::Role::Button, label=msg("drive_preview_download", args=[("fileName", "wide.png")]))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("ui_file_open_in")) is Some(_), "the Open in group")
+  t.click(view::Role::MenuItem, label="Photos")
+  t.run_shown(300.0)
+  debug_assert(opened == ["p-pic>app.photos"], "handed to the app: \{opened.join(",")}")
+  set_open_with(None)
+  set_file_reader(None)
+  t.dispose()
+}
+
+test "Chat Sidebar P1-179 P2-082: a chat's workbook and PDF are read for the panel, the workbook drawn as its sheet; a picture fills the panel's width and opens the lightbox" {
+  let msgs = [comma_app_state::Message::{ id: "a1", from: "Worker", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown("Files attached.")] }]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", msgs)])
+  let fx = effects_of(m)
+  // (the Chat Sidebar at its widest, 720)
+  m.act(comma_app_state::AppAction::ResizeSidebar(720.0))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([
+    comma_app_state::ChatFile::{ message: "a1", index: -1, name: "revenue.xlsx", mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", kind: "file", path: "/uploads/revenue.xlsx", size: 4096L, local: false },
+    comma_app_state::ChatFile::{ message: "a1", index: -2, name: "plan.pdf", mime: "application/pdf", kind: "file", path: "/uploads/plan.pdf", size: 4096L, local: false },
+    comma_app_state::ChatFile::{ message: "a1", index: -3, name: "wide.png", mime: "image/png", kind: "image", path: "/uploads/wide.png", size: 4096L, local: false },
+  ]))))
+  // (the panel's body as the Chat Sidebar shows a file's tab, 720 wide)
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let key = signals::signal("file:/uploads/revenue.xlsx")
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let _ = root.box(fn(b : view::View) -> Unit {
+      let _ = b.fill()
+      b.switch_by(fn() { key.get() }, fn(slot : view::View, k : String) -> Unit {
+        let _ = slot.fill()
+        preview_tab_panel(slot, m, k, layer)
+      })
+    })
+  }, w=720.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia("file:/uploads/revenue.xlsx"))), "the workbook read for the panel")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media("file:/uploads/revenue.xlsx", comma_app_state::MediaState::MediaHere(sample_xlsx(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")))))
+  t.run_shown(400.0)
+  debug_assert(shows(t, "Region") && shows(t, "South") && !shows(t, msg("file_preview_unavailable")), "its sheet, not the download card: \{joined(drawn_words(t))}")
+  key.set("file:/uploads/plan.pdf")
+  t.run_shown(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia("file:/uploads/plan.pdf"))), "the PDF read for the reader")
+  // (P2-082: a wide 4:3 picture (800 × 600, wider than the panel: the Tester holds 4 MB of decodes at once) in the 720 panel)
+  key.set("file:/uploads/wide.png")
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media("file:/uploads/wide.png", comma_app_state::MediaState::MediaHere(png_of(800, 600, fn(_x : Int, _y : Int) { 0x3366CC }), "image/png")))))
+  t.run_shown(400.0)
+  let pic = t.get(view::Role::Button, label=msg("ui_file_preview", args=[("fileName", "wide.png")])).rect
+  debug_assert(pic.2 >= 650.0 && (pic.3 - pic.2 * 0.75).abs() <= 2.0, "across the panel at its ratio: \{pic.2}×\{pic.3}")
+  debug_assert(sidebar_picture_width(720.0, 1600.0) >= 650.0 && sidebar_picture_width(720.0, 200.0) == 200.0, "never past its own width")
+  t.click(view::Role::Button, label=msg("ui_file_preview", args=[("fileName", "wide.png")]))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Dialog, label="wide.png") is Some(_), "the lightbox")
+  t.dispose()
+}

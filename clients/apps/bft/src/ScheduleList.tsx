@@ -36,6 +36,7 @@ import {
   creatorShortName,
   filterSchedules,
   formFromChoice,
+  groupSchedules,
   hasActiveScheduleFilters,
   noScheduleFilters,
   personLabel,
@@ -74,13 +75,59 @@ const unnamed = (kind: "chat" | "comma") =>
 const rowKey = (schedule: ScheduleRow) =>
   `${schedule.project}:${schedule.type}:${schedule.id}`;
 
-function statusTone(schedule: ScheduleRow): "ok" | "warn" | "error" | "muted" {
-  if (schedule.private) return "muted";
-  if (schedule.status === "failed" || schedule.last_outcome === "failed")
-    return "error";
-  if (schedule.status === "active") return "ok";
-  if (schedule.status === "pending") return "warn";
-  return "muted";
+/** The colour of a row's state badge: running, paused, stopped by errors, or done. */
+function stateTone(schedule: ScheduleRow): "ok" | "warn" | "error" | "info" | "muted" {
+  switch (schedule.status) {
+    case "active":
+      return schedule.last_outcome === "failed" ? "error" : "ok";
+    case "paused":
+      return "warn";
+    case "failed":
+      return "error";
+    case "pending":
+      return "info";
+    default:
+      return "muted";
+  }
+}
+
+/** The first letter of a name for its avatar (a CJK name's first character). */
+function initial(name: string) {
+  const [first = "?"] = [...name.trim()];
+  return first.toUpperCase();
+}
+
+/**
+ * Who made a row: a named person with their initial, else "a chat user" (a
+ * person whose name is not known) or "not recorded" (nobody), both muted.
+ */
+function CreatorCell({
+  creator,
+  sub,
+  title,
+}: {
+  creator: ScheduleRow["creator"];
+  sub: string | null;
+  title?: string;
+}) {
+  const name = creator?.name ?? creator?.email ?? null;
+  const label = name ?? (creator ? unnamed(creator.kind) : t.creatorNotRecorded);
+  return (
+    <div className="bft-sched-owner" title={title}>
+      <span aria-hidden="true" className="bft-sched-owner-avatar">
+        {name ? initial(name) : "?"}
+      </span>
+      <span className="bft-sched-owner-text">
+        <span
+          className="bft-sched-owner-name bft-truncate"
+          data-system={name ? undefined : "true"}
+        >
+          {label}
+        </span>
+        {sub ? <span className="bft-sched-sub bft-truncate">{sub}</span> : null}
+      </span>
+    </div>
+  );
 }
 
 /**
@@ -136,6 +183,7 @@ export function ScheduleList({
   };
 
   const isFiltered = hasActiveScheduleFilters(filters, swarm);
+  const groups = useMemo(() => groupSchedules(shown), [shown]);
   const colCount = manage ? 5 : 4;
 
   // Status tabs embed live counts directly, ordered by operational urgency:
@@ -292,74 +340,99 @@ export function ScheduleList({
                 ) : null}
               </tr>
             </thead>
-            <tbody>
-              {shown.map((schedule) => {
-                const key = rowKey(schedule);
-                const isExpanded = expanded === key;
-                return (
-                  <ScheduleRowView
-                    colCount={colCount}
-                    expanded={isExpanded}
-                    key={key}
-                    manage={manage}
-                    onDelete={() =>
-                      schedule.type === "loop"
-                        ? confirm.ask({
-                            title: t.endTitle,
-                            description:
-                              schedule.target === "task" ? t.endTaskBody : t.endBody,
-                            confirmLabel: t.end,
-                            action: () =>
-                              api
-                                .manageLoop(org, schedule.project, schedule.id, "end")
-                                .then(() => undefined, settle)
-                                .then(onChanged),
-                          })
-                        : confirm.ask({
-                            title: t.deleteTitle,
-                            description: t.deleteBody,
-                            confirmLabel: t.delete,
-                            action: () =>
-                              api
-                                .deleteSchedule(org, schedule.project, schedule.id)
-                                .then(() => undefined, settle)
-                                .then(onChanged),
-                          })
-                    }
-                    onEdit={() => setEditing(schedule)}
-                    onPause={(paused) =>
-                      write.run(
-                        () =>
-                          schedule.type === "loop"
-                            ? api
-                                .manageLoop(
-                                  org,
-                                  schedule.project,
-                                  schedule.id,
-                                  paused ? "pause" : "resume"
-                                )
-                                .then(() => undefined, settle)
-                            : api
-                                .setSchedulePaused(
-                                  org,
-                                  schedule.project,
-                                  schedule.id,
-                                  paused
-                                )
-                                .then(() => undefined, settle),
-                        onChanged
-                      )
-                    }
-                    onToggle={() =>
-                      setExpanded((current) => (current === key ? undefined : key))
-                    }
-                    schedule={schedule}
-                    showSwarm={showSwarm}
-                    writing={write.busy}
-                  />
-                );
-              })}
-            </tbody>
+            {groups.map((group) => (
+              <tbody className="bft-sched-group" data-group={group.id} key={group.id}>
+                {groups.length > 1 ? (
+                  <tr className="bft-sched-group-row">
+                    <th colSpan={colCount} scope="colgroup">
+                      <span className="bft-sched-group-label">
+                        <span
+                          aria-hidden="true"
+                          className="bft-sched-dot"
+                          data-tone={
+                            group.id === "recurring" || group.id === "once"
+                              ? "ok"
+                              : group.id === "stopped"
+                                ? "warn"
+                                : "muted"
+                          }
+                        />
+                        {t.groups[group.id]}
+                        <span className="bft-sched-group-count">
+                          {group.rows.length}
+                        </span>
+                      </span>
+                    </th>
+                  </tr>
+                ) : null}
+                {group.rows.map((schedule) => {
+                  const key = rowKey(schedule);
+                  const isExpanded = expanded === key;
+                  return (
+                    <ScheduleRowView
+                      colCount={colCount}
+                      expanded={isExpanded}
+                      key={key}
+                      manage={manage}
+                      onDelete={() =>
+                        schedule.type === "loop"
+                          ? confirm.ask({
+                              title: t.endTitle,
+                              description:
+                                schedule.target === "task" ? t.endTaskBody : t.endBody,
+                              confirmLabel: t.end,
+                              action: () =>
+                                api
+                                  .manageLoop(org, schedule.project, schedule.id, "end")
+                                  .then(() => undefined, settle)
+                                  .then(onChanged),
+                            })
+                          : confirm.ask({
+                              title: t.deleteTitle,
+                              description: t.deleteBody,
+                              confirmLabel: t.delete,
+                              action: () =>
+                                api
+                                  .deleteSchedule(org, schedule.project, schedule.id)
+                                  .then(() => undefined, settle)
+                                  .then(onChanged),
+                            })
+                      }
+                      onEdit={() => setEditing(schedule)}
+                      onPause={(paused) =>
+                        write.run(
+                          () =>
+                            schedule.type === "loop"
+                              ? api
+                                  .manageLoop(
+                                    org,
+                                    schedule.project,
+                                    schedule.id,
+                                    paused ? "pause" : "resume"
+                                  )
+                                  .then(() => undefined, settle)
+                              : api
+                                  .setSchedulePaused(
+                                    org,
+                                    schedule.project,
+                                    schedule.id,
+                                    paused
+                                  )
+                                  .then(() => undefined, settle),
+                          onChanged
+                        )
+                      }
+                      onToggle={() =>
+                        setExpanded((current) => (current === key ? undefined : key))
+                      }
+                      schedule={schedule}
+                      showSwarm={showSwarm}
+                      writing={write.busy}
+                    />
+                  );
+                })}
+              </tbody>
+            ))}
           </table>
         )}
 
@@ -427,10 +500,7 @@ function ScheduleRowView({
           </div>
         </td>
         <td aria-label={t.notScheduled} className="bft-sched-col-status">
-          <div className="bft-sched-status-primary" data-tone="muted">
-            <span className="bft-sched-dot" data-tone="muted" />
-            <span>{t.notScheduled}</span>
-          </div>
+          <span className="bft-sched-sub">{t.notScheduled}</span>
         </td>
         <td className="bft-sched-col-target">
           <div className="bft-sched-target-name bft-truncate">{target}</div>
@@ -439,7 +509,10 @@ function ScheduleRowView({
           ) : null}
         </td>
         <td className="bft-sched-col-owner">
-          <span className="bft-sched-sub">{t.scheduleKinds[schedule.kind]}</span>
+          <CreatorCell
+            creator={schedule.creator}
+            sub={t.scheduleKinds[schedule.kind] ?? null}
+          />
         </td>
         {manage ? <td className="bft-sched-col-menu">{t.notScheduled}</td> : null}
       </tr>
@@ -448,7 +521,7 @@ function ScheduleRowView({
 
   const loop = schedule.type === "loop";
   const paused = schedule.status !== "active";
-  const tone = statusTone(schedule);
+  const tone = stateTone(schedule);
   const headline =
     schedule.target === "task"
       ? (schedule.task_title ?? t.runsTask)
@@ -487,26 +560,24 @@ function ScheduleRowView({
     ? schedule.can_manage && schedule.actions.includes("end")
     : schedule.can_manage;
 
-  // Column 2 (Unified Status & Next Run):
-  // Line 1 leads with operational liveness ("in 21m" or "Paused" / "Stopped after errors").
-  // Line 2 gives the exact timestamp or failure alert without scattering status across columns.
-  const statusPrimary =
-    schedule.status === "active"
-      ? (nextRelative ?? next?.at ?? t.activeNoNext)
-      : (t.loopStatuses[schedule.status] ?? t.paused);
-
-  const statusPrimaryTone =
-    schedule.status === "failed" ? "error" : paused ? "muted" : undefined;
-
-  const statusSecondary = lastFailed
-    ? t.lastFailed
-    : !paused && next?.at && nextRelative
+  // Column 2. A running row needs no badge (its group already says it
+  // runs): it leads with when it runs next, then the time, or a red badge
+  // when its last run failed. Any other state leads with its badge, then
+  // when it last ran.
+  const failedWhileRunning = !paused && lastFailed;
+  const stateLabel = t.stateLabels[schedule.status] ?? t.paused;
+  const nextLine = !paused
+    ? (nextRelative ?? next?.at ?? t.stateLabels.active ?? null)
+    : null;
+  const statusSecondary = !paused
+    ? next?.at && nextRelative
       ? next.at
+      : null
+    : lastFailed
+      ? t.lastFailed
       : lastRelative
         ? t.lastRunPrefix(lastRelative)
-        : paused
-          ? t.neverRun
-          : null;
+        : t.notRunYet;
 
   // Column 3 (Quiet Target): Agent/Task name on Line 1, "Swarm · channel" on Line 2.
   const targetPrimary =
@@ -517,24 +588,18 @@ function ScheduleRowView({
   ].filter(Boolean);
   const targetSub = targetContextParts.join(" · ");
 
-  // Column 4 (Quiet Owner): Person name on Line 1 (or muted system label);
-  // Line 2 ONLY calls out non-default ownership/origin (Personal / From chat) to maximize signal.
+  // Column 4: the person who asked for it, with their email, or where it was
+  // made when no email is known. A row nobody is recorded for says so.
   const sourceLabel = t.sources[schedule.source] ?? schedule.source;
   const kindLabel = t.scheduleKinds[schedule.kind] ?? schedule.kind;
-  const ownerPrimary =
-    makerShort ??
-    (schedule.source === "dashboard" ? t.sourceDashboardShort : sourceLabel);
-  const ownerIsSystem = !makerShort;
-  const ownerSubParts: string[] = [];
-  if (schedule.kind === "personal") {
-    ownerSubParts.push(t.personalShort);
-  } else if (schedule.kind === "unknown" && schedule.source !== "chat") {
-    ownerSubParts.push(kindLabel);
-  }
-  if (schedule.source === "chat") {
-    ownerSubParts.push(t.originChatShort);
-  }
-  const ownerSub = ownerSubParts.join(" · ");
+  const madeVia =
+    schedule.source === "dashboard"
+      ? t.creatorViaDashboard
+      : schedule.source === "chat"
+        ? t.creatorViaChat
+        : sourceLabel;
+  // The email goes under a name; a creator known only by email shows it once.
+  const ownerSub = (schedule.creator?.name && schedule.creator.email) || madeVia;
 
   return (
     <Fragment>
@@ -591,16 +656,30 @@ function ScheduleRowView({
           </div>
         </td>
 
-        {/* Tier 1.5: Unified health dot + next-run liveness + exact clock / failure alert */}
         <td className="bft-sched-col-status">
-          <div className="bft-sched-status-primary" data-tone={statusPrimaryTone}>
-            <span className="bft-sched-dot" data-tone={tone} />
-            <span className="bft-truncate">{statusPrimary}</span>
+          <div className="bft-sched-status-primary">
+            {paused ? (
+              <span className="bft-sched-state" data-tone={tone}>
+                <span aria-hidden="true" className="bft-sched-dot" data-tone={tone} />
+                {stateLabel}
+              </span>
+            ) : (
+              <span className="bft-sched-next bft-truncate" title={next?.at}>
+                {nextLine}
+              </span>
+            )}
           </div>
-          {statusSecondary ? (
+          {failedWhileRunning ? (
+            <div className="bft-sched-status-sub">
+              <span className="bft-sched-state" data-tone="error">
+                <span aria-hidden="true" className="bft-sched-dot" data-tone="error" />
+                {t.lastFailed}
+              </span>
+            </div>
+          ) : statusSecondary ? (
             <div
               className="bft-sched-status-sub bft-truncate"
-              data-tone={lastFailed ? "error" : undefined}
+              data-tone={paused && lastFailed ? "error" : undefined}
               title={next?.at ?? schedule.last_run_at ?? undefined}
             >
               {statusSecondary}
@@ -625,23 +704,12 @@ function ScheduleRowView({
           ) : null}
         </td>
 
-        {/* Tier 3: Quiet creator accountability + high-signal non-default scope */}
         <td className="bft-sched-col-owner">
-          <div
-            className="bft-sched-owner-name bft-truncate"
-            data-system={ownerIsSystem ? "true" : undefined}
+          <CreatorCell
+            creator={schedule.creator}
+            sub={ownerSub}
             title={makerFull ?? sourceLabel}
-          >
-            {ownerPrimary}
-          </div>
-          {ownerSub ? (
-            <div
-              className="bft-sched-sub bft-truncate"
-              data-personal={schedule.kind === "personal" ? "true" : undefined}
-            >
-              {ownerSub}
-            </div>
-          ) : null}
+          />
         </td>
 
         {manage ? (
@@ -731,12 +799,10 @@ function ScheduleRowView({
                     <dd>{createdInLabel}</dd>
                   </div>
                 ) : null}
-                {makerFull ? (
-                  <div>
-                    <dt>{t.detailCreator}</dt>
-                    <dd>{makerFull}</dd>
-                  </div>
-                ) : null}
+                <div>
+                  <dt>{t.detailCreator}</dt>
+                  <dd>{makerFull ?? t.creatorNotRecorded}</dd>
+                </div>
                 <div>
                   <dt>{t.detailLastRun}</dt>
                   <dd>

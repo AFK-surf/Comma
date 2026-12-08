@@ -33,6 +33,15 @@ pub struct FakeHost {
   book : VaultBook
   pub store : Map[String, String]
   pub google_windows : Array[(Int, String, String)]
+  // The return page's language each Google sign-in was opened with, by window.
+  pub google_locales : Array[String]
+  // The credential store unreadable as the native one can be (its read answers `Indeterminate` of this) till cleared;
+  // every read the core asked, counted.
+  pub mut vault_fault : Option[comma_protocol::ProblemCode]
+  pub mut vault_reads : Int
+  // The store's changes answered only once let go (`release_vault`): a sign-out held in `signing_out`.
+  pub mut vault_slow : Bool
+  vault_held : Array[Input]
   pub google_done : Array[(String, Bool)]
   // Every answer body the core was given (to prove no bearer ever reached it).
   pub core_saw : Array[String]
@@ -67,6 +76,11 @@ pub fn FakeHost::new(info : HostInfo) -> FakeHost {
     book: VaultBook::new(),
     store: Map::new(),
     google_windows: [],
+    google_locales: [],
+    vault_fault: None,
+    vault_reads: 0,
+    vault_slow: false,
+    vault_held: [],
     google_done: [],
     core_saw: [],
     effects_seen: 0,
@@ -175,23 +189,43 @@ fn FakeHost::run(self : FakeHost, e : Effect) -> Unit {
       self.downloads_asked.set(id, name)
       self.send(id, req, false)
     }
+    // (a web picture: asked of its own origin with no credential, answered by its address as a request's path)
+    Effect::WebGet(id, url, _max) => {
+      let s = SentRequest::{ id, req: HttpRequest::{ method: "GET", path: url, headers: [], body: None, lease: None, credential: None }, authorization: None, admitted: true }
+      self.sent.push(s)
+      self.inbox.push(s)
+    }
     Effect::CloseStream(id) => {
       self.streams.remove(id)
       self.closed_streams.push(id)
     }
     Effect::SetTimer(id, at) => self.timers.set(id, at)
     Effect::CancelTimer(id) => self.timers.remove(id)
-    Effect::ReadVault(id) => self.inputs.push(Input::VaultRead(id, Ok(self.book.read())))
+    Effect::ReadVault(id) => {
+      self.vault_reads = self.vault_reads + 1
+      let v = match self.vault_fault {
+        Some(code) => BearerVault::Indeterminate(code)
+        None => self.book.read()
+      }
+      self.inputs.push(Input::VaultRead(id, Ok(v)))
+    }
     Effect::ChangeVault(id, change) => {
       let answer = match self.book.change(change) {
         BookMove::Wrote => VaultAnswer::Vault(self.book.read())
         BookMove::Unchanged => VaultAnswer::Unchanged
         BookMove::Queued => VaultAnswer::Queued(true)
       }
-      self.inputs.push(Input::VaultChanged(id, answer))
+      if self.vault_slow {
+        self.vault_held.push(Input::VaultChanged(id, answer))
+      } else {
+        self.inputs.push(Input::VaultChanged(id, answer))
+      }
     }
     Effect::Gate(lease) => self.gate = lease
-    Effect::GoogleSignIn(id, client, nonce) => self.google_windows.push((id, client, nonce))
+    Effect::GoogleSignIn(id, client, nonce, locale) => {
+      self.google_windows.push((id, client, nonce))
+      self.google_locales.push(locale)
+    }
     Effect::CancelGoogle(_) => ()
     Effect::GoogleDone(g, ok) => self.google_done.push((g, ok))
     Effect::StorePut(k, v) => self.store.set(k, v)
@@ -208,9 +242,20 @@ fn FakeHost::run(self : FakeHost, e : Effect) -> Unit {
 
 fn FakeHost::send(self : FakeHost, id : Int, req : HttpRequest, stream : Bool) -> Unit {
   // Main's gate: a request for a lease it does not hold is refused here, never sent.
-  let (admitted, auth) = match self.book.authorization(self.gate, req) {
-    Ok(a) => (true, a)
-    Err(_) => (req.lease.is_none(), None)
+  let (admitted, auth) = if self.core.is_web_cookie() {
+    match req.lease {
+      Some(l) =>
+        match self.gate {
+          Some(g) => (comma_protocol::lease_eq(g, l), None)
+          None => (false, None)
+        }
+      None => (true, None)
+    }
+  } else {
+    match self.book.authorization(self.gate, req) {
+      Ok(a) => (true, a)
+      Err(_) => (req.lease.is_none(), None)
+    }
   }
   let s = SentRequest::{ id, req, authorization: auth, admitted }
   self.sent.push(s)
@@ -422,6 +467,16 @@ pub fn FakeHost::grant_google_id_token(self : FakeHost, id_token : String) -> Bo
   self.inputs.push(Input::GoogleGranted(id, Ok(comma_protocol::GoogleGrant::from_id_token(id_token, grant="gis-1"))))
   self.pump()
   true
+}
+
+// The store's held answers given, in order, and the store answering at once from now on.
+pub fn FakeHost::release_vault(self : FakeHost) -> Unit {
+  self.vault_slow = false
+  for i in self.vault_held {
+    self.inputs.push(i)
+  }
+  self.vault_held.clear()
+  self.pump()
 }
 
 pub fn FakeHost::gate(self : FakeHost) -> Option[comma_protocol::SessionLease] {

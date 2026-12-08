@@ -28,6 +28,7 @@ import { useCommaConnectorScope } from "../useCommaConnectorScope";
 import { useWorkspacePreference } from "../activeWorkspace";
 import { useOptionalChatActionRegistry } from "../chat/ChatProvider";
 import { resolveWorkspaceChat } from "../chat/useWorkspaceChat";
+import { useOptionalRouterChatFloatingActions } from "../router-floating/RouterChatFloatingContext";
 import { useCommaSettingsOverlay } from "../settingsOverlay";
 import { AddComputerCommand } from "./AddComputerCommand";
 import { LinuxComputeCommand } from "./LinuxComputeCommand";
@@ -50,6 +51,7 @@ export function useDeviceSettingsCategory(
   const navigate = useNavigate();
   const registry = useOptionalChatActionRegistry();
   const overlay = useCommaSettingsOverlay();
+  const routerFloating = useOptionalRouterChatFloatingActions();
   const screenViews = useScreenDevicesEnabled();
   const local = useCommaConnectorScope(enabled);
   const bridge = getNativeBridge();
@@ -622,7 +624,11 @@ export function useDeviceSettingsCategory(
           resolved.conversation
         );
         overlay.closeSettings();
-        await navigate({ to: "/" });
+        if (routerFloating?.enabled) {
+          routerFloating.open({ focus: true });
+        } else {
+          await navigate({ to: "/" });
+        }
         uiClock.frame(() => {
           document
             .querySelector<HTMLElement>(

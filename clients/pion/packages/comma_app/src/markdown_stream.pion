@@ -1,0 +1,526 @@
+// A reply's Markdown as it streams in: its top-level blocks (a list's items each one of them), each kept as it is once
+// nothing written after it can change it, so a chunk at the foot of a long reply parses the last of it alone and its view
+// makes those blocks alone (`markdown_node`).
+//
+// CommonMark reads a document line by line, a top-level block closed for good once another begins; so what is read from
+// a place where the document's root alone is open is the same read on its own, and from a list's next item at the margin
+// the rest of the list (its looseness aside, which the chat draws no differently). Two things reach back over blocks already
+// closed, and both are followed: a link reference definition (`[a]: …`) resolves references anywhere, so the blocks that
+// may hold one are read again as the definitions change; and a last line not ended yet may still turn out another
+// block's (`1` before `1. …`), so nothing is closed by a line before its end is here.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "markdown"
+import "signals"
+import "view"
+
+///|
+/// A top-level block: `id` its own for as long as it stays as it is (another block, or the same one changed, another id). A
+/// list is a block of one item for each of its items, numbered as they are; `joins` those after its first.
+pub struct StreamBlock {
+  pub id : Int
+  pub kind : Int
+  pub joins : Bool
+  pub block : markdown::Block
+}
+
+// (a stretch of the source closed for good: its blocks, the definitions in it, whether it may refer to one; `number` the
+// next item's where it begins within a list)
+struct StreamPiece {
+  src : String
+  number : Option[Int64]
+  refers : Bool
+  defs : Array[(String, markdown::LinkDef)]
+  mut blocks : Array[StreamBlock]
+}
+
+///|
+/// What is read so far of a source that grows at its end.
+pub struct MarkdownStream {
+  mut src : String
+  // (where what is not closed for good begins, and the next item's number where that is within a list)
+  mut cut : Int
+  mut number : Option[Int64]
+  // (the last place looked at to close at)
+  mut tried : Int
+  pieces : Array[StreamPiece]
+  mut open : Array[StreamBlock]
+  // (the definitions the pieces were read with)
+  mut defs : String
+  mut next : Int
+  // How many bytes were read into blocks in all (what the tests bound).
+  pub mut read : Int
+}
+
+pub fn MarkdownStream::new() -> MarkdownStream {
+  MarkdownStream::{ src: "", cut: 0, number: None, tried: 0, pieces: [], open: [], defs: "", next: 0, read: 0 }
+}
+
+fn is_blank_byte(c : Int) -> Bool {
+  c == 0x20 || c == 0x09 || c == 0x0D
+}
+
+// Whether a list item's marker stands at `at` in the line ending at `end`.
+fn marks_item(s : String, at : Int, end : Int) -> Bool {
+  let ends = fn(i : Int) -> Bool { i >= end || is_blank_byte(s.code_unit_at(i)) }
+  if at >= end {
+    return false
+  }
+  let c = s.code_unit_at(at)
+  if c == 0x2D || c == 0x2A || c == 0x2B {
+    return ends(at + 1)
+  }
+  let mut i = at
+  while i < end && s.code_unit_at(i) >= 0x30 && s.code_unit_at(i) <= 0x39 {
+    i += 1
+  }
+  i > at && i < end && (s.code_unit_at(i) == 0x2E || s.code_unit_at(i) == 0x29) && ends(i + 1)
+}
+
+// The last place in `s` where a block likely begins at the document's root, outside a fence: a whole line at the margin after
+// a blank one, or an item of a list begun before it (true: one only where a list stands before it). (`closes` says whether
+// it does.)
+fn last_start(s : String) -> (Int, Bool) {
+  let n = s.length()
+  let mut best = (-1, false)
+  let mut blank = false
+  let mut listed = false
+  let mut fence = 0
+  let mut fence_len = 0
+  let mut at = 0
+  while at < n {
+    let mut end = at
+    while end < n && s.code_unit_at(end) != 0x0A {
+      end += 1
+    }
+    if end >= n {
+      break
+    }
+    let mut i = at
+    while i < end && is_blank_byte(s.code_unit_at(i)) {
+      i += 1
+    }
+    if i >= end {
+      blank = true
+    } else {
+      let c = s.code_unit_at(i)
+      let mut run = 0
+      if (c == 0x60 || c == 0x7E) && i - at <= 3 {
+        while i + run < end && s.code_unit_at(i + run) == c {
+          run += 1
+        }
+      }
+      if fence != 0 {
+        if c == fence && run >= fence_len {
+          fence = 0
+        }
+      } else {
+        let item = marks_item(s, i, end)
+        if i == at && at > 0 && (blank || listed && item) {
+          best = (at, listed && item)
+          listed = false
+        }
+        listed = listed || item
+        if run >= 3 {
+          fence = c
+          fence_len = run
+        }
+      }
+      blank = false
+    }
+    at = end + 1
+  }
+  best
+}
+
+// How many blocks `piece` makes where the document's root alone is open after it (a paragraph put there, after a blank line,
+// is a paragraph of its own), and its definitions; None where something is still open (a fence, raw HTML), or where its
+// last block is no list though it must be (`list`).
+fn closes(piece : String, list : Bool) -> Option[(Int, Array[(String, markdown::LinkDef)])] {
+  let src = piece + "\nx\n"
+  let doc = markdown::parse_blocks(src, comma_ui::markdown_options())
+  // (made over as it was read, carriage returns or a NUL in it: its places are not the source's)
+  if doc.src != src {
+    return None
+  }
+  let mut made = 0
+  let mut last = -1
+  let mut before = -1
+  let mut c = doc.tree[0].first_child
+  while c >= 0 {
+    let kind = doc.meta[c].kf & 15
+    if kind == 2 {
+      // (a list: its items)
+      let mut item = doc.tree[c].first_child
+      while item >= 0 {
+        made += 1
+        item = doc.tree[item].next_sibling
+      }
+    } else if kind != 11 {
+      // (an emptied paragraph, all definitions, is no block)
+      made += 1
+    }
+    before = last
+    last = c
+    c = doc.tree[c].next_sibling
+  }
+  if last < 0 || list && (before < 0 || (doc.meta[before].kf & 15) != 2) {
+    return None
+  }
+  let m = doc.meta[last]
+  if (m.kf & 15) != 4 || m.line_len != 1 || doc.all_lines[m.line_start].start != piece.length() + 1 {
+    return None
+  }
+  Some((made - 1, defs_of(doc)))
+}
+
+fn defs_of(doc : markdown::BlockDoc) -> Array[(String, markdown::LinkDef)] {
+  let out : Array[(String, markdown::LinkDef)] = []
+  for k in doc.ref_defs.keys() {
+    match doc.ref_defs.get(k) {
+      Some(d) => out.push((k, d))
+      None => ()
+    }
+  }
+  out
+}
+
+// `s` with each of `marks` and `\` escaped.
+fn escaped(s : String, marks : String) -> String {
+  let sb = StringBuilder()
+  let mut from = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let mut hit = c == 0x5C || c == 0x26
+    for j in 0..<marks.length() {
+      hit = hit || marks.code_unit_at(j) == c
+    }
+    if hit {
+      sb.write_string(s.slice(from, i))
+      sb.write_string("\\")
+      from = i
+    }
+  }
+  sb.write_string(s.slice(from, s.length()))
+  sb.to_string()
+}
+
+// The definitions as Markdown to read a piece after ("" none): the first of a label the one that holds.
+fn defs_source(defs : Array[(String, markdown::LinkDef)]) -> String {
+  if defs.length() == 0 {
+    return ""
+  }
+  let sb = StringBuilder()
+  let seen : Map[String, Bool] = Map::new()
+  for d in defs {
+    if !seen.contains(d.0) {
+      seen.set(d.0, true)
+      sb.write_string("[" + d.0 + "]: <" + escaped(d.1.dest, "<>") + ">")
+      if d.1.title != "" {
+        sb.write_string(" \"" + escaped(d.1.title, "\"") + "\"")
+      }
+      sb.write_string("\n")
+    }
+  }
+  sb.write_string("\n")
+  sb.to_string()
+}
+
+// The blocks `src` makes, a list by its items; `number` the next item's where it begins within a list.
+fn MarkdownStream::blocks_of(self : MarkdownStream, src : String, number : Option[Int64]) -> Array[(Bool, markdown::Block)] {
+  self.read = self.read + src.length()
+  let out : Array[(Bool, markdown::Block)] = []
+  for i, b in markdown::parse_document(src, comma_ui::markdown_options()).blocks {
+    match b {
+      markdown::Block::List(start, tight, items) => {
+        let within = i == 0 && number is Some(_)
+        let first = match (start, number) {
+          (Some(_), Some(n)) if within => Some(n)
+          _ => start
+        }
+        for k, item in items {
+          out.push((within || k > 0, markdown::Block::List(match first { Some(n) => Some(n + k.to_int64()); None => None }, tight, [item])))
+        }
+      }
+      _ => out.push((false, b))
+    }
+  }
+  out
+}
+
+fn MarkdownStream::block(self : MarkdownStream, b : (Bool, markdown::Block)) -> StreamBlock {
+  self.next = self.next + 1
+  StreamBlock::{ id: self.next, kind: kind_of(b.1), joins: b.0, block: b.1 }
+}
+
+///|
+/// The blocks of `src`: those unchanged since the last `src` (which it begins with, else all is read anew) the same ones.
+pub fn MarkdownStream::blocks(self : MarkdownStream, src : String) -> Array[StreamBlock] {
+  let grew = src.starts_with(self.src)
+  if !grew {
+    self.cut = 0
+    self.number = None
+    self.tried = 0
+    self.pieces.clear()
+    self.open = []
+    self.defs = ""
+  }
+  if !grew || src.length() > self.src.length() {
+    // (read for the first time, nothing is closed: a reply that stays as it is costs one reading)
+    let first = self.src == "" || !grew
+    self.src = src
+    self.take(src.slice(self.cut, src.length()), first)
+  }
+  let out : Array[StreamBlock] = []
+  for p in self.pieces {
+    out.extend(p.blocks)
+  }
+  out.extend(self.open)
+  out
+}
+
+// The source's end `tail` (from `cut`) read: its blocks that cannot have changed kept, and what of it is closed for good
+// put by.
+fn MarkdownStream::take(self : MarkdownStream, tail : String, first : Bool) -> Unit {
+  let all : Array[(String, markdown::LinkDef)] = []
+  for p in self.pieces {
+    all.extend(p.defs)
+  }
+  if tail.contains("]:") {
+    all.extend(defs_of(markdown::parse_blocks(tail, comma_ui::markdown_options())))
+  }
+  let defs = defs_source(all)
+  let same_defs = defs == self.defs
+  if !same_defs {
+    self.defs = defs
+    for p in self.pieces {
+      if p.refers {
+        let again : Array[StreamBlock] = []
+        for b in self.blocks_of(defs + p.src, p.number) {
+          again.push(self.block(b))
+        }
+        p.blocks = again
+      }
+    }
+  }
+  let now = self.blocks_of(if self.pieces.length() > 0 { defs + tail } else { tail }, self.number)
+  let was = self.open
+  let open : Array[StreamBlock] = []
+  for i, b in now {
+    // (a block with two after it, the last line's own among them perhaps, is closed)
+    open.push(if same_defs && i < was.length() - 2 { was[i] } else { self.block(b) })
+  }
+  self.open = open
+  if first {
+    return
+  }
+  let (at, list) = last_start(tail)
+  if at <= 0 || self.cut + at <= self.tried {
+    return
+  }
+  self.tried = self.cut + at
+  let src = tail.slice(0, at)
+  match closes(src, list) {
+    Some((n, own)) if n <= open.length() => {
+      let done : Array[StreamBlock] = []
+      let left : Array[StreamBlock] = []
+      for i, b in open {
+        if i < n { done.push(b) } else { left.push(b) }
+      }
+      self.pieces.push(StreamPiece::{ src, number: self.number, refers: src.contains("["), defs: own, blocks: done })
+      self.open = left
+      self.cut = self.cut + at
+      self.number = if left.length() > 0 && left[0].joins {
+        match left[0].block {
+          markdown::Block::List(Some(n), _, _) => Some(n)
+          _ => Some(0L)
+        }
+      } else {
+        None
+      }
+    }
+    _ => ()
+  }
+}
+
+// ---- its view
+
+// (a block as it is drawn: its id and kind, and how far under the one before it)
+#derive(Eq)
+struct MdSlot {
+  id : Int
+  kind : Int
+  top : Double
+}
+
+// (what stands on its own in a reply: a run of prose in one bubble, or a code block, a diagram or a table; `id` its first
+// block's)
+#derive(Eq)
+struct MdGroup {
+  id : Int
+  solo : Bool
+  top : Double
+  slots : Array[MdSlot]
+}
+
+// (the most that stand directly in one box)
+let md_batch_max : Int = 32
+
+// (a run of them, by its place among the runs)
+#derive(Eq)
+struct MdBatch[T] {
+  at : Int
+  items : Array[T]
+}
+
+// `items` down `parent`, `md_batch_max` to a box of their own: a box lays out all it holds as one of them changes, so a reply
+// that grows at its foot lays out its last few and the boxes, not its hundreds. They come only at the end, so each stays in
+// its box.
+fn each_batched[T : Eq](parent : view::View, items : () -> Array[T], key : (T) -> Int, row : (view::View, signals::Signal[T]) -> Unit) -> Unit {
+  parent.each(fn() {
+    let out : Array[MdBatch[T]] = []
+    for i, x in items() {
+      if i % md_batch_max == 0 {
+        out.push(MdBatch::{ at: out.length(), items: [] })
+      }
+      out[out.length() - 1].items.push(x)
+    }
+    out
+  }, fn(b : MdBatch[T]) { b.at }, fn(some : view::View, batch : signals::Signal[MdBatch[T]]) -> Unit {
+    let _ = some.min_width(view::Live::Is(Some(0.0)))
+    some.each(fn() { batch.get().items }, key, row, at_once=true)
+  }, at_once=true)
+}
+
+// (the blocks made into views, counted for the tests that a chunk makes the last of a long reply alone)
+let md_blocks_made : signals::Ref[Int] = signals::ref_new(0)
+
+// A Markdown part as it is drawn: what stands on its own and their blocks, the blocks themselves by their ids.
+struct MdPart {
+  groups : () -> Array[MdGroup]
+  blocks : Map[Int, markdown::Block]
+  // (its last code block's lexing: the one that grows goes on from it)
+  code : Highlighter
+}
+
+// The Markdown `words` says, read in `owner` as it changes.
+fn markdown_drawn(owner : view::View, words : () -> String) -> MdPart {
+  let stream = MarkdownStream::new()
+  let blocks : Map[Int, markdown::Block] = Map::new()
+  let groups = owner.memo_by(fn() {
+    let out : Array[MdGroup] = []
+    let mut run : Array[MdSlot] = []
+    let mut last = -1
+    let now = stream.blocks(words())
+    blocks.clear()
+    for b in now {
+      blocks.set(b.id, b.block)
+      // (a list's items `margin-top: md` apart, as md_blocks has them)
+      let top = if last < 0 { 0.0 } else if b.joins { comma_tokens::space_md } else { gap_before(last, b.kind) }
+      last = b.kind
+      let solo = b.kind == 2 || b.kind == 4
+      if solo || run.length() == 0 {
+        // (the first of a group is as far under the one before as its group is, the rest of them under it: one bubble
+        // `lg` under the one before whatever either holds (`.node-slot + .node-slot`; in the bubbles presentation a
+        // node slot is a bubble, so the code block and heading slots' own margins do not apply))
+        run = [MdSlot::{ id: b.id, kind: b.kind, top: 0.0 }]
+        out.push(MdGroup::{ id: b.id, solo, top: if out.length() == 0 { 0.0 } else { comma_tokens::space_lg }, slots: run })
+        if solo {
+          run = []
+        }
+      } else {
+        run.push(MdSlot::{ id: b.id, kind: b.kind, top })
+      }
+    }
+    out
+  }, fn(a, b) { a == b })
+  MdPart::{ groups, blocks, code: Highlighter::new() }
+}
+
+// `part` in `parent` (MarkdownStream's "bubbles" presentation (blockPresentation.ts)): a run of prose roots (paragraphs,
+// headings, lists, quotes) in one bubble; a code block, a Mermaid diagram or a table stands on its own, its own figure
+// with no bubble round it; each slot `.node-slot + .node-slot` apart. As its words grow, what changed of it alone is made.
+// `anchor_out`: the bubbles there are.
+fn markdown_node(parent : view::View, part : MdPart, model? : comma_app_state::AppModel, anchor_out? : Array[view::View]) -> Unit {
+  // (each bubble and each figure standing on its own (`.markdown-stream-bubble`, a code block's and a table's too), what
+  // was made again let go of)
+  let anchor = fn(v : view::View) {
+    match anchor_out {
+      Some(xs) => {
+        let here : Array[view::View] = []
+        for x in xs {
+          if x.alive() {
+            here.push(x)
+          }
+        }
+        xs.clear()
+        xs.extend(here)
+        xs.push(v)
+      }
+      None => ()
+    }
+  }
+  each_batched(parent, part.groups, fn(g : MdGroup) { g.id }, fn(slot : view::View, group : signals::Signal[MdGroup]) -> Unit {
+    let first = signals::untracked(fn() { group.get() })
+    let _ = slot.margin(view::Live::Is((0.0, first.top, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
+    if first.solo {
+      // (a code block fills the reply's width (`[data-kind="code_block"] { width: 100% }`); a table keeps its own)
+      let _ = slot.row(view::Live::Is(first.slots[0].kind == 4))
+      md_blocks_made.v = md_blocks_made.v + 1
+      match part.blocks.get(first.id) {
+        Some(markdown::Block::CodeBlock(_, info, code)) =>
+          if comma_ui::is_mermaid_info(info) {
+            let _ = comma_ui::mermaid_node(slot, code, loc=locale())
+          } else {
+            highlighting_by(part.code, fn() { let _ = code_block_node(slot, info, code, corner=20.0) })
+          }
+        Some(markdown::Block::Table(_, head, rows)) => { let _ = table_node(slot, head, rows) }
+        _ => ()
+      }
+      anchor(slot)
+      return
+    }
+    let bubble = agent_bubble(slot, fn(b : view::View) {
+      each_batched(b, fn() { group.get().slots }, fn(s : MdSlot) { s.id }, fn(v : view::View, s : signals::Signal[MdSlot]) -> Unit {
+        let at = signals::untracked(fn() { s.get() })
+        let _ = v.margin(view::Live::Is((0.0, at.top, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
+        md_blocks_made.v = md_blocks_made.v + 1
+        match part.blocks.get(at.id) {
+          Some(x) => highlighting_by(part.code, fn() { md_blocks(v, [x], code_ground=bubble_code_ground, model?=model) })
+          None => ()
+        }
+      })
+    })
+    anchor(bubble)
+  })
+}
+
+// ---- the message it grows in
+
+// Whether `m` is an agent's reply that ends in Markdown: what may be streaming in.
+fn streams(m : comma_app_state::Message) -> Bool {
+  !mine(m) && m.parts.length() > 0 && m.parts[m.parts.length() - 1] is comma_app_state::Part::Markdown(_)
+}
+
+// The words of its last part (a Markdown one's; else "").
+fn last_words(m : comma_app_state::Message) -> String {
+  if m.parts.length() == 0 {
+    return ""
+  }
+  match m.parts[m.parts.length() - 1] {
+    comma_app_state::Part::Markdown(src) => src
+    _ => ""
+  }
+}
+
+// `m` but for the words it grows by: the same message as they stream in.
+fn but_last_words(m : comma_app_state::Message) -> comma_app_state::Message {
+  if !streams(m) {
+    return m
+  }
+  let parts = m.parts.copy()
+  parts[parts.length() - 1] = comma_app_state::Part::Markdown("")
+  comma_app_state::Message::{ ..m, parts }
+}

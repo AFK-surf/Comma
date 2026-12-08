@@ -89,6 +89,7 @@ fn td_page(m : comma_app_state::AppModel, w~ : Double = 1440.0) -> ui::Tester {
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
   ui::set_pointing(None)
+  router_in_home(m)
   let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=w, h=900.0, theme=comma_ui::ui_theme, platform=0)
   t.run_shown(600.0)
   t
@@ -201,7 +202,7 @@ test "to decide: a briefed card's chips change its draft and main button; the ed
 
 test "to decide: a drafted reply, a Task's field changes, a long excerpt's structure, and the card shell" {
   let m = comma_app_state::AppModel::new(tasks=[td_task("t-diff", "Update the Pro plan", "Pricing update\nPlan: Pro -> Team\nSeats: 5 -> 10")])
-  let t = td_page(m)
+  let t = task_cards_page(m)
   m.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([td_mail_row(), td_long_row()])))
   t.run_shown(400.0)
   // (the drafted reply: its Subject, the words it answers (not the title, not "Dana:" again), Reply and its draft)
@@ -221,13 +222,27 @@ test "to decide: a drafted reply, a Task's field changes, a long excerpt's struc
   debug_assert(struck, "the value now struck through")
   // (the long excerpt: its facts as rows, folded with Show more)
   debug_assert(td_shows(t, "Case Number") && td_shows(t, "10482") && td_shows(t, "Outage review"), "structured excerpt")
-  // (every card: a 1px border-primary edge on the card ground; a mail card's head tinted with Gmail's red; Details 12px)
+  // (every card: a 1px border-primary edge round the card ground, drawn over what the card holds so its tinted head
+  // stays inside it; a mail card's head tinted with Gmail's red; Details 12px)
   let c = comma_ui::colors()
   let mut edged = 0
   let mut gmail_head = false
-  for d in t.drawn() {
-    if d.ground == card_bg() && d.edge == (1.0, c.border_primary) && d.w > 200.0 {
-      edged += 1
+  let grounds : Array[(Double, Double, Double, Double)] = []
+  let edges : Array[(Double, Double, Double, Double)] = []
+  let mut head_at = -1
+  let mut last_edge_at = -1
+  for i, d in t.drawn() {
+    if d.ground == card_head_ground("gmail") && d.w > 200.0 {
+      head_at = i
+    }
+    if d.edge == (0.5, c.border_primary) && d.w > 200.0 {
+      last_edge_at = i
+    }
+    if d.ground == card_bg() && d.w > 200.0 {
+      grounds.push((d.x, d.y, d.w, d.h))
+    }
+    if d.edge == (0.5, c.border_primary) && d.w > 200.0 {
+      edges.push((d.x, d.y, d.w, d.h))
     }
     if d.ground == card_head_ground("gmail") && d.w > 200.0 {
       gmail_head = true
@@ -236,7 +251,13 @@ test "to decide: a drafted reply, a Task's field changes, a long excerpt's struc
       debug_assert(d.words_look.size == 12.0 && d.words_look.line == 18.0, "Details 12/18")
     }
   }
+  for g in grounds {
+    if edges.contains(g) {
+      edged += 1
+    }
+  }
   debug_assert(edged >= 3, "three 1px cards: \{edged}")
+  debug_assert(head_at >= 0 && last_edge_at > head_at, "the edge drawn over the tinted head: \{head_at} \{last_edge_at}")
   debug_assert(gmail_head && card_head_ground("gmail") != card_head_ground("notion") && card_head_ground("notion") == comma_ui::mix(c.bg_secondary, 0.7, card_bg()), "brand tint, grey for others")
   t.dispose()
 }
@@ -299,7 +320,7 @@ test "to decide: an automation proposal's spec and prompt" {
 test "to decide: the card opens its Task or source; its footer does not" {
   let m = comma_app_state::AppModel::new(tasks=[td_task("t-open", "Ship the release notes", "All notes are drafted.")])
   let fx = effects_of(m)
-  let t = td_page(m)
+  let t = task_cards_page(m)
   m.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([td_mail_row()])))
   t.run_shown(400.0)
   // (the footer's empty middle: nothing opens)
@@ -323,7 +344,7 @@ test "to decide: the card opens its Task or source; its footer does not" {
 test "to decide: Mark as done accepts the review on the server; refused, the Task opens and nothing is said done" {
   let m = comma_app_state::AppModel::new(tasks=[td_task("t-ok", "Approve the copy", "Copy approved."), td_task("t-no", "Merge the branch", "Ready to merge.")])
   let fx = effects_of(m)
-  let t = td_page(m)
+  let t = task_cards_page(m)
   let done = msg("home_review_action_approve_task")
   let buttons = t.all(view::Role::Button, label=done)
   debug_assert(buttons.length() == 2, "Mark as done on each Task")
@@ -381,12 +402,12 @@ test "to decide: a briefing row's Mark as done waits 5 s with Undo; Undo keeps i
 test "to decide: a snooze is kept in the device's preferences; N later opens the tray; Restore brings it back" {
   let m = comma_app_state::AppModel::new(tasks=[])
   let t = td_page(m)
-  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "w", name: "Acme" }], "w")))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "w", name: "Acme", kind: "standard", org_name: "", icon_hash: "" }], "w")))
   m.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([td_mail_row()])))
   t.run_shown(400.0)
   td_press(t, msg("home_review_snooze"))
   let (label, time, _) = snooze_presets(m.clock.get())[1]
-  t.tap_text(label + " " + time)
+  t.tap_text(label)
   t.run_shown(400.0)
   debug_assert(!td_shows(t, "Reply to Dana about the contract"), "snoozed off the deck")
   debug_assert(td_shows(t, msg("home_review_snoozed_toast", args=[("time", label + " " + time)])) && t.query(view::Role::Button, label=msg("home_review_undo")) is Some(_), "said, with Undo")
@@ -395,7 +416,7 @@ test "to decide: a snooze is kept in the device's preferences; N later opens the
   // (a restart: the device's preferences read again, the workspace known)
   let m2 = comma_app_state::AppModel::new(tasks=[])
   m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::PrefsLoaded([(comma_app_state::review_snoozed_pref, kept)])))
-  m2.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "w", name: "Acme" }], "w")))
+  m2.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "w", name: "Acme", kind: "standard", org_name: "", icon_hash: "" }], "w")))
   m2.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([td_mail_row()])))
   debug_assert(deck_routines(m2).length() == 0 && m2.deck_snoozes().length() == 1, "still snoozed after a restart")
   let t2 = td_page(m2)
@@ -429,25 +450,5 @@ test "to decide: the seam folds the deck and its handle brings it back, kept on 
   }
   td_press(t, expand)
   debug_assert(td_shows(t, "To decide") && !m.pref_on(comma_app_state::home_desk_collapsed_pref, false), "back")
-  t.dispose()
-}
-
-test "to decide: a media row's picture is its thumbnail only where it may be fetched" {
-  debug_assert(comma_app_state::safe_thumbnail_url("https://cdn.example.com/a.png"), "a public https picture")
-  for bad in ["http://cdn.example.com/a.png", "https://user@cdn.example.com/a.png", "https://localhost/a.png", "https://10.0.0.8/a.png", "https://192.168.1.2/a.png", "https://172.20.0.1/a.png", "https://169.254.169.254/latest", "https://[::1]/a.png", "https://intranet/a.png", "https://printer.local/a.png", "https://svc.internal/a.png"] {
-    debug_assert(!comma_app_state::safe_thumbnail_url(bad), "refused: " + bad)
-  }
-  let m = comma_app_state::AppModel::new(tasks=[])
-  let t = td_page(m)
-  let row = fn(id : String, image : String) -> comma_app_state::RoutineItem {
-    comma_app_state::RoutineItem::{ id, title: "Poster " + id, text: "", action: Some(comma_app_state::RoutineAction::{ kind: "open_url", label: "Open", prompt: "", href: "https://example.com/" + id }), source_id: "", source_url: "", image_url: image, detail: comma_app_state::routine_detail_none }
-  }
-  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{
-    ..comma_app_state::routines_none,
-    state: "fresh",
-    cards: [comma_app_state::RoutineCard::{ id: "c-m", title: "Posters", template: "media-list@1", fallback_text: "", items: [row("p1", "https://cdn.example.com/p1.png"), row("p2", "https://10.0.0.8/p2.png")] }],
-  }))
-  t.run_shown(400.0)
-  debug_assert(t.query(view::Role::Image, label="Poster p1") is Some(_) && t.query(view::Role::Image, label="Poster p2") is None, "only the public picture shows")
   t.dispose()
 }

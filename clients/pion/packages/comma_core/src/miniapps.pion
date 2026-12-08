@@ -187,6 +187,10 @@ struct MiniAppsState {
   images : Map[String, MiniAppImage]
   icon_order : Array[String]
   cover_order : Array[String]
+  // (miniapps.ts SCREENSHOT_CACHE_ENTRIES 8: a details page's few, at most 2 MiB each)
+  shot_order : Array[String]
+  // Each app's changes settled: how many, and the last one's refusal (None: done).
+  settled : Map[String, (Int, Option[String])]
 }
 
 fn new_mini_apps() -> MiniAppsState {
@@ -214,6 +218,8 @@ fn new_mini_apps() -> MiniAppsState {
     images: Map::new(),
     icon_order: [],
     cover_order: [],
+    shot_order: [],
+    settled: Map::new(),
   }
 }
 
@@ -274,6 +280,14 @@ pub fn Core::mini_apps(self : Core) -> MiniAppsView {
 
 pub fn Core::mini_app_detail(self : Core, app : String) -> Option[MiniAppDetail] {
   self.mini.details.get(app)
+}
+
+///|
+/// The changes of the app `app` the server answered (`#appChange`, `#linkChange`, `#secretChange`, a report): how many
+/// so far, and the last one's refusal code (None: it was done). A caller notes the count as it asks and reads the
+/// outcome once it moves.
+pub fn Core::mini_app_settled(self : Core, app : String) -> (Int, Option[String]) {
+  self.mini.settled.get(app).unwrap_or((0, None))
 }
 
 pub fn Core::mini_app_link(self : Core, token : String) -> Option[MiniAppLinkStatus] {
@@ -896,13 +910,16 @@ fn Core::on_mini_change(self : Core, ws : String, app : String, kind : String, r
   if ws != s.workspace {
     return
   }
+  let (n, _) = s.settled.get(app).unwrap_or((0, None))
   let v = match r {
     Ok(v) => v
     Err(e) => {
       s.action_error = Some(e.code)
+      s.settled.set(app, (n + 1, Some(e.code)))
       return
     }
   }
+  s.settled.set(app, (n + 1, None))
   if kind == "app" || kind == "versions" || kind == "grants" {
     match comma_protocol::decode_mini_app(v, "$") {
       Ok(a) => {
@@ -1015,7 +1032,7 @@ fn Core::read_mini_image(self : Core, url : String, via : comma_protocol::MiniAp
     None => return
   }
   let key = image_key(url, via)
-  let (order, most) = if kind == "icon" { (self.mini.icon_order, 64) } else { (self.mini.cover_order, 48) }
+  let (order, most) = if kind == "icon" { (self.mini.icon_order, 64) } else if kind == "cover" { (self.mini.cover_order, 48) } else { (self.mini.shot_order, 8) }
   if self.mini.images.get(key).is_none() {
     if !self.mini_request("GET", url, None, "", comma_protocol::mini_app_runtime_headers(via, None), MiniReq::Image(key), accept="image/*") {
       return

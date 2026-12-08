@@ -1,0 +1,39 @@
+// Dictation's recording into words, for the apps that record one (the desktop's microphone): the recording a stopped
+// dictation leaves goes to the core's transcription (comma_core dictation.pion) only while the model waits on its words
+// (finishing or transcribing: a cancelled one's is let go), and the words or why there are none step the model's
+// dictation (`DictationEvent::Transcribed`, `TranscribeFailed`): the words go in at the composer's caret, never as a file.
+
+import "comma_app_state"
+import "comma_core"
+import "signals"
+
+///|
+/// The recording (a 16-bit WAV) of the dictation that just stopped: transcribed where the model waits on its words.
+/// Whether it went.
+pub fn Bridge::transcribe_dictation(self : Bridge, wav : Bytes) -> Bool {
+  match signals::untracked(fn() { self.model.more.dictation.get() }) {
+    comma_app_state::Dictation::Finishing(_) | comma_app_state::Dictation::Transcribing => ()
+    _ => return false
+  }
+  let x = self.more
+  x.dictations = x.dictations + 1
+  x.dictating = "dictation-" + x.dictations.to_string()
+  (self.ports.dispatch)(comma_core::CoreCmd::TranscribeDictation(x.dictating, to_imm(wav)))
+  self.again = true
+  true
+}
+
+// The transcription the model waits on, once it is done: its words or why there are none, said to the model once.
+fn Bridge::dictation_from_core(self : Bridge) -> Unit {
+  let x = self.more
+  if x.dictating == "" {
+    return
+  }
+  let ev = match self.ports.core.dictation_transcript(x.dictating) {
+    Some(comma_core::DictationTranscript::Transcribed(t)) => comma_app_state::DictationEvent::Transcribed(t)
+    Some(comma_core::DictationTranscript::TranscribeFailed(why)) => comma_app_state::DictationEvent::TranscribeFailed(why)
+    _ => return
+  }
+  x.dictating = ""
+  self.model_do(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(ev)))
+}

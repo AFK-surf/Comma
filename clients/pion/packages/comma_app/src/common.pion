@@ -225,10 +225,7 @@ pub fn plain_button(
   body : (view::View) -> Unit,
   disabled~ : () -> Bool = fn() { false },
   cursor~ : () -> Option[view::Cursor] = fn() { comma_ui::interactive_cursor() },
+  hover_ground~ : Bool = true,
 ) -> view::View {
-  headless::button(parent, label, fn(_v : view::View) { press() }, disabled~, fn(b : view::View, _h : headless::Button) -> Unit {
-    let _ = b.cursor(view::Live::By(fn() { if disabled() { Some(view::Cursor::NotAllowed) } else { cursor() } }))
-    body(b)
-    comma_ui::ring_node(b, ink=comma_ui::focus_ink_gray())
-  })
+  comma_ui::plain_button_node(parent, label, press, body, disabled~, cursor~, hover_ground~)
 }

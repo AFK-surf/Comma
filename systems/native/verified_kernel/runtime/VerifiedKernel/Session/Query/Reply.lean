@@ -344,6 +344,11 @@ def commaSources (state : Term) : KernelM Term := do
   if others && conversations.length == 1 && !ids.isEmpty then return list ids
   return all
 
+/-- The scope of the current activation: the one derivation that activation,
+installation and the round presentation all read. -/
+def activationCandidate (state : Term) : KernelM Term := do
+  derive state (← commaSources state)
+
 /-- `VisibleReplyScope.equivalent?/2` on args `{left, right}`. Elixir `==` on
 maps is structural and order-independent, and compares numbers by value. -/
 def scopesEquivalent (args : Term) : KernelM Term := do
@@ -364,12 +369,12 @@ def reusableScope (state candidate : Term) : KernelM Term := do
 
 /-- Recheck the source scope when the host returns a newly allocated identity. -/
 def activationStart (state args : Term) : KernelM Term := do
-  let .tuple [minted, sources, sessionId, now] := args | fail "function_clause"
+  let .tuple [minted, sessionId, now] := args | fail "function_clause"
   match ← reusableScope state minted with
   | .tuple [.atom "ok", current] =>
     return .tuple [a "ok", list [], list [], .map [(a "scope", current)]]
   | _ => pure ()
-  match ← derive state sources with
+  match ← activationCandidate state with
   | .tuple [.atom "ok", candidate] =>
     if candidate.isMap && (← scopesEquivalent (.tuple [candidate, minted])).truthy then
       let current ← field state "visible_reply_activation_scope"

@@ -449,3 +449,33 @@ test "P2-330 New task: made from Home with ⌘N, the page stays Home and a toast
   debug_assert(match m.route.get() { comma_app_state::Route::Tasks(_, _, Some(id)) => id == "t-new"; _ => false }, "Open goes to the Task")
   t.dispose()
 }
+
+test "Tasks Split inline composer keeps attachments isolated from Board New task modal" {
+  let shell : Array[comma_app_state::Effect] = []
+  let r = nt_run(NtHold::{ on: false }, shell)
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, None, None)))
+  let (t, _) = nt_window(r)
+  t.click(view::Role::Button, label=comma_app::msg("chat_add_attachment"))
+  let mut pick : Option[comma_app_state::PickFor] = None
+  for e in shell {
+    match e {
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFiles(p)) => pick = Some(p)
+      _ => ()
+    }
+  }
+  match pick {
+    Some(p) => r.b.picked(p, [("split-draft.txt", "fixture".to_bytes())])
+    None => debug_assert(false, "inline picker did not run")
+  }
+  t.run_shown(400.0)
+  let tile = comma_app::msg("ui_ai_remove_attachment", args=[("name", "split-draft.txt")])
+  debug_assert(t.query(view::Role::Button, label=tile) is Some(_), "Split fixture tile shows")
+  r.b.act(comma_app_state::AppAction::SetTasksView(comma_app_state::TasksView::Board))
+  t.run_shown(250.0)
+  debug_assert(t.query(view::Role::Button, label=tile) is None, "inline composer unmounted")
+  t.click(view::Role::Button, label=comma_app::msg("tasks_create_new"))
+  t.run_shown(450.0)
+  debug_assert(t.query(view::Role::Dialog, label=comma_app::msg("station_task_new")) is Some(_), "new Board dialog is open")
+  debug_assert(t.query(view::Role::Button, label=tile) is None, "FRESH_BOARD_FORM_ALREADY_HAS_SPLIT_FILE")
+  t.dispose()
+}

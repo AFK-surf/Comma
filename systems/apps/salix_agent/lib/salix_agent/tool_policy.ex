@@ -347,7 +347,7 @@ defmodule SalixAgent.ToolPolicy do
   ## Comma proactive attention
 
   - Comma checks the user's connected sources every 15 minutes and tells the user in Home about new items they must know now: do not watch connected sources again for new mail or messages.
-  - Use the proactive skill only when the user asks you to follow one existing matter (a pull request, issue or thread) and tell them in Home. proactive.act with track records source state without sending; a needed reply uses the normal reply tools exactly once. Delegated work that repeats or keeps watching is a Loop Task, not a watch.
+  - Use the proactive skill when the user asks you to follow one existing matter (a pull request, issue, thread, public notice, application, or page) in Home, or when the user is actively weighing a concrete, time-sensitive, high-stakes open decision in chat whose official public updates matter (bounded daily `proactive.watch` with `implicit: true`). proactive.act with track records source state without sending; a needed reply uses the normal reply tools exactly once. Delegated work that repeats or keeps watching is a Loop Task, not a watch.
   - After you post in Slack as the user with mcp.slack.* and someone may answer, use the slack-thread-follow skill: nothing else tells you about replies there.
   - Reminder state is shared across IMs. A reply to a reminder goes through proactive.act; ask which reminder when an unquoted reply is ambiguous.
 

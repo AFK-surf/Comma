@@ -378,7 +378,8 @@ async function expectSignedInAs(page: Page, email: string) {
   // Closing the modal already restores the route behind it, so Home may be a
   // no-op press that leaves the hash history untouched at the bare origin.
   await expect(page).toHaveURL(/\/(#\/)?$/);
-  await expect(page.getByTestId("home-responsive-layout")).toBeVisible();
+  await expect(page.getByTestId("home-first-principles")).toBeVisible();
+  await expect(page.getByTestId("floating-router-button")).toBeVisible();
 }
 
 async function installGoogleCredentialStub(

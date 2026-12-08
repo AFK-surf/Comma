@@ -1,0 +1,388 @@
+// Chat's status line and scroll as the React thread has them (ActivityLine.tsx ParticipantStatusSlot,
+// ThreadScrollViewport.tsx, useStickToBottom.ts, useConversationTurnWindow.ts): Back to bottom where every thread
+// shows it; an older page asked for near the top and come in without moving what is read; the newest turn held at the
+// top inset as its reply grows; the status line's 40 kept, its thinking bubble, its stop card and the ways out, its
+// words for a tool call with the seconds it runs, Home's running Task, a new Task's Working, its words changing and
+// shining.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn cas_messages(n : Int, prefix~ : String = "", from_ms~ : Int64 = comma_app_state::fixture_now_ms) -> Array[comma_app_state::Message] {
+  let out : Array[comma_app_state::Message] = []
+  for i in 0..<n {
+    let at = from_ms + i.to_int64() * 60000L
+    if i % 2 == 0 {
+      out.push(comma_app_state::Message::{ id: "\{prefix}u-\{i}", from: "", at_ms: at, parts: [comma_app_state::Part::Said("\{prefix}Question \{i}: how is the release going today?")] })
+    } else {
+      out.push(comma_app_state::Message::{ id: "\{prefix}a-\{i}", from: "Worker", at_ms: at, parts: [comma_app_state::Part::Markdown("\{prefix}Answer \{i}: the build passed.\n\nThe checks ran on every platform and the notes are drafted for review.")] })
+    }
+  }
+  out
+}
+
+fn cas_tester(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0) -> (ui::Tester, Array[view::Scroll]) {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let made : Array[view::Scroll] = []
+  thread_scroll_probe[0] = Some(fn(sc : view::Scroll) { made.push(sc) })
+  router_in_home(m)
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w~, h~, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(800.0)
+  (t, made)
+}
+
+fn cas_done(t : ui::Tester) -> Unit {
+  thread_scroll_probe[0] = None
+  t.dispose()
+}
+
+fn cas_status(thread : String, state : String, issue~ : String = "", wait_tool~ : String = "", started~ : Int64 = 0L) -> comma_app_state::ParticipantStatusFeed {
+  comma_app_state::ParticipantStatusFeed::{ thread, participant_id: "p-1", state, issue, trigger: "", source: "", profile_name: "", reset_at_ms: 0L, updated_ms: 0L, exhaustion_scope: "", loop_wake: false, waiting: false, wait_tool, wait_started_ms: started, working: [] }
+}
+
+fn cas_live(m : comma_app_state::AppModel, lives : Array[comma_app_state::ChatLive]) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatLive(lives))))
+}
+
+fn cas_activity(phase : String, tool : String, target~ : String = "") -> comma_app_state::ActivityFeed {
+  comma_app_state::ActivityFeed::{ phase, status: "running", public: true, summary: "Working", goal: "", target, tool }
+}
+
+fn cas_drawn(t : ui::Tester, words : String) -> Option[view::Drawn] {
+  for d in t.drawn() {
+    if d.words == words && d.alpha > 0.5 {
+      return Some(d)
+    }
+  }
+  None
+}
+
+fn cas_r(r : (Double, Double, Double, Double)) -> String {
+  "(\{r.0}, \{r.1}, \{r.2}, \{r.3})"
+}
+
+fn cas_join(a : Array[comma_app_state::Message], b : Array[comma_app_state::Message]) -> Array[comma_app_state::Message] {
+  let out = a.copy()
+  for x in b {
+    out.push(x)
+  }
+  out
+}
+
+fn cas_effects(m : comma_app_state::AppModel) -> Array[comma_app_state::Effect] {
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  fx
+}
+
+// (a Task's thread open on the board, the Task in progress)
+fn cas_task_model(id : String, msgs : Array[comma_app_state::Message]) -> comma_app_state::AppModel {
+  let task = comma_app_state::TaskItem::{ id, title: "Write the report", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" }
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(id)), tasks=[task])
+  m.act(comma_app_state::AppAction::ChatLoaded(id, msgs))
+  m
+}
+
+test "Chat Scroll: Back to bottom stands centred over a Task's thread, xl above its foot; pressed, the thread is at its foot and it is gone" {
+  let m = cas_task_model("t-long", cas_messages(60))
+  let (t, made) = cas_tester(m)
+  let sc = made[made.length() - 1]
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  t.wheel(area.0 + area.2 * 0.5, area.1 + area.3 * 0.5, -(sc.most() * 0.5))
+  t.run_shown(600.0)
+  let b = t.get(view::Role::Button, label=msg("chat_back_to_bottom")).rect
+  debug_assert((b.0 + b.2 * 0.5 - (area.0 + area.2 * 0.5)).abs() <= 1.0, "centred over the thread: \{cas_r(b)} in \{cas_r(area)}")
+  debug_assert((area.1 + area.3 - (b.1 + b.3) - comma_tokens::space_xl).abs() <= 1.0, "xl above the thread's foot: \{cas_r(b)} in \{cas_r(area)}")
+  t.tap(b.0 + b.2 * 0.5, b.1 + b.3 * 0.5)
+  t.run_shown(800.0)
+  debug_assert((sc.drawn_now() - sc.most()).abs() <= 1.0, "at its foot: at=\{sc.drawn_now()} most=\{sc.most()}")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_back_to_bottom")) is None, "gone at the foot")
+  cas_done(t)
+}
+
+test "Chat Scroll: near its top a Home chat with older history asks for the page before; the page come in over it moves nothing read" {
+  let m = comma_app_state::AppModel::new(tasks=[], chat=cas_messages(50))
+  let fx = cas_effects(m)
+  cas_live(m, [comma_app_state::ChatLive::{ thread: "home", status: None, activity: None, older: true }])
+  let (t, made) = cas_tester(m)
+  let sc = made[made.length() - 1]
+  let asked = fn() { let mut n = 0; for e in fx { if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadOlder("home")) { n += 1 } }; n }
+  debug_assert(asked() == 0, "at its foot it asks for nothing")
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  t.wheel(area.0 + area.2 * 0.5, area.1 + area.3 * 0.5, -(sc.most() + 1000.0))
+  t.run_shown(600.0)
+  debug_assert(sc.drawn_now() <= 240.0, "scrolled to its top: \{sc.drawn_now()}")
+  debug_assert(asked() == 1, "the page before asked for once")
+  let first = "Question 0: how is the release going today?"
+  let y0 = match cas_drawn(t, first) { Some(d) => d.y; None => -1.0 }
+  debug_assert(y0 > 0.0, "its first message shows")
+  // (the page before comes in: 50 older messages over it, still more of them)
+  let older = cas_messages(50, prefix="old-", from_ms=comma_app_state::fixture_now_ms - 100L * 60000L)
+  m.act(comma_app_state::AppAction::ChatLoaded("home", cas_join(older, cas_messages(50))))
+  t.run_shown(600.0)
+  let y1 = match cas_drawn(t, first) { Some(d) => d.y; None => -1.0 }
+  debug_assert((y1 - y0).abs() <= 1.0, "what was read stays where it was: \{y0} -> \{y1}")
+  cas_done(t)
+}
+
+test "Chat Scroll: a sent message's turn is held at the thread's top inset as its reply grows past the window; a width change keeps what is read" {
+  let base = cas_messages(30)
+  let m = comma_app_state::AppModel::new(tasks=[], chat=base)
+  let (t, made) = cas_tester(m)
+  let sc = made[made.length() - 1]
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  // (the person sends; the reply streams in, longer than the window)
+  let sent = comma_app_state::Message::{ id: "u-new", from: "", at_ms: comma_app_state::fixture_now_ms + 40L * 60000L, parts: [comma_app_state::Part::Said("Write the release notes")] }
+  let mut words = "Release notes:"
+  for i in 0..<40 {
+    words = words + "\n\nLine \{i}: a paragraph of the notes, long enough to wrap onto a second line in the column."
+  }
+  let reply = comma_app_state::Message::{ id: "a-new", from: "Worker", at_ms: sent.at_ms + 1000L, parts: [comma_app_state::Part::Markdown(words)] }
+  m.act(comma_app_state::AppAction::ChatLoaded("home", cas_join(base, [sent])))
+  t.run_shown(400.0)
+  m.act(comma_app_state::AppAction::ChatLoaded("home", cas_join(base, [sent, reply])))
+  t.run_shown(800.0)
+  let top = match cas_drawn(t, "Write the release notes") { Some(d) => d.y; None => -1.0 }
+  // (its bubble's top: the words `md + xxs` under it; its stamp `xl` over the bubble)
+  debug_assert(top > area.1, "the sent message shows: \{top}")
+  debug_assert(sc.drawn_now() < sc.most() - 100.0, "held off the foot as the reply runs past the window: at=\{sc.drawn_now()} most=\{sc.most()}")
+  // (the turn's top, its timestamp, at the top inset)
+  let mut stamp_y = -1.0
+  for d in t.drawn() {
+    if d.y < top && d.y > area.1 && d.words.contains(":") && d.words.length() < 24 {
+      stamp_y = d.y
+    }
+  }
+  debug_assert((stamp_y - (area.1 + chat_thread_inset)).abs() <= 1.0, "the newest turn's top at the top inset: \{stamp_y} vs \{area.1 + chat_thread_inset}")
+  // (scrolled up to an older message, the window made narrower: it stays where it was read)
+  t.wheel(area.0 + area.2 * 0.5, area.1 + area.3 * 0.5, -1200.0)
+  t.run_shown(600.0)
+  // (the first message whose top is in sight: what is read; its first line's words, a bubble's or a reply's runs)
+  let said = fn(d : view::Drawn) -> String {
+    if d.words != "" { return d.words }
+    let mut out = ""
+    for r in d.runs {
+      out = out + r.text
+    }
+    out
+  }
+  let message_y = fn(w : String) -> Double {
+    for d in t.drawn() {
+      if said(d) == w && d.alpha > 0.5 {
+        return d.y
+      }
+    }
+    -1.0
+  }
+  let mut read = ""
+  let mut r0 = 100000.0
+  for d in t.drawn() {
+    let w = said(d)
+    if (w.starts_with("Question ") || w.starts_with("Answer ")) && d.y >= area.1 && d.y < r0 {
+      read = w
+      r0 = d.y
+    }
+  }
+  m.act(comma_app_state::AppAction::Resized(960.0, 900.0, 100.0))
+  t.resize(960.0, 900.0)
+  t.run_shown(600.0)
+  let r1 = message_y(read)
+  debug_assert(r0 > 0.0 && (r1 - r0).abs() <= 1.0, "what is read (\{read}) stays as the width changes: \{r0} -> \{r1}")
+  cas_done(t)
+}
+
+test "Chat Activity: Home shows a 40-high thinking bubble as a message goes; a stop for credits becomes an alert card whose Add credits opens Usage & billing" {
+  let sent = comma_app_state::Message::{ id: "u-1", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("Plan the launch")] }
+  let m = comma_app_state::AppModel::new(tasks=[], chat=[sent])
+  let (t, _) = cas_tester(m)
+  let thinking = t.get(view::Role::Status, label=msg("chat_activity_thinking")).rect
+  debug_assert(thinking.3 == comma_tokens::space_5xl, "the thinking bubble is 40 high: \{cas_r(thinking)}")
+  cas_live(m, [comma_app_state::ChatLive::{ thread: "home", status: Some(cas_status("home", "error", issue="insufficient_credits")), activity: None, older: false }])
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Status, label=msg("chat_activity_thinking")) is None, "the stop takes the line")
+  debug_assert(t.query(view::Role::Alert, label=msg("billing_out_of_credits_title")) is Some(_), "an alert card names the stop")
+  t.click(view::Role::Button, label=msg("chat_add_credits"))
+  t.run_shown(400.0)
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::UsageBilling), "Add credits opens Usage & billing")
+  cas_done(t)
+}
+
+test "Chat Activity: a Task's Worker stopped on its model offers Switch model, which opens the models" {
+  let msgs = cas_messages(3)
+  let m = cas_task_model("t-run", msgs)
+  cas_live(m, [comma_app_state::ChatLive::{ thread: "t-run", status: Some(cas_status("t-run", "error", issue="model_unavailable")), activity: None, older: false }])
+  let (t, _) = cas_tester(m)
+  debug_assert(t.query(view::Role::Alert, label=msg("chat_model_unavailable_title")) is Some(_), "the stop's card")
+  t.click(view::Role::Button, label=msg("task_run_switch"))
+  t.run_shown(400.0)
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::Models), "Switch model opens the models")
+  cas_done(t)
+}
+
+test "Chat Activity: a running tool call reads in the reader's words, a search with its words; past five seconds it counts them, each second" {
+  let msgs = cas_messages(3)
+  let m = cas_task_model("t-run", msgs)
+  let live = fn(a : comma_app_state::ActivityFeed, ps : comma_app_state::ParticipantStatusFeed) { cas_live(m, [comma_app_state::ChatLive::{ thread: "t-run", status: Some(ps), activity: Some(a), older: false }]) }
+  live(cas_activity("execution", "web.search", target="pion"), cas_status("t-run", "active"))
+  let (t, _) = cas_tester(m)
+  let search = msg("chat_tool_web_search_target", args=[("target", "pion")])
+  debug_assert(t.query(view::Role::Status, label=search) is Some(_), "the search with its words: \{search}")
+  let now = comma_app_state::fixture_now_ms
+  live(cas_activity("execution", "compute.exec"), cas_status("t-run", "active", wait_tool="compute.exec", started=now - 6000L))
+  t.run_shown(400.0)
+  let at = fn(s : Int) { msg("chat_activity_elapsed_seconds", args=[("label", msg("chat_tool_command")), ("seconds", s.to_string())]) }
+  debug_assert(t.query(view::Role::Status, label=at(6)) is Some(_), "a command six seconds in: \{at(6)}")
+  m.act(comma_app_state::AppAction::Clock(now + 1000L))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Status, label=at(7)) is Some(_), "a second later: \{at(7)}")
+  cas_done(t)
+}
+
+test "Chat Activity: the status line keeps its 40 whether anything shows: working, idle, working again moves nothing in the thread" {
+  let msgs = cas_messages(4)
+  let m = cas_task_model("t-run", msgs)
+  let set = fn(on : Bool) { cas_live(m, [comma_app_state::ChatLive::{ thread: "t-run", status: if on { Some(cas_status("t-run", "active")) } else { None }, activity: None, older: false }]) }
+  set(true)
+  let (t, made) = cas_tester(m, h=500.0)
+  let sc = made[made.length() - 1]
+  let tall = fn() { sc.most() }
+  let busy = tall()
+  set(false)
+  t.run_shown(600.0)
+  debug_assert(t.query(view::Role::Status, label=msg("chat_activity_working")) is None, "idle: nothing on the line")
+  let idle = tall()
+  set(true)
+  t.run_shown(600.0)
+  let again = tall()
+  debug_assert(busy == idle && idle == again, "the thread's height holds: \{busy} \{idle} \{again}")
+  cas_done(t)
+}
+
+test "Chat Activity: a Task's working line sits in the agent bubbles' column, 40 high, its avatar 12 into the column; it breathes and shines" {
+  let msgs = cas_messages(4)
+  let m = cas_task_model("t-run", msgs)
+  cas_live(m, [comma_app_state::ChatLive::{ thread: "t-run", status: Some(cas_status("t-run", "active")), activity: None, older: false }])
+  let (t, _) = cas_tester(m)
+  let line = t.get(view::Role::Status, label=msg("chat_activity_working")).rect
+  debug_assert(line.3 == comma_tokens::space_5xl, "40 high: \{cas_r(line)}")
+  let answer = match cas_drawn(t, "Answer 1: the build passed.") { Some(d) => d.x - 13.0; None => -1.0 }
+  debug_assert((line.0 - answer).abs() <= 0.5, "its bubble's edge is the agent bubbles': \{line.0} vs \{answer}")
+  let mut disc = -1.0
+  for d in t.drawn() {
+    if d.w == comma_tokens::space_3xl && d.h == comma_tokens::space_3xl && d.y >= line.1 && d.y + d.h <= line.1 + line.3 && d.x < line.0 {
+      disc = d.x + d.w * 0.5
+    }
+  }
+  debug_assert((disc - (line.0 - chat_avatar_gutter + 12.0)).abs() <= 0.5, "its avatar's centre 12 into the column: \{disc} vs \{line.0 - chat_avatar_gutter + 12.0}")
+  let before = t.frame_hash()
+  t.run_shown(200.0)
+  debug_assert(t.frame_hash() != before, "it moves (its breath and its shine) 200ms on")
+  cas_done(t)
+}
+
+test "Chat Activity: Home names the Task its Worker runs; after 300ms its card says the title and the latest step; pressed, it opens the Task beside the chat" {
+  let task = comma_app_state::TaskItem::{ id: "t-run", title: "Write the report", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" }
+  let chat = [
+    comma_app_state::Message::{ id: "u-1", from: "", at_ms: comma_app_state::fixture_now_ms - 600000L, parts: [comma_app_state::Part::Said("Write the weekly report")] },
+    comma_app_state::Message::{ id: "a-1", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 599000L, parts: [comma_app_state::Part::Markdown("Started it."), comma_app_state::Part::TaskCard("t-run")] },
+  ]
+  let m = comma_app_state::AppModel::new(tasks=[task], chat~)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskSteps([("t-run", "Reading the sales sheet")]))))
+  let (t, _) = cas_tester(m)
+  let words = msg("chat_activity_worker_task", args=[("title", "Write the report")])
+  let b = t.get(view::Role::Button, label=words).rect
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  t.move_to(b.0 + b.2 * 0.5, b.1 + b.3 * 0.5)
+  let card = "Write the report · Reading the sales sheet"
+  t.run_shown(150.0)
+  debug_assert(cas_drawn(t, card) is None, "no card before 300ms")
+  t.run_shown(350.0)
+  debug_assert(cas_drawn(t, card) is Some(_), "its card: the title and the latest step")
+  t.tap(b.0 + b.2 * 0.5, b.1 + b.3 * 0.5)
+  t.run_shown(400.0)
+  debug_assert(m.sidebar_view().active() == "task:t-run", "pressed, it opens the Task beside the chat")
+  ui::set_pointing(None)
+  cas_done(t)
+}
+
+test "Chat Activity: a new Task's brief shows Working before anyone reports" {
+  let brief = comma_app_state::Message::{ id: "b-1", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown("Brief: write the weekly report from the sales sheet.")] }
+  let m = cas_task_model("t-new", [brief])
+  let (t, _) = cas_tester(m)
+  debug_assert(t.query(view::Role::Status, label=msg("chat_activity_working")) is Some(_), "Working under the brief")
+  cas_live(m, [comma_app_state::ChatLive::{ thread: "t-new", status: Some(cas_status("t-new", "stopped")), activity: None, older: false }])
+  t.run_shown(600.0)
+  debug_assert(t.query(view::Role::Status, label=msg("chat_activity_working")) is None, "a reported status takes it")
+  cas_done(t)
+}
+
+test "Chat Activity: the line's words cross-fade as they change, and a band of light moves across them while work runs" {
+  let msgs = cas_messages(3)
+  let m = cas_task_model("t-run", msgs)
+  let live = fn(a : comma_app_state::ActivityFeed) { cas_live(m, [comma_app_state::ChatLive::{ thread: "t-run", status: Some(cas_status("t-run", "active")), activity: Some(a), older: false }]) }
+  live(comma_app_state::ActivityFeed::{ ..cas_activity("thinking", ""), summary: "Thinking it over" })
+  let (t, _) = cas_tester(m)
+  let search = msg("chat_tool_web_search")
+  live(cas_activity("execution", "web.search"))
+  t.run_shown(60.0)
+  let alpha = fn(w : String) { let mut a = -1.0; for d in t.drawn() { if d.words == w && d.ink != comma_tokens::palette_brand_200 { a = d.alpha } }; a }
+  let old_a = alpha("Thinking it over")
+  let new_a = alpha(search)
+  debug_assert(old_a > 0.0 && old_a < 1.0 && new_a > 0.0 && new_a < 1.0, "both mid-swap: old \{old_a}, new \{new_a}")
+  t.run_shown(400.0)
+  debug_assert(alpha(search) == 1.0, "the new words at rest")
+  // (the band: the words again in light, in a window that moves across them, the frame drawn anew as it goes)
+  let mut lit = false
+  for d in t.drawn() {
+    if d.words == search && d.ink == comma_tokens::palette_brand_200 {
+      lit = true
+    }
+  }
+  debug_assert(lit, "the band of light over the words")
+  let f0 = t.frame_hash()
+  t.run_shown(300.0)
+  debug_assert(t.frame_hash() != f0, "the band moves on")
+  cas_done(t)
+}
+
+test "Chat Activity: Home's thinking bubble becomes the running Task's link as the Router goes idle, and another Task's as the next one runs" {
+  let mk = fn(id : String, title : String, state : comma_app_state::TaskState) { comma_app_state::TaskItem::{ id, title, state, assignee: "", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" } }
+  let chat = [
+    comma_app_state::Message::{ id: "u-1", from: "", at_ms: comma_app_state::fixture_now_ms - 600000L, parts: [comma_app_state::Part::Said("Write the weekly report")] },
+    comma_app_state::Message::{ id: "a-1", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 599000L, parts: [comma_app_state::Part::Markdown("Started them."), comma_app_state::Part::TaskCard("t-1"), comma_app_state::Part::TaskCard("t-2")] },
+  ]
+  let m = comma_app_state::AppModel::new(tasks=[mk("t-1", "Write the report", comma_app_state::TaskState::InProgress), mk("t-2", "Send the summary", comma_app_state::TaskState::Done)], chat~)
+  let home = fn(state : String) { cas_live(m, [comma_app_state::ChatLive::{ thread: "home", status: if state == "" { None } else { Some(cas_status("home", state)) }, activity: None, older: false }]) }
+  home("active")
+  let (t, _) = cas_tester(m)
+  debug_assert(t.query(view::Role::Status, label=msg("chat_activity_working")) is Some(_), "the Router at work: its line, no link")
+  // (the Router done: the bubble is t-1's link, pressed it opens t-1)
+  home("")
+  t.run_shown(600.0)
+  let first = msg("chat_activity_worker_task", args=[("title", "Write the report")])
+  let b1 = t.get(view::Role::Button, label=first).rect
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  t.move_to(b1.0 + b1.2 * 0.5, b1.1 + b1.3 * 0.5)
+  t.run_shown(450.0)
+  debug_assert(cas_drawn(t, "Write the report · " + msg("chat_activity_working")) is Some(_), "its card after 300ms")
+  t.tap(b1.0 + b1.2 * 0.5, b1.1 + b1.3 * 0.5)
+  t.run_shown(400.0)
+  debug_assert(m.sidebar_view().active() == "task:t-1", "it opens the Task it names beside the chat")
+  // (back Home, t-1 done and t-2 running: the bubble is t-2's)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  m.act(comma_app_state::AppAction::TasksLoaded([mk("t-1", "Write the report", comma_app_state::TaskState::Done), mk("t-2", "Send the summary", comma_app_state::TaskState::InProgress)]))
+  t.run_shown(600.0)
+  let second = msg("chat_activity_worker_task", args=[("title", "Send the summary")])
+  debug_assert(t.query(view::Role::Button, label=first) is None, "the first Task's link gone")
+  let b2 = t.get(view::Role::Button, label=second).rect
+  t.tap(b2.0 + b2.2 * 0.5, b2.1 + b2.3 * 0.5)
+  t.run_shown(400.0)
+  debug_assert(m.sidebar_view().active() == "task:t-2", "the next Task's link opens it beside the chat")
+  ui::set_pointing(None)
+  cas_done(t)
+}

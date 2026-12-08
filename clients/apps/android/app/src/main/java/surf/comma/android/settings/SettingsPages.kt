@@ -501,7 +501,7 @@ internal class ProfilePage(private val ctx: SettingsContext) : SettingsPage {
     private val change = SettingsRow(activity, R.drawable.ic_composer_photo, activity.getString(R.string.settings_avatar_choose))
     private val remove = SettingsRow(activity, R.drawable.ic_settings_trash, activity.getString(R.string.settings_avatar_remove),
         tint = R.color.token_text_error_primary)
-    private val name = SettingsRow(activity, R.drawable.ic_settings_edit, activity.getString(R.string.settings_name))
+    private val name = SettingsRow(activity, null, activity.getString(R.string.settings_name))
     private val email = SettingsRow(activity, null, activity.getString(R.string.settings_email))
 
     init {
@@ -517,7 +517,6 @@ internal class ProfilePage(private val ctx: SettingsContext) : SettingsPage {
         remove.onClick { ctx.account.removeAvatar() }
         layout.section(SettingsSection(activity, activity.getString(R.string.settings_avatar)).add(change).add(remove))
         name.id = R.id.settings_name
-        name.detail(activity.getString(R.string.settings_name_description))
         name.onClick {
             NameDialog(activity, ctx.account.state.value.profile?.name ?: ctx.displayName()) { ctx.account.rename(it) }.show()
         }

@@ -41,6 +41,10 @@ import {
   usePeopleEnabledState,
   useWorkspacePreference,
 } from "../activeWorkspace";
+import {
+  peopleSidebarHost,
+  useOptionalRegisterChatSidebarHost,
+} from "../chat-sidebar/ChatSidebarContext";
 import { useNearbyPeople } from "../nearby/useNearbyPeople";
 import { commaInboxConversationRailWidth } from "../shellGeometry";
 import { useNewTaskDialog } from "../tasks/station/NewTaskDialogContext";
@@ -67,6 +71,14 @@ type Pane =
       emails?: readonly string[];
       byEmail?: true;
     };
+
+/** A new Task together to start, with the people (ids) and addresses `with` names. */
+function startPane(handed: string | undefined): Pane {
+  const entries = (handed ?? "").split(",").filter(Boolean);
+  const emails = entries.filter((entry) => entry.includes("@"));
+  const ids = entries.filter((entry) => !entry.includes("@"));
+  return { kind: "start", with: ids, ...(emails.length > 0 ? { emails } : {}) };
+}
 
 /**
  * People: the people the account works with, and doing something with them.
@@ -97,19 +109,36 @@ export function PeopleRoute() {
     person?: string;
   };
   const handed = search.with;
-  const [pane, setPane] = useState<Pane>(() => {
-    if (handed || search.together) {
-      const entries = (handed ?? "").split(",").filter(Boolean);
-      const emails = entries.filter((entry) => entry.includes("@"));
-      const ids = entries.filter((entry) => !entry.includes("@"));
-      return {
-        kind: "start",
-        with: ids,
-        ...(emails.length > 0 ? { emails } : {}),
-      };
-    }
-    return search.person ? { kind: "person", id: search.person } : { kind: "none" };
-  });
+  const [pane, setPane] = useState<Pane>(() =>
+    handed || search.together
+      ? startPane(handed)
+      : search.person
+        ? { kind: "person", id: search.person }
+        : { kind: "none" }
+  );
+  // Handed a new Task together while People already shows (a done Task's "same people" in the sidebar, the New task
+  // window): that Task to start.
+  const startKey =
+    handed || search.together ? `${handed ?? ""}|${search.together ?? ""}` : undefined;
+  const lastStartKey = useRef(startKey);
+  useEffect(() => {
+    if (startKey === lastStartKey.current) return;
+    lastStartKey.current = startKey;
+    if (startKey !== undefined) setPane(startPane(handed));
+  }, [handed, startKey]);
+  // A person's Tasks open in the shell's right sidebar, beside People, on a host of this Workspace's.
+  useOptionalRegisterChatSidebarHost(prefer ? peopleSidebarHost(prefer) : undefined);
+  // The person shown is in the address, so coming back from a Task (or reloading) shows them again.
+  const openPerson = (id: string) => {
+    setPane({ kind: "person", id });
+    if (search.person !== id)
+      void navigate({ to: "/people", search: { person: id }, replace: true });
+  };
+  const openNone = () => {
+    setPane({ kind: "none" });
+    if (search.person || search.with || search.together)
+      void navigate({ to: "/people", replace: true });
+  };
   // Reset right-hand detail pane and search params when switching workspaces so stale domain data is never kept open.
   const prevWorkspaceRef = useRef<string | undefined>(prefer);
   useEffect(() => {
@@ -150,11 +179,10 @@ export function PeopleRoute() {
         everyone={startable}
         initialEmails={pane.emails ?? []}
         isTeamWorkspace={isTeamWorkspace}
-        onCancel={() =>
-          setPane(
-            together[0] ? { kind: "person", id: together[0].id } : { kind: "none" }
-          )
-        }
+        onCancel={() => {
+          if (together[0]) openPerson(together[0].id);
+          else openNone();
+        }}
         byEmail={!isTeamWorkspace && pane.byEmail === true}
         onChange={(ids) =>
           setPane((prev) =>
@@ -258,7 +286,7 @@ export function PeopleRoute() {
               onSelectionChange={(keys) => {
                 if (keys === "all") return;
                 const [id] = [...keys];
-                if (id !== undefined) setPane({ kind: "person", id: String(id) });
+                if (id !== undefined) openPerson(String(id));
               }}
               selectedKeys={open ? [open.id] : []}
               selectionMode="single"

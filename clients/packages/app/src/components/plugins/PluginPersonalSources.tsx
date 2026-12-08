@@ -373,7 +373,15 @@ function sourceSubtitle(
     }
     if (parts.length > 0) return parts.join(" · ");
   }
-  if (source.state === "ready") return messages.plugins_personal_source_ready();
+  if (source.state === "ready") {
+    const labels = source.accountLabels
+      ?.map((label) => label.trim())
+      .filter((label) => label.length > 0);
+    if (labels && labels.length > 0) {
+      return `${messages.plugins_personal_source_ready()} · ${labels.join(", ")}`;
+    }
+    return messages.plugins_personal_source_ready();
+  }
   if (source.state === "needs_confirmation")
     return messages.plugins_personal_source_needs_confirmation();
   if (source.state === "needs_reauthorization") {

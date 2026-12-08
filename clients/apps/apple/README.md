@@ -155,11 +155,32 @@ Run `ChatImageUITests` in the gesture fixture for native media identity, mixed p
 A message's Select Text puts Share as Image in the edit menu. It opens the selection as the desktop's share card:
 the selection in ink, about two lines of the text before and after it fading into the page, the Task's title, and the
 App Store and Google Play codes. A selection of more than 600 visible characters shows a toast and stays selected.
-The action opens the system share sheet with the PNG, which Copy and Save Image take as a picture.
+The action opens the system share sheet with the PNG, which Copy and Save Image take as a picture, over a blurred
+backdrop with a floating preview card above the sheet. On compact widths (candybar iPhone, iPhone Duo cover portrait,
+and iPad compact Split View), the sheet hosts `UIActivityViewController` inside a native `.pageSheet`
+(`UISheetPresentationController` with `[.medium(), .large()]` detents) so it slides in and out from the bottom edge
+across iOS 18–27, while the preview mounts inside the sheet's `presentationController.containerView` directly below
+`presentedView` (with a safe fallback to the overlay view if UIKit's presentation hierarchy changes), keeping the card
+undimmed and scrollable while `.large` expansion and secondary sheets layer above it; in compact-height landscape
+(`verticalSizeClass == .compact`, including Pro Max landscape) the floating preview hides so the full-height landscape
+sheet stands unobstructed; on regular×regular layouts (iPhone Duo unfolded and iPad) it stays below the popover with
+`passthroughViews`, splitting card and popover side-by-side across the vertical hinge in wide/landscape layouts
+(`usableWidth >= 700 pt`) and stacking the card above the horizontal hinge in portrait/laptop layouts while respecting
+Duo's leading/trailing vertical status column, and synchronizing `.pageSheet` ↔ `.popover` live across size-class
+changes. On phones with a Dynamic Island, the card emerges from and retracts into
+the island along a tapered, elastically stretched genie warp drawn by a runtime-compiled Metal `CAMetalLayer` shader
+(`ShareCardGenieRenderer`, needing no build-time Metal Toolchain) while an aligned black capsule briefly pulses wider and
+springs back in sync with the card and share sheet (an intentional exception to `clients/AGENTS.md` rule 5: the physical
+Dynamic Island occludes the emergence slit, so the card emerges at full opacity rather than fading in); on iPhone Duo and
+iPad (no top Dynamic Island) the card warps cleanly from the top edge above its column without a capsule pulse; Reduce
+Motion replaces the warp and pulse with a fade. Long cards keep a readable width inside a bounded rounded viewport above
+the sheet and scroll vertically in place with paper edge fades instead of shrinking into a thin strip. Extreme multi-line
+selections scale down strictly within `ShareCardRenderer.maxPixelHeight` while expanding or stacking the QR footer as
+needed so both store codes stay decodable, and normal cards keep integer scales.
 The app asks for no access. Save Image asks for add-only Photos access through the system (`NSPhotoLibraryAddUsageDescription`).
 
-Run `ShareCardTests` for the text rules, line breaks and the rendered card, whose two codes are read back.
-Run `MessageTextSelectionUITests` in the gesture fixture for the edit menu and the share sheet's Copy and Save Image.
+Run `ShareCardTests` for the text rules, line breaks, preview layout, genie motion curves, extreme-height bounds, and the rendered card, whose two codes are read back.
+Run `MessageTextSelectionUITests` in the gesture fixture for the edit menu, floating preview card, long-card scrolling, and the share sheet's Copy and Save Image.
 
 ## Mini Apps
 

@@ -1,19 +1,55 @@
 // What a message takes from outside the composer's picker: a picture or files pasted from the system's clipboard
-// (clipboard.pion) and files let go on the window (drops.pion). The same bounds as the core's for an attachment
-// (`clients/packages/core` MAX_ATTACHMENTS_PER_MESSAGE, the 10 MB the API takes: comma_bridge `upload_words`): each
-// file at most `ATTACH_FILE_MAX` bytes, at most `ATTACH_FILES_MAX` on one message counting those already on it. A
+// (clipboard.pion) and files let go on the window (drops.pion). The same bounds as React's for an upload
+// (`clients/packages/chat-contract` `chatAttachmentUploadLimit`, `chatAttachmentUploadMaxBytes`: the 10,000,000 bytes
+// the API takes, decimal): each file at most `ATTACH_FILE_MAX` bytes, at most `ATTACH_FILES_MAX` on one message counting
+// those already on it. A picture past the bounds is made to fit first, as React's composer does (`fit_image`). A
 // folder's own entry, an empty file and one past the bounds are refused, each with its reason; the rest keep their
 // order.
+//
+// Making a picture fit takes up to a second: where the app has a files worker (`install_files`, the desktop's) it is done
+// there, the files on their way shown as tiles meanwhile, and what is taken goes to the composer it was let go on or
+// pasted into, whichever is open by then (`take_files`). The same thread reads the Office files previewed (comma_app
+// office_preview.pion), one thing at a time: Invar's PNG reader keeps a table of its own, so no two threads read pictures.
+//
+// What a desktop pick of files on this computer takes (`admit_pick`) follows Electron's picker
+// (`apps/electron/src/main/modules/local-files/picker.ts` `pickForChat`, `routesByLocalPath`; the draft's room:
+// `packages/core/src/chat/model/attachmentQuota.ts` `pickQuota`): pictures upload; an archive, a disk image, a file past
+// the upload bound or of a type the server does not take is named by its path where the conversation reads paths on
+// this computer; the rest are local files the core uploads in parts.
 
 import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_protocol"
+import "pixels"
+import "signals"
+import "ui"
 
 ///|
-/// The most bytes one attached file has (10 MB).
-pub let ATTACH_FILE_MAX : Int = 10485760
+/// The most bytes one uploaded file has: 10,000,000 (decimal, the API's).
+pub let ATTACH_FILE_MAX : Int = 10000000
 
 ///|
-/// The most files one message carries.
+/// The most uploads one message carries.
 pub let ATTACH_FILES_MAX : Int = 8
+
+///|
+/// The most local files (named by their path, or kept to upload in parts) one draft carries.
+pub let LOCAL_FILES_MAX : Int = 50
+
+///|
+/// The most bytes of local files kept to upload in parts on one draft (1 GiB); a file named by its path counts none.
+pub let LOCAL_FILES_TOTAL_MAX : Int64 = 1073741824L
+
+///|
+/// The longest path a message line names.
+pub let LOCAL_PATH_MAX_LENGTH : Int = 4096
+
+///|
+/// What the server reads back as an image (`Comma.GroupFiles`): its longest edge and its pixels.
+pub let IMAGE_EDGE_MAX : Int = 4096
+
+pub let IMAGE_PIXELS_MAX : Int = 16777216
 
 ///|
 /// Why a file was left out.
@@ -36,24 +72,192 @@ pub struct Admission {
   pub refused : Array[Refusal]
 }
 
+// Where `.` last is in `s` (-1 none).
+fn last_dot(s : String) -> Int {
+  let mut i = s.length() - 1
+  while i >= 0 {
+    if s.slice(i, i + 1) == "." {
+      return i
+    }
+    i = i - 1
+  }
+  -1
+}
+
+fn ext_of(name : String) -> String {
+  let lower = comma_protocol::ascii_lower(name)
+  let dot = last_dot(lower)
+  if dot < 0 { "" } else { lower.slice(dot, lower.length()) }
+}
+
 ///|
-/// `files` admitted onto a message that holds `already` attachments.
+/// A picture the server takes as an image (React's `CHAT_UPLOAD_IMAGE_EXTENSIONS`).
+pub fn is_upload_image(name : String) -> Bool {
+  let e = ext_of(name)
+  e == ".gif" || e == ".jpeg" || e == ".jpg" || e == ".png" || e == ".webp"
+}
+
+///|
+/// `fit` scaled, never under one pixel (React's `draw`: `Math.floor`).
+fn scaled(n : Int, fit : Double) -> Int {
+  let v = (n.to_double() * fit).floor().to_int()
+  if v < 1 { 1 } else { v }
+}
+
+// The picture (straight RGBA) drawn at `w` × `h`, premultiplied.
+fn drawn(sw : Int, sh : Int, px : FixedArray[Byte], w : Int, h : Int) -> FixedArray[Byte] {
+  let c = pixels::Canvas::new(w, h)
+  c.draw(sw, sh, px, (0, 0, sw, sh), (0.0, 0.0, w.to_double(), h.to_double()), premultiplied=false)
+  c.pixels()
+}
+
+// Premultiplied pixels as straight ones (a PNG's).
+fn unpremultiplied(px : FixedArray[Byte]) -> FixedArray[Byte] {
+  let out = FixedArray::make(px.length(), 0.to_byte())
+  let mut i = 0
+  while i + 3 < px.length() {
+    let a = px[i + 3].to_int()
+    for c in 0..<3 {
+      let v = px[i + c].to_int()
+      out[i + c] = (if a == 0 { 0 } else if a == 255 { v } else { (v * 255 + a / 2) / a }).to_byte()
+    }
+    out[i + 3] = px[i + 3]
+    i = i + 4
+  }
+  out
+}
+
+// Premultiplied pixels over white (what a JPEG of a picture that is not opaque shows).
+fn over_white(px : FixedArray[Byte]) -> FixedArray[Byte] {
+  let out = FixedArray::make(px.length(), 0.to_byte())
+  let mut i = 0
+  while i + 3 < px.length() {
+    let a = px[i + 3].to_int()
+    for c in 0..<3 {
+      let v = px[i + c].to_int() + 255 - a
+      out[i + c] = (if v > 255 { 255 } else { v }).to_byte()
+    }
+    out[i + 3] = 255.to_byte()
+    i = i + 4
+  }
+  out
+}
+
+fn renamed(name : String, ext : String) -> String {
+  let dot = last_dot(name)
+  (if dot < 0 { name } else { name.slice(0, dot) }) + ext
+}
+
+fn decoded(name : String, b : Bytes) -> Option[(Int, Int, FixedArray[Byte])] {
+  let e = ext_of(name)
+  if e == ".png" {
+    pixels::decode_png(b)
+  } else if e == ".jpg" || e == ".jpeg" {
+    pixels::decode_jpeg(b)
+  } else if e == ".webp" {
+    pixels::decode_webp(b)
+  } else {
+    None
+  }
+}
+
+// Whether `b` is a picture past the bounds, by its header alone (nothing decoded).
+fn wants_fitting(name : String, b : Bytes) -> Bool {
+  if !is_upload_image(name) || ext_of(name) == ".gif" {
+    return false
+  }
+  match pixels::image_size(b) {
+    Some((w, h)) => b.length() > ATTACH_FILE_MAX || w > IMAGE_EDGE_MAX || h > IMAGE_EDGE_MAX || w.to_int64() * h.to_int64() > IMAGE_PIXELS_MAX.to_int64()
+    None => b.length() > ATTACH_FILE_MAX
+  }
+}
+
+///|
+/// A picture the server would refuse or could not read back, made to fit (React's `fitImageAttachment`): scaled down
+/// to `IMAGE_EDGE_MAX` on its longest edge and `IMAGE_PIXELS_MAX` pixels; a PNG stays one when that is within
+/// `ATTACH_FILE_MAX` bytes, else a JPEG (quality 85), smaller at each step (1, 0.75, 0.5, 0.35, 0.25) until it is. React
+/// keeps a picture that is not opaque as a WebP; no WebP encoder is here, so it goes over white as a JPEG. Any other
+/// file, a GIF (only its first frame would stay), and a picture that does not decode or shrink enough, as it is; given up
+/// (as it is too) once `gone`.
+pub fn fit_image(name : String, b : Bytes, gone~ : () -> Bool = fn() { false }) -> (String, Bytes) {
+  if !wants_fitting(name, b) {
+    return (name, b)
+  }
+  let (sw, sh, px) = match decoded(name, b) {
+    Some(d) => d
+    None => return (name, b)
+  }
+  if sw <= 0 || sh <= 0 {
+    return (name, b)
+  }
+  let longest = if sw > sh { sw } else { sh }
+  let mut fit = 1.0
+  let by_edge = IMAGE_EDGE_MAX.to_double() / longest.to_double()
+  if by_edge < fit {
+    fit = by_edge
+  }
+  let by_pixels = (IMAGE_PIXELS_MAX.to_double() / (sw.to_double() * sh.to_double())).sqrt()
+  if by_pixels < fit {
+    fit = by_pixels
+  }
+  if fit >= 1.0 && b.length() <= ATTACH_FILE_MAX {
+    return (name, b)
+  }
+  let w = scaled(sw, fit)
+  let h = scaled(sh, fit)
+  let at_fit = drawn(sw, sh, px, w, h)
+  if ext_of(name) == ".png" {
+    let png = pixels::png(w, h, unpremultiplied(at_fit))
+    if png.length() <= ATTACH_FILE_MAX {
+      return (renamed(name, ".png"), png)
+    }
+  }
+  for scale in [1.0, 0.75, 0.5, 0.35, 0.25] {
+    if gone() {
+      break
+    }
+    let sw2 = scaled(sw, fit * scale)
+    let sh2 = scaled(sh, fit * scale)
+    let step = if scale == 1.0 { at_fit } else { drawn(sw, sh, px, sw2, sh2) }
+    let jpeg = pixels::jpeg(sw2, sh2, over_white(step), quality=85)
+    if jpeg.length() <= ATTACH_FILE_MAX {
+      return (renamed(name, ".jpg"), jpeg)
+    }
+  }
+  (name, b)
+}
+
+///|
+/// `files` admitted onto a message that holds `already` attachments: each picture first made to fit (`fit_image`).
 pub fn admit_files(already : Int, files : Array[(String, Bytes)]) -> Admission {
+  let fitted : Array[(String, Bytes)] = []
+  for f in files {
+    fitted.push(fit_image(f.0, f.1))
+  }
+  admit_fitted(already, fitted)
+}
+
+// As `admit_files`, the pictures made to fit already.
+fn admit_fitted(already : Int, files : Array[(String, Bytes)]) -> Admission {
   let taken : Array[(String, Bytes)] = []
   let refused : Array[Refusal] = []
   let mut count = if already < 0 { 0 } else { already }
   for f in files {
-    let (name, bytes) = f
-    if name.ends_with("/") {
-      refused.push(Refusal::Folder(name))
-    } else if bytes.length() == 0 {
-      refused.push(Refusal::Empty(name))
-    } else if bytes.length() > ATTACH_FILE_MAX {
-      refused.push(Refusal::TooLarge(name, bytes.length()))
+    let (n, bytes) = f
+    if n.ends_with("/") {
+      refused.push(Refusal::Folder(n))
+      continue
+    }
+    if bytes.length() == 0 {
+      refused.push(Refusal::Empty(n))
+      continue
+    }
+    if bytes.length() > ATTACH_FILE_MAX {
+      refused.push(Refusal::TooLarge(n, bytes.length()))
     } else if count >= ATTACH_FILES_MAX {
-      refused.push(Refusal::TooMany(name))
+      refused.push(Refusal::TooMany(n))
     } else {
-      taken.push(f)
+      taken.push((n, bytes))
       count = count + 1
     }
   }
@@ -87,4 +291,496 @@ pub fn refusal_words(refused : Array[Refusal]) -> String {
     parts.push(comma_app::en_zh(other.to_string() + " empty or a folder", other.to_string() + " 个为空或是文件夹"))
   }
   comma_app::en_zh("Not attached: ", "未添加：") + parts.join(comma_app::en_zh(", ", "，"))
+}
+
+// ---- files taken onto a message, the pictures made to fit off the render thread ----
+
+///|
+/// What the files worker is asked: a picture made to fit (its id, name and bytes; let go of where the last is not 0), an
+/// Office file read.
+pub enum FilesCmd {
+  Fit(Int, String, String, AtomicInt)
+  ReadOffice(Int, comma_app::OfficeAsk)
+}
+
+///|
+/// What it says: a picture's name and bytes ("" as they were), an Office file as read.
+pub enum FilesEv {
+  Fitted(Int, String, String)
+  OfficeRead(Int, comma_app::OfficeSaid)
+}
+
+///|
+/// The files worker's step (its own thread): what is asked comes whole and goes back whole, nothing of the render thread's
+/// is touched.
+pub fn files_step(cmd : FilesCmd, emit : (FilesEv) -> Unit) -> Unit {
+  match cmd {
+    FilesCmd::Fit(id, name, data, gone) => {
+      if gone.load() != 0 {
+        emit(FilesEv::Fitted(id, name, ""))
+        return
+      }
+      let raw = data.to_bytes()
+      let (n, b) = fit_image(name, raw, gone=fn() { gone.load() != 0 })
+      emit(FilesEv::Fitted(id, n, if physical_equal(b, raw) { "" } else { b.to_string() }))
+    }
+    FilesCmd::ReadOffice(id, ask) => emit(FilesEv::OfficeRead(id, ask.read()))
+  }
+}
+
+// A file on its way onto a message: waiting for the worker, with it, or ready to go.
+#derive(Eq)
+enum FilePhase {
+  FileWaits
+  FileFitting
+  FileReady
+}
+
+struct TakenFile {
+  id : Int
+  size : Int64
+  mut name : String
+  mut bytes : Bytes
+  mut phase : FilePhase
+  gone : AtomicInt
+}
+
+// What was let go or pasted at once, for `thread`'s message in `workspace`: its files still to go, in their order, how
+// many went on another message than the one open and what was refused; `ended` told once none is left.
+struct TakenBatch {
+  thread : String
+  workspace : String
+  files : Array[TakenFile]
+  refused : Array[Refusal]
+  mut attached : Bool
+  mut apart : Int
+  ended : (Bool, Array[Refusal]) -> Unit
+}
+
+///|
+/// The render thread's side of the files worker.
+pub struct FilesHost {
+  bridge : comma_bridge::Bridge
+  worker : ui::Worker[FilesCmd, FilesEv]
+  batches : Array[TakenBatch]
+  asks : Map[Int, (comma_app::OfficeSaid) -> Unit]
+  mut next : Int
+  mut fitting : Bool
+  mut hook : Int
+}
+
+let files_hosts : Array[FilesHost] = []
+
+///|
+/// The files worker `worker` (its loop `files_step`) taken for `bridge`'s app: pictures past the bounds are made to fit and
+/// Office files read on it from now on.
+pub fn install_files(bridge : comma_bridge::Bridge, worker : ui::Worker[FilesCmd, FilesEv]) -> FilesHost {
+  let h = FilesHost::{ bridge, worker, batches: [], asks: Map::new(), next: 0, fitting: false, hook: 0 }
+  worker.bind(fn(ev : FilesEv) { h.heard(ev) })
+  h.hook = ui::on_before_frame(fn() { h.tick() })
+  comma_app::on_preparing_let_go(fn(key : String) { h.let_go(key) })
+  comma_app::set_office_reader(Some(fn(ask : comma_app::OfficeAsk, told : (comma_app::OfficeSaid) -> Unit) {
+    h.next = h.next + 1
+    h.asks.set(h.next, told)
+    if !h.worker.send(FilesCmd::ReadOffice(h.next, ask)) {
+      h.asks.remove(h.next)
+      told(comma_app::OfficeSaid::UnreadSaid(false))
+    }
+  }))
+  files_hosts.clear()
+  files_hosts.push(h)
+  h
+}
+
+///|
+/// The worker let go (the window closed): what is under way is given up.
+pub fn FilesHost::close(self : FilesHost) -> Unit {
+  for b in self.batches {
+    for f in b.files {
+      f.gone.store(1)
+    }
+  }
+  self.batches.clear()
+  self.asks.clear()
+  self.say()
+  files_hosts.clear()
+  comma_app::set_office_reader(None)
+  ui::remove_before_frame(self.hook)
+  self.worker.close()
+}
+
+///|
+/// `files` let go on the window or pasted, taken onto the open composer's message within its bounds; `ended` told whether
+/// any went on it and what was refused: at once, or, where a picture is made to fit first on the files worker, once the
+/// last of them is there.
+pub fn take_files(bridge : comma_bridge::Bridge, files : Array[(String, Bytes)], ended : (Bool, Array[Refusal]) -> Unit) -> Unit {
+  let m = bridge.model
+  let mut fits = true
+  for f in files {
+    fits = fits && !wants_fitting(f.0, f.1)
+  }
+  if fits || files_hosts.length() == 0 {
+    let a = admit_files(signals::untracked(fn() { m.attachments_for(m.thread_now()) }).length(), files)
+    if a.taken.length() > 0 {
+      bridge.picked(comma_app_state::PickFor::PickAttach, a.taken)
+    }
+    ended(a.taken.length() > 0, a.refused)
+    return
+  }
+  let h = files_hosts[0]
+  let batch = TakenBatch::{ thread: m.thread_now(), workspace: h.workspace(), files: [], refused: [], attached: false, apart: 0, ended }
+  for f in files {
+    h.next = h.next + 1
+    batch.files.push(TakenFile::{ id: h.next, size: f.1.length().to_int64(), name: f.0, bytes: f.1, phase: if wants_fitting(f.0, f.1) { FilePhase::FileWaits } else { FilePhase::FileReady }, gone: AtomicInt::new(0) })
+  }
+  h.batches.push(batch)
+  h.say()
+  h.send_next()
+  ui::wake_after(1.0)
+}
+
+fn FilesHost::workspace(self : FilesHost) -> String {
+  signals::untracked(fn() { self.bridge.model.ui.workspace_id.get() })
+}
+
+fn preparing_key(id : Int) -> String {
+  "preparing-" + id.to_string()
+}
+
+// The files on their way told to the composers.
+fn FilesHost::say(self : FilesHost) -> Unit {
+  let out : Array[comma_app::PreparingFile] = []
+  for b in self.batches {
+    for f in b.files {
+      if !f.name.ends_with("/") && f.size > 0L {
+        out.push(comma_app::PreparingFile::{ thread: b.thread, key: preparing_key(f.id), name: f.name, size: f.size })
+      }
+    }
+  }
+  comma_app::set_preparing_files(out)
+}
+
+// The next picture to the worker, one at a time: an Office file opened meanwhile waits for one of them at most, and one let
+// go of is never sent.
+fn FilesHost::send_next(self : FilesHost) -> Unit {
+  if self.fitting {
+    return
+  }
+  for b in self.batches {
+    for f in b.files {
+      if f.phase == FilePhase::FileWaits {
+        f.phase = FilePhase::FileFitting
+        self.fitting = self.worker.send(FilesCmd::Fit(f.id, f.name, f.bytes.to_string(), f.gone))
+        if !self.fitting {
+          f.phase = FilePhase::FileReady
+        }
+        return
+      }
+    }
+  }
+}
+
+fn FilesHost::heard(self : FilesHost, ev : FilesEv) -> Unit {
+  match ev {
+    FilesEv::OfficeRead(id, said) =>
+      match self.asks.get(id) {
+        Some(told) => {
+          self.asks.remove(id)
+          told(said)
+        }
+        None => ()
+      }
+    FilesEv::Fitted(id, name, data) => {
+      self.fitting = false
+      for b in self.batches {
+        for f in b.files {
+          if f.id == id {
+            if data != "" {
+              f.name = name
+              f.bytes = data.to_bytes()
+            }
+            f.phase = FilePhase::FileReady
+          }
+        }
+      }
+      self.send_next()
+      ui::wake_after(1.0)
+    }
+  }
+}
+
+// A file's tile taken away while it was on its way.
+fn FilesHost::let_go(self : FilesHost, key : String) -> Unit {
+  for b in self.batches {
+    let keep : Array[TakenFile] = []
+    for f in b.files {
+      if preparing_key(f.id) == key {
+        f.gone.store(1)
+      } else {
+        keep.push(f)
+      }
+    }
+    b.files.clear()
+    b.files.extend(keep)
+  }
+  self.say()
+  ui::wake_after(1.0)
+}
+
+// Before each frame: what is ready goes on its message, a file a frame and in its order; what was for another account's or
+// workspace's message by now is let go of.
+fn FilesHost::tick(self : FilesHost) -> Unit {
+  if self.batches.length() == 0 {
+    return
+  }
+  let m = self.bridge.model
+  let signed_out = signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Login
+  let left : Array[TakenBatch] = []
+  let done : Array[TakenBatch] = []
+  let mut moved = false
+  for b in self.batches {
+    if signed_out || b.workspace != self.workspace() {
+      for f in b.files {
+        f.gone.store(1)
+      }
+      continue
+    }
+    if !moved && b.files.length() > 0 && b.files[0].phase == FilePhase::FileReady {
+      moved = true
+      let rest = b.files.copy()
+      b.files.clear()
+      for i, f in rest {
+        if i == 0 { self.attach(b, f) } else { b.files.push(f) }
+      }
+    }
+    if b.files.length() == 0 { done.push(b) } else { left.push(b) }
+  }
+  self.batches.clear()
+  self.batches.extend(left)
+  self.say()
+  for b in done {
+    (b.ended)(b.attached, b.refused)
+  }
+  if moved && left.length() > 0 {
+    ui::wake_after(1.0)
+  }
+}
+
+fn FilesHost::attach(self : FilesHost, b : TakenBatch, f : TakenFile) -> Unit {
+  let m = self.bridge.model
+  let a = admit_fitted(signals::untracked(fn() { m.attachments_for(b.thread) }).length() + b.apart, [(f.name, f.bytes)])
+  b.refused.extend(a.refused)
+  if a.taken.length() == 0 {
+    return
+  }
+  b.attached = true
+  if m.thread_now() == b.thread {
+    self.bridge.picked(comma_app_state::PickFor::PickAttach, a.taken)
+  } else {
+    // (another page is open by now: onto the message it was for all the same)
+    b.apart = b.apart + 1
+    self.bridge.attach(b.thread, [(preparing_key(f.id), a.taken[0].0, a.taken[0].1)], false)
+  }
+}
+
+// ---- a desktop pick of files on this computer (Electron's picker) ----
+
+///|
+/// How a pick for a conversation takes the files that are not pictures (`ChatLocalPathMode`): `PathsNone` uploads
+/// all; `PathsRouted` names by their path those the server does not take well (a Salix conversation, this computer
+/// connected to the workspace); `PathsAllNonImages` names every one (a Task this computer's station runs).
+#derive(Eq)
+pub enum LocalPathMode {
+  PathsNone
+  PathsRouted
+  PathsAllNonImages
+}
+
+// Files a Salix conversation takes as they are, uploaded, within the upload bound (picker.ts
+// `CHAT_UPLOADED_EXTENSIONS`: the server's list less the images and `.zip`).
+let UPLOADED_EXTENSIONS : Array[String] = [
+  ".md", ".markdown", ".txt", ".csv", ".tsv", ".json", ".jsonl", ".xml", ".yaml", ".yml", ".toml", ".html", ".htm", ".log",
+  ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".svg", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg",
+  ".mp4", ".mov", ".m4v", ".webm",
+]
+
+// Archives, disk images and installers (picker.ts `CHAT_ARCHIVE_PATTERN`), named by their path at any size: the agent
+// unpacks them where they are.
+let ARCHIVE_SUFFIXES : Array[String] = [
+  ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".zip", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz", ".zst",
+  ".tzst", ".7z", ".rar", ".dmg", ".pkg", ".iso", ".apk", ".ipa",
+]
+
+///|
+/// An archive, disk image or installer.
+pub fn is_archive(name : String) -> Bool {
+  let lower = comma_protocol::ascii_lower(name)
+  for s in ARCHIVE_SUFFIXES {
+    if lower.ends_with(s) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Whether a pick in `mode` names a file that is not a picture by its path (picker.ts `routesByLocalPath`): every one
+/// in `PathsAllNonImages`; in `PathsRouted` an archive (any size), one over the upload bound, or one of a type the
+/// server does not take as it is.
+pub fn routes_by_local_path(name : String, size : Int64, mode : LocalPathMode) -> Bool {
+  match mode {
+    LocalPathMode::PathsNone => false
+    LocalPathMode::PathsAllNonImages => true
+    LocalPathMode::PathsRouted => is_archive(name) || size > ATTACH_FILE_MAX.to_int64() || !UPLOADED_EXTENSIONS.contains(ext_of(name))
+  }
+}
+
+///|
+/// The room a draft has for one pick (attachmentQuota.ts `pickQuota`), from what it holds: `uploads` (uploaded
+/// attachments), `local_files` (named by their path or kept to upload in parts) and `local_bytes` (of those kept).
+/// None when it has room for nothing.
+pub struct PickQuota {
+  pub max_files : Int
+  pub max_total_size : Int64
+  pub max_upload_files : Int
+}
+
+pub fn pick_quota(uploads : Int, local_files : Int, local_bytes : Int64) -> Option[PickQuota] {
+  let max_files = if LOCAL_FILES_MAX - local_files > 0 { LOCAL_FILES_MAX - local_files } else { 0 }
+  let max_total_size = if LOCAL_FILES_TOTAL_MAX - local_bytes > 0L { LOCAL_FILES_TOTAL_MAX - local_bytes } else { 0L }
+  let max_upload_files = if ATTACH_FILES_MAX - uploads > 0 { ATTACH_FILES_MAX - uploads } else { 0 }
+  if max_files == 0 && max_upload_files == 0 {
+    None
+  } else {
+    Some(PickQuota::{ max_files, max_total_size, max_upload_files })
+  }
+}
+
+///|
+/// A file picked on this computer: its name, path, size, and whether it is a folder or can be read.
+pub struct PickedPath {
+  pub name : String
+  pub path : String
+  pub size : Int64
+  pub folder : Bool
+  pub readable : Bool
+}
+
+///|
+/// How a picked file goes on the message.
+#derive(Eq)
+pub enum PickItem {
+  // uploaded whole (a picture): (name, size)
+  PickUpload(String, Int64)
+  // named by its path: (name, path, size)
+  PickLocalPath(String, String, Int64)
+  // kept here and uploaded in parts by the core: (name, size)
+  PickLocalFile(String, Int64)
+}
+
+///|
+/// Why a picked file was left out (picker.ts's error classes).
+#derive(Eq)
+pub enum PickRefusal {
+  // `too_many_local_files`: no room for another upload (a picture) or local file
+  PickTooMany(String)
+  // `local_file_too_large`: a picture past the upload bound, or the local files past what is left of 1 GiB
+  PickTooLarge(String)
+  // unreadable
+  PickUnreadable(String)
+}
+
+pub struct PickAdmission {
+  pub items : Array[PickItem]
+  pub refused : Array[PickRefusal]
+  pub folders : Array[String]
+}
+
+// The file named by its path when `mode` routes it so and its path a message line can carry.
+fn local_path_of(f : PickedPath, mode : LocalPathMode) -> Bool {
+  if mode == LocalPathMode::PathsNone || f.path == "" || f.path.length() > LOCAL_PATH_MAX_LENGTH {
+    return false
+  }
+  if f.path.contains("\u{0}") || f.path.contains("\r") || f.path.contains("\n") || !f.readable {
+    return false
+  }
+  routes_by_local_path(f.name, f.size, mode)
+}
+
+///|
+/// A desktop pick admitted within `quota` (picker.ts `pickForChat`): per class over the whole selection, so pictures
+/// count only against the uploads and local files only against theirs; once the kept files pass what is left of
+/// 1 GiB, every kept file of the pick is let go (those named by their path stay).
+pub fn admit_pick(quota : PickQuota, mode : LocalPathMode, files : Array[PickedPath]) -> PickAdmission {
+  let max_files = if quota.max_files < LOCAL_FILES_MAX { quota.max_files } else { LOCAL_FILES_MAX }
+  let max_total = if quota.max_total_size < LOCAL_FILES_TOTAL_MAX { quota.max_total_size } else { LOCAL_FILES_TOTAL_MAX }
+  let max_uploads = if quota.max_upload_files < 0 { 0 } else if quota.max_upload_files > ATTACH_FILES_MAX { ATTACH_FILES_MAX } else { quota.max_upload_files }
+  let items : Array[PickItem] = []
+  let refused : Array[PickRefusal] = []
+  let folders : Array[String] = []
+  let mut uploads = 0
+  let mut local_count = 0
+  let mut kept_bytes = 0L
+  let mut batch_refused = false
+  for f in files {
+    if f.folder {
+      folders.push(f.path)
+      continue
+    }
+    let image = is_upload_image(f.name)
+    let by_path = !image && local_path_of(f, mode)
+    if !image && local_count >= max_files {
+      refused.push(PickRefusal::PickTooMany(f.name))
+      continue
+    }
+    if image && uploads >= max_uploads {
+      refused.push(PickRefusal::PickTooMany(f.name))
+      continue
+    }
+    if !image && !by_path && batch_refused {
+      refused.push(PickRefusal::PickTooLarge(f.name))
+      continue
+    }
+    if !f.readable {
+      refused.push(PickRefusal::PickUnreadable(f.name))
+      continue
+    }
+    if image {
+      if f.size > ATTACH_FILE_MAX.to_int64() {
+        refused.push(PickRefusal::PickTooLarge(f.name))
+      } else {
+        items.push(PickItem::PickUpload(f.name, f.size))
+        uploads = uploads + 1
+      }
+      continue
+    }
+    if by_path {
+      // (named by its path: nothing of it is kept, so it takes none of the bytes)
+      local_count = local_count + 1
+      items.push(PickItem::PickLocalPath(f.name, f.path, f.size))
+      continue
+    }
+    if kept_bytes + f.size > max_total {
+      let keep : Array[PickItem] = []
+      for it in items {
+        match it {
+          // (as picker.ts: the count of local files stays where it was)
+          PickItem::PickLocalFile(_, _) => ()
+          _ => keep.push(it)
+        }
+      }
+      items.clear()
+      for it in keep {
+        items.push(it)
+      }
+      kept_bytes = 0L
+      batch_refused = true
+      refused.push(PickRefusal::PickTooLarge(f.name))
+      continue
+    }
+    kept_bytes = kept_bytes + f.size
+    local_count = local_count + 1
+    items.push(PickItem::PickLocalFile(f.name, f.size))
+  }
+  PickAdmission::{ items, refused, folders }
 }

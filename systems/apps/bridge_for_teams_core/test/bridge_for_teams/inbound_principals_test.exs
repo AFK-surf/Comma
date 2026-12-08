@@ -37,6 +37,7 @@ defmodule BridgeForTeams.InboundPrincipalsTest do
          ],
          "lead_principals" => stored["lead_principals"] || [],
          "department_principals" => stored["department_principals"] || [],
+         "inbound_sync" => stored["inbound_sync"],
          "inbound_whitelist" =>
            stored["inbound_whitelist"] || %{"restricted" => false, "members" => []}
        }}
@@ -340,8 +341,9 @@ defmodule BridgeForTeams.InboundPrincipalsTest do
 
       assert [%{attempts: 1}] =
                Repo.all(
-                 from r in ReconcileOutbox,
+                 from(r in ReconcileOutbox,
                    where: r.op == "sync_inbound_principals" and r.aggregate_id == ^cxo.id
+                 )
                )
 
       # Due again only after its backoff.
@@ -425,7 +427,8 @@ defmodule BridgeForTeams.InboundPrincipalsTest do
         {"imc_l", "od_eng_l"} => ["ou_lark1"]
       })
 
-      assert {:ok, :synced} = InboundPrincipals.sync(project.id)
+      assert {:ok, {:reschedule, delay_ms}} = InboundPrincipals.sync(project.id)
+      assert is_integer(delay_ms) and delay_ms > 0
 
       assert_received {:update_group, ^group,
                        %{
@@ -435,6 +438,27 @@ defmodule BridgeForTeams.InboundPrincipalsTest do
                            "provider_user|imc_l|ou_lark1"
                          ]
                        } = written}
+
+      # Each rule's outcome is kept for the Data policy page.
+      assert %{"departments" => status, "unresolved" => 0, "truncated" => false} =
+               written["inbound_sync"]
+
+      assert status == [
+               %{
+                 "connect_id" => "imc_f",
+                 "department_id" => "od_eng",
+                 "count" => 2,
+                 "status" => "ok",
+                 "reason" => ""
+               },
+               %{
+                 "connect_id" => "imc_l",
+                 "department_id" => "od_eng_l",
+                 "count" => 1,
+                 "status" => "ok",
+                 "reason" => ""
+               }
+             ]
 
       # Manual members in inbound_whitelist are never overwritten by sync.
       refute Map.has_key?(written, "inbound_whitelist")
@@ -452,8 +476,11 @@ defmodule BridgeForTeams.InboundPrincipalsTest do
                            "provider_user|imc_f|ou_dev1",
                            "provider_user|imc_f|ou_dev2",
                            "provider_user|imc_l|ou_lark2"
-                         ]
+                         ],
+                         "inbound_sync" => %{"departments" => [failed, _ok]}
                        }}
+
+      assert %{"status" => "failed", "reason" => "directory_incomplete"} = failed
 
       # Removing all department rules clears department_principals.
       Process.put(:dept_broken, [])
@@ -466,6 +493,78 @@ defmodule BridgeForTeams.InboundPrincipalsTest do
 
       assert {:ok, :synced} = InboundPrincipals.sync(project.id)
       assert_received {:update_group, ^group, %{"department_principals" => []}}
+
+      # The same outcome again writes nothing, though the run is later.
+      assert {:ok, :unchanged} = InboundPrincipals.sync(project.id)
+      refute_received {:update_group, _, _}
+    end
+
+    test "marks a rule cut at the bound and counts leads no directory names", %{org: org} do
+      {:ok, project} = Projects.create_project(org.id, %{name: "Ops"})
+      group = project.salix_group_id
+
+      # A lead whose email no connect's directory knows.
+      {:ok, ghost} = Accounts.create_user(%{email: "ghost-#{uniq()}@acme.test", name: "ghost"})
+      {:ok, _} = Memberships.put_org_member(org.id, ghost.id, "member")
+      {:ok, _} = Memberships.put_project_member(project.id, ghost.id, "admin")
+      drain!()
+      assert_received {:update_group, ^group, %{"inbound_sync" => %{"unresolved" => 2}}}
+
+      rule = %{"connect_id" => "imc_f", "department_id" => "od_all", "include_children" => true}
+
+      Process.put({:group, group}, %{
+        "inbound_whitelist" => %{"restricted" => true, "members" => [], "departments" => [rule]}
+      })
+
+      Process.put(:dept_members, %{
+        {"imc_f", "od_all"} => for(n <- 1..2_001, do: "ou_#{1_000_000 + n}")
+      })
+
+      assert {:ok, {:reschedule, delay_ms}} = InboundPrincipals.sync(project.id)
+      assert is_integer(delay_ms) and delay_ms > 0
+
+      assert_received {:update_group, ^group,
+                       %{
+                         "department_principals" => kept,
+                         "inbound_sync" => %{
+                           "departments" => [%{"status" => "truncated", "count" => 2_001}]
+                         }
+                       }}
+
+      assert length(kept) == 2_000
+    end
+
+    test "reschedules periodic department refresh via Reconciler and clears not_before_ms on new enqueue",
+         %{org: org} do
+      {:ok, project} = Projects.create_project(org.id, %{name: "PeriodicDept"})
+      group = project.salix_group_id
+      drain!()
+
+      rule = %{
+        "connect_id" => "imc_f",
+        "department_id" => "od_periodic",
+        "include_children" => true
+      }
+
+      Process.put({:group, group}, %{
+        "inbound_whitelist" => %{
+          "restricted" => true,
+          "members" => [],
+          "departments" => [rule]
+        }
+      })
+
+      Process.put(:dept_members, %{{"imc_f", "od_periodic"} => ["ou_p1"]})
+
+      assert :ok = InboundPrincipals.enqueue(project.id)
+      assert {:ok, 1} = Reconciler.drain_once(limit: 10)
+
+      assert_received {:update_group, ^group,
+                       %{"department_principals" => ["provider_user|imc_f|ou_p1"]}}
+
+      # Periodic refresh row is deferred into the future, so an immediate drain does not re-run it.
+      assert {:ok, 0} = Reconciler.drain_once(limit: 10)
+      refute_received {:update_group, ^group, _}
     end
   end
 end

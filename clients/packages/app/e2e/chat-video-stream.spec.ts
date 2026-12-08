@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { installBrowserTestSession } from "../../../e2e/helpers/browser-auth";
+import { openFloatingRouter } from "../../../e2e/helpers/floating-router";
 import { startChatSmokeStub } from "../../../e2e/p0/chat-stub";
 
 // The web's media element sends no session headers, so an agent's video over the 10 MB a whole read allows plays from
@@ -62,6 +63,7 @@ test("an agent's video over 10 MB plays on the web from its media URL and downlo
       token: "comma_sess_video_stream",
     });
     await page.goto("/", { waitUntil: "domcontentloaded" });
+    await openFloatingRouter(page);
 
     const frame = page.getByTestId("chat-attachment-video-msg_big_video-0");
     const player = frame.locator("video");

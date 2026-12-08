@@ -513,7 +513,7 @@ pub fn router_chat(parent : view::View, m : comma_app_state::AppModel, nav : Mob
       .points(view::Live::By(fn() { !(nav.task_shown.get() || nav.app_shown.get()) }))
       c.switch_by(fn() { m.ui.workspace_id.get() }, fn(slot : view::View, workspace : String) {
         let draft = nav.conversation_draft(workspace + "/router")
-        let _ = composer(slot, m, comma_app::en_zh("Message Comma", "给 Comma 发消息"), fn(w : String) { m.act(comma_app_state::AppAction::Send(w)) }, draft=Some(draft), router=true)
+        let _ = composer(slot, m, comma_app::en_zh("Message Comma", "给 Comma 发消息"), fn(w : String) { m.act(comma_app_state::AppAction::SendTo("home", w)) }, draft=Some(draft), router=true)
       })
     })
   })
@@ -591,7 +591,7 @@ pub fn task_sheet(parent : view::View, m : comma_app_state::AppModel, nav : Mobi
         let _ = c.padding(view::Live::By(fn() { (0.0, 0.0, 0.0, safe_bottom()) })).shrink(view::Live::Is(0.0))
         c.switch_by(fn() { m.ui.workspace_id.get() }, fn(slot : view::View, workspace : String) {
           let draft = nav.conversation_draft(workspace + "/task/" + id)
-          let _ = composer(slot, m, comma_app::en_zh("Reply to this task", "回复此任务"), fn(w : String) { m.act(comma_app_state::AppAction::Send(w)) }, draft=Some(draft))
+          let _ = composer(slot, m, comma_app::en_zh("Reply to this task", "回复此任务"), fn(w : String) { m.act(comma_app_state::AppAction::SendTo(id, w)) }, draft=Some(draft))
         })
       })
     })

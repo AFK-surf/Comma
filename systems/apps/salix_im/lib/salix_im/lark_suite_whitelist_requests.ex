@@ -12,9 +12,29 @@ defmodule SalixIM.LarkSuiteWhitelistRequests do
   kept: the refused message still goes nowhere but where the gate sends it.
   A person who wrote in a private chat is told once that a lead was asked.
 
+  Each request is graded once, after its claim and before its cards go out,
+  and the grade is kept on the request (`level`, `reason`) for the card and
+  the Data policy page's pending list (`pending/1`):
+
+    * `"high"`: the directory does not know the person or their department,
+      or they asked in a group marked external, or whether it is could not
+      be read (the read failing grades high, and the cards still go out);
+    * `"attention"`: a member of the tenant outside every department the
+      Swarm selected (`inbound_whitelist.departments`, a sub-department
+      counting for a rule that includes children);
+    * `"normal"`: a member of a selected department not synced into the list
+      yet, or any member when the Swarm selected no department.
+
+  The card's header takes the grade's color and name, and its first line the
+  reason; it says the person is a member of the connect's own tenant and
+  names their first department when the directory gives one. A person from
+  another tenant is never asked about, whether the Group's
+  `inbound_whitelist.deny_external` is on or off: the sender's tenant key
+  must be present and match the app's (`SalixIM.LarkSuiteInboundGate.external?/3`).
+
   Nothing is asked for a `"cxo"` or `"privacy"` Group, for a Group whose
-  whitelist is off, for a group message that does not mention the bot, or
-  for a connect with no lead. One person has one request per connect
+  whitelist is off, for a group message that does not mention the bot, for
+  a person from another tenant, or for a connect with no lead. One person has one request per connect
   (`SalixStore.Keys.ctl_im_whitelist_request/2`), claimed `sending` for two
   minutes before any card goes out. It becomes `pending` (seven days from
   the claim) once a card went out and the cards are kept, or `unsent` for
@@ -31,7 +51,8 @@ defmodule SalixIM.LarkSuiteWhitelistRequests do
   `pending` (or `approving`) and less than seven days old. Approving adds the person's key to the
   Group's `inbound_whitelist.members` (`SalixIM.Ports.InboundWhitelist`,
   at most 500, nobody removed), then marks the request approved; rejecting
-  marks it rejected. The answer replaces the pressed card, and the other
+  marks it rejected. Each decision is handed to CFT's audit
+  (`SalixIM.Ports.InboundWhitelist.record_decision/2`). The answer replaces the pressed card, and the other
   leads' cards are changed the same way. Each state change is a conditional
   write on the request, so a second press, a lead racing another, or the
   platform sending the press again changes nothing twice.
@@ -42,7 +63,7 @@ defmodule SalixIM.LarkSuiteWhitelistRequests do
   alias SalixIM.GroupDirectory
   alias SalixIM.Ports.InboundWhitelist
   alias SalixIM.Provider.LarkSuite.Addressee
-  alias SalixStore.{CasRecord, Keys}
+  alias SalixStore.{CasRecord, Keys, S3}
 
   @marker "cft_whitelist_request"
   @pending_ms 7 * 24 * 60 * 60 * 1000
@@ -56,6 +77,10 @@ defmodule SalixIM.LarkSuiteWhitelistRequests do
   @slot ~r/\A[0-9a-f]{64}\z/
   @request_id ~r/\A[0-9a-f]{32}\z/
 
+  # A pending card's header color is its grade; a decided one's its outcome.
+  @level_templates %{"high" => "red", "attention" => "orange", "normal" => "grey"}
+  @status_templates %{"approved" => "green", "rejected" => "grey", "expired" => "grey"}
+
   @labels %{
     "zh-CN" => %{
       title: "白名单申请",
@@ -63,19 +88,33 @@ defmodule SalixIM.LarkSuiteWhitelistRequests do
       via_p2p: "方式：私聊机器人",
       via_mention: "方式：在群聊中 @ 机器人",
       hint: "批准后，此人会被加入白名单，可以直接和这个 Swarm 对话。",
+      member: "身份：本企业成员",
+      department: "部门：%{name}",
+      reason: "原因：%{reason}",
+      levels: %{"high" => "高风险", "attention" => "需留意", "normal" => "常规"},
+      reasons: %{
+        "no_directory" => "通讯录里读不到这个人",
+        "no_department" => "通讯录里查不到这个人的部门",
+        "external_chat" => "申请所在的群是外部群",
+        "chat_unknown" => "没能确认申请所在的群是不是外部群",
+        "other_department" => "不在这个 Swarm 选中的部门里（跨部门申请）",
+        "in_department" => "在选中的部门里，只是还没同步进名单",
+        "no_rules" => "本企业员工，还没被加进名单"
+      },
       approve: "批准加入白名单",
       reject: "拒绝",
-      approved: "%{who} 已批准",
-      rejected: "%{who} 已拒绝",
+      approved: "已批准 · %{who} · %{at}",
+      rejected: "已拒绝 · %{who} · %{at}",
       expired: "这个申请已过期",
       done_approved: "已批准",
       done_rejected: "已拒绝",
+      expired_title: "已过期",
       not_yours: "这张卡片不是发给你的，不能由你处理。",
       not_lead: "你已不是这个 Swarm 的负责人，不能处理这个申请。",
       locked: "这个 Swarm 的白名单不能在这里修改。",
       full: "白名单已满（500 人），请先在数据策略里移除成员。",
       failed: "没能处理这个申请，请稍后再试。",
-      notice: "你还不在「%{swarm}」的白名单里，已请负责人审批，通过后就可以直接对话。"
+      notice: "你还不在「%{swarm}」的白名单里，已请负责人 %{leads} 审批，通过后就可以直接对话。着急的话可以直接私聊负责人。"
     },
     "en" => %{
       title: "Whitelist request",
@@ -83,20 +122,34 @@ defmodule SalixIM.LarkSuiteWhitelistRequests do
       via_p2p: "How: a private message to the bot",
       via_mention: "How: mentioned the bot in a group",
       hint: "Approve to add them to the whitelist so they can talk to this Swarm.",
+      member: "Who: a member of your organization",
+      department: "Department: %{name}",
+      reason: "Why: %{reason}",
+      levels: %{"high" => "High risk", "attention" => "Needs a look", "normal" => "Routine"},
+      reasons: %{
+        "no_directory" => "the directory does not know this person",
+        "no_department" => "the directory has no department for this person",
+        "external_chat" => "they asked in an external group",
+        "chat_unknown" => "could not check whether the group is external",
+        "other_department" => "outside the departments this Swarm selected",
+        "in_department" => "in a selected department, not synced into the list yet",
+        "no_rules" => "a member of your organization not on the list yet"
+      },
       approve: "Approve",
       reject: "Reject",
-      approved: "Approved by %{who}",
-      rejected: "Rejected by %{who}",
+      approved: "Approved · %{who} · %{at}",
+      rejected: "Rejected · %{who} · %{at}",
       expired: "This request expired",
       done_approved: "Approved",
       done_rejected: "Rejected",
+      expired_title: "Expired",
       not_yours: "This card was sent to someone else. You cannot decide it.",
       not_lead: "You no longer lead this Swarm. You cannot decide this request.",
       locked: "This Swarm's whitelist cannot be changed here.",
       full: "The whitelist is full (500 people). Remove someone in the data policy first.",
       failed: "The request could not be handled. Try again later.",
       notice:
-        "You are not on the whitelist of \"%{swarm}\" yet. A lead was asked to approve you; after that you can talk to it."
+        "You are not on the whitelist of \"%{swarm}\" yet. We asked its lead %{leads} to approve you; after that you can talk to it. If it is urgent, message the lead directly."
     }
   }
 
@@ -113,10 +166,13 @@ defmodule SalixIM.LarkSuiteWhitelistRequests do
   def request(provider, connect, envelope)
       when provider in ["feishu", "lark"] and is_map(connect) and is_map(envelope) do
     with {:ok, ask} <- asking_message(connect, envelope),
+         :ok <- same_tenant(provider, connect, envelope),
          {:ok, group} <- group(connect),
          :ok <- askable_group(group),
          {:ok, recipients} <- recipients(connect, group),
          {:ok, record} <- claim(connect, ask, group, recipients) do
+      record = Map.merge(record, assess(provider, connect, ask, group))
+
       send_cards(provider, connect, record, group)
     else
       {:skip, reason} ->
@@ -149,13 +205,147 @@ defmodule SalixIM.LarkSuiteWhitelistRequests do
         {:skip, :not_a_person}
 
       text(message["chat_type"]) == "p2p" ->
-        {:ok, %{open_id: open_id, via: "p2p"}}
+        {:ok, %{open_id: open_id, via: "p2p", chat_id: ""}}
 
       Addressee.mentions_self?(connect, message) ->
-        {:ok, %{open_id: open_id, via: "mention"}}
+        {:ok, %{open_id: open_id, via: "mention", chat_id: text(message["chat_id"])}}
 
       true ->
         {:skip, :not_for_bot}
+    end
+  end
+
+  # A person from another tenant is never asked about: the card would make
+  # their way in one press, which is the path a deceived lead could open.
+  defp same_tenant(provider, connect, envelope) do
+    if SalixIM.LarkSuiteInboundGate.external?(provider, connect, envelope),
+      do: {:skip, :external_applicant},
+      else: :ok
+  end
+
+  # The request's grade (see the module doc), from the directory and the
+  # chat, read with the app's own token. Any read that fails grades high;
+  # none stops the cards.
+  @max_department_walk 10
+
+  defp assess(provider, connect, ask, group) do
+    case user_departments(provider, connect, ask.open_id) do
+      :unknown ->
+        grade("high", "no_directory", nil)
+
+      {:ok, []} ->
+        grade("high", "no_department", nil)
+
+      {:ok, department_ids} ->
+        {name, lineage} = lineage(provider, connect, department_ids)
+
+        chat =
+          if ask.via == "mention", do: external_chat(provider, connect, ask.chat_id), else: false
+
+        case {chat, department_rules(connect, group)} do
+          {true, _rules} -> grade("high", "external_chat", name)
+          {:unknown, _rules} -> grade("high", "chat_unknown", name)
+          {false, []} -> grade("normal", "no_rules", name)
+          {false, rules} -> grade(rule_level(rules, department_ids, lineage), nil, name)
+        end
+    end
+  end
+
+  defp grade(level, reason, department) do
+    reason = reason || if(level == "normal", do: "in_department", else: "other_department")
+
+    %{"level" => level, "reason" => reason}
+    |> put_present("department", department)
+  end
+
+  defp rule_level(rules, department_ids, lineage) do
+    direct = MapSet.new(department_ids)
+
+    in_selected? =
+      Enum.any?(rules, fn rule ->
+        id = rule["department_id"]
+        MapSet.member?(direct, id) or (rule["include_children"] != false and id in lineage)
+      end)
+
+    if in_selected?, do: "normal", else: "attention"
+  end
+
+  defp department_rules(connect, group) do
+    connect_id = text(connect["connect_id"])
+
+    for %{"connect_id" => ^connect_id, "department_id" => id} = rule <-
+          List.wrap(get_in(group, ["inbound_whitelist", "departments"])),
+        is_binary(id) and id != "",
+        do: rule
+  end
+
+  defp user_departments(provider, connect, open_id) do
+    case api(provider).get(
+           connect,
+           "/contact/v3/users/#{URI.encode_www_form(open_id)}",
+           %{"user_id_type" => "open_id", "department_id_type" => "open_department_id"}
+         ) do
+      {:ok, %{"user" => %{} = user}} ->
+        {:ok, for(id <- List.wrap(user["department_ids"]), is_binary(id) and id != "", do: id)}
+
+      _unknown ->
+        :unknown
+    end
+  end
+
+  # The first department's name, and every ancestor of the person's
+  # departments (at most #{@max_department_walk} reads), for rules that include
+  # sub-departments.
+  defp lineage(provider, connect, department_ids) do
+    {name, _parent} = department(provider, connect, hd(department_ids))
+
+    {ancestors, _reads} =
+      Enum.reduce(department_ids, {[], 0}, fn id, acc -> walk_up(provider, connect, id, acc) end)
+
+    {name, Enum.uniq(ancestors)}
+  end
+
+  defp walk_up(_provider, _connect, _id, {acc, reads}) when reads >= @max_department_walk,
+    do: {acc, reads}
+
+  defp walk_up(provider, connect, id, {acc, reads}) do
+    case department(provider, connect, id) do
+      {_name, parent} when parent in [nil, "", "0"] -> {acc, reads + 1}
+      {_name, parent} -> walk_up(provider, connect, parent, {[parent | acc], reads + 1})
+    end
+  end
+
+  defp department(provider, connect, id) do
+    case api(provider).get(
+           connect,
+           "/contact/v3/departments/#{URI.encode_www_form(id)}",
+           %{"user_id_type" => "open_id", "department_id_type" => "open_department_id"}
+         ) do
+      {:ok, %{"department" => %{} = dept}} ->
+        name =
+          case dept["name"] do
+            name when is_binary(name) and name != "" ->
+              name |> String.trim() |> String.slice(0, 60)
+
+            _none ->
+              nil
+          end
+
+        {name, text(dept["parent_department_id"])}
+
+      _unknown ->
+        {nil, nil}
+    end
+  end
+
+  # `true` for a group marked external, `false` for one that is not, and
+  # `:unknown` when it could not be read.
+  defp external_chat(_provider, _connect, ""), do: :unknown
+
+  defp external_chat(provider, connect, chat_id) do
+    case api(provider).get(connect, "/im/v1/chats/#{URI.encode_www_form(chat_id)}", %{}) do
+      {:ok, %{"external" => external}} when is_boolean(external) -> external
+      _unknown -> :unknown
     end
   end
 
@@ -282,19 +472,28 @@ defmodule SalixIM.LarkSuiteWhitelistRequests do
              %{"request_id" => ^request_id} = current ->
                current
                |> Map.put("cards", cards)
+               |> put_present("department", record["department"])
+               |> put_present("level", record["level"])
+               |> put_present("reason", record["reason"])
                |> promote()
 
              current ->
                {:unchanged, current}
            end) do
-        {:ok, _record} -> notify_applicant(provider, connect, record, group, locale)
-        {:error, reason} -> Logger.warning("whitelist request not kept", reason: inspect(reason))
+        {:ok, _record} ->
+          notify_applicant(provider, connect, record, Map.keys(cards), group, locale)
+
+        {:error, reason} ->
+          Logger.warning("whitelist request not kept", reason: inspect(reason))
       end
     end
   end
 
-  defp notify_applicant(provider, connect, %{"via" => "p2p"} = record, group, locale) do
-    text = label(locale, :notice, swarm: swarm_name(group))
+  # The applicant learns who was asked, by mention, so they know whom to
+  # turn to.
+  defp notify_applicant(provider, connect, %{"via" => "p2p"} = record, leads, group, locale) do
+    mentions = Enum.map_join(leads, " ", &"<at user_id=\"#{escape(&1)}\"></at>")
+    text = label(locale, :notice, swarm: swarm_name(group), leads: mentions)
     uuid = binary_part(record["request_id"], 0, 16) <> "notice"
 
     case post_message(
@@ -313,7 +512,7 @@ defmodule SalixIM.LarkSuiteWhitelistRequests do
     end
   end
 
-  defp notify_applicant(_provider, _connect, _record, _group, _locale), do: :ok
+  defp notify_applicant(_provider, _connect, _record, _leads, _group, _locale), do: :ok
 
   defp post_message(provider, connect, open_id, msg_type, content, uuid) do
     case api(provider).post(connect, "/im/v1/messages?receive_id_type=open_id", %{
@@ -331,6 +530,123 @@ defmodule SalixIM.LarkSuiteWhitelistRequests do
       {:error, _reason} = error ->
         error
     end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Pending list
+  # ---------------------------------------------------------------------------
+
+  # A record untouched this long is past any claim, pending deadline and
+  # cooldown: it can no longer be pending, nor hold anyone's place.
+  @stale_ms @pending_ms + @cooldown_ms
+  @list_pages 10
+  @max_reads 200
+  @max_deletes 200
+
+  @doc """
+  The Group's requests still waiting for a lead (`sending`, `pending` or
+  `approving`, less than seven days from their claim), newest first: whom,
+  through which connect and how, with the grade, reason and department kept
+  on the request. A request a lead decided is gone from it at once.
+
+  It lists the Group's request records by their last write: one untouched
+  for eight days cannot be pending and is not read. Up to #{@max_deletes} of
+  those are deleted, each only if unchanged since the listing; a delete that
+  fails is logged and the list answers anyway. At most #{@list_pages} pages
+  of keys are listed and #{@max_reads} recent records read.
+  """
+  @spec pending(String.t()) :: {:ok, [map()]} | {:error, term()}
+  def pending(group_id) when is_binary(group_id) do
+    now = now()
+
+    with {:ok, objects} <- list_requests(Keys.ctl_im_whitelist_requests_prefix(group_id)) do
+      {recent, stale} =
+        Enum.split_with(objects, fn object ->
+          case modified_ms(object) do
+            nil -> true
+            ms -> ms > now - @stale_ms
+          end
+        end)
+
+      prune(stale)
+
+      requests =
+        recent
+        |> Enum.sort_by(&(modified_ms(&1) || now), :desc)
+        |> Enum.take(@max_reads)
+        |> Enum.flat_map(&open_request(&1, now))
+        |> Enum.sort_by(& &1["created_at"], :desc)
+
+      {:ok, requests}
+    end
+  end
+
+  defp list_requests(prefix), do: list_requests(prefix, nil, @list_pages, [])
+
+  defp list_requests(_prefix, _token, 0, acc), do: {:ok, acc}
+
+  defp list_requests(prefix, token, pages, acc) do
+    opts = if token, do: [continuation_token: token], else: []
+
+    case S3.list(prefix, opts) do
+      {:ok, %{objects: objects, next: nil}} ->
+        {:ok, acc ++ objects}
+
+      {:ok, %{objects: objects, next: next}} ->
+        list_requests(prefix, next, pages - 1, acc ++ objects)
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  defp modified_ms(%{last_modified: modified}) when is_binary(modified) do
+    case DateTime.from_iso8601(modified) do
+      {:ok, at, _offset} -> DateTime.to_unix(at, :millisecond)
+      _invalid -> nil
+    end
+  end
+
+  defp modified_ms(_object), do: nil
+
+  # Best effort: a delete that fails, or finds the record changed, is logged.
+  defp prune(stale) do
+    for %{key: key, etag: etag} <- Enum.take(stale, @max_deletes) do
+      case S3.delete(key, if_match: etag) do
+        {:error, reason} -> Logger.info("whitelist request not pruned", reason: inspect(reason))
+        _deleted -> :ok
+      end
+    end
+
+    :ok
+  rescue
+    exception ->
+      Logger.warning("whitelist requests not pruned", reason: Exception.message(exception))
+      :ok
+  end
+
+  defp open_request(%{key: key}, now) do
+    case CasRecord.get(key) do
+      {:ok, %{"status" => status} = record}
+      when status in ["sending", "pending", "approving"] ->
+        if deadline(record) > now, do: [public_request(record)], else: []
+
+      _other ->
+        []
+    end
+  end
+
+  defp public_request(record) do
+    %{
+      "connect_id" => text(record["connect_id"]),
+      "id" => text(record["applicant_open_id"]),
+      "via" => text(record["via"]),
+      "level" =>
+        if(record["level"] in ["high", "attention", "normal"], do: record["level"], else: "high"),
+      "reason" => text(record["reason"]),
+      "department" => record["department"],
+      "created_at" => int(record["created_at"])
+    }
   end
 
   # ---------------------------------------------------------------------------
@@ -452,6 +768,7 @@ defmodule SalixIM.LarkSuiteWhitelistRequests do
   defp transition(provider, connect, record, group, operator, "reject", locale) do
     case move(connect, record, ["sending", "pending"], "rejected", operator) do
       {:ok, rejected} ->
+        record_decision(provider, rejected)
         response = decided(locale, rejected, group, "rejected")
         update_other_cards(provider, connect, rejected, operator, response)
         {:ok, response}
@@ -473,6 +790,7 @@ defmodule SalixIM.LarkSuiteWhitelistRequests do
       :ok ->
         case move(connect, record, ["approving"], "approved", record["decided_by"]) do
           {:ok, approved} ->
+            record_decision(provider, approved)
             response = decided(locale, approved, group, "approved")
             update_other_cards(provider, connect, approved, approved["decided_by"], response)
             {:ok, response}
@@ -498,6 +816,15 @@ defmodule SalixIM.LarkSuiteWhitelistRequests do
         {:ok, toast("error", label(locale, key))}
     end
   end
+
+  defp record_decision(provider, record),
+    do:
+      InboundWhitelist.record_decision(record["group_id"], %{
+        "decision" => record["status"],
+        "provider" => provider,
+        "connect_id" => record["connect_id"],
+        "via" => record["via"]
+      })
 
   # One conditional write from a status in `from` to `to`. A request that is
   # no longer in `from` is `{:moved, current}`.
@@ -577,8 +904,11 @@ defmodule SalixIM.LarkSuiteWhitelistRequests do
       }
     end
 
+    level = if Map.has_key?(@level_templates, record["level"]), do: record["level"]
+
     document(
       locale,
+      header(locale, level && @labels[locale][:levels][level], @level_templates[level] || "blue"),
       summary(locale, record, group) ++
         [button.(:approve, "approve", "primary_filled"), button.(:reject, "reject", "danger")]
     )
@@ -586,17 +916,28 @@ defmodule SalixIM.LarkSuiteWhitelistRequests do
 
   defp decided(locale, record, group, status) do
     who = "<at id=#{escape(text(record["decided_by"]))}></at>"
+    # The reader's own time zone: Feishu and Lark render the instant locally.
+    at =
+      "<local_datetime millisecond='#{int(record["decided_at"])}' format_type='date_num'></local_datetime>"
 
-    {line, toast_key} =
+    {line, toast_key, outcome} =
       case status do
-        "approved" -> {label(locale, :approved, who: who), :done_approved}
-        "rejected" -> {label(locale, :rejected, who: who), :done_rejected}
-        _expired -> {label(locale, :expired), :expired}
+        "approved" -> {label(locale, :approved, who: who, at: at), :done_approved, "approved"}
+        "rejected" -> {label(locale, :rejected, who: who, at: at), :done_rejected, "rejected"}
+        _expired -> {label(locale, :expired), :expired, "expired"}
+      end
+
+    title =
+      case outcome do
+        "approved" -> label(locale, :done_approved)
+        "rejected" -> label(locale, :done_rejected)
+        _expired -> label(locale, :expired_title)
       end
 
     card =
       document(
         locale,
+        header(locale, title, @status_templates[outcome]),
         summary(locale, record, group) ++
           [%{"tag" => "markdown", "content" => "<font color='grey'>#{line}</font>"}]
       )
@@ -614,21 +955,45 @@ defmodule SalixIM.LarkSuiteWhitelistRequests do
         "content" =>
           Enum.join(
             [
+              reason_line(locale, record),
               label(locale, :asks, who: who, swarm: escape(swarm_name(group))),
+              label(locale, :member),
+              department_line(locale, record["department"]),
               label(locale, via),
               label(locale, :hint)
-            ],
+            ]
+            |> Enum.reject(&is_nil/1),
             "\n"
           )
       }
     ]
   end
 
-  defp document(locale, elements),
+  defp reason_line(locale, %{"reason" => reason}) when is_binary(reason) do
+    case @labels[locale][:reasons][reason] do
+      nil -> nil
+      text -> label(locale, :reason, reason: text)
+    end
+  end
+
+  defp reason_line(_locale, _record), do: nil
+
+  defp department_line(locale, name) when is_binary(name) and name != "",
+    do: label(locale, :department, name: escape(name))
+
+  defp department_line(_locale, _name), do: nil
+
+  defp header(locale, nil, template),
+    do: %{"title" => plain(label(locale, :title)), "template" => template}
+
+  defp header(locale, tag, template),
+    do: %{"title" => plain(label(locale, :title) <> " · " <> tag), "template" => template}
+
+  defp document(_locale, header, elements),
     do: %{
       "schema" => "2.0",
       "config" => %{"update_multi" => true, "enable_forward" => false},
-      "header" => %{"title" => plain(label(locale, :title)), "template" => "blue"},
+      "header" => header,
       "body" => %{"elements" => elements}
     }
 
@@ -698,6 +1063,9 @@ defmodule SalixIM.LarkSuiteWhitelistRequests do
   defp at(value, []), do: value
   defp at(%{} = map, [key | rest]), do: at(Map.get(map, key), rest)
   defp at(_value, _path), do: nil
+
+  defp put_present(map, _key, nil), do: map
+  defp put_present(map, key, value), do: Map.put(map, key, value)
 
   defp map(%{} = value), do: value
   defp map(_value), do: %{}

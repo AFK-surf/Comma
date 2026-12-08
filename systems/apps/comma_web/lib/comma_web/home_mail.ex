@@ -85,6 +85,9 @@ defmodule CommaWeb.HomeMail do
       "source_ref" => config["source_ref"],
       "provider" => CommaWeb.ProactiveWatch.provider(config["source"]),
       "poll_interval_ms" => config["poll_interval_ms"],
+      "implicit" => get_in(config, ["comma_proactive", "implicit"]) == true,
+      "ends_at" => row["ends_at"],
+      "max_runs" => row["max_runs"],
       "status" => row["status"],
       "error" => row["failure"]
     }

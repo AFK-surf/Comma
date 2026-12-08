@@ -1,0 +1,848 @@
+// A Task's files in its details and in the sidebar (app/src/components/chat/tasks/TaskFilesSection.tsx, TaskFileMenu.tsx,
+// TaskFilePreviewCard.tsx): the files and images its Agents attached, or a Task together's folder, newest first; a row
+// opens the file in the sidebar's preview, its hover card previews it, its menu adds it to the message being written,
+// copies it or its name, opens it in an app or downloads it. A Team Workspace's Task together lists first the read-only
+// snapshots of GitHub repositories and Feishu or Lark documents imported into it, offers to import another
+// (RepoSnapshotDialog.tsx, TaskDocSnapshots.tsx, DocImportDialog.tsx), and where a sandbox returned a change to a
+// repository, its review and pull request (RepoSnapshotPrDialog.tsx).
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "pixels"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+// --- A file's menu --------------------------------------------------------------------------------------------------
+
+// (the picture to copy once its bytes are here: its key, "" none)
+let copying_picture : signals::Signal[String] = signals::signal("")
+
+// (a picture put on the clipboard as soon as it is read, said either way)
+fn copies_pictures(owner : view::View, m : comma_app_state::AppModel) -> Unit {
+  owner.reacts(fn() { let k = copying_picture.get(); if k == "" { None } else { m.media_of(k) } }, fn(st : Option[comma_app_state::MediaState]) {
+    let done = match st {
+      Some(comma_app_state::MediaState::MediaHere(b, _)) => Some(ui::clipboard_set_image(b))
+      Some(comma_app_state::MediaState::MediaRefused(_)) => Some(false)
+      _ => None
+    }
+    match done {
+      Some(ok) => {
+        copying_picture.set("")
+        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg(if ok { "drive_preview_copied_title" } else { "task_panel_file_copy_failed" }), "", if ok { comma_app_state::NoticeTone::NoticeDone } else { comma_app_state::NoticeTone::NoticeFailed })))
+      }
+      None => ()
+    }
+  })
+}
+
+///|
+/// A Task's file's menu (TaskFileMenu.tsx): Add to Context (the composer of `thread`; "" where there is no message to add
+/// it to), Copy (the picture itself, or its name), then Open in with the apps the host lists for it, and Download.
+pub fn task_file_menu(m : comma_app_state::AppModel, thread : String, task : String, fl : comma_app_state::TaskFileRow) -> Array[comma_ui::ContextEntry] {
+  let copy_name = comma_ui::menu_item(msg("task_panel_file_copy_name"), fn() {
+    ui::clipboard_set(fl.name)
+    m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("task_panel_file_name_copied"), fl.name, comma_app_state::NoticeTone::NoticeDone)))
+  })
+  let apps : Array[comma_ui::MenuRow] = []
+  match open_with_port.v {
+    Some(o) => {
+      for app in (o.apps)(fl.name) {
+        let (app_id, name) = app
+        apps.push(comma_ui::menu_item(name, fn() { (o.open)(fl.key, app_id) }, icon=ic("WindowAppIcon")))
+      }
+    }
+    None => ()
+  }
+  if apps.length() == 0 {
+    apps.push(comma_ui::menu_item(msg("ui_file_open_in_unavailable"), fn() { () }, disabled=true))
+  }
+  [
+    comma_ui::context_row(comma_ui::menu_item(msg("image_context_add"), fn() { m.attach_task_file(thread, task, fl) }, disabled=thread == "")),
+    // (only a picture goes to the clipboard as itself here: any other file copies its name)
+    if fl.image {
+      comma_ui::context_submenu(msg("common_copy"), [
+        comma_ui::menu_item(msg("session_action_copy"), fn() {
+          copying_picture.set(fl.key)
+          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(fl.key))))
+        }),
+        copy_name,
+      ])
+    } else {
+      comma_ui::context_submenu(msg("common_copy"), [copy_name])
+    },
+    comma_ui::context_submenu(msg("ui_file_open_in"), apps, divided=true),
+    comma_ui::context_row(comma_ui::menu_item(msg("drive_file_menu_download"), fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadChatFile(fl.key, fl.name)))) })),
+  ]
+}
+
+// --- A file's hover card ----------------------------------------------------------------------------------------------
+
+// (a text file a card shows the first lines of is read whole: past this many bytes its details stand alone)
+let CARD_TEXT_BYTES : Int64 = 262144L
+
+// (its first lines, at most 8, of at most the first 2 KB)
+fn text_head(b : Bytes) -> String {
+  let s = b.to_string()
+  let mut end = if s.length() > 2048 { 2048 } else { s.length() }
+  let mut lines = 0
+  for i in 0..<end {
+    if s.code_unit_at(i) == 0x0A {
+      lines += 1
+      if lines == 8 {
+        end = i
+        break
+      }
+    }
+  }
+  // (never in the middle of a character)
+  while end > 0 && end < s.length() && (s.code_unit_at(end) & 0xC0) == 0x80 {
+    end -= 1
+  }
+  s.slice(0, end)
+}
+
+fn file_details(fl : comma_app_state::TaskFileRow) -> String {
+  let e = extension(fl.name)
+  let kind = StringBuilder::new()
+  for i in 0..<e.length() {
+    let c = e.code_unit_at(i)
+    if c >= 0x61 && c <= 0x7A { kind.write_byte((c - 0x20).to_byte()) } else { kind.write_substring(e, i, i + 1) }
+  }
+  joined_by_dots([kind.to_string(), if fl.size > 0L { comma_app_state::size_label(fl.size) } else { "" }, if fl.at_ms > 0L { comma_app_state::short_date(fl.at_ms) + " " + comma_app_state::clock_time(fl.at_ms, zh_now()) } else { "" }])
+}
+
+// (TaskFilePreviewCard: a picture, or a text file's first lines, over its name, type, size and time)
+fn task_file_card(card : view::View, m : comma_app_state::AppModel, fl : comma_app_state::TaskFileRow) -> Unit {
+  let _ = card.gap(view::Live::Is(comma_tokens::space_sm))
+  let is_text = !fl.image && is_chat_text_preview(fl.name, fl.mime) && fl.size <= CARD_TEXT_BYTES
+  if fl.image || is_text {
+    let _ = card.at_moment(0.0, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(fl.key)))) })
+  }
+  let media = fn() { if fl.image || is_text { m.media_of(fl.key) } else { None } }
+  if fl.image {
+    card.show(fn() { match media() { Some(comma_app_state::MediaState::MediaRefused(_)) => false; _ => true } }, at_once=true, fn(slot : view::View) -> Unit {
+      let _ = slot.aspect(view::Live::Is(16.0 / 9.0)).radius(view::Live::Is(comma_tokens::radius_lg)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+      slot.switch_by(fn() { match media() { Some(comma_app_state::MediaState::MediaHere(_, _)) => true; _ => false } }, fn(v : view::View, here : Bool) -> Unit {
+        let _ = v.fill()
+        if here {
+          match signals::untracked(media) {
+            Some(comma_app_state::MediaState::MediaHere(b, _)) => {
+              let key = mem_key(fl.key)
+              ui::add_image(key, b)
+              let _ = v.image(view::Live::Is(Some((key, "", 0)))).image_contains(view::Live::Is(true))
+            }
+            _ => ()
+          }
+        }
+      })
+    })
+  } else if is_text {
+    card.switch_by(fn() { match media() { Some(comma_app_state::MediaState::MediaHere(b, _)) => text_head(b); _ => "" } }, fn(v : view::View, head : String) -> Unit {
+      if head == "" {
+        return
+      }
+      let _ = v.padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+      let _ = v.box(fn(w : view::View) -> Unit {
+        let _ = w.words_runs(view::Live::Is([text::Run::{ ..text::plain(head), mono: true }]), look=comma_ui::words_in(comma_tokens::type_mini, wrap=true, max_lines=8)).ink(view::Live::By(fn() { comma_ui::colors().text_secondary }))
+      })
+    })
+  }
+  let _ = card.box(fn(d : view::View) -> Unit {
+    let _ = d.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs)))
+    if !fl.image && !is_text {
+      let _ = file_type_icon_node(d, fl.name, mime=fl.mime, size=comma_ui::tw(8.0))
+    }
+    let _ = d.box(fn(w : view::View) -> Unit {
+      let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = words_node(w, fn() { fl.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+      let _ = words_node(w, fn() { file_details(fl) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+    })
+  })
+}
+
+// (a file's menu and card hung on its row: a right press opens the menu at the pointer)
+fn file_row_hangs(row : view::View, f : Frame, thread : String, task : String, fl : comma_app_state::TaskFileRow, side~ : view::Side = view::Side::Left) -> comma_ui::ContextMenu {
+  let cm = comma_ui::ContextMenu::new()
+  let _ = comma_ui::context_menu_on(row, cm)
+  comma_ui::context_menu_node(f.layer, row, cm, fn() { task_file_menu(f.model, thread, task, fl) }, label=msg("task_panel_file_menu", args=[("name", fl.name)]), ground_first=true)
+  comma_ui::hover_card_node(f.layer, row, fn(card : view::View) { task_file_card(card, f.model, fl) }, label=fl.name, side~)
+  cm
+}
+
+///|
+/// A Task's file as a row: its type's icon, its name and size, opening it in the sidebar's preview; its menu from a right
+/// press or its `…`, its card under the pointer. `thread`: the conversation whose message its menu adds it to.
+pub fn task_file_row_node(parent : view::View, f : Frame, thread : String, task : String, fl : comma_app_state::TaskFileRow) -> view::View {
+  let m = f.model
+  parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
+    let hold = signals::ref_new(row)
+    let _ = row.box(fn(p : view::View) -> Unit {
+      let _ = p.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      hold.v = panel_pill(p, fn(g : view::View) { let _ = file_type_icon_node(g, fl.name, mime=fl.mime, size=comma_tokens::space_2xl) }, fn() { fl.name }, press=fn() { m.open_task_row(fl) }, label=msg("task_panel_file_open", args=[("name", fl.name)]), trail=if fl.size > 0L { comma_app_state::size_label(fl.size) } else { "" })
+    })
+    let cm = file_row_hangs(hold.v, f, thread, task, fl)
+    let _ = row.box(fn(slot : view::View) -> Unit {
+      let _ = slot.shrink(view::Live::Is(0.0)).alpha(view::Live::By(fn() { if cm.is_open() || row.focus_within() || (ui::pointing() == ui::Pointing::Mouse && row.pointed_in()) || ui::pointing() == ui::Pointing::Finger { 1.0 } else { 0.0 } }))
+      let _ = more_button(slot, "MoreHorizontalIcon", fn() { msg("task_panel_file_menu", args=[("name", fl.name)]) }, fn() {
+        // (at the row's end, under the `…`)
+        let (w, _) = row.laid_size()
+        let (_, h) = hold.v.laid_size()
+        cm.open_at(w, h)
+      }, on=fn() { cm.is_open() })
+    })
+  })
+}
+
+// --- Snapshots --------------------------------------------------------------------------------------------------------
+
+// (`.comma-task-panel-snapshot`: a two-line pill `rounded-lg`, its glyph (turning while it is refreshed or removed), its
+// title with its size, and facts under it; its menu at its end)
+fn snapshot_row(parent : view::View, f : Frame, label : String, title : String, size : String, glyph : (view::View) -> Unit, facts : (view::View) -> Unit, busy : Bool, open : () -> Unit, menu_label : String, rows : () -> Array[comma_ui::MenuRow]) -> view::View {
+  let made = signals::ref_new(parent)
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_xxs))
+    made.v = plain_button(row, fn() { label }, open, fn(b : view::View) {
+      let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+      let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_xs)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).margin(view::Live::Is((-(comma_tokens::space_xs + comma_tokens::space_xxs), 0.0, 0.0, 0.0))).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xxs, comma_tokens::space_md, comma_tokens::space_xxs))).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_quaternary_hover, hand.shown(b)) }))
+      comma_ui::press_scale(b, comma_tokens::motion_scale_tactile_pressed)
+      let _ = b.box(fn(g : view::View) -> Unit {
+        let _ = g.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::type_small.line))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        if busy {
+          spins(comma_ui::icon_node(g, ic("LoadingCircleIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary }))
+        } else {
+          glyph(g)
+        }
+      })
+      let _ = b.box(fn(w : view::View) -> Unit {
+        let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = w.box(fn(t : view::View) -> Unit {
+          let _ = t.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
+          let _ = t.box(fn(n : view::View) -> Unit {
+            let _ = n.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            let _ = words_node(n, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+          })
+          if size != "" {
+            let _ = words_node(t, fn() { size }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary })
+          }
+        })
+        let _ = w.box(fn(x : view::View) -> Unit {
+          let _ = x.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).wraps(view::Live::Is(Some(0.0)))
+          facts(x)
+        })
+      })
+    })
+    let _ = more_menu(row, f.layer, fn() { menu_label }, rows, disabled=fn() { busy })
+  })
+  made.v
+}
+
+// (a fact: its 12 glyph and its words `text-xs text-tertiary`)
+fn fact(parent : view::View, icon : String, words : String, mono~ : Bool = false) -> Unit {
+  let _ = parent.box(fn(x : view::View) -> Unit {
+    let _ = x.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    if icon != "" {
+      let _ = comma_ui::icon_node(x, ic(icon), comma_tokens::space_lg, fn() { comma_ui::colors().text_quaternary })
+    }
+    let _ = x.box(fn(w : view::View) -> Unit {
+      let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = w.words_runs(view::Live::Is([text::Run::{ ..text::plain(words), mono }]), look=comma_ui::words_in(comma_tokens::type_mini, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+    })
+  })
+}
+
+fn doc_mark(g : view::View, provider : String, side : Double) -> Unit {
+  let _ = comma_ui::brand_logo_node(g, if provider == "lark" { "LarkProviderLogo" } else { "FeishuProviderLogo" }, side)
+}
+
+fn github_mark(g : view::View) -> Unit {
+  let _ = comma_ui::icon_node(g, ic("GithubBrandIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_primary })
+}
+
+///|
+/// Why a document was not imported or refreshed, in words (docImportFailure.ts).
+pub fn doc_import_words(e : comma_app_state::WorkEnd) -> String {
+  let (key, args, _) = comma_app_state::doc_import_failure(e)
+  if args.length() == 1 && args[0].0 == "bytes" {
+    let mut n = 0L
+    let digits = args[0].1
+    for i in 0..<digits.length() {
+      let c = digits.code_unit_at(i)
+      if c >= 0x30 && c <= 0x39 {
+        n = n * 10L + (c - 0x30).to_int64()
+      }
+    }
+    return msg(key, args=[("size", comma_app_state::size_label(n))])
+  }
+  msg(key, args~)
+}
+
+// (a quiet way to import: `+` and its words, `text-tertiary font-normal`)
+fn quiet_pill(parent : view::View, icon : String, words : String, press : () -> Unit) -> Unit {
+  let _ = panel_pill(parent, fn(g : view::View) { let _ = comma_ui::icon_node(g, ic(icon), if icon == "PlusSmallIcon" { comma_tokens::space_2xl } else { comma_tokens::space_xl }, fn() { comma_ui::colors().text_quaternary }) }, fn() { words }, press~, quiet=true)
+}
+
+// (what a refusal says under a form: `text-sm text-error-primary`, said as an alert)
+fn form_refusal(parent : view::View, words : () -> String) -> Unit {
+  parent.switch_by(words, fn(v : view::View, w : String) -> Unit {
+    if w != "" {
+      let _ = v.says(view::Live::Is(Some(view::said(view::Role::Alert, label=w))))
+      let _ = words_node(v, fn() { w }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+    }
+  })
+}
+
+fn open_plugins(m : comma_app_state::AppModel) -> Unit {
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
+}
+
+// (RepoSnapshotDialog: one of the repositories and branches the account's own Team Workspace's GitHub reaches, what the
+// import shares, and Import; without a GitHub connection it says so and opens Plugins)
+fn repo_import_dialog(owner : view::View, f : Frame, id : String, open : signals::Signal[Bool]) -> Unit {
+  let m = f.model
+  let repo = signals::signal(0)
+  let branch = signals::signal(0)
+  let pending = signals::signal("")
+  let refusal = signals::signal("")
+  let choices = fn() { m.more.work.repos.get() }
+  let chosen = fn() -> Option[(String, String, String)] { let rs = choices().repos; let i = repo.get(); if i >= 0 && i < rs.length() { Some(rs[i]) } else { None } }
+  let branches = fn() -> Array[String] {
+    let out : Array[String] = []
+    match chosen() {
+      Some((o, n, first)) => {
+        if first != "" {
+          out.push(first)
+        }
+        if choices().branches_for == o + "/" + n {
+          for b in choices().branches.unwrap_or([]) {
+            if !out.contains(b) {
+              out.push(b)
+            }
+          }
+        }
+      }
+      None => ()
+    }
+    out
+  }
+  owner.reacts(fn() { open.get() }, fn(on : Bool) {
+    if on {
+      repo.set(0)
+      branch.set(0)
+      pending.set("")
+      refusal.set("")
+      m.ask_work(comma_app_state::WorkCmd::ReadRepos)
+    }
+  })
+  owner.reacts(fn() { if open.get() { chosen() } else { None } }, fn(r : Option[(String, String, String)]) {
+    match r {
+      Some((o, n, _)) => {
+        branch.set(0)
+        m.ask_work(comma_app_state::WorkCmd::ReadBranches(o, n))
+      }
+      None => ()
+    }
+  })
+  owner.reacts(fn() { m.more.work.ended.get().0 }, fn(_n : Int) {
+    match signals::untracked(fn() { m.more.work.ended.get().1 }) {
+      Some(e) if e.op == "repo_import" && e.task == id && e.said("name") == signals::untracked(fn() { pending.get() }) => {
+        pending.set("")
+        if e.ok { comma_ui::cause(fn() { open.set(false) }) } else { refusal.set(msg(comma_app_state::repo_snapshot_failure(e.code, e.status))) }
+      }
+      _ => ()
+    }
+  }, at_start=false)
+  let busy = fn() { pending.get() != "" }
+  let unconnected = fn() { choices().status == "unconnected" }
+  comma_ui::dialog_node(f.layer, open, fn() { msg("repo_snapshot_title") }, description=fn() { msg(if unconnected() { "repo_snapshot_not_connected" } else { "repo_snapshot_description" }) }, body=fn(b : view::View) {
+    b.show(fn() { !unconnected() }, at_once=true, fn(v : view::View) -> Unit {
+      let _ = v.gap(view::Live::Is(comma_tokens::space_lg))
+      v.switch_by(fn() { (choices().status, choices().repos, locale()) }, fn(d : view::View, k : (String, Array[(String, String, String)], comma_i18n::Locale)) -> Unit {
+        let names : Array[String] = []
+        for r in k.1 {
+          names.push(r.0 + "/" + r.1)
+        }
+        let _ = comma_ui::dropdown_node(d, f.layer, names, repo, label=msg("coding_repo"), placeholder=match k.0 { "failed" => msg("repo_snapshot_repos_failed"); "ready" => if names.length() == 0 { msg("coding_repo_none") } else { msg("coding_repo") }; _ => msg("common_loading") }, disabled=fn() { busy() || names.length() == 0 }, size=comma_ui::ControlSize::ControlSm)
+      })
+      v.switch_by(fn() { (branches(), locale()) }, fn(d : view::View, k : (Array[String], comma_i18n::Locale)) -> Unit {
+        let _ = comma_ui::dropdown_node(d, f.layer, k.0, branch, label=msg("repo_snapshot_branch"), placeholder=msg("repo_snapshot_branch"), disabled=fn() { busy() || k.0.length() == 0 }, size=comma_ui::ControlSize::ControlSm)
+      })
+      // (`rounded-lg bg-secondary px-lg py-md text-sm text-secondary`, its lock first)
+      let _ = v.box(fn(n : view::View) -> Unit {
+        let _ = n.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+        let _ = n.box(fn(g : view::View) -> Unit {
+          let _ = g.height(view::Live::Is(Some(comma_tokens::type_small.line))).shrink(view::Live::Is(0.0)).lies_along(view::Live::Is(view::Lies::Middle))
+          let _ = comma_ui::icon_node(g, ic("LockIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary })
+        })
+        let _ = words_node(n, fn() { msg("repo_snapshot_notice") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+      })
+      form_refusal(v, fn() { refusal.get() })
+    })
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) }, disabled=busy)
+    let _ = comma_ui::dialog_action_node(a, fn() { if unconnected() { msg("repo_snapshot_connect") } else if busy() { msg("repo_snapshot_importing") } else { msg("repo_snapshot_confirm") } }, fn() {
+      if signals::untracked(unconnected) {
+        comma_ui::cause(fn() { open.set(false) })
+        open_plugins(m)
+        return
+      }
+      let bs = signals::untracked(branches)
+      let i = signals::untracked(fn() { branch.get() })
+      match signals::untracked(chosen) {
+        Some((o, n, _)) if i >= 0 && i < bs.length() => {
+          pending.set(o + "/" + n)
+          refusal.set("")
+          m.ask_work(comma_app_state::WorkCmd::ImportRepo(id, o, n, bs[i], false))
+        }
+        _ => ()
+      }
+    }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { !unconnected() && (busy() || branches().length() == 0) })
+  })
+}
+
+// (DocImportDialog: the document's link, pasted; whose account reads it and who sees the snapshot; only Import sends it)
+fn doc_import_dialog(owner : view::View, f : Frame, id : String, open : signals::Signal[Bool]) -> Unit {
+  let m = f.model
+  let field = ui::Field::new()
+  let typed = signals::signal("")
+  let pending = signals::signal("")
+  let failure : signals::Signal[Option[comma_app_state::WorkEnd]] = signals::signal(None)
+  let provider = fn() { comma_app_state::doc_link_provider(typed.get()) }
+  let invalid = fn() { typed.get().trim(" \t\r\n").to_string() != "" && provider() == "" }
+  owner.reacts(fn() { open.get() }, fn(on : Bool) {
+    if on {
+      field.set("")
+      typed.set("")
+      pending.set("")
+      failure.set(None)
+    }
+  })
+  owner.reacts(fn() { m.more.work.ended.get().0 }, fn(_n : Int) {
+    match signals::untracked(fn() { m.more.work.ended.get().1 }) {
+      Some(e) if e.op == "doc_import" && e.task == id && e.said("link") == signals::untracked(fn() { pending.get() }) => {
+        pending.set("")
+        if e.ok { comma_ui::cause(fn() { open.set(false) }) } else { failure.set(Some(e)) }
+      }
+      _ => ()
+    }
+  }, at_start=false)
+  comma_ui::dialog_node(f.layer, open, fn() { msg("doc_import_title") }, body=fn(b : view::View) {
+    let _ = b.gap(view::Live::Is(comma_tokens::space_lg))
+    let _ = b.box(fn(w : view::View) -> Unit {
+      let _ = w.gap(view::Live::Is(comma_ui::tw(1.5)))
+      let _ = words_node(w, fn() { msg("doc_import_link_label") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+      let _ = comma_ui::input_node(w, field, placeholder=msg("doc_import_link_placeholder"), label=msg("doc_import_link_label"), invalid~, edited=fn(s : String) {
+        typed.set(s)
+        failure.set(None)
+      })
+      form_refusal(w, fn() { if invalid() { msg("doc_import_link_invalid") } else { "" } })
+    })
+    let _ = b.box(fn(n : view::View) -> Unit {
+      let _ = n.gap(view::Live::Is(comma_tokens::space_xs))
+      for key in ["doc_import_notice_account", "doc_import_notice_audience"] {
+        let _ = n.box(fn(li : view::View) -> Unit {
+          let _ = li.row(view::Live::Is(true))
+          let _ = li.box(fn(d : view::View) -> Unit {
+            let _ = d.width(view::Live::Is(Some(comma_tokens::space_xl))).shrink(view::Live::Is(0.0))
+            let _ = words_node(d, fn() { "•" }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary })
+          })
+          let _ = words_node(li, fn() { msg(key) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+        })
+      }
+    })
+    b.switch_by(fn() { (failure.get(), locale()) }, fn(v : view::View, k : (Option[comma_app_state::WorkEnd], comma_i18n::Locale)) -> Unit {
+      let e = match k.0 { Some(e) => e; None => return }
+      let words = doc_import_words(e)
+      // (`.comma-doc-import-failure`: `rounded-lg bg-error-primary px-lg py-md text-error-primary`)
+      let _ = v.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { comma_ui::colors().bg_error_primary })).says(view::Live::Is(Some(view::said(view::Role::Alert, label=words))))
+      let _ = words_node(v, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+      if comma_app_state::doc_import_failure(e).2 {
+        let _ = v.box(fn(r : view::View) -> Unit {
+          let _ = r.row(view::Live::Is(true))
+          let _ = comma_ui::button_node(r, fn() { msg("doc_import_error_connect") }, fn() {
+            comma_ui::cause(fn() { open.set(false) })
+            open_plugins(m)
+          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+        })
+      }
+    })
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("doc_import_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) })
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("doc_import_confirm") }, fn() {
+      let url = signals::untracked(fn() { typed.get() }).trim(" \t\r\n").to_string()
+      if signals::untracked(provider) != "" && signals::untracked(fn() { pending.get() }) == "" {
+        pending.set(url)
+        failure.set(None)
+        m.ask_work(comma_app_state::WorkCmd::ImportDoc(id, url, false))
+      }
+    }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { provider() == "" || pending.get() != "" })
+  })
+}
+
+// (a refusal, with what the person can do about it here: read the diff again, or connect GitHub)
+fn change_refusal(parent : view::View, e : comma_app_state::WorkEnd, repo : String, branch : String, retry : Bool, reload : () -> Unit, connect : () -> Unit) -> Unit {
+  let (key, args, remedy) = comma_app_state::snapshot_pr_failure(e, repo, branch)
+  let words = msg(key, args~)
+  let _ = parent.box(fn(v : view::View) -> Unit {
+    let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).wraps(view::Live::Is(Some(comma_tokens::space_xs))).says(view::Live::Is(Some(view::said(view::Role::Alert, label=words))))
+    let _ = words_node(v, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+    if remedy == "connect" {
+      let _ = comma_ui::button_node(v, fn() { msg("repo_snapshot_connect") }, connect, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm)
+    } else if remedy == "reload" || retry {
+      let _ = comma_ui::button_node(v, fn() { msg(if remedy == "reload" { "repo_snapshot_pr_reload" } else { "common_retry" }) }, reload, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm)
+    }
+  })
+}
+
+// (RepoSnapshotPrDialog: a sandbox's change to a snapshot as the server diffs it, then opened as the person's own pull
+// request: its new branch, title and description; the files not shown whole confirmed first; a change that moved since is
+// read again before it opens)
+fn change_dialog(owner : view::View, f : Frame, id : String, open : signals::Signal[Bool]) -> Unit {
+  let m = f.model
+  let files = fn() { m.task_files_view(id) }
+  let repo_at = signals::signal(0)
+  let change_at = signals::signal(0)
+  let snapshot = fn() -> Option[comma_app_state::RepoSnapshotRow] { match files() { Some(v) if repo_at.get() >= 0 && repo_at.get() < v.repos.length() => Some(v.repos[repo_at.get()]); _ => None } }
+  let change = fn() -> Option[(String, String)] { match files() { Some(v) if change_at.get() >= 0 && change_at.get() < v.changes.length() => Some(v.changes[change_at.get()]); _ => None } }
+  let branch_field = ui::Field::new()
+  let title_field = ui::Field::new()
+  let body_field = ui::Field::new()
+  let branch = signals::signal("")
+  let title = signals::signal("")
+  let body = signals::signal("")
+  let seen = signals::signal(false)
+  let pending = signals::signal(false)
+  let refused : signals::Signal[Option[(comma_app_state::WorkEnd, String)]] = signals::signal(None)
+  let reads = signals::signal(0)
+  let review = fn() { match (m.more.work.review.get(), snapshot(), change()) { (Some(r), Some(s), Some(c)) if r.task == id && r.slug == s.slug && r.changes == c.0 => Some(r); _ => None } }
+  let ready = fn() { match review() { Some(r) if !r.loading && r.refused is None && r.proposal != "" => Some(r); _ => None } }
+  owner.reacts(fn() { open.get() }, fn(on : Bool) {
+    if on {
+      repo_at.set(0)
+      change_at.set(0)
+      title_field.set("")
+      body_field.set("")
+      title.set("")
+      body.set("")
+      pending.set(false)
+      reads.set(signals::untracked(fn() { reads.get() }) + 1)
+    }
+  })
+  // (read by what names the change, not by the list it was found in: that is read again after each of the Worker's turns,
+  // and a review in progress must not start over for that)
+  owner.reacts(fn() { if open.get() { match (snapshot(), change()) { (Some(s), Some(c)) => Some((s.slug, s.sha, c, reads.get())); _ => None } } else { None } }, fn(k : Option[(String, String, (String, String), Int)]) {
+    match k {
+      Some((slug, sha, c, _)) => {
+        seen.set(false)
+        refused.set(None)
+        m.ask_work(comma_app_state::WorkCmd::ReviewChange(id, slug, sha, c.0, c.1))
+      }
+      None => ()
+    }
+  })
+  // (the new branch starts as named after the change)
+  owner.reacts(fn() { match ready() { Some(r) => r.proposal; None => "" } }, fn(p : String) {
+    if p != "" {
+      let name = comma_app_state::snapshot_branch_default(p)
+      branch_field.set(name)
+      branch.set(name)
+    }
+  })
+  owner.reacts(fn() { m.more.work.ended.get().0 }, fn(_n : Int) {
+    match signals::untracked(fn() { m.more.work.ended.get().1 }) {
+      Some(e) if e.op == "change_open" && e.task == id => {
+        pending.set(false)
+        if e.ok { comma_ui::cause(fn() { open.set(false) }) } else { refused.set(Some((e, signals::untracked(fn() { branch.get() })))) }
+      }
+      _ => ()
+    }
+  }, at_start=false)
+  let repo_name = fn() { match snapshot() { Some(s) => s.name(); None => "" } }
+  let problem = fn() { match ready() { Some(r) => comma_app_state::snapshot_branch_problem(branch.get().trim(" ").to_string(), r.base); None => "" } }
+  let stale = fn() { match refused.get() { Some((e, b)) => comma_app_state::snapshot_pr_failure(e, "", b).2 == "reload"; None => false } }
+  let openable = fn() { match ready() { Some(r) => !pending.get() && !stale() && problem() == "" && title.get().trim(" ").to_string() != "" && (r.unshown().length() == 0 || seen.get()); None => false } }
+  let reload = fn() { reads.set(signals::untracked(fn() { reads.get() }) + 1) }
+  let connect = fn() {
+    comma_ui::cause(fn() { open.set(false) })
+    open_plugins(m)
+  }
+  let folded : signals::Signal[Array[String]] = signals::signal([])
+  let warn_glyph = fn(p : view::View) {
+    let _ = p.box(fn(g : view::View) -> Unit {
+      let _ = g.height(view::Live::Is(Some(comma_tokens::type_small.line))).shrink(view::Live::Is(0.0)).lies_along(view::Live::Is(view::Lies::Middle))
+      let _ = comma_ui::icon_node(g, ic("ExclamationTriangleIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_warning_secondary })
+    })
+  }
+  let labelled = fn(p : view::View, words : String, grow : Double, body : (view::View) -> Unit) {
+    let _ = p.box(fn(w : view::View) -> Unit {
+      let _ = w.gap(view::Live::Is(comma_tokens::space_sm)).grow(view::Live::Is(grow)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+      let _ = words_node(w, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+      body(w)
+    })
+  }
+  comma_ui::dialog_node(f.layer, open, fn() { msg("repo_snapshot_pr_title") }, width=comma_tokens::dialog_width_wide, body=fn(b : view::View) {
+    let _ = b.gap(view::Live::Is(comma_tokens::space_lg))
+    // (which snapshot and which change, where there is more than one)
+    b.switch_by(fn() { match files() { Some(v) => { let rs : Array[String] = []; for r in v.repos { rs.push(r.name()) }; let cs : Array[String] = []; let root = "/task/" + id + "/"; for c in v.changes { cs.push(if c.0.starts_with(root) { c.0.slice(root.length(), c.0.length()) } else { c.0 }) }; (rs, cs) }; None => ([], []) } }, fn(v : view::View, k : (Array[String], Array[String])) -> Unit {
+      if k.0.length() <= 1 && k.1.length() <= 1 {
+        return
+      }
+      let _ = v.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg))
+      let busy = fn() { pending.get() }
+      for x in [(k.0, repo_at, msg("repo_snapshot_pr_snapshot")), (k.1, change_at, msg("repo_snapshot_pr_changes"))] {
+        if x.0.length() > 1 {
+          let _ = v.box(fn(d : view::View) -> Unit {
+            let _ = d.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            let _ = comma_ui::dropdown_node(d, f.layer, x.0, x.1, label=x.2, disabled=busy, size=comma_ui::ControlSize::ControlSm)
+          })
+        }
+      }
+    })
+    // (where it goes: `rounded-lg bg-secondary px-lg py-md text-sm`)
+    b.switch_by(fn() { (snapshot(), ready(), locale()) }, fn(v : view::View, k : (Option[comma_app_state::RepoSnapshotRow], Option[comma_app_state::ChangeReview], comma_i18n::Locale)) -> Unit {
+      let s = match k.0 { Some(s) => s; None => return }
+      let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+      let ink = fn() { comma_ui::colors().text_primary }
+      github_mark(v)
+      let _ = words_node(v, fn() { s.name() }, comma_tokens::type_small, ink, weight=comma_tokens::weight_medium, max_lines=1)
+      let _ = comma_ui::icon_node(v, ic("ArrowRightIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary })
+      let _ = comma_ui::icon_node(v, ic("BranchIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary })
+      let (base, sha) = match k.1 { Some(r) => (r.base, r.sha); None => (s.reference, s.sha) }
+      let _ = words_node(v, fn() { base }, comma_tokens::type_small, ink, weight=comma_tokens::weight_medium, max_lines=1)
+      fact(v, "", if sha.length() > 7 { sha.slice(0, 7) } else { sha }, mono=true)
+      match k.1 {
+        Some(r) => {
+          let _ = spring_node(v)
+          let (a, d) = comma_app_state::changed_lines(r.files)
+          let _ = words_node(v, fn() { msg("coding_changes_files", args=[("count", counted(r.files.length()))]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+          line_counts(v, a, d)
+        }
+        None => ()
+      }
+    })
+    // (the pull request is the person's own and may run the repository's CI)
+    let _ = b.box(fn(n : view::View) -> Unit {
+      let _ = n.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+      warn_glyph(n)
+      let _ = n.box(fn(w : view::View) -> Unit {
+        let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = w.words_runs(view::Live::By(fn() { [text::Run::{ ..text::plain(msg("repo_snapshot_pr_ci_notice_lead")), weight: comma_tokens::weight_medium, color: comma_ui::colors().text_primary }, text::plain(msg("repo_snapshot_pr_ci_notice"))] }), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_secondary }))
+      })
+    })
+    b.switch_by(fn() { match review() { Some(r) => if r.refused is Some(_) { 1 } else if r.loading { 0 } else { 2 }; None => 0 } }, fn(v : view::View, kind : Int) -> Unit {
+      let _ = v.gap(view::Live::Is(comma_tokens::space_lg))
+      if kind == 0 {
+        let _ = v.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, comma_tokens::space_4xl, 0.0, comma_tokens::space_4xl))).says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("repo_snapshot_pr_loading")))))
+        spins(comma_ui::icon_node(v, ic("LoadingCircleIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().text_quaternary }))
+        return
+      }
+      let r = match signals::untracked(review) { Some(r) => r; None => return }
+      match r.refused {
+        Some(e) => {
+          change_refusal(v, e, signals::untracked(repo_name), "", true, reload, connect)
+          return
+        }
+        None => ()
+      }
+      let _ = v.box(fn(list : view::View) -> Unit {
+        let _ = list.height(view::Live::Is(Some(comma_ui::tw(72.0))))
+        let _ = changed_files_node(list, fn() { r.files }, folded, fn() { true }, view::ListPlace::new(), inset=(0.0, 0.0, 0.0, 0.0), tags=fn(x : comma_app_state::ChangedFile) { if x.binary { msg("repo_snapshot_pr_binary") } else if x.truncated { msg("repo_snapshot_pr_truncated") } else { "" } }, omitted=fn(x : comma_app_state::ChangedFile) { msg(if x.binary { "repo_snapshot_pr_binary_note" } else { "repo_snapshot_pr_truncated_note" }) }, label=msg("repo_snapshot_pr_title"))
+      })
+      let unshown = r.unshown()
+      if unshown.length() > 0 {
+        let _ = v.box(fn(u : view::View) -> Unit {
+          let _ = u.gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary })).edge(view::Live::By(fn() { (comma_tokens::border_width_default, comma_ui::colors().utility_warning_200) }))
+          let _ = u.box(fn(t : view::View) -> Unit {
+            let _ = t.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
+            warn_glyph(t)
+            let _ = words_node(t, fn() { msg("repo_snapshot_pr_unshown_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+          })
+          for path in unshown {
+            let _ = u.box(fn(l : view::View) -> Unit {
+              let _ = l.padding(view::Live::Is((comma_tokens::space_xl + comma_tokens::space_sm, 0.0, 0.0, 0.0)))
+              fact(l, "", path, mono=true)
+            })
+          }
+          let _ = comma_ui::check_node(u, fn() { seen.get() }, fn(on : Bool) { seen.set(on) }, fn() { msg("repo_snapshot_pr_unshown_ack") }, show_label=true, disabled=fn() { pending.get() })
+        })
+      }
+      let busy = fn() { pending.get() }
+      let _ = v.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg)).lines_up(view::Live::Is(Some(view::Along::Start)))
+        labelled(row, msg("repo_snapshot_pr_branch"), 1.0, fn(w : view::View) {
+          let _ = comma_ui::input_node(w, branch_field, label=msg("repo_snapshot_pr_branch"), leading=ic("BranchIcon"), size=comma_ui::ControlSize::ControlSm, invalid=fn() { problem() != "" }, disabled=busy, edited=fn(s : String) { branch.set(s) })
+          form_refusal(w, fn() { match problem() { "invalid" => msg("repo_snapshot_pr_branch_invalid"); "base" => msg("repo_snapshot_pr_branch_base", args=[("base", r.base)]); _ => "" } })
+        })
+        labelled(row, msg("coding_pr_field_title"), 2.0, fn(w : view::View) { let _ = comma_ui::input_node(w, title_field, label=msg("coding_pr_field_title"), placeholder=msg("repo_snapshot_pr_title_placeholder"), size=comma_ui::ControlSize::ControlSm, disabled=busy, edited=fn(s : String) { title.set(s) }) })
+      })
+      let _ = v.box(fn(w : view::View) -> Unit {
+        let _ = w.gap(view::Live::Is(comma_tokens::space_sm))
+        let _ = words_node(w, fn() { msg("coding_pr_field_body") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+        let _ = comma_ui::input_node(w, body_field, label=msg("coding_pr_field_body"), placeholder=msg("coding_pr_body_placeholder"), lines=4, disabled=busy, edited=fn(s : String) { body.set(s) })
+      })
+    })
+    b.switch_by(fn() { (refused.get(), locale()) }, fn(v : view::View, k : (Option[(comma_app_state::WorkEnd, String)], comma_i18n::Locale)) -> Unit {
+      match k.0 {
+        Some((e, at)) => change_refusal(v, e, signals::untracked(repo_name), at, false, reload, connect)
+        None => ()
+      }
+    })
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("coding_pr_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) }, disabled=fn() { pending.get() })
+    let _ = comma_ui::dialog_action_node(a, fn() { msg(if pending.get() { "repo_snapshot_pr_submitting" } else { "repo_snapshot_pr_submit" }) }, fn() {
+      if !signals::untracked(openable) {
+        return
+      }
+      match signals::untracked(fn() { (snapshot(), change(), ready()) }) {
+        (Some(s), Some(c), Some(r)) => {
+          pending.set(true)
+          refused.set(None)
+          let (b, t, d) = signals::untracked(fn() { (branch.get().trim(" ").to_string(), title.get(), body.get()) })
+          m.ask_work(comma_app_state::WorkCmd::OpenChange(id, s.slug, s.sha, c, r.proposal, b, t, d))
+        }
+        _ => ()
+      }
+    }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { !openable() })
+  })
+}
+
+// --- The section ------------------------------------------------------------------------------------------------------
+
+///|
+/// A Task's Files in its details (TaskFilesSection, `task-panel-files`): its heading folds the list; a Team Workspace's Task
+/// together has its snapshots first, the way to open a sandbox's change as a pull request, and the ways to import another
+/// repository or, while the Task is open, another document; more than eight files show their first five and a row for the
+/// rest. Nothing shows for a Task with none (and nothing to import). Read as the details show, and as its Agent ends a turn.
+pub fn task_files_section(p : view::View, f : Frame, id : String) -> Unit {
+  let m = f.model
+  let files = fn() { m.task_files_view(id) }
+  let open = signals::signal(true)
+  let all = signals::signal(false)
+  let importing = signals::signal(false)
+  let doc_importing = signals::signal(false)
+  let reviewing = signals::signal(false)
+  let removing : signals::Signal[String] = signals::signal("")
+  let asks_remove = signals::signal(false)
+  let read = fn() { m.ask_work(comma_app_state::WorkCmd::ReadFiles(id)) }
+  let _ = p.at_moment(0.0, read)
+  // (its folder, once it is known to be one together; and after each turn)
+  let when_ = fn() { (m.is_together(id) || m.task_people(id) is Some(_), m.activity_working(id)) }
+  let was = signals::ref_new(signals::untracked(when_))
+  p.reacts(when_, fn(now : (Bool, Bool)) {
+    if now.0 != was.v.0 || (was.v.1 && !now.1) {
+      read()
+    }
+    was.v = now
+  }, at_start=false)
+  let closed = fn() { match comma_app_state::find_task(m.tasks.get(), id) { Some(t) => t.state == comma_app_state::TaskState::Cancelled; None => false } }
+  copies_pictures(p, m)
+  repo_import_dialog(p, f, id, importing)
+  doc_import_dialog(p, f, id, doc_importing)
+  change_dialog(p, f, id, reviewing)
+  comma_ui::dialog_node(f.layer, asks_remove, fn() { msg("doc_snapshot_remove_title") }, description=fn() { msg("doc_snapshot_remove_description") }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("doc_import_cancel") }, fn() { comma_ui::cause(fn() { asks_remove.set(false) }) })
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("doc_snapshot_remove") }, fn() {
+      comma_ui::cause(fn() { asks_remove.set(false) })
+      m.ask_work(comma_app_state::WorkCmd::RemoveDoc(id, signals::untracked(fn() { removing.get() })))
+    }, hierarchy=comma_ui::Hierarchy::Destructive)
+  })
+  let shows = fn() { match files() { Some(v) => v.status != "" && (v.status != "ready" || v.files.length() > 0 || v.team); None => false } }
+  p.show(shows, at_once=true, fn(v : view::View) -> Unit {
+    let _ = v.box(fn(sec : view::View) -> Unit {
+      let _ = sec.gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, comma_tokens::space_4xl, 0.0, 0.0)))
+      let listed = fn() { match files() { Some(x) => x.status == "ready"; None => false } }
+      sec.switch_by(listed, fn(h : view::View, can : Bool) -> Unit {
+        let _ = h.row(view::Live::Is(true))
+        if !can {
+          panel_heading(h, fn() { msg("task_panel_files") })
+          return
+        }
+        // (`.comma-task-panel-files-toggle`: `rounded-full py-xxs pl-xs pr-xxs`, its 20 chevron up while open)
+        let b = plain_button(h, fn() { msg("task_panel_files") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(b : view::View) {
+          let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).margin(view::Live::Is((-comma_tokens::space_xs, -comma_tokens::space_xxs, 0.0, -comma_tokens::space_xxs))).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { if comma_ui::lit(b, fn() { true }) { comma_ui::colors().bg_quaternary_hover } else { 0L } }))
+          panel_heading(b, fn() { msg("task_panel_files") })
+          let way = comma_ui::eased_by(b, fn() { open.get() }, comma_tokens::ms_disclosure_turn, comma_tokens::ease_smooth_out)
+          let _ = b.box(fn(g : view::View) -> Unit {
+            let _ = g.height(view::Live::Is(Some(comma_tokens::type_mini.line))).lies_along(view::Live::Is(view::Lies::Middle))
+            let c = comma_ui::icon_node(g, ic("ChevronDownSmallIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().text_quaternary })
+            let _ = c.turn(view::Live::By(fn() { 3.141592653589793 * way.shown(c) }))
+          })
+        })
+        let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=msg("task_panel_files"), expanded=open.get())) }))
+      })
+      sec.switch_by(fn() { (files(), open.get(), all.get(), closed(), locale()) }, fn(list : view::View, k : (Option[comma_app_state::TaskFilesView], Bool, Bool, Bool, comma_i18n::Locale)) -> Unit {
+        let x = match k.0 { Some(x) => x; None => return }
+        if x.status != "ready" {
+          panel_note(list, fn() { msg(if x.status == "indexing" { "task_panel_files_indexing" } else { "task_panel_files_failed" }) })
+          return
+        }
+        if !k.1 {
+          return
+        }
+        let _ = list.gap(view::Live::Is(comma_tokens::space_xs))
+        for r in x.repos {
+          let name = r.name()
+          let b = snapshot_row(list, f, msg("task_panel_snapshot_open", args=[("name", name)]), name, comma_app_state::size_label(r.size), github_mark, fn(w : view::View) {
+            fact(w, "BranchIcon", r.reference)
+            fact(w, "", if r.sha.length() > 7 { r.sha.slice(0, 7) } else { r.sha }, mono=true)
+            fact(w, "LockIcon", msg("task_panel_snapshot_read_only"))
+          }, x.busy.contains(r.slug), fn() { m.open_task_row(r.file) }, msg("task_panel_snapshot_actions", args=[("name", name)]), fn() {
+            let rows = [comma_ui::menu_item(msg("task_panel_snapshot_refresh"), fn() { m.ask_work(comma_app_state::WorkCmd::ImportRepo(id, r.owner, r.repo, r.reference, true)) })]
+            if r.removable {
+              rows.push(comma_ui::menu_item(msg("task_panel_snapshot_remove"), fn() { m.ask_work(comma_app_state::WorkCmd::RemoveRepo(id, r)) }))
+            }
+            rows
+          })
+          let cm = comma_ui::ContextMenu::new()
+          let _ = comma_ui::context_menu_on(b, cm)
+          comma_ui::context_menu_node(f.layer, b, cm, fn() { task_file_menu(m, id, id, r.file) }, label=msg("task_panel_file_menu", args=[("name", name)]), ground_first=true)
+        }
+        if x.repos.length() > 0 && x.changes.length() > 0 {
+          quiet_pill(list, "PullRequestIcon", msg("repo_snapshot_pr_entry"), fn() { comma_ui::cause(fn() { reviewing.set(true) }) })
+        }
+        for d in x.docs {
+          let title = if d.title != "" { d.title } else { msg("doc_snapshot_untitled") }
+          let lark = d.provider == "lark"
+          let _ = snapshot_row(list, f, msg("doc_snapshot_open", args=[("title", title)]), title, "", fn(g : view::View) { doc_mark(g, d.provider, comma_tokens::space_xl) }, fn(w : view::View) {
+            fact(w, "", msg(if lark { "doc_snapshot_provider_lark" } else { "doc_snapshot_provider_feishu" }))
+            fact(w, "LockIcon", msg("doc_snapshot_read_only"))
+          }, x.busy.contains(d.slug), fn() { m.open_task_row(d.file) }, msg("doc_snapshot_menu", args=[("title", title)]), fn() {
+            let rows = [comma_ui::menu_item(msg("doc_snapshot_view"), fn() { m.open_task_row(d.file) })]
+            if d.source != "" {
+              rows.push(comma_ui::menu_item(msg(if lark { "doc_snapshot_source_lark" } else { "doc_snapshot_source_feishu" }), fn() { open_outside(m, d.source) }))
+              if !k.3 {
+                rows.push(comma_ui::menu_item(msg("doc_snapshot_refresh"), fn() { m.ask_work(comma_app_state::WorkCmd::ImportDoc(id, d.source, true)) }))
+              }
+            }
+            if d.removable {
+              rows.push(comma_ui::menu_item(msg("doc_snapshot_remove"), fn() {
+                removing.set(d.slug)
+                comma_ui::cause(fn() { asks_remove.set(true) })
+              }, divided=true, danger=true))
+            }
+            rows
+          })
+        }
+        let shown = if !k.2 && x.files.length() > comma_app_state::task_files_whole { comma_app_state::task_files_head } else { x.files.length() }
+        for i in 0..<shown {
+          let _ = task_file_row_node(list, f, id, id, x.files[i])
+        }
+        let hidden = x.files.length() - shown
+        if hidden > 0 {
+          quiet_pill(list, "MoreHorizontalIcon", msg("task_panel_files_more", args=[("count", hidden.to_string()), ("formattedCount", counted(hidden))]), fn() { comma_ui::cause(fn() { all.set(true) }) })
+        }
+        if x.team {
+          quiet_pill(list, "PlusSmallIcon", msg("task_panel_snapshot_import"), fn() { comma_ui::cause(fn() { importing.set(true) }) })
+          if !k.3 {
+            quiet_pill(list, "PlusSmallIcon", msg("doc_import_open"), fn() { comma_ui::cause(fn() { doc_importing.set(true) }) })
+          }
+        }
+      })
+    })
+  })
+}

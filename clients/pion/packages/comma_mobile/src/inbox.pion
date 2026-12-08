@@ -105,5 +105,5 @@ pub fn inbox_page(parent : view::View, m : comma_app_state::AppModel, nav : Mobi
 ///|
 /// Whether the Inbox shows fewer rows than all (a status or Unread only).
 pub fn inbox_filtered(m : comma_app_state::AppModel) -> Bool {
-  m.inbox_filter.get() != None || m.inbox_unread_only.get()
+  m.inbox_narrowed()
 }

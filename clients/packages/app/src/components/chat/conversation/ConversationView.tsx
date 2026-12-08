@@ -812,6 +812,7 @@ export const ConversationView = memo(function ConversationView({
     enabled: variant === "home" && surfaceActive,
     groupId: threadGroupId || undefined,
     latestAssistantMessageId,
+    surfaceRef: routeRef,
   });
 
   const showHomeStarterControls =
@@ -1729,16 +1730,32 @@ export const ConversationView = memo(function ConversationView({
   const closeReplyThread = useCallback(() => setReplyThread(undefined), []);
   const replyThreadOpen = replyThread !== undefined;
   useEffect(() => {
-    if (!replyThreadOpen) return;
+    if (!replyThreadOpen || !surfaceActive) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || isImeKeyEvent(event))
         return;
+      const route = routeRef.current;
+      const targetRoute =
+        event.target instanceof Element
+          ? event.target.closest(".comma-chat-route")
+          : null;
+      if (targetRoute && route && targetRoute !== route) return;
+      if (
+        !targetRoute &&
+        route &&
+        !route.closest('[data-testid="floating-router-window"]') &&
+        document.querySelector(
+          '[data-testid="floating-router-window"][data-open="true"]'
+        )
+      ) {
+        return;
+      }
       event.preventDefault();
       closeReplyThread();
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [closeReplyThread, replyThreadOpen]);
+  }, [closeReplyThread, replyThreadOpen, surfaceActive]);
   // A card run moves on only after the reader acted in its thread, not when
   // the card expires or is answered elsewhere while the thread is open.
   const replyThreadTouched = replyThread?.touched === true;

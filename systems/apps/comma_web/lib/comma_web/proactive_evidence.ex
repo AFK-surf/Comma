@@ -49,6 +49,10 @@ defmodule CommaWeb.ProactiveEvidence do
   @sensitive_path_re ~r/(?:^|[\/._-])(unsubscribe|opt[-_]?out|manage[-_]?preferences|email[-_]?preferences|tracking|pixel|beacon|open\.php|click\.php|auth|oauth\d*|login|sign[-_]?in|sso|verify|confirm|activate|reset|password|magic|token|invite|invitation|billing|invoice|receipt|checkout|payment|redirect|redir|goto)(?:$|[\/._-])/i
   @token_segment_re ~r/\/(?:[a-f0-9]{24,}|(?=[A-Za-z0-9_-]*[A-Z])(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{24,})(?:\/|$)/
   @asset_ext_re ~r/\.(png|jpe?g|gif|webp|svg|ico|css|js|woff2?|ttf|eot|pdf|zip|tar|gz|mp4|mov|mp3|wav)$/i
+  @safe_official_query_keys MapSet.new(~w(
+    id col page p art article articleid cid nid docid infoid newsid type cat tab lang view no
+  ))
+  @safe_official_query_val_re ~r/^[A-Za-z0-9._-]{1,64}$/
 
   @doc "Public HTTPS content URLs found in `text`, normalized and filtered by `sanitize_public_fetch_url/1`."
   def external_urls(text) when is_binary(text) do
@@ -70,13 +74,18 @@ defmodule CommaWeb.ProactiveEvidence do
   (both link unfurling and `ProactiveResearch` `web_read`).
 
   Normalizes trailing-dot hostnames, strips `#fragment`s, rejects userinfo,
-  query strings, malformed or double percent-encoding, provider/tracking hosts,
+  query strings (unless `allow_safe_query: true` is passed for a verified
+  official institutional host with short read-only locator parameters),
+  malformed or double percent-encoding, provider/tracking hosts,
   static assets, high-entropy token path segments, and sensitive auth/billing/
   capability paths (on both raw and percent-decoded paths), then verifies
   `SalixAgent.Tools.Web.public_url?/1` on the exact URL sent to Exa.
   """
-  def sanitize_public_fetch_url(url) when is_binary(url) do
+  def sanitize_public_fetch_url(url, opts \\ [])
+
+  def sanitize_public_fetch_url(url, opts) when is_binary(url) and is_list(opts) do
     url = String.trim(url)
+    allow_safe_query? = Keyword.get(opts, :allow_safe_query, false)
 
     with true <- byte_size(url) in 1..512,
          %URI{
@@ -89,10 +98,11 @@ defmodule CommaWeb.ProactiveEvidence do
          } =
            uri <- URI.parse(url),
          true <-
-           userinfo in [nil, ""] and port in [nil, 443] and query in [nil, ""] and
-             is_binary(host) and is_binary(path) and path not in ["", "/"],
+           userinfo in [nil, ""] and port in [nil, 443] and is_binary(host) and is_binary(path),
          host_down = host |> String.downcase() |> String.trim_trailing("."),
          true <- host_down != "",
+         true <- valid_fetch_query?(query, url, allow_safe_query?),
+         true <- path not in ["", "/"] or (allow_safe_query? and is_binary(query) and query != ""),
          false <- excluded_host?(host_down),
          false <- Enum.any?(@tracking_host_prefixes, &String.starts_with?(host_down, &1)),
          {:ok, decoded_path} <- decode_safe_path(path),
@@ -110,7 +120,36 @@ defmodule CommaWeb.ProactiveEvidence do
     end
   end
 
-  def sanitize_public_fetch_url(_url), do: :error
+  def sanitize_public_fetch_url(_url, _opts), do: :error
+
+  defp valid_fetch_query?(query, _url, _allow_safe_query?) when query in [nil, ""], do: true
+
+  defp valid_fetch_query?(query, url, true) when is_binary(query) do
+    byte_size(query) <= 120 and
+      not Regex.match?(~r/%(?![0-9a-fA-F]{2})|%25/i, query) and
+      CommaWeb.ProactiveWatch.official_source_url?(url) and
+      safe_official_query_params?(query)
+  end
+
+  defp valid_fetch_query?(_query, _url, _allow_safe_query?), do: false
+
+  defp safe_official_query_params?(query) do
+    pairs = String.split(query, "&", trim: false)
+
+    pairs != [] and length(pairs) <= 4 and
+      Enum.all?(pairs, fn pair ->
+        case String.split(pair, "=", parts: 2) do
+          [k, v] ->
+            k_down = String.downcase(k)
+
+            MapSet.member?(@safe_official_query_keys, k_down) and
+              Regex.match?(@safe_official_query_val_re, v)
+
+          _ ->
+            false
+        end
+      end)
+  end
 
   defp decode_safe_path(path) when is_binary(path) do
     cond do
@@ -250,8 +289,8 @@ defmodule CommaWeb.ProactiveEvidence do
   @doc """
   Whether `item` may trigger automatic third-party Exa URL fetching (link
   unfurling or `ProactiveResearch` `web_read`). Private Gmail/Outlook mail and
-  junk mail are never permitted; only Slack messages, Web Radar hits, and
-  watched-term `mentions_your_work` items qualify.
+  junk mail are never permitted; only Slack messages and watched-term
+  `mentions_your_work` items qualify.
   """
   def unfurl_allowed_item?(item) when is_map(item) do
     rel = item["relationship"]
@@ -261,9 +300,9 @@ defmodule CommaWeb.ProactiveEvidence do
     cond do
       rel == "in_your_junk_folder" -> false
       rel == "mentions_your_work" -> true
-      toolkit in ~w(slack web_radar) -> true
+      toolkit == "slack" -> true
       toolkit in ~w(gmail outlook) -> false
-      rel in ~w(posted_where_your_work_is web_radar_hit) -> true
+      rel == "posted_where_your_work_is" -> true
       String.contains?(url, ".slack.com/archives/") -> true
       true -> false
     end
@@ -547,7 +586,10 @@ defmodule CommaWeb.ProactiveEvidence do
   end
 
   defp subject_allowed?(:error, _source_id), do: true
-  defp subject_allowed?({:ok, %{} = subjects}, source_id), do: is_map(Map.get(subjects, source_id))
+
+  defp subject_allowed?({:ok, %{} = subjects}, source_id),
+    do: is_map(Map.get(subjects, source_id))
+
   defp subject_allowed?({:ok, _invalid}, _source_id), do: false
 
   defp subject_matches?(:error, _source_id, _identity), do: true

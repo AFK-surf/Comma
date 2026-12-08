@@ -199,6 +199,7 @@ internal class PluginsModel(val scope: WorkspaceScope, private val only: String?
                 configuration = PluginConfiguration.parse(notice)
                 formError = null
             }
+            "reauthorized" -> Unit
             else -> {
                 scope.error = notice.string("message")?.let(PageError::Message) ?: PageError.Text(R.string.ds_plugins_connection_failed)
                 return

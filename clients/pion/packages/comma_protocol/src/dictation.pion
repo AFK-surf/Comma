@@ -1,0 +1,332 @@
+// Dictation's batch transcription (core recordings.ts `transcribeRecording`, purpose `dictation`; the server's
+// `CommaWeb.RecordingTranscription`): `POST /v1/comma/me/recordings/transcribe?purpose=dictation`, the audio as the raw
+// body with `content-type: audio/mp4` (the only type the server takes), answered 200 with an event stream whose first
+// `transcription` event ends it: `{"status":"ready","result":{"transcript":…}}` or `{"status":"error","reason":…}`; a
+// refusal before the stream is JSON `{"error":…}`.
+//
+// The desktop records 16-bit PCM (a WAV); the server's ASR re-encodes whatever ffmpeg reads, so the recording goes as an
+// MP4 holding that PCM as it is (ISO/IEC 14496-12 boxes, a QuickTime `sowt` sound entry: little-endian 16-bit), with no
+// encoder in between.
+
+import "json"
+
+///|
+/// Where dictation's audio is transcribed.
+pub let DICTATION_TRANSCRIBE_PATH : String = "/v1/comma/me/recordings/transcribe?purpose=dictation"
+
+///|
+/// The largest recording sent (`AudioChunker.max_audio_bytes`, 256 MiB).
+pub let DICTATION_MAX_BYTES : Int = 268435456
+
+///|
+/// What a transcription answered: the words, or why there are none (recordings.ts `TranscriptionFailureKind`:
+/// `unexpected` an answer of another shape, `interrupted` a stream ended with no event, `server` the server's own error
+/// with its reason).
+#derive(Eq, Debug)
+pub enum DictationAnswer {
+  Transcript(String)
+  TranscriptFailed(String, String)
+}
+
+///|
+/// The PCM of a 16-bit WAV (`RIFF`/`WAVE`, format 1): its rate, channels and samples' bytes; None for any other file.
+pub fn wav_pcm16(wav : ImmArray[Byte]) -> Option[(Int, Int, Int, Int)] {
+  let n = wav.length()
+  let ascii = fn(at : Int, s : String) {
+    if at + s.length() > n {
+      return false
+    }
+    for i in 0..<s.length() {
+      if wav[at + i].to_int() != s.code_unit_at(i) {
+        return false
+      }
+    }
+    true
+  }
+  let u16 = fn(at : Int) { wav[at].to_int() + wav[at + 1].to_int() * 256 }
+  let u32 = fn(at : Int) { wav[at].to_int() + wav[at + 1].to_int() * 256 + wav[at + 2].to_int() * 65536 + wav[at + 3].to_int() * 16777216 }
+  if !ascii(0, "RIFF") || !ascii(8, "WAVE") {
+    return None
+  }
+  let mut at = 12
+  let mut rate = 0
+  let mut channels = 0
+  while at + 8 <= n {
+    let size = u32(at + 4)
+    if size < 0 {
+      return None
+    }
+    if ascii(at, "fmt ") && at + 24 <= n {
+      if u16(at + 8) != 1 || u16(at + 22) != 16 {
+        return None
+      }
+      channels = u16(at + 10)
+      rate = u32(at + 12)
+    } else if ascii(at, "data") {
+      if rate <= 0 || channels <= 0 {
+        return None
+      }
+      let len = if at + 8 + size > n { n - at - 8 } else { size }
+      return Some((rate, channels, at + 8, len - len % (2 * channels)))
+    }
+    at = at + 8 + size + size % 2
+  }
+  None
+}
+
+///|
+/// A 16-bit WAV as an MP4 file holding its PCM unchanged (`ftyp` M4A, `moov` before `mdat`; one sound track at the WAV's
+/// rate, one chunk of all its frames); None where it is no 16-bit WAV, has no frames, or a rate an MP4 sound entry cannot
+/// say (65536 Hz or more).
+pub fn m4a_of_wav(wav : ImmArray[Byte]) -> Option[Bytes] {
+  let (rate, channels, from, len) = match wav_pcm16(wav) {
+    Some(p) => p
+    None => return None
+  }
+  let frame = 2 * channels
+  let frames = len / frame
+  if frames <= 0 || rate >= 65536 {
+    return None
+  }
+  let w = BoxWriter::new()
+  w.open("ftyp")
+  w.ascii("M4A ")
+  w.u32(0)
+  w.ascii("M4A ")
+  w.ascii("mp42")
+  w.ascii("isom")
+  w.close()
+  w.open("moov")
+  w.open("mvhd")
+  w.u32(0)
+  w.u32(0)
+  w.u32(0)
+  w.u32(rate)
+  w.u32(frames)
+  w.u32(65536)
+  w.u16(256)
+  w.zeros(10)
+  w.matrix()
+  w.zeros(24)
+  w.u32(2)
+  w.close()
+  w.open("trak")
+  w.open("tkhd")
+  // (version 0, enabled and in the movie)
+  w.u32(3)
+  w.u32(0)
+  w.u32(0)
+  w.u32(1)
+  w.u32(0)
+  w.u32(frames)
+  w.zeros(8)
+  w.u16(0)
+  w.u16(0)
+  w.u16(256)
+  w.u16(0)
+  w.matrix()
+  w.u32(0)
+  w.u32(0)
+  w.close()
+  w.open("mdia")
+  w.open("mdhd")
+  w.u32(0)
+  w.u32(0)
+  w.u32(0)
+  w.u32(rate)
+  w.u32(frames)
+  // (`und`)
+  w.u16(21956)
+  w.u16(0)
+  w.close()
+  w.open("hdlr")
+  w.u32(0)
+  w.u32(0)
+  w.ascii("soun")
+  w.zeros(12)
+  w.ascii("SoundHandler")
+  w.zeros(1)
+  w.close()
+  w.open("minf")
+  w.open("smhd")
+  w.u32(0)
+  w.u32(0)
+  w.close()
+  w.open("dinf")
+  w.open("dref")
+  w.u32(0)
+  w.u32(1)
+  w.open("url ")
+  w.u32(1)
+  w.close()
+  w.close()
+  w.close()
+  w.open("stbl")
+  w.open("stsd")
+  w.u32(0)
+  w.u32(1)
+  w.open("sowt")
+  w.zeros(6)
+  w.u16(1)
+  w.zeros(8)
+  w.u16(channels)
+  w.u16(16)
+  w.u16(0)
+  w.u16(0)
+  // (16.16 fixed: the rate then 0, never `rate * 65536`, which leaves Int at 32768 Hz and up)
+  w.u16(rate)
+  w.u16(0)
+  w.close()
+  w.close()
+  w.open("stts")
+  w.u32(0)
+  w.u32(1)
+  w.u32(frames)
+  w.u32(1)
+  w.close()
+  w.open("stsc")
+  w.u32(0)
+  w.u32(1)
+  w.u32(1)
+  w.u32(frames)
+  w.u32(1)
+  w.close()
+  w.open("stsz")
+  w.u32(0)
+  w.u32(frame)
+  w.u32(frames)
+  w.close()
+  w.open("stco")
+  w.u32(0)
+  w.u32(1)
+  // (the frames' offset: written once the boxes before them are)
+  let offset_at = w.len()
+  w.u32(0)
+  w.close()
+  w.close()
+  w.close()
+  w.close()
+  w.close()
+  w.close()
+  let head = w.len() + 8
+  w.put_u32(offset_at, head)
+  let out = Bytes::new(head + frames * frame)
+  for i in 0..<w.len() {
+    out[i] = w.bytes[i]
+  }
+  let size = 8 + frames * frame
+  out[w.len()] = (size / 16777216 % 256).to_byte()
+  out[w.len() + 1] = (size / 65536 % 256).to_byte()
+  out[w.len() + 2] = (size / 256 % 256).to_byte()
+  out[w.len() + 3] = (size % 256).to_byte()
+  for i in 0..<4 {
+    out[w.len() + 4 + i] = "mdat".code_unit_at(i).to_byte()
+  }
+  for i in 0..<(frames * frame) {
+    out[head + i] = wav[from + i]
+  }
+  Some(out)
+}
+
+// (boxes written big-endian, each closed with its size)
+struct BoxWriter {
+  bytes : Array[Byte]
+  opened : Array[Int]
+}
+
+fn BoxWriter::new() -> BoxWriter {
+  BoxWriter::{ bytes: [], opened: [] }
+}
+
+fn BoxWriter::len(self : BoxWriter) -> Int {
+  self.bytes.length()
+}
+
+fn BoxWriter::u32(self : BoxWriter, v : Int) -> Unit {
+  self.bytes.push((v / 16777216 % 256).to_byte())
+  self.bytes.push((v / 65536 % 256).to_byte())
+  self.bytes.push((v / 256 % 256).to_byte())
+  self.bytes.push((v % 256).to_byte())
+}
+
+fn BoxWriter::put_u32(self : BoxWriter, at : Int, v : Int) -> Unit {
+  self.bytes[at] = (v / 16777216 % 256).to_byte()
+  self.bytes[at + 1] = (v / 65536 % 256).to_byte()
+  self.bytes[at + 2] = (v / 256 % 256).to_byte()
+  self.bytes[at + 3] = (v % 256).to_byte()
+}
+
+fn BoxWriter::u16(self : BoxWriter, v : Int) -> Unit {
+  self.bytes.push((v / 256 % 256).to_byte())
+  self.bytes.push((v % 256).to_byte())
+}
+
+fn BoxWriter::zeros(self : BoxWriter, n : Int) -> Unit {
+  for _ in 0..<n {
+    self.bytes.push((0).to_byte())
+  }
+}
+
+fn BoxWriter::ascii(self : BoxWriter, s : String) -> Unit {
+  for i in 0..<s.length() {
+    self.bytes.push(s.code_unit_at(i).to_byte())
+  }
+}
+
+// (the identity matrix of `mvhd` and `tkhd`)
+fn BoxWriter::matrix(self : BoxWriter) -> Unit {
+  for v in [65536, 0, 0, 0, 65536, 0, 0, 0, 1073741824] {
+    self.u32(v)
+  }
+}
+
+fn BoxWriter::open(self : BoxWriter, kind : String) -> Unit {
+  self.opened.push(self.bytes.length())
+  self.u32(0)
+  self.ascii(kind)
+}
+
+fn BoxWriter::close(self : BoxWriter) -> Unit {
+  match self.opened.pop() {
+    Some(at) => self.put_u32(at, self.bytes.length() - at)
+    None => ()
+  }
+}
+
+///|
+/// A transcription's answer read (recordings.ts): the first `transcription` event's words or error; a stream that ends
+/// with none `interrupted`; an event of another shape `unexpected`.
+pub fn dictation_answer(body : Bytes) -> DictationAnswer {
+  let reader = SseReader::new()
+  let frames = match reader.feed_frames(body) {
+    Ok(fs) => fs
+    Err(_) => return DictationAnswer::TranscriptFailed("unexpected", "")
+  }
+  for f in frames {
+    match (f.event, f.data) {
+      (Some("transcription"), Some(d)) => {
+        let v = match json::parse(d) {
+          Ok(v) => v
+          Err(_) => return DictationAnswer::TranscriptFailed("unexpected", "")
+        }
+        let status = match v.get("status") { Some(json::Json::Str(x)) => x; _ => "" }
+        if status == "error" {
+          return DictationAnswer::TranscriptFailed("server", match v.get("reason") { Some(json::Json::Str(x)) => x; _ => "" })
+        }
+        if status == "ready" {
+          match v.get("result") {
+            Some(r) =>
+              match r.get("transcript") {
+                Some(json::Json::Str(t)) => return DictationAnswer::Transcript(t)
+                _ => ()
+              }
+            None => ()
+          }
+        }
+        return DictationAnswer::TranscriptFailed("unexpected", "")
+      }
+      _ => ()
+    }
+  }
+  DictationAnswer::TranscriptFailed("interrupted", "")
+}

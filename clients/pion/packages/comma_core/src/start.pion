@@ -63,7 +63,7 @@ fn Core::start_task(self : Core, key : String, text : String) -> Unit {
   self.bump_starts()
 }
 
-fn Core::start_collaboration(self : Core, key : String, workspace : String, people : Array[String], text : String) -> Unit {
+fn Core::start_collaboration(self : Core, key : String, workspace : String, people : Array[String], text : String, emails~ : Array[String] = []) -> Unit {
   if key.length() < comma_protocol::START_TASK_KEY_MIN || key.length() > comma_protocol::START_TASK_KEY_MAX {
     return
   }
@@ -71,7 +71,7 @@ fn Core::start_collaboration(self : Core, key : String, workspace : String, peop
     Some(StartState::Starting) | Some(StartState::Started(_, _)) => return
     _ => ()
   }
-  if text.trim() == "" || people.length() == 0 {
+  if text.trim() == "" || people.length() + emails.length() == 0 {
     self.live.starts.set(key, StartState::StartFailed("invalid", ""))
     self.bump_starts()
     return
@@ -99,7 +99,7 @@ fn Core::start_collaboration(self : Core, key : String, workspace : String, peop
   let sent = self.live_request(
     "POST",
     comma_protocol::workspace_collaborations_path(ws),
-    Some(comma_protocol::start_collaboration_body(crid, people, text)),
+    Some(comma_protocol::start_collaboration_body(crid, people, text, emails~)),
     LiveReq::StartCollaboration(key),
   )
   self.live.starts.set(key, if sent { StartState::Starting } else { StartState::StartFailed("signed_out", "") })
@@ -164,7 +164,10 @@ fn Core::on_start_collaboration(self : Core, gen : Int, key : String, r : HttpRe
     }
     self.bump_starts()
   }, fn(e : comma_protocol::ApiError) {
-    self.live.starts.set(key, StartState::StartFailed(e.code, refusal_detail(r, e.code)))
+    // (a 400's body names what was wrong in words, `{error: "emails are addresses"}` (collaboration_endpoints.ex:158):
+    // its status is what is told, startFailure.ts:52)
+    let code = if e.status == Some(400) && !start_billing_refusal(e.code) { "http_400" } else { e.code }
+    self.live.starts.set(key, StartState::StartFailed(code, refusal_detail(r, code)))
     self.bump_starts()
   })
 }

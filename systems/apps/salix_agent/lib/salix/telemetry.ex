@@ -14,6 +14,30 @@ defmodule Salix.Telemetry do
   # sandbox, a person's device).
   @station_task_phases ~w(vm_not_ready station_offline not_given given_no_reply idle_no_reply cannot_start station_left other)
   @station_task_kinds ~w(cloud_vm sandbox device other)
+  # salix.tasks.interrupted.total: Salix or a station told a Task that its
+  #   Worker's work stopped without a result, counted where the Message is
+  #   written; nothing scans for them. kind is where the Worker runs: inside
+  #   Salix (worker) or at a station. reason is why:
+  #   worker: model_failed (the model service failed past its retries),
+  #     billing (the Workspace cannot pay for or reach the model),
+  #     guard_parked (the runtime ended an execution that made no progress);
+  #   a sandbox, from Salix: sandbox_failed (it could not start or take the
+  #     Task), sandbox_lost (it stopped by itself), sandbox_remade (its disk
+  #     was given up), billing, billing_unavailable (billing did not answer);
+  #   a station, about its turn: cannot_start, turn_failed, turn_exited,
+  #     turn_oom, turn_auth, turn_rate_limit, no_result (the turn ended and
+  #     the Worker said nothing of its state).
+  #   A stop that writes no Message is not counted: a Worker cut by a restart,
+  #   a station older than this counter.
+  @task_interruption_kinds ~w(worker cloud_vm sandbox device other)
+  @task_interruption_worker_reasons ~w(model_failed billing guard_parked)
+  @task_interruption_sandbox_reasons ~w(sandbox_failed sandbox_lost sandbox_remade billing billing_unavailable)
+  @task_interruption_station_reasons ~w(cannot_start turn_failed turn_exited turn_oom turn_auth turn_rate_limit no_result)
+  @task_interruption_reasons Enum.uniq(
+                               @task_interruption_worker_reasons ++
+                                 @task_interruption_sandbox_reasons ++
+                                 @task_interruption_station_reasons ++ ["other"]
+                             )
   # A sandbox Task's sandbox (SalixWeb.CodingSandboxes; docs/compute-devices.md).
   # salix.sandbox.start.duration.seconds: from the Workload's `starting` (a
   #   new Task's, reserved: create; a stopped, lost, failed or ended sandbox
@@ -217,6 +241,8 @@ defmodule Salix.Telemetry do
   @connector_write_stream_outcomes ~w(
     accepted completed error cancelled caller_down timeout saturated conflict socket_closed aborted other
   )
+  @session_store_checkout_retry_reasons ~w(queue_timeout error other)
+  @session_store_archive_rebase_outcomes ~w(incremental fallback other)
 
   def metrics do
     operation_options = [
@@ -434,6 +460,13 @@ defmodule Salix.Telemetry do
         tags: [:kind],
         tag_values: &station_kind_tags/1,
         reporter_options: [zero_series: zero_series(kind: @station_task_kinds)]
+      ),
+      # How often is a Task's work cut, where and why?
+      counter("salix.tasks.interrupted.total",
+        event_name: [:salix, :task, :interrupted],
+        tags: [:kind, :reason],
+        tag_values: &task_interruption_tags/1,
+        reporter_options: [zero_series: task_interruption_zero_series()]
       ),
       # Sandboxes (SalixWeb.CodingSandboxes): how long a sandbox takes to come
       # up, how its runs end, and how many stand in each state.
@@ -929,6 +962,28 @@ defmodule Salix.Telemetry do
         tags: [:mode, :outcome],
         tag_values: &settlement_tags/1
       ),
+      # Pre-transaction PG checkout retries (`SalixAgent.InternalSessionStore.PG`):
+      # how often a session write retried before entering `Repo.transaction`, by
+      # bounded `DBConnection.ConnectionError` reason.
+      counter("salix.session_store.pg.checkout_retries.total",
+        event_name: [:salix_agent, :internal_session_store, :pg, :checkout_retry],
+        tags: [:reason],
+        tag_values: &session_store_checkout_retry_tags/1,
+        reporter_options: [
+          zero_series: zero_series(reason: @session_store_checkout_retry_reasons)
+        ]
+      ),
+      # Archive-only rebase outcomes (`SalixAgent.InternalSessionStore.PG`):
+      # how often a write colliding with an archive publication advanced the
+      # resident state incrementally versus falling back to a full `PG.read/2`.
+      counter("salix.session_store.pg.archive_rebases.total",
+        event_name: [:salix_agent, :internal_session_store, :pg, :archive_rebase],
+        tags: [:outcome],
+        tag_values: &session_store_archive_rebase_tags/1,
+        reporter_options: [
+          zero_series: zero_series(outcome: @session_store_archive_rebase_outcomes)
+        ]
+      ),
       counter("salix.im.identity_resolution.total",
         event_name: [:salix, :im, :identity_resolution],
         tags: [:provider, :result],
@@ -1399,6 +1454,32 @@ defmodule Salix.Telemetry do
     )
   end
 
+  @doc "Counts one pre-transaction PG checkout retry in `SalixAgent.InternalSessionStore.PG`."
+  def emit_session_store_checkout_retry(delay_ms, attempt, reason) do
+    SystemsRuntime.Telemetry.execute(
+      [:salix_agent, :internal_session_store, :pg, :checkout_retry],
+      %{delay_ms: delay_ms},
+      %{attempt: attempt, reason: reason}
+    )
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  @doc "Counts one archive-only rebase outcome (`incremental` or `fallback`) in `SalixAgent.InternalSessionStore.PG`."
+  def emit_session_store_archive_rebase(outcome) do
+    SystemsRuntime.Telemetry.execute(
+      [:salix_agent, :internal_session_store, :pg, :archive_rebase],
+      %{},
+      %{outcome: outcome}
+    )
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
   def emit_runtime_probe(runtime) do
     duration = max(runtime["probe_duration_ms"] || 0, 0)
 
@@ -1583,6 +1664,26 @@ defmodule Salix.Telemetry do
   defp station_kind_tags(metadata),
     do: %{kind: finite(metadata[:kind], @station_task_kinds)}
 
+  defp task_interruption_tags(metadata) do
+    %{
+      kind: finite(metadata[:kind], @task_interruption_kinds),
+      reason: finite(metadata[:reason], @task_interruption_reasons)
+    }
+  end
+
+  # The pairs that happen: a Worker inside Salix has its own reasons, a
+  # sandbox Salix's and its station's, any other station its own.
+  defp task_interruption_zero_series do
+    for {kind, reasons} <- [
+          {"worker", @task_interruption_worker_reasons},
+          {"sandbox", @task_interruption_sandbox_reasons ++ @task_interruption_station_reasons},
+          {"cloud_vm", @task_interruption_station_reasons},
+          {"device", @task_interruption_station_reasons}
+        ],
+        reason <- reasons,
+        do: %{kind: kind, reason: reason}
+  end
+
   defp sandbox_start_tags(metadata) do
     %{
       kind: finite(metadata[:kind], @sandbox_start_kinds),
@@ -1677,6 +1778,14 @@ defmodule Salix.Telemetry do
       mode: finite(metadata[:mode], @settlement_modes),
       outcome: finite(metadata[:outcome], @settlement_outcomes)
     }
+  end
+
+  defp session_store_checkout_retry_tags(metadata) do
+    %{reason: finite(metadata[:reason], @session_store_checkout_retry_reasons)}
+  end
+
+  defp session_store_archive_rebase_tags(metadata) do
+    %{outcome: finite(metadata[:outcome], @session_store_archive_rebase_outcomes)}
   end
 
   defp normalize_metadata_surface(metadata) do

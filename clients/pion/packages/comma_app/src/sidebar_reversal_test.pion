@@ -1,0 +1,45 @@
+// The Chat Sidebar opened and closed again 50 ms on its way: Home, its deck and its words are laid out at their new
+// width in the frame of each press and stand still between (no frame carries them part of the way), the panel itself
+// sliding over them.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+// (where Home's headline stands)
+fn sr_headline(t : ui::Tester) -> Double {
+  for d in t.drawn() {
+    if d.words == "You start. Comma does the rest." {
+      return d.x
+    }
+  }
+  debug_assert(false, "Home's headline is drawn")
+  0.0
+}
+
+test "Chat Sidebar reversed 50 ms on its way: Home's headline steps once with each press and goes back where it was" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  for w in [1024.0, 1440.0] {
+    let m = comma_app_state::AppModel::new(w=w)
+    router_in_home(m)
+    let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=w, h=900.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_shown(1600.0)
+    let rest = sr_headline(t)
+    m.act(comma_app_state::AppAction::ToggleRightSidebar)
+    t.run_shown(16.0)
+    let beside = sr_headline(t)
+    for _ in 0..<4 {
+      t.run_shown(8.0)
+      debug_assert(sr_headline(t) == beside, "\{w}: stands still as the panel slides in: \{beside} -> \{sr_headline(t)}")
+    }
+    m.act(comma_app_state::AppAction::ToggleRightSidebar)
+    for _ in 0..<24 {
+      t.run_shown(16.0)
+      debug_assert((sr_headline(t) - rest).abs() < 0.01, "\{w}: back where it was from the press on: \{rest} -> \{sr_headline(t)}")
+    }
+    t.dispose()
+  }
+}

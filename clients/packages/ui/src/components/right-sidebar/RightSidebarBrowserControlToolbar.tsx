@@ -57,7 +57,7 @@ export const RightSidebarAgentControlToolbar = ({
       {...divProps}
       aria-label={divProps["aria-label"] ?? statusLabel}
       className={cx(
-        "comma-right-sidebar-browser-control-toolbar flex h-10 shrink-0 items-center justify-between gap-md border-b-[0.5px] border-primary bg-secondary px-lg",
+        "comma-right-sidebar-browser-control-toolbar flex h-10 shrink-0 items-center justify-between gap-md bg-secondary px-lg shadow-[inset_0_-0.5px_0_0_var(--color-border-primary)]",
         className
       )}
       data-agent-control={agentControl}

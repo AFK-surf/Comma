@@ -1,0 +1,248 @@
+// What an install waits on from the person, end to end over `FakeHost` (plugins.ts:993-1060, :1228-1440;
+// plugin_connections.ex): a secret typed (X), a connect line shown to copy (still.fail), a code pasted back after a
+// Google sign-in (Colab) and a scan's code (Feishu, Lark: asked at its interval with its sealed registration, the member's
+// own sign-in after it, ended by its Cancel, its end or 3 checks failed in a row); the catalog without what a workspace
+// cannot have; the MCP servers' read told apart from no servers.
+
+fn pi_plugin(id : String, installed : Bool) -> String {
+  "{\"id\":\"" + id + "\",\"name\":\"" + id + "\",\"summary\":\"s\",\"category\":\"dev\",\"installed\":" +
+  (if installed { "true" } else { "false" }) + ",\"locked\":false,\"mcps\":[],\"skills\":[]}"
+}
+
+fn pi_host(ids : Array[String]) -> FakeHost {
+  let h = lv_host()
+  h.cmd(CoreCmd::OpenPlugins)
+  let rows : Array[String] = []
+  for id in ids {
+    rows.push(pi_plugin(id, false))
+  }
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/plugins", 200, "{\"data\":[" + rows.join(",") + "]}"), "the catalog")
+  h
+}
+
+fn pi_path(id : String) -> String {
+  "/v1/comma/workspaces/ws_1/plugins/" + id + "/install"
+}
+
+fn pi_answer(id : String, installed : Bool, rest : String) -> String {
+  "{\"plugin\":" + pi_plugin(id, installed) + ",\"authorization\":null" + rest + "}"
+}
+
+fn pi_kind(h : FakeHost) -> String {
+  match h.core.plugin_install() {
+    Some(i) => i.kind
+    None => ""
+  }
+}
+
+fn pi_view(h : FakeHost) -> PluginInstallView {
+  match h.core.plugin_install() {
+    Some(i) => i
+    None => PluginInstallView::{ plugin: "", name: "", installed: false, kind: "", setup: None, pending: false, refused: "", url: "", step: "" }
+  }
+}
+
+// (the credential's setup the install asks with: its label, value, attempt or the server's words)
+fn pi_set(h : FakeHost, what : String) -> String {
+  match pi_view(h).setup {
+    Some(c) =>
+      match what {
+        "label" => c.label
+        "value" => c.value
+        "attempt" => c.attempt_id
+        _ => c.error
+      }
+    None => "(none)"
+  }
+}
+
+fn pi_notices(h : FakeHost) -> String {
+  let out : Array[String] = []
+  for n in h.core.take_plugin_install_notices() {
+    out.push(n.kind + ":" + n.plugin + ":" + n.reason + ":" + n.message)
+  }
+  out.join(",")
+}
+
+test "plugins install: a plugin asking for an API key waits for it, sends it as config_values, says a refusal in the form" {
+  let h = pi_host(["x-twitter"])
+  h.cmd(CoreCmd::SetPluginEnabled("x-twitter", true))
+  debug_assert(lv_body(h, "POST", pi_path("x-twitter")) == "{\"contract\":\"unified_v1\"}", "installed with nothing")
+  let setup = ",\"configuration\":{\"key\":\"K\",\"label\":\"API key\",\"helpUrl\":\"https://developer.x.example/keys\"}"
+  debug_assert(h.respond("POST", pi_path("x-twitter"), 200, pi_answer("x-twitter", false, setup)), "asks for its key")
+  let i = pi_view(h)
+  debug_assert(i.kind == "credentials" && i.plugin == "x-twitter" && !i.installed && !i.pending, "the form: \{i.kind}")
+  debug_assert(pi_set(h, "label") == "API key", "named by its label")
+  h.cmd(CoreCmd::SubmitPluginCredentials("x-twitter", "abc"))
+  debug_assert(lv_count(h, "POST", pi_path("x-twitter")) == 2, "sent")
+  let body = h.sent[h.sent.length() - 1].req.body.unwrap_or("")
+  debug_assert(body == "{\"contract\":\"unified_v1\",\"config_values\":{\"K\":\"abc\"}}", body)
+  debug_assert(pi_view(h).pending && h.core.plugins().plugins[0].activity == "installing", "waits while it is sent")
+  // (a second press while it is sent asks nothing)
+  h.cmd(CoreCmd::SubmitPluginCredentials("x-twitter", "abc"))
+  debug_assert(lv_count(h, "POST", pi_path("x-twitter")) == 2, "once")
+  debug_assert(h.respond("POST", pi_path("x-twitter"), 422, "{\"error\":\"plugin_credential_rejected\"}"), "refused")
+  let r = pi_view(h)
+  debug_assert(r.kind == "credentials" && !r.pending && r.refused == "credential_rejected", "said in the form: \{r.refused}")
+  h.cmd(CoreCmd::SubmitPluginCredentials("x-twitter", "good"))
+  debug_assert(h.respond("POST", pi_path("x-twitter"), 200, pi_answer("x-twitter", true, "")), "taken")
+  debug_assert(h.core.plugin_install().is_none() && h.core.plugins().plugins[0].plugin.installed, "installed, the form gone")
+}
+
+test "plugins install: still.fail's connect line is shown to copy; Done has its stations read again" {
+  let h = pi_host(["stillfail"])
+  h.cmd(CoreCmd::SetPluginEnabled("stillfail", true))
+  let setup = ",\"configuration\":{\"key\":\"line\",\"label\":\"Connect command\",\"helpUrl\":\"https://still.example/help\",\"format\":\"show\",\"value\":\"stillfail connect xyz\"}"
+  debug_assert(h.respond("POST", pi_path("stillfail"), 200, pi_answer("stillfail", true, setup)), "the line")
+  let i = pi_view(h)
+  debug_assert(i.kind == "show" && pi_set(h, "value") == "stillfail connect xyz", "shown: \{i.kind}")
+  let stations = "/v1/comma/workspaces/ws_1/plugins/stillfail/stillfail-stations"
+  let before = lv_count(h, "GET", stations)
+  h.cmd(CoreCmd::ClosePluginCredentials)
+  debug_assert(h.core.plugin_install().is_none(), "Done closes it")
+  debug_assert(lv_count(h, "GET", stations) == before + 1, "and reads its stations once")
+}
+
+test "plugins install: Colab's code is pasted back with its attempt; a refusal names a new attempt the next paste uses" {
+  let h = pi_host(["google-colab"])
+  h.cmd(CoreCmd::SetPluginEnabled("google-colab", true))
+  let setup = fn(attempt : String, error : String) -> String {
+    ",\"configuration\":{\"key\":\"code\",\"label\":\"Authorization code\",\"helpUrl\":\"https://accounts.google.example/o/oauth2/auth?" + attempt + "\",\"format\":\"oauth_code\",\"attemptId\":\"" + attempt + "\"" + (if error == "" { "" } else { ",\"error\":\"" + error + "\"" }) + "}"
+  }
+  debug_assert(h.respond("POST", pi_path("google-colab"), 200, pi_answer("google-colab", false, setup("a1", ""))), "the sign-in")
+  let i = pi_view(h)
+  debug_assert(i.kind == "oauth_code" && pi_set(h, "attempt") == "a1", "the code asked for: \{i.kind}")
+  h.cmd(CoreCmd::SubmitPluginCredentials("google-colab", "4/xyz"))
+  let body = h.sent[h.sent.length() - 1].req.body.unwrap_or("")
+  debug_assert(body == "{\"contract\":\"unified_v1\",\"config_values\":{\"code\":\"4/xyz\"},\"attempt_id\":\"a1\"}", body)
+  debug_assert(h.respond("POST", pi_path("google-colab"), 200, pi_answer("google-colab", false, setup("a2", "That code did not work"))), "refused with a new attempt")
+  let r = pi_view(h)
+  debug_assert(r.kind == "oauth_code" && !r.pending && pi_set(h, "attempt") == "a2" && pi_set(h, "error") == "That code did not work", "the new attempt, and why")
+  h.cmd(CoreCmd::SubmitPluginCredentials("google-colab", "4/abc"))
+  let again = h.sent[h.sent.length() - 1].req.body.unwrap_or("")
+  debug_assert(again.contains("\"attempt_id\":\"a2\""), again)
+  debug_assert(h.respond("POST", pi_path("google-colab"), 200, pi_answer("google-colab", true, "")) && h.core.plugin_install().is_none(), "connected")
+}
+
+fn pi_waiting(url : String, token : String, rest~ : String = "") -> String {
+  ",\"registration\":{\"state\":\"waiting\",\"url\":\"" + url + "\",\"intervalS\":5,\"expiresInS\":60,\"token\":\"" + token + "\"" + rest + "}"
+}
+
+// (Feishu installed by its scan: its code shown, asked at 5 s with the registration)
+fn pi_scanning() -> FakeHost {
+  let h = pi_host(["feishu", "github"])
+  h.cmd(CoreCmd::SetPluginEnabled("feishu", true))
+  debug_assert(h.respond("POST", pi_path("feishu"), 200, pi_answer("feishu", false, pi_waiting("https://open.feishu.example/scan/1", "t1"))), "the scan")
+  h
+}
+
+test "plugins install: a scan's code is shown and asked at its interval with its sealed registration, then the member's sign-in" {
+  let h = pi_scanning()
+  let i = pi_view(h)
+  debug_assert(i.kind == "scan" && i.url == "https://open.feishu.example/scan/1" && i.step == "", "its code: \{i.kind}")
+  debug_assert(h.core.plugins().plugins[0].activity == "scanning", "the row scans")
+  h.advance(4999L)
+  debug_assert(lv_count(h, "POST", pi_path("feishu")) == 1, "not before its interval")
+  h.advance(1L)
+  debug_assert(lv_count(h, "POST", pi_path("feishu")) == 2, "asked at 5 s")
+  let body = h.sent[h.sent.length() - 1].req.body.unwrap_or("")
+  debug_assert(body == "{\"contract\":\"unified_v1\",\"registration\":\"t1\"}", body)
+  // (the server sealed it again, and asks to be asked more slowly)
+  debug_assert(h.respond("POST", pi_path("feishu"), 200, pi_answer("feishu", false, pi_waiting("https://open.feishu.example/scan/1", "t2", rest=",\"slowDown\":true"))), "waiting")
+  h.advance(9999L)
+  debug_assert(lv_count(h, "POST", pi_path("feishu")) == 2, "slowed to 10 s")
+  h.advance(1L)
+  debug_assert(h.sent[h.sent.length() - 1].req.body.unwrap_or("").contains("\"registration\":\"t2\""), "the new registration")
+  // (the pages left: a scan goes on at its interval)
+  h.cmd(CoreCmd::PluginsShown(false))
+  // (made: the member's own sign-in with the app, in the same dialog)
+  debug_assert(h.respond("POST", pi_path("feishu"), 200, pi_answer("feishu", true, pi_waiting("https://open.feishu.example/member/1", "m1", rest=",\"step\":\"member\""))), "the member's step")
+  let m = pi_view(h)
+  debug_assert(m.kind == "scan" && m.step == "member" && m.url == "https://open.feishu.example/member/1" && m.installed, "its own code")
+  h.advance(5000L)
+  debug_assert(h.sent[h.sent.length() - 1].req.body.unwrap_or("") == "{\"contract\":\"unified_v1\",\"registration\":\"m1\"}", "asked while away")
+  debug_assert(h.respond("POST", pi_path("feishu"), 200, pi_answer("feishu", true, "")), "signed in")
+  debug_assert(h.core.plugin_install().is_none() && pi_notices(h) == "", "done, nothing said")
+  let asks = lv_count(h, "POST", pi_path("feishu"))
+  h.advance(120000L)
+  debug_assert(lv_count(h, "POST", pi_path("feishu")) == asks, "nothing more asked")
+}
+
+test "plugins install: a scan ends after 3 failed checks in a row, at its end, refused, or by its Cancel, each said once" {
+  // (3 refused checks in a row; a lost connection is asked through)
+  let h = pi_scanning()
+  h.advance(5000L)
+  debug_assert(h.respond("POST", pi_path("feishu"), 503, "{\"error\":\"plugins_unavailable\"}"), "1")
+  h.advance(5000L)
+  debug_assert(h.fail("POST", pi_path("feishu"), "offline"), "lost: not counted")
+  h.advance(5000L)
+  debug_assert(h.respond("POST", pi_path("feishu"), 503, "{\"error\":\"plugins_unavailable\"}"), "2")
+  debug_assert(h.core.plugin_install().is_some(), "still shown")
+  h.advance(5000L)
+  debug_assert(h.respond("POST", pi_path("feishu"), 503, "{\"error\":\"plugins_unavailable\"}"), "3")
+  debug_assert(h.core.plugin_install().is_none() && h.core.plugins().plugins[0].activity == "idle", "ended")
+  debug_assert(pi_notices(h) == "scan_failed:feishu:unavailable:", "said")
+  let asks = lv_count(h, "POST", pi_path("feishu"))
+  h.advance(60000L)
+  debug_assert(lv_count(h, "POST", pi_path("feishu")) == asks, "not asked again")
+  // (its code's end: at most its lifetime over its interval, one more)
+  let e = pi_scanning()
+  let mut at = 0L
+  while at < 70000L {
+    e.advance(5000L)
+    at += 5000L
+    let _ = e.respond("POST", pi_path("feishu"), 200, pi_answer("feishu", false, pi_waiting("https://open.feishu.example/scan/1", "t1")))
+  }
+  debug_assert(lv_count(e, "POST", pi_path("feishu")) <= 1 + 13, "bounded: \{lv_count(e, "POST", pi_path("feishu"))}")
+  debug_assert(e.core.plugin_install().is_none() && pi_notices(e) == "scan_expired:feishu::", "expired, said")
+  // (refused by the member, with the server's words)
+  let d = pi_scanning()
+  d.advance(5000L)
+  debug_assert(d.respond("POST", pi_path("feishu"), 200, pi_answer("feishu", false, ",\"registration\":{\"state\":\"denied\",\"error\":\"not_app_owner\",\"step\":\"member\"}")), "denied")
+  debug_assert(d.core.plugin_install().is_none() && pi_notices(d) == "scan_denied:feishu::not_app_owner", "said by the step it was at")
+  // (its Cancel: no check after, nothing said, an answer late changes nothing)
+  let c = pi_scanning()
+  c.advance(5000L)
+  c.cmd(CoreCmd::CancelPluginInstall("feishu"))
+  debug_assert(c.core.plugin_install().is_none() && c.core.plugins().plugins[0].activity == "idle", "let go")
+  debug_assert(c.respond("POST", pi_path("feishu"), 200, pi_answer("feishu", false, pi_waiting("https://open.feishu.example/scan/1", "t9"))), "late")
+  c.advance(60000L)
+  debug_assert(lv_count(c, "POST", pi_path("feishu")) == 2 && c.core.plugin_install().is_none() && pi_notices(c) == "", "nothing more")
+  // (refused before it began: said as a scan that failed)
+  let b = pi_host(["lark"])
+  b.cmd(CoreCmd::SetPluginEnabled("lark", true))
+  debug_assert(b.respond("POST", pi_path("lark"), 200, pi_answer("lark", false, ",\"registration\":{\"state\":\"failed\",\"error\":\"member_not_in_directory\",\"step\":\"member\"}")), "refused")
+  debug_assert(b.core.plugin_install().is_none() && pi_notices(b) == "scan_member_failed:lark::member_not_in_directory", "never in silence")
+}
+
+test "plugins catalog: no Mac apps anywhere; a Team Workspace's lists neither still.fail nor Blender" {
+  let h = pi_host(["mac-apps", "stillfail", "blender", "github"])
+  let ids = fn(h : FakeHost) -> String {
+    let out : Array[String] = []
+    for r in h.core.plugins().plugins {
+      out.push(r.plugin.id)
+    }
+    out.join(",")
+  }
+  debug_assert(ids(h) == "stillfail,blender,github", ids(h))
+  let t = lost_host()
+  t.cmd(CoreCmd::SelectWorkspace("ws_t"))
+  t.cmd(CoreCmd::OpenPlugins)
+  debug_assert(t.respond("GET", "/v1/comma/workspaces/ws_t/plugins", 200, "{\"data\":[" + pi_plugin("mac-apps", false) + "," + pi_plugin("stillfail", false) + "," + pi_plugin("blender", false) + "," + pi_plugin("github", false) + "]}"), "the team's catalog")
+  debug_assert(ids(t) == "github", ids(t))
+}
+
+test "plugins MCPs: being read, failed with nothing read, and read are told apart" {
+  let h = lv_host()
+  h.cmd(CoreCmd::OpenPlugins)
+  debug_assert(h.core.plugins().mcp_load == "loading", "being read")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/mcp-servers", 500, "{\"error\":\"plugins_unavailable\"}"), "refused")
+  debug_assert(h.core.plugins().mcp_load == "failed", "failed")
+  h.cmd(CoreCmd::OpenPlugins)
+  debug_assert(h.core.plugins().mcp_load == "loading", "read again")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/mcp-servers", 200, "{\"servers\":[]}"), "none")
+  debug_assert(h.core.plugins().mcp_load == "ready" && h.core.plugins().mcp_servers.length() == 0, "read: none")
+  // (read once, a later failure keeps what was read)
+  h.cmd(CoreCmd::OpenPlugins)
+  debug_assert(h.fail("GET", "/v1/comma/workspaces/ws_1/mcp-servers", "offline") && h.core.plugins().mcp_load == "ready", "kept")
+}

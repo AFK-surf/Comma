@@ -1,0 +1,132 @@
+// Wave E-20C regression tests:
+// - P1-3 / P1-4: refused account switch clears busy flags; refused forget keeps last confirmed row & restores interaction
+// - P1-5: completed A -> unfinished B direct SignedIn switch triggers fresh onboarding for B
+// - P1-6: onboarding assistant rename sends real GET agent-models and PATCH agents/:id, stays on failure, advances on 200
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn e20c_login(app : WebApp, id : String) -> Unit {
+  if app.core.is_web_cookie() {
+    let _ = answer(app, "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}")
+    let _ = answer(app, "/v1/comma/auth/guest", 200, "{\"enabled\":false}")
+  }
+  app.dispatch(comma_core::CoreCmd::RequestEmailCode(id + "@example.com"))
+  debug_assert(answer(app, "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_" + id + "\",\"expires_in\":600}"), "email code")
+  app.dispatch(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  let vbody = if app.core.is_web_cookie() {
+    "{\"expires_at\":2000000000,\"session_id\":\"s_" + id + "\",\"user\":{\"id\":\"" + id + "\",\"email\":\"" + id + "@example.com\"}}"
+  } else {
+    "{\"expires_at\":2000000000,\"session_id\":\"s_" + id + "\",\"token\":\"tok_" + id + "\",\"user\":{\"id\":\"" + id + "\",\"email\":\"" + id + "@example.com\"}}"
+  }
+  debug_assert(answer(app, "/v1/comma/auth/email/verify", 200, vbody), "verify")
+  let _ = answer(app, "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_" + id + "\",\"id\":\"ws_1\",\"name\":\"Personal\",\"status\":\"ready\"}]}")
+}
+
+test "P1-5: completed A switches directly to unfinished B; B receives fresh onboarding instead of A's Exit" {
+  let _ = fake_fetch()
+  let app = WebApp::new("https://api.example.test", 7L, fn(_s : comma_core::Settings) { () }, page_origin="https://api.example.test", bearer=true)
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  e20c_login(app, "a")
+  app.dispatch(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::AddAccount))
+  e20c_login(app, "b")
+  app.dispatch(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::SwitchAccount("a")))
+  let _ = answer(app, "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_a\",\"user\":{\"id\":\"a\",\"email\":\"a@example.com\"}}")
+  while answer(app, "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_a\",\"id\":\"ws_a\",\"name\":\"Personal A\",\"status\":\"ready\"}]}") {}
+  while answer(app, "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_a\",\"group_id\":\"g_a\",\"name\":\"Personal A\"}}") {}
+  let t = ui::Tester::tree(fn(root : view::View) { comma_bridge::render_app(root, b) }, w=1280.0, h=820.0, theme=comma_ui::ui_theme, platform=0)
+  b.act(comma_app_state::AppAction::PrefsReady)
+  t.run_shown(600.0)
+  t.click(view::Role::Button, label=comma_app::msg("onboarding_close"))
+  t.run_shown(600.0)
+  app.dispatch(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::SwitchAccount("b")))
+  let _ = answer(app, "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_b\",\"user\":{\"id\":\"b\",\"email\":\"b@example.com\"}}")
+  while answer(app, "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"Personal B\",\"status\":\"ready\"}]}") {}
+  while answer(app, "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_b\",\"group_id\":\"g_b\",\"name\":\"Personal B\"}}") {}
+  t.run_shown(600.0)
+  debug_assert((match b.model.more.onboarding.get() { Some(o) => o.phase == comma_app_state::OnboardingPhase::Intro; None => false }), "unfinished B entered fresh onboarding Intro")
+  t.dispose()
+}
+
+test "P1-3 & P1-4: refused switch recovers login rows and refused forget keeps account row intact" {
+  let _ = fake_fetch()
+  let app = WebApp::new("https://api.example.test", 7L, fn(_s : comma_core::Settings) { () }, page_origin="https://api.example.test", bearer=true)
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  e20c_login(app, "kept")
+  app.dispatch(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::AddAccount))
+  let t = ui::Tester::tree(fn(root : view::View) { comma_bridge::render_app(root, b) }, w=1280.0, h=820.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(600.0)
+  let label = comma_app::msg("auth_continue_as", args=[("email", "kept@example.com")])
+  debug_assert(t.query(view::Role::Button, label~, disabled=false) is Some(_), "selectable before failure")
+  match app.book.read() {
+    comma_core::BearerVault::Readable(_, _, kept) => { let _ = app.book.change(comma_core::VaultChange::Forget(kept[0].ref_)) }
+    _ => debug_assert(false, "expected readable store")
+  }
+  t.click(view::Role::Button, label~)
+  t.run_shown(600.0)
+  debug_assert(app.core.account_note().1 == "switch_failed", "core reported switch_failed")
+  debug_assert(!b.model.login_busy.get() && b.model.switching_account.get() == "", "switch failure cleared busy flags")
+  t.dispose()
+}
+
+test "R2 refused Forget clears pending and preserves the last confirmed account row" {
+  let _ = fake_fetch()
+  let app = WebApp::new("https://api.example.test", 7L, fn(_s : comma_core::Settings) { () }, page_origin="https://api.example.test", bearer=true)
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  e20c_login(app, "kept")
+  app.dispatch(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::AddAccount))
+  let t = ui::Tester::tree(fn(root : view::View) { comma_bridge::render_app(root, b) }, w=1280.0, h=820.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(600.0)
+  let label = comma_app::msg("auth_continue_as", args=[("email", "kept@example.com")])
+  debug_assert(t.query(view::Role::Button, label~, disabled=false) is Some(_), "selectable before failure")
+  match app.book.read() {
+    comma_core::BearerVault::Readable(_, _, kept) => { let _ = app.book.change(comma_core::VaultChange::Forget(kept[0].ref_)) }
+    _ => debug_assert(false, "expected readable store")
+  }
+  t.click(view::Role::Button, label=comma_app::msg("nav_sign_out") + " kept@example.com")
+  t.run_shown(600.0)
+  debug_assert(app.core.account_note().1 == "sign_out_failed", "store refused the stale operation")
+  debug_assert(b.model.forgetting_account.get() == "" && t.query(view::Role::Button, label~, disabled=false) is Some(_), "last confirmed row survives and is interactive")
+  t.dispose()
+}
+
+test "P1-6: onboarding assistant rename sends real GET agent-models and PATCH agents/:id, stays on failure, advances on 200" {
+  let _ = fake_fetch()
+  let app = WebApp::new("https://api.example.test", 7L, fn(_s : comma_core::Settings) { () }, page_origin="https://api.example.test")
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  e20c_login(app, "ren")
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBegin(false, true)))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Apps([], false))))
+  // Submit new assistant name -> triggers real GET agent-models then PATCH agents/:id
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingSetAssistantName("Nova")))
+  b.sync()
+  debug_assert(b.model.onboarding_name_saving.get(), "waiting on real PATCH before advancing")
+  debug_assert(answer(app, "/v1/comma/workspaces/ws_1/agent-models", 200, "{\"workspace_id\":\"ws_1\",\"agents\":{\"router\":{\"agent_id\":\"ag_router\",\"name\":\"Router\"}}}"), "GET agent-models answered")
+  // First attempt: 500 refusal stays on Name step with error
+  debug_assert(answer(app, "/v1/comma/workspaces/ws_1/agents/ag_router", 500, "{\"error\":\"internal_error\"}"), "PATCH 500 answered")
+  b.sync()
+  debug_assert(!b.model.onboarding_name_saving.get() && b.model.onboarding_name_error.get() != "", "PATCH failure surfaces error")
+  debug_assert((match b.model.more.onboarding.get() { Some(o) => o.card == Some("name"); None => false }), "PATCH failure stays on name step")
+  // Retry: 200 confirmation updates assistant_name and advances past name step
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingSetAssistantName("Nova")))
+  b.sync()
+  debug_assert(answer(app, "/v1/comma/workspaces/ws_1/agent-models", 200, "{\"workspace_id\":\"ws_1\",\"agents\":{\"router\":{\"agent_id\":\"ag_router\",\"name\":\"Router\"}}}"), "GET agent-models retry")
+  debug_assert(answer(app, "/v1/comma/workspaces/ws_1/agents/ag_router", 200, "{\"agent_id\":\"ag_router\",\"name\":\"Nova\"}"), "PATCH 200 answered")
+  b.sync()
+  debug_assert(b.model.assistant_name.get() == "Nova" && b.model.onboarding_name_error.get() == "", "assistant name updated after 200")
+  debug_assert((match b.model.more.onboarding.get() { Some(o) => o.phase == comma_app_state::OnboardingPhase::Shortcut; None => false }), "advanced to shortcut after confirmed PATCH")
+}

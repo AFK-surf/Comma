@@ -14,6 +14,20 @@ export type MeetingSubmissionStage =
   | "submit"
   | "confirm";
 
+export type MeetingArchiveFailure = "missing" | "pending" | "error";
+
+export function meetingArchiveError(
+  archive: MeetingArchiveFailure,
+  locale: CommaLocale = "en",
+  options?: { localOnly?: boolean }
+): string {
+  if (archive === "missing") return messages.meeting_archive_missing({}, { locale });
+  if (archive === "pending") return messages.meeting_archive_pending({}, { locale });
+  return options?.localOnly
+    ? messages.meeting_archive_failed_local({}, { locale })
+    : messages.meeting_archive_failed({}, { locale });
+}
+
 /** Main could not do what the core asked, for the reason it named. */
 export class MeetingPortFailure extends Error {
   readonly failure: MeetingFailure;
@@ -43,7 +57,8 @@ function billingExhaustionScope(detail: unknown): string | undefined {
 export function meetingSubmissionError(
   stage: MeetingSubmissionStage,
   error: unknown,
-  locale: CommaLocale = "en"
+  locale: CommaLocale = "en",
+  options?: { teamWorkspace?: boolean }
 ): string {
   let detail = "Unexpected failure. Retry this meeting.";
   if (error instanceof CoreError) {
@@ -61,6 +76,8 @@ export function meetingSubmissionError(
           return messages.billing_team_member_cap_detail({}, { locale });
         if (scope === "team_pool_exhausted" || scope === "org_spend_cap_exceeded")
           return messages.billing_team_pool_exhausted_detail({}, { locale });
+        if (options?.teamWorkspace)
+          return messages.billing_team_out_of_credits_detail({}, { locale });
         return messages.meeting_submission_insufficient_credits({}, { locale });
       }
       if (reason === "account_inactive")

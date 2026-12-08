@@ -242,6 +242,7 @@ function toTaskViewModel(
     conversationId: item.conversationId,
     groupId: item.groupId,
     id: item.id,
+    ...(item.latestAgentText ? { latestAgentText: item.latestAgentText } : {}),
     messages: [],
     origin: taskOriginKey(item.origin),
     ...(item.runsOn ? { runsOn: item.runsOn } : {}),
@@ -282,6 +283,7 @@ function sameTaskViewModel(a: TaskViewModel, b: TaskViewModel): boolean {
     a.activityStatus === b.activityStatus &&
     a.conversationId === b.conversationId &&
     a.groupId === b.groupId &&
+    a.latestAgentText === b.latestAgentText &&
     a.origin === b.origin &&
     a.runsOn?.kind === b.runsOn?.kind &&
     a.runsOn?.deviceId === b.runsOn?.deviceId &&

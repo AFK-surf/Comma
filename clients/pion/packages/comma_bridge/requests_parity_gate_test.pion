@@ -1,0 +1,196 @@
+// An Agent's requests and the Inbox's requests end to end over the demo core (comma_core's `FakeHost` and the scripted
+// API): where a request's card sits in the chat, a position read by the host and sent once, questions nobody answered
+// folded as the conversation says, a request accepted in the Inbox opening its Task, and the workspace's kind told to
+// the model before any Settings read.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+
+let RP_HOME_REQUESTS : String = "/v1/comma/groups/g_demo/conversations/r-demo/requests/events"
+
+fn rp_ask(msgs : Array[comma_app_state::Message], id : String) -> Option[(comma_app_state::AgentAsk, String)] {
+  for m in msgs {
+    for p in m.parts {
+      match p {
+        comma_app_state::Part::Card(comma_app_state::Card::Agent(a)) => if a.id == id { return Some((a, m.id)) }
+        _ => ()
+      }
+    }
+  }
+  None
+}
+
+fn rp_home(history : String) -> Run {
+  let r = signed_in()
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+  debug_assert(r.app.host.stream_push(HOME_EVENTS, "data: {\"type\":\"snapshot\",\"messages\":[" + history + "]}\n\n"), "Home's chat is live")
+  r.app.settle()
+  r
+}
+
+test "Requests e2e: a card sits in the Agent's reply after the message its turn served, never in the person's; one whose reply has not come is the newest turn's" {
+  let r = rp_home(demo_msg("u-1", 1, "user", "Open the pull request", "") + "," + demo_msg("a-1", 2, "agent", "On it.", "") + "," + demo_msg("u-2", 3, "user", "And find a cafe", ""))
+  let m = r.b.model
+  let device = "{\"id\":\"rq-gh\",\"type\":\"oauth_authorization\",\"status\":\"pending\",\"created_at\":10,\"source_message_id\":\"u-1\",\"oauth\":{\"provider\":\"cli\",\"alias\":\"gh\",\"reason\":\"To open the pull request\",\"authorization_url\":\"https://github.com/login/device\",\"input\":{\"kind\":\"device\",\"code\":\"ABCD-1234\"}}}"
+  let location = "{\"id\":\"rq-loc\",\"type\":\"location\",\"status\":\"pending\",\"created_at\":20,\"source_message_id\":\"u-2\",\"location\":{\"reason\":\"To find a cafe near you\"}}"
+  let gone = "{\"id\":\"rq-old\",\"type\":\"location\",\"status\":\"expired\",\"created_at\":5,\"source_message_id\":\"u-0\",\"location\":{\"reason\":\"earlier\"}}"
+  debug_assert(r.app.host.stream_push(RP_HOME_REQUESTS, "event: snapshot\ndata: {\"data\":[" + location + "," + device + "," + gone + "]}\n\n"), "the requests streamed")
+  r.app.settle()
+  let chat = m.chat.get()
+  match rp_ask(chat, "rq:rq-gh") {
+    Some((a, message)) => {
+      debug_assert(message == "a-1", "the device login's card is in the Agent's reply, not in the person's message u-1: " + message)
+      debug_assert(a.kind == comma_app_state::AskKind::AskPage(false, "ABCD-1234") && a.page == "https://github.com/login/device" && a.account == comma_app_state::AskAccount::AccountCli && a.brand == "github", "the code, its page, a command-line login with GitHub's mark")
+    }
+    None => debug_assert(false, "the device login's card")
+  }
+  match rp_ask(chat, "rq:rq-loc") {
+    Some((a, message)) => debug_assert(message == "card:requests" && a.kind == comma_app_state::AskKind::AskLocation && chat[chat.length() - 1].id == "card:requests" && chat[chat.length() - 1].from != "", "its reply has not come: the newest turn's, on the Agent's side at the thread's end")
+    None => debug_assert(false, "the location request's card")
+  }
+  debug_assert(rp_ask(chat, "rq:rq-old") is None, "a finished request whose turn is not loaded shows nowhere")
+  // Copy code and open: the page opens once in the browser.
+  match rp_ask(chat, "rq:rq-gh") {
+    Some((a, _)) => r.b.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskOpenPage(a)))
+    None => ()
+  }
+  debug_assert(r.opened == ["https://github.com/login/device"], "the provider's page opened")
+}
+
+test "Requests e2e: Share once asks the host where the device is and sends it once; a host with no way to read one says unavailable and nothing is sent" {
+  let location = "{\"id\":\"rq-loc\",\"type\":\"location\",\"status\":\"pending\",\"source_message_id\":\"u-1\",\"location\":{\"reason\":\"To find a cafe near you\"}}"
+  // No way to read a position (every real host today): said at once, nothing waited on.
+  let r0 = rp_home(demo_msg("u-1", 1, "user", "Find a cafe", ""))
+  debug_assert(r0.app.host.stream_push(RP_HOME_REQUESTS, "event: snapshot\ndata: {\"data\":[" + location + "]}\n\n"), "streamed")
+  r0.app.settle()
+  let a0 = match rp_ask(r0.b.model.chat.get(), "rq:rq-loc") {
+    Some((a, _)) => a
+    None => {
+      debug_assert(false, "the location card")
+      return
+    }
+  }
+  r0.b.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskShare(a0, false)))
+  debug_assert(r0.b.model.ask_local("rq:rq-loc").note == "unavailable" && !r0.b.model.ask_local("rq:rq-loc").locating && sent(r0, "ShareRequestLocation") == 0, "unavailable, not locating, nothing sent")
+  // A host that reads one: the position goes once with its accuracy.
+  let r = rp_home(demo_msg("u-1", 1, "user", "Find a cafe", ""))
+  let asked_for : Array[(String, Bool)] = []
+  r.b.on_locate(fn(id : String, always : Bool) { asked_for.push((id, always)) })
+  debug_assert(r.app.host.stream_push(RP_HOME_REQUESTS, "event: snapshot\ndata: {\"data\":[" + location + "]}\n\n"), "streamed")
+  r.app.settle()
+  let a = match rp_ask(r.b.model.chat.get(), "rq:rq-loc") {
+    Some((a, _)) => a
+    None => {
+      debug_assert(false, "the location card")
+      return
+    }
+  }
+  r.b.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskShare(a, false)))
+  debug_assert(asked_for == [("rq:rq-loc", false)] && r.b.model.ask_local("rq:rq-loc").locating, "the host is asked once; the card is locating")
+  r.b.located("rq:rq-loc", false, comma_app_state::AskPosition::PositionAt(31.2304, 121.4737, Some(12.5)))
+  let at = "/v1/comma/groups/g_demo/conversations/r-demo/requests/rq-loc/location"
+  debug_assert(sent(r, "ShareRequestLocation") == 1 && asked(r, "POST", at) == 1, "sent once to the request's location path")
+  let mut body = ""
+  for s in r.app.host.sent {
+    if s.req.method == "POST" && s.req.path == at {
+      body = s.req.body.unwrap_or("")
+    }
+  }
+  debug_assert(body == "{\"latitude\":31.2304,\"longitude\":121.4737,\"accuracy_m\":12.5}", "latitude, longitude, accuracy_m: " + body)
+  // The server's ending is the card's: shared.
+  debug_assert(r.app.host.stream_push(RP_HOME_REQUESTS, "event: request\ndata: {\"id\":\"rq-loc\",\"type\":\"location\",\"status\":\"completed\",\"outcome\":\"shared\",\"source_message_id\":\"u-1\",\"location\":{\"reason\":\"To find a cafe near you\"}}\n\n"), "completed on the stream")
+  r.app.settle()
+  let mut shared = false
+  for q in r.app.host.core.chat_cards("r-demo").requests {
+    if q.id == "rq-loc" {
+      shared = q.status == "completed" && q.outcome == Some("shared")
+    }
+  }
+  debug_assert(shared, "shared, as the server says")
+  // Its reply came: the receipt sits in that reply.
+  debug_assert(r.app.host.stream_push(HOME_EVENTS, "data: {\"type\":\"snapshot\",\"messages\":[" + demo_msg("u-1", 1, "user", "Find a cafe", "") + "," + demo_msg("a-2", 2, "agent", "There is one two streets away.", "") + "]}\n\n"), "the Agent's reply")
+  r.app.settle()
+  match rp_ask(r.b.model.chat.get(), "rq:rq-loc") {
+    Some((after, message)) => debug_assert(after.end(0L) == comma_app_state::AskEnd::AskDone && message == "a-2", "the shared receipt in the Agent's reply")
+    None => debug_assert(false, "the receipt in the reply that owns it")
+  }
+}
+
+test "Requests e2e: Add on a plugin request's card is the plugin's install (the catalog read first if no Plugins page was shown), not a decision sent in its place" {
+  let r = rp_home(demo_msg("u-1", 1, "user", "File the issue on GitHub", ""))
+  let plugin = "{\"id\":\"rq-gh-plugin\",\"type\":\"plugin_install\",\"status\":\"pending\",\"source_message_id\":\"u-1\",\"plugin\":{\"id\":\"github\",\"name\":\"GitHub\",\"reason\":\"To file the issue\",\"workspace_id\":\"ws_demo\"}}"
+  debug_assert(r.app.host.stream_push(RP_HOME_REQUESTS, "event: snapshot\ndata: {\"data\":[" + plugin + "]}\n\n"), "streamed")
+  r.app.settle()
+  let a = match rp_ask(r.b.model.chat.get(), "rq:rq-gh-plugin") {
+    Some((a, _)) => a
+    None => {
+      debug_assert(false, "the plugin request's card")
+      return
+    }
+  }
+  debug_assert(a.kind == comma_app_state::AskKind::AskPlugin("github", "ws_demo") && a.name == "GitHub" && a.brand == "github", "the plugin it asks to add")
+  debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_demo/plugins") == 0, "no Plugins page was shown: the catalog was never read")
+  r.b.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskInstall(a)))
+  r.app.settle()
+  debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_demo/plugins") >= 1, "the catalog read for it")
+  debug_assert(asked(r, "POST", comma_protocol::plugin_install_path("ws_demo", "github")) == 1, "the plugin's install asked of the server, once")
+  debug_assert(sent(r, "DecideRequest") == 0 && asked(r, "POST", "/v1/comma/groups/g_demo/conversations/r-demo/requests/rq-gh-plugin/decision") == 0, "no decision goes in its place")
+}
+
+test "Questions e2e: three questions in a row in Home fold the first two as replaced; the person's words in the chat fold an unanswered one as replied" {
+  let question = fn(id : String, seq : Int) -> String {
+    demo_msg(id, seq, "agent", "One thing.", "", more=",{\"type\":\"question\",\"prompt\":\"Ship " + id + "?\",\"choices\":[{\"id\":\"yes\",\"label\":\"Yes\"},{\"id\":\"no\",\"label\":\"No\"}]}")
+  }
+  let r = rp_home(question("q-1", 1) + "," + question("q-2", 2) + "," + question("q-3", 3))
+  let m = r.b.model
+  let state = fn(id : String) -> comma_app_state::CardAnswer { m.card_state(must_card(m.chat.get(), id)).answer }
+  debug_assert(state("q-1") == comma_app_state::CardAnswer::Replaced && state("q-2") == comma_app_state::CardAnswer::Replaced && state("q-3") == comma_app_state::CardAnswer::Open, "the first two replaced, the newest still asks (before: all three open)")
+  // The person writes in the chat instead of answering the newest: it folds as replied.
+  debug_assert(r.app.host.stream_push(HOME_EVENTS, "data: {\"type\":\"snapshot\",\"messages\":[" + question("q-1", 1) + "," + question("q-2", 2) + "," + question("q-3", 3) + "," + demo_msg("u-4", 4, "user", "just ship them all", "") + "]}\n\n"), "the person's words")
+  r.app.settle()
+  debug_assert(state("q-3") == comma_app_state::CardAnswer::Replied && state("q-1") == comma_app_state::CardAnswer::Replaced, "answered in the chat; the older ones stay replaced")
+}
+
+test "Inbox e2e: the workspace's requests and the ones sent are read as the Inbox opens; a request opened is no conversation; accepted, its Task opens in its place" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  let feed = m.settings_feed.get()
+  debug_assert(feed.incoming_requests.unwrap_or([]).length() == 1 && feed.incoming_requests.unwrap_or([])[0].id == "rq-demo-1" && !feed.incoming_requests_more, "the request that waits")
+  let sent_rows = feed.sent_requests.unwrap_or([])
+  debug_assert(sent_rows.length() == 1 && sent_rows[0].to == "Mia" && sent_rows[0].task_status == "done" && sent_rows[0].updated_ms == 1719900200000L, "the request sent, by when its Task last changed")
+  // Opened: no conversation is opened for it; the models its Task can run on are read.
+  let opened = sent(r, "OpenTask") + sent(r, "OpenInboxItem")
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen(comma_app_state::inbox_request_id("rq-demo-1"))))
+  debug_assert(sent(r, "OpenTask") + sent(r, "OpenInboxItem") == opened, "a request is no conversation")
+  // Accepted in Comma's cloud on the built-in model: the server gets the placement, the Task it became opens.
+  let refreshed = sent(r, "RefreshTasks")
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::AcceptTaskRequestOn("rq-demo-1", comma_app_state::RequestPlace::RequestCloud("")))))
+  let accept = "/v1/comma/workspaces/ws_demo/task-requests/rq-demo-1/accept"
+  let mut body = ""
+  for s in r.app.host.sent {
+    if s.req.method == "POST" && s.req.path == accept {
+      body = s.req.body.unwrap_or("")
+    }
+  }
+  debug_assert(body == "{\"to\":\"task\",\"model\":{\"kind\":\"platform\",\"tier\":\"worker\"}}", "the placement: " + body)
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("t-demo"), "the Task it became is open where the request was")
+  debug_assert(sent(r, "RefreshTasks") == refreshed + 1 && sent(r, "OpenTask") + sent(r, "OpenInboxItem") == opened + 1, "the Tasks read again and the new Task opened, once")
+  // The workspace's kind is the account's own fact: told with the workspaces, no Settings read needed.
+  debug_assert(!m.workspace_team.get() && comma_protocol::incoming_task_request_accept_path("ws_demo", "rq-demo-1") == accept, "a personal workspace: not a team's")
+}
+
+test "Forward e2e: a message sent into a new Task together starts the Task with the people picked, its words the first message; one with more than words follows into it" {
+  let r = rp_home(demo_msg("u-1", 1, "user", "Please review the launch plan", "") + "," + demo_msg("a-1", 2, "agent", "Here is the plan.", ""))
+  let before = sent(r, "StartCollaboration")
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ForwardNew("", ["u_mia"], "u-1", "new-1-1"))))
+  debug_assert(sent(r, "StartCollaboration") == before + 1, "the Task together asked of the core, once")
+  let mut body = ""
+  for s in r.app.host.sent {
+    if s.req.method == "POST" && s.req.path == "/v1/comma/workspaces/ws_demo/collaborations" {
+      body = s.req.body.unwrap_or("")
+    }
+  }
+  debug_assert(body.contains("\"people\":[\"u_mia\"]") && body.contains("\"content\":\"Please review the launch plan\""), "the people picked and the message's words as the first message: " + body)
+}

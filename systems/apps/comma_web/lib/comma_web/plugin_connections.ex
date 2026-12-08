@@ -25,6 +25,7 @@ defmodule CommaWeb.PluginConnections do
          {:ok, definition} <- plugin_definition(workspace, plugin_id),
          {:ok, accounts} <- personal_accounts(workspace, definition) do
       bindings = Comma.MemberSourceConsents.bindings(workspace_id, user["id"])
+      subjects = Comma.MemberSourceConsents.subjects(workspace_id, user["id"])
 
       resolved =
         [definition]
@@ -51,6 +52,7 @@ defmodule CommaWeb.PluginConnections do
             user["id"],
             accounts,
             bindings,
+            subjects,
             resolved,
             mcps,
             required_connections
@@ -104,6 +106,7 @@ defmodule CommaWeb.PluginConnections do
          user_id,
          accounts,
          bindings,
+         subjects,
          _resolved,
          _mcps,
          _required_connections
@@ -124,6 +127,12 @@ defmodule CommaWeb.PluginConnections do
     adopted? = CommaWeb.MemberSourceAdoption.adopts?(workspace, user_id, toolkit)
     choices = if adopted?, do: [], else: Enum.reject(candidates, &(&1["id"] in selected))
 
+    account_labels =
+      active
+      |> Enum.map(&subject_label(subjects[&1]))
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+
     state =
       cond do
         active != [] -> "ready"
@@ -140,6 +149,7 @@ defmodule CommaWeb.PluginConnections do
         "state" => state,
         "selectedAccountId" => List.first(active) || List.first(selected),
         "selectedAccountIds" => selected,
+        "accountLabels" => account_labels,
         "candidates" => choices
       }
     ]
@@ -151,6 +161,7 @@ defmodule CommaWeb.PluginConnections do
          user_id,
          _accounts,
          _bindings,
+         _subjects,
          resolved,
          _mcps,
          _required_connections
@@ -205,6 +216,7 @@ defmodule CommaWeb.PluginConnections do
          _user_id,
          _accounts,
          _bindings,
+         _subjects,
          resolved,
          mcps,
          required_connections
@@ -240,6 +252,7 @@ defmodule CommaWeb.PluginConnections do
          user_id,
          _accounts,
          _bindings,
+         _subjects,
          _resolved,
          _mcps,
          _required_connections
@@ -275,6 +288,7 @@ defmodule CommaWeb.PluginConnections do
          _user_id,
          _accounts,
          _bindings,
+         _subjects,
          _resolved,
          _mcps,
          _required_connections
@@ -311,7 +325,17 @@ defmodule CommaWeb.PluginConnections do
     end
   end
 
-  defp personal_source(_, _, _, _, _, _, _, _), do: []
+  defp personal_source(_, _, _, _, _, _, _, _, _), do: []
+
+  defp subject_label(%{"provider_mailbox" => mailbox})
+       when is_binary(mailbox) and mailbox != "",
+       do: mailbox
+
+  defp subject_label(%{"provider_calendar_id" => calendar})
+       when is_binary(calendar) and calendar != "",
+       do: calendar
+
+  defp subject_label(_), do: nil
 
   # A fallback MCP OAuth connection (such as `linear-native`, when `linear-managed`
   # is required and already authorizes the same MCP) stays hidden unless this
@@ -720,7 +744,8 @@ defmodule CommaWeb.PluginConnections do
               definition,
               attempt,
               account,
-              replaced
+              replaced,
+              identity["subject"]
             )
           end
 
@@ -733,6 +758,7 @@ defmodule CommaWeb.PluginConnections do
             definition,
             attempt,
             nil,
+            nil,
             nil
           )
 
@@ -744,7 +770,14 @@ defmodule CommaWeb.PluginConnections do
     else
       _ ->
         with {:ok, plugin} <- installed_plugin(user, session, workspace["id"], plugin_id) do
-          {:ok, install_result(plugin, nil)}
+          result = install_result(plugin, nil)
+
+          result =
+            if reauthorization_completed?(attempt, user["id"], state),
+              do: Map.put(result, "reauthorized", true),
+              else: result
+
+          {:ok, result}
         end
     end
   end
@@ -757,32 +790,48 @@ defmodule CommaWeb.PluginConnections do
          definition,
          snapshot,
          account,
-         replaced
+         replaced,
+         subject
        ) do
     result =
       PluginInstallAttempts.with_lock_rollback(workspace["id"], plugin_id, fn attempt ->
-        # Read under the lock that writes the new receipt: the account it
-        # replaces is the only one this reconnection may retire, and only
-        # while its receipt still exists.
-        replaced = still_consented(user, workspace, account, replaced)
+        cond do
+          reauthorization_completed?(attempt, user["id"], snapshot.authorization_state) and
+              attempt.generation == snapshot.generation ->
+            with {:ok, plugin} <- installed_plugin(user, session, workspace["id"], plugin_id) do
+              {:ok, {Map.put(install_result(plugin, nil), "reauthorized", true), nil}}
+            end
 
-        with true <-
-               reauthorization_active?(attempt, user["id"], snapshot.authorization_state),
-             true <- attempt.generation == snapshot.generation,
-             :ok <- lock_current_owner(user, session, workspace["id"], workspace),
-             :ok <- record_reauthorized_account(user, session, workspace, account, replaced),
-             {:ok, _} <- PluginInstallAttempts.complete_locked(attempt),
-             :ok <-
-               enqueue_recommendation_discovery(
-                 user,
-                 workspace["id"],
-                 "#{plugin_id}:#{attempt.generation}"
-               ),
-             {:ok, plugin} <- installed_plugin(user, session, workspace["id"], plugin_id) do
-          {:ok, {install_result(plugin, nil), replaced}}
-        else
-          false -> {:error, {:conflict, "authorization changed"}}
-          {:error, _} = error -> error
+          reauthorization_active?(attempt, user["id"], snapshot.authorization_state) and
+              attempt.generation == snapshot.generation ->
+            # Read under the lock that writes the new receipt: the account it
+            # replaces is the only one this reconnection may retire, and only
+            # while its receipt still exists.
+            replaced = still_consented(user, workspace, account, replaced)
+
+            with :ok <- lock_current_owner(user, session, workspace["id"], workspace),
+                 :ok <-
+                   record_reauthorized_account(
+                     user,
+                     session,
+                     workspace,
+                     account,
+                     replaced,
+                     subject
+                   ),
+                 {:ok, _} <- PluginInstallAttempts.complete_reauthorization_locked(attempt),
+                 :ok <-
+                   enqueue_recommendation_discovery(
+                     user,
+                     workspace["id"],
+                     "#{plugin_id}:#{attempt.generation}"
+                   ),
+                 {:ok, plugin} <- installed_plugin(user, session, workspace["id"], plugin_id) do
+              {:ok, {Map.put(install_result(plugin, nil), "reauthorized", true), replaced}}
+            end
+
+          true ->
+            {:error, {:conflict, "authorization changed"}}
         end
       end)
 
@@ -800,19 +849,29 @@ defmodule CommaWeb.PluginConnections do
 
   # The other consented account of the toolkit whose provider identity is the
   # reconnected account's, or nil when the owner connected another account.
+  # Stored `provider_subject` is checked first so an expired or revoked grant
+  # (the common reason for reconnecting) is still matched and replaced without
+  # relying on a live provider call against the broken grant.
   defp same_identity_account(user, workspace, account, %{"subject" => subject})
        when is_map(subject) and map_size(subject) > 0 do
     toolkit = account_toolkit(account)
 
     workspace["id"]
-    |> Comma.MemberSourceConsents.toolkit_bindings(user["id"], toolkit)
-    |> Enum.map(& &1["connection_id"])
-    |> Enum.reject(&(&1 == account["id"]))
-    |> Enum.find(fn id ->
-      match?(
-        {:ok, %{"subject" => ^subject}},
-        CommaWeb.RecommendationComposioMemberSource.identify(workspace, toolkit, id)
-      )
+    |> Comma.MemberSourceConsents.toolkit_subjects(user["id"], toolkit)
+    |> Enum.reject(fn {id, _stored} -> id == account["id"] end)
+    |> Enum.find_value(fn
+      {id, ^subject} ->
+        id
+
+      {id, nil} ->
+        if match?(
+             {:ok, %{"subject" => ^subject}},
+             CommaWeb.RecommendationComposioMemberSource.identify(workspace, toolkit, id)
+           ),
+           do: id
+
+      {_id, _other_subject} ->
+        nil
     end)
   end
 
@@ -830,9 +889,9 @@ defmodule CommaWeb.PluginConnections do
        do: replaced
   end
 
-  defp record_reauthorized_account(_user, _session, _workspace, nil, _replaced), do: :ok
+  defp record_reauthorized_account(_user, _session, _workspace, nil, _replaced, _subject), do: :ok
 
-  defp record_reauthorized_account(user, session, workspace, account, replaced) do
+  defp record_reauthorized_account(user, session, workspace, account, replaced, subject) do
     toolkit = account_toolkit(account)
 
     if toolkit in @member_toolkits do
@@ -843,7 +902,8 @@ defmodule CommaWeb.PluginConnections do
                workspace["id"],
                toolkit,
                replaced,
-               account["id"]
+               account["id"],
+               subject
              ),
            do: :ok
     else
@@ -908,6 +968,13 @@ defmodule CommaWeb.PluginConnections do
   end
 
   defp reauthorization_active?(_, _, _), do: false
+
+  defp reauthorization_completed?(%Comma.Data.PluginInstallAttempt{} = attempt, user_id, state) do
+    attempt.operation_kind == "reauthorize_completed" and attempt.initiator_user_id == user_id and
+      PluginInstallAttempts.active?(attempt, state)
+  end
+
+  defp reauthorization_completed?(_, _, _), do: false
 
   def cancel_operation(user, session, workspace_id, plugin_id, state)
       when is_binary(state) do
@@ -1599,7 +1666,8 @@ defmodule CommaWeb.PluginConnections do
              workspace["default_group_id"],
              plugin_id
            ) do
-      if PluginInstallAttempts.active?(attempt, authorization_state) do
+      if is_nil(attempt.operation_kind) and
+           PluginInstallAttempts.active?(attempt, authorization_state) do
         case authorization_status(workspace, definition, attempt.provider_state) do
           {:completed, account} ->
             # The opaque install attempt selects this exact account. The
@@ -3328,7 +3396,7 @@ defmodule CommaWeb.PluginConnections do
            ) do
         {:ok, _receipt} ->
           with {:ok, plugin} <- installed_plugin(user, session, workspace_id, @colab_plugin_id) do
-            {:ok, install_result(plugin, nil)}
+            {:ok, Map.put(install_result(plugin, nil), "reauthorized", true)}
           end
 
         {:retry_with_fresh_attempt, fresh, reason} ->

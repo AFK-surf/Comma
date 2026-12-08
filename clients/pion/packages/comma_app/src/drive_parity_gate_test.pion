@@ -1,0 +1,599 @@
+// Drive's list, rail, transfers and System Files held to the React sources they follow (DriveFileList.tsx,
+// DriveRoute.tsx, DriveSpaceRail.tsx, DriveBreadcrumb.tsx, DriveTransferPanel.tsx, DriveFileEditor.tsx, railResize.tsx,
+// driveButtonStyles.ts, driveStore.ts `sortDriveFiles`): sorting by a column and back, the header's type, hover on
+// the toolbar and the breadcrumb, a row's checkbox under the pointer, the listing's loading, failure and cut-short
+// note, an empty folder in the middle, a long space name, the rail dragged wider and folded for a selection, the
+// window coming back to the front, the Transfers panel's tabs, scroll, retry and motion, the drop overlay, a long
+// folder windowed, and System Files as a space with its preview, editor and delete confirmation.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn dg_file(id : String, name : String, size~ : Int64 = 2048L, modified~ : Int64 = comma_app_state::fixture_now_ms, path~ : Array[String] = [], kind~ : comma_app_state::FileKind = comma_app_state::FileKind::KindOther) -> comma_app_state::DriveFile {
+  comma_app_state::DriveFile::{ id, space: "s-smoke", path, name, folder: false, size, modified_ms: modified, versions: 1, kind, body: "" }
+}
+
+// (Drive on `files` alone in the writable space, `w` × `h`)
+fn dg_drive(files : Array[comma_app_state::DriveFile], w~ : Double = 1440.0, h~ : Double = 900.0, m? : comma_app_state::AppModel) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = match m { Some(x) => x; None => comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive)) }
+  m.act(comma_app_state::AppAction::DriveLoaded(comma_app_state::fixture_spaces(), files))
+  let fx = effects_of(m)
+  let t = page(m, w~, h~)
+  m.act(comma_app_state::AppAction::Resized(w, h, 0.0))
+  t.run_shown(400.0)
+  (m, fx, t)
+}
+
+// (the first drawn thing showing `words`, seen)
+fn dg_drawn(t : ui::Tester, words : String) -> Option[view::Drawn] {
+  for d in t.drawn() {
+    if d.words == words && d.alpha > 0.5 {
+      return Some(d)
+    }
+  }
+  None
+}
+
+fn dg_y(t : ui::Tester, words : String) -> Double {
+  match dg_drawn(t, words) { Some(d) => d.y; None => -1.0 }
+}
+
+// (the ground of the box drawn round (x, y), the smallest seen with one)
+fn dg_ground_at(t : ui::Tester, x : Double, y : Double, wide~ : Double = 0.0) -> Int64 {
+  let mut best = 0L
+  let mut area = 1.0e12
+  for d in t.drawn() {
+    if d.ground != 0L && d.alpha > 0.0 && d.w >= wide && x >= d.x && x <= d.x + d.w && y >= d.y && y <= d.y + d.h && d.w * d.h < area {
+      best = d.ground
+      area = d.w * d.h
+    }
+  }
+  best
+}
+
+fn dg_has(fx : Array[comma_app_state::Effect], e : comma_app_state::Effect) -> Bool {
+  fx.contains(e)
+}
+
+test "P1-043 P2-028 Drive list: a column's header sorts by it, again the other way, its arrow turned half round; folders first; the header's names text-xs medium" {
+  let files = [
+    dg_file("f-b", "b.txt", size=3072L, modified=comma_app_state::fixture_now_ms - 1000L),
+    dg_file("f-c", "c.txt", size=1024L, modified=comma_app_state::fixture_now_ms - 3000L),
+    dg_file("f-a", "a.txt", size=2048L, modified=comma_app_state::fixture_now_ms - 2000L),
+    dg_file("f-in", "inner.txt", path=["docs"]),
+  ]
+  let (_m, _fx, t) = dg_drive(files)
+  // (by name to start: the folder, then a, b, c)
+  debug_assert(dg_y(t, "docs") < dg_y(t, "a.txt") && dg_y(t, "a.txt") < dg_y(t, "b.txt") && dg_y(t, "b.txt") < dg_y(t, "c.txt"), "by name")
+  // (P2-028: every column's name `text-xs` (type_mini) `font-medium`)
+  for col in ["drive_column_name", "drive_column_versions", "drive_column_size", "drive_column_modified"] {
+    match dg_drawn(t, msg(col)) {
+      Some(d) => debug_assert(d.words_look.size == comma_tokens::type_mini.size && d.words_look.weight == comma_tokens::weight_medium, "\{col}: \{d.words_look.size} \{d.words_look.weight}")
+      None => debug_assert(false, "drawn: " + col)
+    }
+  }
+  let size_label = msg("drive_sort_by", args=[("column", msg("drive_column_size"))])
+  t.click(view::Role::Button, label=size_label)
+  t.run_shown(300.0)
+  // (sizes 1, 2, 3 KB: c, a, b; the folder still first)
+  debug_assert(dg_y(t, "docs") < dg_y(t, "c.txt") && dg_y(t, "c.txt") < dg_y(t, "a.txt") && dg_y(t, "a.txt") < dg_y(t, "b.txt"), "by size, ascending")
+  let size_head = t.get(view::Role::Button, label=size_label).rect
+  let arrow = t.get(view::Role::Image, label="drive-sort-arrow").rect
+  debug_assert(arrow.0 >= size_head.0 && arrow.0 + arrow.2 <= size_head.0 + size_head.2 + 0.5, "the arrow in the Size column: \{arrow.0} in \{size_head.0}+\{size_head.2}")
+  match dg_drawn(t, msg("drive_column_size")) {
+    Some(d) => {
+      let gap = arrow.0 - (d.x + d.w)
+      debug_assert(gap >= 1.5 && gap <= 2.5, "name and arrow `gap-xxs`: \{gap}")
+    }
+    None => debug_assert(false, "Size drawn")
+  }
+  t.click(view::Role::Button, label=size_label)
+  t.run_shown(300.0)
+  debug_assert(dg_y(t, "docs") < dg_y(t, "b.txt") && dg_y(t, "b.txt") < dg_y(t, "a.txt") && dg_y(t, "a.txt") < dg_y(t, "c.txt"), "by size, descending")
+  let mut turned = 0.0
+  for d in t.drawn() {
+    if d.turn > turned {
+      turned = d.turn
+    }
+  }
+  debug_assert((turned - 3.141592653589793).abs() < 0.01, "the arrow turned half round: \{turned}")
+  t.dispose()
+}
+
+test "P2-389 Drive list: one pass over the files: a folder's count gathered as the files are, the names in natural order" {
+  let files : Array[comma_app_state::DriveFile] = []
+  for i in 0..<5000 {
+    files.push(dg_file("f\{i}", "file\{i}.txt", size=(i % 97).to_int64()))
+  }
+  for i in 0..<300 {
+    files.push(dg_file("d\{i}", "x\{i}.md", path=["folder\{i % 3}", "deeper"]))
+  }
+  let rows = comma_app_state::drive_rows(files, "s-smoke", [], comma_app_state::drive_sort_default)
+  debug_assert(rows.folders.length() == 3 && rows.folders[0].under.length() == 100, "three folders, each holding 100: \{rows.folders.length()}")
+  debug_assert(rows.files.length() == 5000 && rows.visible.length() == 5300, "every file here and under")
+  debug_assert(rows.files[0].name == "file0.txt" && rows.files[2].name == "file2.txt" && rows.files[10].name == "file10.txt", "natural order: \{rows.files[2].name} \{rows.files[10].name}")
+  let by_size = comma_app_state::drive_rows(files, "s-smoke", [], comma_app_state::DriveSort::{ column: comma_app_state::DriveSortColumn::SortSize, desc: true })
+  debug_assert(by_size.files[0].size == 96L && by_size.files[0].name == "file96.txt", "the largest first, ties by name: \{by_size.files[0].name}")
+}
+
+test "P2-389 Drive list: 5000 files in one folder: only the rows in sight made, as the list scrolls" {
+  let files : Array[comma_app_state::DriveFile] = []
+  for i in 0..<5000 {
+    files.push(dg_file("f\{i}", "file\{i}.txt"))
+  }
+  let (_m, _fx, t) = dg_drive(files)
+  let rows = fn() {
+    let mut n = 0
+    for d in t.drawn() {
+      if d.words.starts_with("file") && d.words.ends_with(".txt") && d.alpha > 0.5 {
+        n += 1
+      }
+    }
+    n
+  }
+  // (900 tall: some 20 rows of 42 in sight)
+  let in_sight = 900.0 / (drive_row_height + comma_tokens::space_xxs)
+  debug_assert(rows().to_double() <= in_sight + 10.0, "rows made: \{rows()} (in sight \{in_sight})")
+  t.wheel(800.0, 500.0, 40000.0)
+  t.run_shown(300.0)
+  debug_assert(rows().to_double() <= in_sight + 10.0 && dg_y(t, "file0.txt") < 0.0, "scrolled: \{rows()} made, the first gone")
+  t.dispose()
+}
+
+test "P1-047 Drive toolbar and breadcrumb: Transfer's ground bg-secondary, Add files' primary hover and a crumb text-secondary under the pointer" {
+  let (m, _fx, t) = dg_drive([dg_file("f-in", "inner.txt", path=["docs"])])
+  m.act(comma_app_state::AppAction::OpenDrivePath(["docs"]))
+  t.run_shown(300.0)
+  let c = comma_ui::colors()
+  let tr = t.get(view::Role::Button, label=msg("drive_toolbar_transfer")).rect
+  debug_assert(dg_ground_at(t, tr.0 + 4.0, tr.1 + tr.3 / 2.0) == c.button_secondary_bg, "at rest")
+  t.move_to(tr.0 + tr.2 / 2.0, tr.1 + tr.3 / 2.0)
+  t.run_shown(200.0)
+  debug_assert(dg_ground_at(t, tr.0 + 4.0, tr.1 + tr.3 / 2.0) == c.bg_secondary, "Transfer under the pointer: bg-secondary")
+  let add = t.get(view::Role::Button, label=msg("drive_toolbar_add_files")).rect
+  t.move_to(add.0 + add.2 / 2.0, add.1 + add.3 / 2.0)
+  t.run_shown(200.0)
+  debug_assert(dg_ground_at(t, add.0 + 4.0, add.1 + add.3 / 2.0) == c.button_primary_bg_hover, "Add files: button-primary-bg-hover")
+  let crumb = t.get(view::Role::Button, label="Smoke Workspace", within=t.get(view::Role::Group, label=msg("drive_breadcrumb_label"))).rect
+  t.move_to(crumb.0 + crumb.2 / 2.0, crumb.1 + crumb.3 / 2.0)
+  t.run_shown(100.0)
+  let mut ink = 0L
+  for d in t.drawn() {
+    if d.words == "Smoke Workspace" && d.y >= crumb.1 - 1.0 && d.y <= crumb.1 + crumb.3 {
+      ink = d.ink
+    }
+  }
+  debug_assert(ink == c.text_secondary, "the crumb text-secondary under the pointer")
+  t.dispose()
+}
+
+test "P1-048 Drive row: the pointer resting on a row's checkbox keeps it seen and the row lit; a press checks it, never opens the file" {
+  let (m, _fx, t) = dg_drive([dg_file("f-one", "one.txt"), dg_file("f-two", "two.txt")])
+  let cb = t.get(view::Role::Checkbox, label=msg("drive_select_file", args=[("fileName", "one.txt")])).rect
+  let row = t.get(view::Role::Button, label="one.txt").rect
+  let c = comma_ui::colors()
+  t.move_to(cb.0 + cb.2 / 2.0, cb.1 + cb.3 / 2.0)
+  let mut i = 0
+  while i < 63 {
+    t.run_shown(16.0)
+    let mut alpha = 0.0
+    for d in t.drawn() {
+      if d.x >= cb.0 - 0.5 && d.y >= cb.1 - 0.5 && d.x + d.w <= cb.0 + cb.2 + 0.5 && d.y + d.h <= cb.1 + cb.3 + 0.5 && d.w > 8.0 && d.alpha > alpha {
+        alpha = d.alpha
+      }
+    }
+    debug_assert(alpha >= 0.99, "the checkbox seen at \{i * 16} ms: \{alpha}")
+    debug_assert(dg_ground_at(t, row.0 + row.2 - 4.0, row.1 + row.3 / 2.0, wide=row.2 - 1.0) == c.sidebar_bg_item, "the row lit at \{i * 16} ms")
+    i += 1
+  }
+  t.click(view::Role::Checkbox, label=msg("drive_select_file", args=[("fileName", "one.txt")]))
+  t.run_shown(200.0)
+  debug_assert(m.drive.get().preview == None, "no preview")
+  debug_assert(t.get(view::Role::Checkbox, label=msg("drive_select_file", args=[("fileName", "one.txt")])).check == Some(view::Check::On), "checked")
+  debug_assert(shows(t, msg("drive_selected_count", args=[("count", "1")])), "one selected")
+  t.dispose()
+}
+
+test "P2-033 Drive: an empty folder in the middle of the list's room: its glyph, title, description and Upload files, primary" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  m.act(comma_app_state::AppAction::DriveLoaded(comma_app_state::fixture_spaces(), []))
+  let t = page(m)
+  m.act(comma_app_state::AppAction::Resized(1440.0, 900.0, 0.0))
+  t.run_shown(400.0)
+  let title = match dg_drawn(t, msg("drive_empty_folder_title")) { Some(d) => d; None => { debug_assert(false, "the title"); return } }
+  let desc = match dg_drawn(t, msg("drive_empty_folder_description")) { Some(d) => d; None => { debug_assert(false, "the description"); return } }
+  let up = t.get(view::Role::Button, label=msg("drive_empty_folder_upload")).rect
+  debug_assert(title.ink == comma_ui::colors().text_primary, "the title text-primary")
+  debug_assert(title.y < desc.y && desc.y < up.1, "title, description, then the button")
+  // (the block's middle at the file area's: the pane right of the rail, under the toolbar)
+  let area = t.get(view::Role::Group, label=msg("drive_region")).rect
+  let rail = t.get(view::Role::Group, label=msg("drive_spaces")).rect
+  let pane_x = rail.0 + rail.2
+  let pane_mid_x = pane_x + (area.0 + area.2 - pane_x) / 2.0
+  let pane_mid_y = (rail.1 + area.1 + area.3) / 2.0
+  let block_top = title.y - comma_tokens::space_md - comma_ui::tw(5.0)
+  let block_mid_y = (block_top + up.1 + up.3) / 2.0
+  debug_assert((title.x + title.w / 2.0 - pane_mid_x).abs() <= 2.0, "across: \{title.x + title.w / 2.0} vs \{pane_mid_x}")
+  debug_assert((block_mid_y - pane_mid_y).abs() <= 2.0, "down: \{block_mid_y} vs \{pane_mid_y}")
+  debug_assert(dg_ground_at(t, up.0 + 4.0, up.1 + up.3 / 2.0) == comma_ui::colors().button_primary_bg, "Upload files primary")
+  t.dispose()
+}
+
+test "P2-034 Drive rail: a space's long name ends inside its row, cut with an ellipsis" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let long = "A very long space name that goes on and on past the rail 0123"
+  m.act(comma_app_state::AppAction::DriveLoaded([comma_app_state::DriveSpace::{ id: "s-long", name: long, remote: true, synced: true, writable: true }], []))
+  let t = page(m)
+  t.run_shown(300.0)
+  let row = t.get(view::Role::Button, label=long).rect
+  match dg_drawn(t, long) {
+    Some(d) => {
+      debug_assert(d.words_look.max_lines == 1, "one line")
+      debug_assert(d.x + d.w <= row.0 + row.2 - comma_tokens::space_md + 0.5, "inside the row's padding: \{d.x + d.w} vs \{row.0 + row.2 - comma_tokens::space_md}")
+      // (laid out narrower than its one line: drawn cut short with "…", never clipped (View::words_cut_now's ellipsis))
+      let (whole, _) = ui::host_words_measure(long, comma_ui::words_in(comma_tokens::type_small), -1.0, 1.0)
+      debug_assert(d.w < whole - 1.0, "laid out shorter than its one line: \{d.w} < \{whole}")
+    }
+    None => debug_assert(false, "drawn")
+  }
+  t.dispose()
+}
+
+test "P1-216 P2-313 Drive: while the listing is read it says so, never an empty folder; a failure with its reason and Try again; a listing cut short says so at its end" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  m.act(comma_app_state::AppAction::DriveLoaded(comma_app_state::fixture_spaces(), []))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveStatus(comma_app_state::DriveLoad::{ loading: true, error: "", truncated: false })))
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_shown(3000.0)
+  debug_assert(t.query(view::Role::Status, label=en_zh("Loading Drive…", "正在载入 Drive…")) is Some(_) && !shows(t, msg("drive_empty_folder_title")), "loading, no empty folder")
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveStatus(comma_app_state::DriveLoad::{ loading: false, error: "drive_unreachable", truncated: false })))
+  t.run_shown(300.0)
+  debug_assert(shows(t, en_zh("Drive couldn't be loaded", "无法载入 Drive")) && shows(t, drive_load_words("drive_unreachable")) && !shows(t, msg("drive_empty_folder_title")), "the failure and its reason")
+  t.click(view::Role::Button, label=msg("drive_node_retry"))
+  t.run_shown(100.0)
+  debug_assert(dg_has(fx, comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::RefreshDrive)), "Try again reads it again")
+  m.act(comma_app_state::AppAction::DriveLoaded(comma_app_state::fixture_spaces(), [dg_file("f-1", "one.txt")]))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveStatus(comma_app_state::DriveLoad::{ loading: false, error: "", truncated: false })))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "one.txt") && !shows(t, drive_truncated_words()), "listed whole: no note")
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveStatus(comma_app_state::DriveLoad::{ loading: false, error: "", truncated: true })))
+  t.run_shown(300.0)
+  debug_assert(shows(t, drive_truncated_words()) && dg_y(t, drive_truncated_words()) > dg_y(t, "one.txt"), "cut short: the note after the rows")
+  t.dispose()
+}
+
+test "P2-110 Drive rail: dragged 100 wider it is 420, kept as Drive opens again; a narrow window folds it for a selection, the bar inside the list" {
+  let (m, _fx, t) = dg_drive([dg_file("f-1", "one.txt")])
+  let rail = t.get(view::Role::Group, label=msg("drive_spaces")).rect
+  let edge = t.get(view::Role::Separator, label=msg("drive_space_rail_resize")).rect
+  let x0 = edge.0 + edge.2 / 2.0
+  t.drag(x0, edge.1 + 100.0, x0 + 100.0, edge.1 + 100.0, steps=10)
+  t.run_shown(300.0)
+  let wider = t.get(view::Role::Group, label=msg("drive_spaces")).rect
+  debug_assert((wider.2 - (rail.2 + 100.0)).abs() <= 1.0 && (wider.2 - 420.0).abs() <= 1.0, "420: \{wider.2}")
+  t.dispose()
+  let t2 = page(m)
+  t2.run_shown(400.0)
+  debug_assert((t2.get(view::Role::Group, label=msg("drive_spaces")).rect.2 - 420.0).abs() <= 1.0, "kept")
+  t2.dispose()
+  // (960 × 800: the rail at its widest, half the window, and Delete in the bar (a host that deletes): the bar needs
+  // more than the pane leaves beside the rail (DriveRoute.tsx `bar.offsetWidth > route.clientWidth - spaceRailWidth`))
+  let deleted : Array[String] = []
+  let made : Array[String] = []
+  set_drive_writer(Some(DriveWriter::{ delete: fn(ids : Array[String]) { for i in ids { deleted.push(i) } }, new_folder: fn(_s : String, _p : Array[String], n : String) { made.push(n) } }))
+  let m3 = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  m3.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(drive_rail_pref, "480"))))
+  let (_m3, _fx3, t3) = dg_drive([dg_file("f-1", "one.txt")], w=960.0, h=800.0, m=m3)
+  debug_assert((t3.get(view::Role::Group, label=msg("drive_spaces")).rect.2 - 480.0).abs() <= 1.0, "the rail at half the window")
+  debug_assert(drive_selection_bar_width(1, true, false) > m3.route_width() - 480.0, "the bar needs the room")
+  let r = t3.get(view::Role::Button, label="one.txt").rect
+  t3.move_to(r.0 + 40.0, r.1 + r.3 / 2.0)
+  t3.run_shown(100.0)
+  t3.click(view::Role::Checkbox, label=msg("drive_select_file", args=[("fileName", "one.txt")]))
+  t3.run_shown(500.0)
+  // (the space's name drawn by the rail and by the breadcrumb: the rail's gone once it folds)
+  let names = fn() { let mut n = 0; for d in t3.drawn() { if d.words == "Smoke Workspace" && d.alpha > 0.01 && d.w > 0.0 { n += 1 } }; n }
+  debug_assert(names() == 1, "the rail folded within 0.5 s: its names gone (\{names()} drawn)")
+  let bar = t3.get(view::Role::Toolbar, label=msg("drive_selection_toolbar")).rect
+  let region = t3.get(view::Role::Group, label=msg("drive_region")).rect
+  debug_assert(bar.0 >= region.0 && bar.0 + bar.2 <= region.0 + region.2, "the bar inside the list: \{bar.0}..\{bar.0 + bar.2} in \{region.0}..\{region.0 + region.2}")
+  // (the selection cleared: the rail back)
+  t3.click(view::Role::Button, label=msg("drive_clear_selection"))
+  t3.run_shown(500.0)
+  debug_assert(names() == 2, "unfolded as the selection ends")
+  set_drive_writer(None)
+  t3.dispose()
+}
+
+test "P2-312 Drive: the window back in front reads Drive again; a new file shows, the list where it was and the selection kept" {
+  let files : Array[comma_app_state::DriveFile] = []
+  for i in 0..<60 {
+    files.push(dg_file("f\{i}", "file\{i}.txt"))
+  }
+  let (m, fx, t) = dg_drive(files)
+  let r = t.get(view::Role::Button, label="file1.txt").rect
+  t.move_to(r.0 + 40.0, r.1 + r.3 / 2.0)
+  t.run_shown(100.0)
+  t.click(view::Role::Checkbox, label=msg("drive_select_file", args=[("fileName", "file1.txt")]))
+  t.run_shown(200.0)
+  t.wheel(800.0, 500.0, 600.0)
+  t.run_shown(300.0)
+  let before = dg_y(t, "file30.txt")
+  t.set_window_state(0, true, false)
+  t.run_shown(100.0)
+  let asked = fx.length()
+  t.set_window_state(0, true, true)
+  t.run_shown(100.0)
+  let mut again = false
+  for i, e in fx {
+    if i >= asked && e == comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::RefreshDrive) {
+      again = true
+    }
+  }
+  debug_assert(again, "read again as it came to the front")
+  let more = files.copy()
+  more.push(dg_file("f-new", "file9999.txt"))
+  m.act(comma_app_state::AppAction::DriveLoaded(comma_app_state::fixture_spaces(), more))
+  t.run_shown(1900.0)
+  debug_assert((dg_y(t, "file30.txt") - before).abs() <= 1.0, "where it was: \{before} → \{dg_y(t, "file30.txt")}")
+  debug_assert(shows(t, msg("drive_selected_count", args=[("count", "1")])), "the selection kept")
+  t.wheel(800.0, 500.0, 100000.0)
+  t.run_shown(300.0)
+  debug_assert(shows(t, "file9999.txt"), "the new file listed")
+  t.dispose()
+}
+
+test "P1-042 P2-195 P2-406 Transfers: 12 rows scroll inside 500; Upload and Download tabs with their counts; a failed one retried; a finished one shown in its folder; the panel fades up in and out, clear of the preview" {
+  let files : Array[comma_app_state::DriveFile] = []
+  for i in 0..<12 {
+    files.push(dg_file("t\{i}", "doc\{i}.pdf"))
+  }
+  let (m, fx, t) = dg_drive(files)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFiles(ids_of(files))))
+  // (P2-406: on its way in, part seen and part risen: the frames step through it, never at once)
+  let tab = msg("drive_transfers_download_tab", args=[("done", "0"), ("total", "12")])
+  let mut seen_part = false
+  let mut steps = 0
+  while steps < 24 && !seen_part {
+    t.run_shown(1000.0 / 120.0)
+    match t.query(view::Role::Dialog, label=msg("drive_transfers_title")) {
+      Some(d) => {
+        let mut a = 0.0
+        for x in t.drawn() {
+          if x.words == tab {
+            a = x.alpha
+          }
+        }
+        if a > 0.0 && a < 1.0 {
+          if a >= 0.2 && a <= 0.8 {
+            seen_part = true
+            let _ = d
+          }
+        }
+      }
+      None => ()
+    }
+    steps += 1
+  }
+  debug_assert(seen_part, "a frame part way in (alpha 0.2–0.8)")
+  t.run_shown(300.0)
+  let panel = t.get(view::Role::Dialog, label=msg("drive_transfers_title")).rect
+  debug_assert(panel.3 <= drive_transfers_max_height + 0.5, "no taller than 500: \{panel.3}")
+  debug_assert(t.query(view::Role::Tab, label=msg("drive_transfers_download_tab", args=[("done", "0"), ("total", "12")]), selected=true) is Some(_), "Download chosen: only downloads")
+  debug_assert(t.query(view::Role::Tab, label=msg("drive_transfers_upload_tab", args=[("done", "0"), ("total", "0")])) is Some(_), "Upload 0/0")
+  // (the rows' stages as the host says them: the first two done (one where it landed), the third refused)
+  let ids : Array[Int] = []
+  for x in m.ui.transfers.get() {
+    ids.push(x.id)
+  }
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(ids[0], comma_app_state::TransferStage::Moved("/home/lin/Downloads/doc0.pdf"))))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(ids[1], comma_app_state::TransferStage::Moved("/home/lin/Downloads/doc1.pdf"))))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(ids[2], comma_app_state::TransferStage::Refused("too_large"))))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Tab, label=msg("drive_transfers_download_tab", args=[("done", "2"), ("total", "12")])) is Some(_), "Download 2/12")
+  // (the 12th seen whole once the list is scrolled to its end, inside the panel)
+  t.wheel(panel.0 + panel.2 / 2.0, panel.1 + panel.3 / 2.0, 2000.0)
+  t.run_shown(300.0)
+  let last = t.get(view::Role::Group, label="drive-transfer:doc11.pdf").rect
+  let p2 = t.get(view::Role::Dialog, label=msg("drive_transfers_title")).rect
+  debug_assert(last.1 >= p2.1 && last.1 + last.3 <= p2.1 + p2.3 + 0.5, "the 12th whole in the panel: \{last.1}+\{last.3} in \{p2.1}+\{p2.3}")
+  t.wheel(panel.0 + panel.2 / 2.0, panel.1 + panel.3 / 2.0, -2000.0)
+  t.run_shown(300.0)
+  let before = fx.length()
+  t.click(view::Role::Button, label=msg("drive_transfer_retry"))
+  t.run_shown(100.0)
+  let mut saved_again = false
+  for i, e in fx {
+    match e {
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::SaveFile(id, "t2", _)) => if i >= before && id == ids[2] { saved_again = true }
+      _ => ()
+    }
+  }
+  debug_assert(saved_again && (match comma_app_state::find_transfer(m.ui.transfers.get(), ids[2]) { Some(x) => x.stage == comma_app_state::TransferStage::Moving; None => false }), "retried: under way again")
+  let reveal_before = fx.length()
+  t.click(view::Role::Button, label=msg("file_download_reveal_in_finder"), within=t.get(view::Role::Group, label="drive-transfer:doc0.pdf"))
+  t.run_shown(100.0)
+  let mut revealed = false
+  for i, e in fx {
+    if i >= reveal_before && e == comma_app_state::Effect::More(comma_app_state::MoreCmd::RevealPath("/home/lin/Downloads/doc0.pdf")) {
+      revealed = true
+    }
+  }
+  debug_assert(revealed, "the folder button shows it in the file manager")
+  // (a preview open: the panel steps left of it)
+  m.act(comma_app_state::AppAction::PreviewFile(Some("t5")))
+  t.run_shown(500.0)
+  let side = t.get(view::Role::Group, label=msg("drive_preview_sidebar")).rect
+  let p3 = t.get(view::Role::Dialog, label=msg("drive_transfers_title")).rect
+  debug_assert(p3.0 + p3.2 <= side.0, "clear of the preview: \{p3.0 + p3.2} vs \{side.0}")
+  // (closed by its X: it leaves over panel-exit (its words first, its ground last), then is gone)
+  let panel_ground = fn() -> Double {
+    let mut a = 0.0
+    for x in t.drawn() {
+      if x.ground == comma_ui::colors().bg_popup_secondary && (x.w - comma_tokens::toast_width_single).abs() < 1.0 && x.alpha > a {
+        a = x.alpha
+      }
+    }
+    a
+  }
+  debug_assert(panel_ground() >= 0.99, "there before it is closed")
+  t.click(view::Role::Button, label=msg("drive_transfers_close"))
+  t.run_shown(comma_tokens::ms_panel_exit / 4.0)
+  let leaving = panel_ground()
+  debug_assert(leaving > 0.0, "still leaving: \{leaving}")
+  t.run_shown(300.0)
+  debug_assert(panel_ground() == 0.0 && t.query(view::Role::Dialog, label=msg("drive_transfers_title")) is None, "gone once out")
+  t.dispose()
+}
+
+test "P1-046 Drive: files held over a space that takes them show the overlay naming its folder; over a read-only one, none" {
+  let (m, _fx, t) = dg_drive([dg_file("f-in", "inner.txt", path=["docs"])])
+  m.act(comma_app_state::AppAction::OpenDrivePath(["docs"]))
+  m.act(comma_app_state::AppAction::FilesHeld(Some((800.0, 400.0))))
+  t.run_shown(300.0)
+  debug_assert(drive_takes_drops(m), "Drive takes the drop")
+  debug_assert(t.query(view::Role::Status, label=msg("drive_drop_title")) is Some(_) && shows(t, msg("drive_drop_hint", args=[("name", "docs")])), "the overlay names docs")
+  m.act(comma_app_state::AppAction::FilesHeld(None))
+  m.act(comma_app_state::AppAction::OpenDriveSpace("s-docs"))
+  m.act(comma_app_state::AppAction::FilesHeld(Some((800.0, 400.0))))
+  t.run_shown(300.0)
+  debug_assert(!drive_takes_drops(m) && t.query(view::Role::Status, label=msg("drive_drop_title")) is None, "a read-only space: no overlay")
+  t.dispose()
+}
+
+fn dg_sys_feed(m : comma_app_state::AppModel, x : comma_app_state::SystemFilesFeed) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SystemFiles(x))))
+}
+
+fn dg_sys_row(path : String) -> comma_app_state::SystemFileRow {
+  comma_app_state::SystemFileRow::{ path, size: 12L, hash: "h:" + path }
+}
+
+fn dg_after(fx : Array[comma_app_state::Effect], from : Int, e : comma_app_state::Effect) -> Bool {
+  for i, x in fx {
+    if i >= from && x == e {
+      return true
+    }
+  }
+  false
+}
+
+test "P2-035 P2-316 P1-220 System Files: a space like the others (breadcrumb, columns, folders), opened beside the list, edited as a whole (Save once changed), read-only where the server writes nothing, deleted only once confirmed" {
+  let (m, fx, t) = dg_drive([])
+  t.tap_text(msg("drive_system_files_space"))
+  t.run_shown(300.0)
+  let rows = [dg_sys_row("/memory/index.md"), dg_sys_row("/memory/scoped/a.md"), dg_sys_row("/Skills/Standup.md"), dg_sys_row("/Instructions.md")]
+  dg_sys_feed(m, comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: rows })
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Group, label=msg("drive_breadcrumb_label")) is Some(_) && t.query(view::Role::Group, label="drive-list-header") is Some(_), "breadcrumb and columns")
+  debug_assert(t.query(view::Role::Button, label=msg("drive_folder_row_open", args=[("name", "memory")])) is Some(_) && t.query(view::Role::Button, label=msg("drive_folder_row_open", args=[("name", "Skills")])) is Some(_) && shows(t, "Instructions.md"), "its folders and the instructions")
+  t.click(view::Role::Button, label=msg("drive_folder_row_open", args=[("name", "memory")]))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "index.md") && t.query(view::Role::Button, label=msg("drive_folder_row_open", args=[("name", "scoped")])) is Some(_), "memory's files and folder")
+  // (opened beside the list; Edit: the whole text in one field, Save off till the text changes)
+  let at = fx.length()
+  t.click(view::Role::Button, label="index.md")
+  t.run_shown(200.0)
+  debug_assert(dg_after(fx, at, comma_app_state::Effect::More(comma_app_state::MoreCmd::ReadSystemFile("/memory/index.md"))), "read")
+  dg_sys_feed(m, comma_app_state::SystemFilesFeed::{ ..m.more.system_files.get(), open: Some(("/memory/index.md", "# Index", "h:/memory/index.md")) })
+  t.run_shown(500.0)
+  debug_assert(t.query(view::Role::Group, label=msg("drive_preview_sidebar")) is Some(_) && shows(t, "Index"), "the preview beside the list")
+  t.click(view::Role::Button, label=msg("drive_editor_edit"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Group, label="drive-file-editor") is Some(_), "the editor")
+  debug_assert(t.query(view::Role::TextField, label=msg("drive_editor_text", args=[("fileName", "index.md")])) is Some(_), "the whole text in one field")
+  debug_assert(t.get(view::Role::Button, label=msg("drive_editor_save")).disabled, "Save off: nothing changed")
+  t.click(view::Role::Button, label=msg("drive_editor_cancel"))
+  t.run_shown(300.0)
+  // (a skill: read-only, no Edit, no Delete)
+  t.click(view::Role::Button, label=msg("drive_system_files_space"), within=t.get(view::Role::Group, label=msg("drive_breadcrumb_label")))
+  t.run_shown(200.0)
+  t.click(view::Role::Button, label=msg("drive_folder_row_open", args=[("name", "Skills")]))
+  t.run_shown(200.0)
+  t.click(view::Role::Button, label="Standup.md")
+  dg_sys_feed(m, comma_app_state::SystemFilesFeed::{ ..m.more.system_files.get(), open: Some(("/Skills/Standup.md", "# Standup", "")) })
+  t.run_shown(500.0)
+  debug_assert(t.query(view::Role::Button, label=msg("drive_editor_edit")) is None && t.query(view::Role::Button, label=msg("drive_file_menu_delete")) is None, "read-only: no Edit, no Delete")
+  // (P2-316: the example path one the server writes; a path made: the list at its folder, the row there once listed)
+  debug_assert(system_file_deletable("/" + system_path_example) && !system_file_deletable("/memory/todo.md"), "the example is writable, memory/todo.md is not")
+  t.click(view::Role::TextField, label="New file path")
+  t.type_text("memory/scoped/b.md")
+  let made_at = fx.length()
+  t.click(view::Role::Button, label="Create file")
+  t.run_shown(200.0)
+  debug_assert(dg_after(fx, made_at, comma_app_state::Effect::More(comma_app_state::MoreCmd::CreateSystemFile("/memory/scoped/b.md"))), "made")
+  let more = rows.copy()
+  more.push(dg_sys_row("/memory/scoped/b.md"))
+  dg_sys_feed(m, comma_app_state::SystemFilesFeed::{ ..m.more.system_files.get(), files: more, open: Some(("/memory/scoped/b.md", "", "h:/memory/scoped/b.md")) })
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label="b.md") is Some(_), "listed at once")
+  // (P1-220: Delete asks first, nothing sent; Cancel keeps it; confirmed, sent, said once gone)
+  let del_at = fx.length()
+  t.click(view::Role::Button, label=msg("drive_file_menu_delete"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("drive_delete_title_one", args=[("name", "b.md")])), "the dialog names the file")
+  let mut sent = false
+  for i, e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::DeleteSystemFile(_, _)) => if i >= del_at { sent = true }
+      _ => ()
+    }
+  }
+  debug_assert(!sent, "nothing sent before it is confirmed")
+  t.click(view::Role::Button, label=msg("drive_delete_cancel"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label="b.md") is Some(_), "still there")
+  t.click(view::Role::Button, label=msg("drive_file_menu_delete"))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("drive_delete_confirm"))
+  t.run_shown(300.0)
+  debug_assert(dg_after(fx, del_at, comma_app_state::Effect::More(comma_app_state::MoreCmd::DeleteSystemFile("/memory/scoped/b.md", "h:/memory/scoped/b.md"))), "sent with its hash")
+  dg_sys_feed(m, comma_app_state::SystemFilesFeed::{ ..m.more.system_files.get(), files: rows, open: None })
+  t.run_shown(300.0)
+  match m.ui.notice.get() {
+    Some(n) => debug_assert(n.said == "drive_delete_done_title", "said deleted: \{n.said}")
+    None => debug_assert(false, "said deleted")
+  }
+  t.dispose()
+}
+
+
+test "P2-389 Drive list: opening a folder of 5000 files makes only what is in sight; a preview's text read leaves the rows as they are" {
+  let files : Array[comma_app_state::DriveFile] = []
+  for i in 0..<5000 {
+    files.push(comma_app_state::DriveFile::{ ..dg_file("big\{i}", "file\{i}.md", kind=comma_app_state::FileKind::KindMarkdown), space: "s-docs" })
+  }
+  files.push(dg_file("f-one", "one.txt"))
+  let (m, _fx, t) = dg_drive(files)
+  t.tree_frames_from_now()
+  m.act(comma_app_state::AppAction::OpenDriveSpace("s-docs"))
+  t.run_shown(100.0)
+  let mut made = 0
+  let mut measured = 0
+  for fr in t.tree_frames() {
+    made += fr.made
+    measured += fr.measured
+  }
+  // (a row is some 20 nodes: 5000 of them would be 100,000)
+  debug_assert(made <= 2500, "made as the folder opens: \{made} nodes, \{measured} measured")
+  m.act(comma_app_state::AppAction::PreviewFile(Some("big3")))
+  t.run_shown(600.0)
+  t.tree_frames_from_now()
+  let with_text : Array[comma_app_state::DriveFile] = []
+  for f in m.files.get() {
+    with_text.push(if f.id == "big3" { comma_app_state::DriveFile::{ ..f, body: "# Read\n\nThe text arrived.\n" } } else { f })
+  }
+  m.act(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), with_text))
+  t.run_shown(100.0)
+  let mut made2 = 0
+  for fr in t.tree_frames() {
+    made2 += fr.made
+  }
+  debug_assert(shows(t, "The text arrived.") && made2 <= 200, "the preview's text made, no row again: \{made2} nodes")
+  t.dispose()
+}

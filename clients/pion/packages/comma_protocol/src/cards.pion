@@ -693,3 +693,135 @@ fn value_of(values : Array[(String, String)], name : String) -> String {
 pub let FILL_VALUE : String = "value"
 pub let APP_CLIENT_ID : String = "client_id"
 pub let APP_CLIENT_SECRET : String = "client_secret"
+
+// --- What a request's card shows beyond its kind (agentRequests.ts:60-99, :160-200), read from the request as it was
+// decoded (`decode_agent_request` already refused one whose values do not read) -----------------------------------
+
+// A page the card opens in the system's browser (`httpsPage`, agentRequests.ts:42): https only, else left out.
+fn https_page(v : json::Json, key : String) -> Option[String] {
+  match v.get_str(key) {
+    Some(u) => if u.starts_with("https://") && u.length() <= 8192 { Some(u) } else { None }
+    None => None
+  }
+}
+
+fn part_str(v : json::Json, part : String, key : String) -> Option[String] {
+  match v.get(part) {
+    Some(p) =>
+    match p.get(key) {
+      Some(json::Json::Str(s)) => if s == "" { None } else { Some(s) }
+      _ => None
+    }
+    None => None
+  }
+}
+
+///|
+/// The account a sign-in connected (`oauth.account`): the receipt's note.
+pub fn AgentRequest::account(self : AgentRequest) -> Option[String] {
+  part_str(self.raw, "oauth", "account")
+}
+
+///|
+/// What the Agent calls the secret it asks for (`oauth.label`).
+pub fn AgentRequest::label(self : AgentRequest) -> Option[String] {
+  part_str(self.raw, "oauth", "label")
+}
+
+// (the input the card draws: None when it did not read, so nothing of it shows)
+fn AgentRequest::input_raw(self : AgentRequest) -> Option[json::Json] {
+  match self.kind {
+    AgentRequestKind::OAuth(_, _, _, _, _, Some(_)) =>
+    match self.raw.get("oauth") {
+      Some(o) => o.get("input")
+      None => None
+    }
+    _ => None
+  }
+}
+
+///|
+/// Where the person finds the value a secret or an app asks for (`oauth.input.help_url`, https only).
+pub fn AgentRequest::help_url(self : AgentRequest) -> Option[String] {
+  https_page(self.input_raw()?, "help_url")
+}
+
+///|
+/// The redirect URL an app's registration needs (`oauth.input.redirect_uri`, an `app` input only).
+pub fn AgentRequest::redirect_uri(self : AgentRequest) -> Option[String] {
+  match self.kind {
+    AgentRequestKind::OAuth(_, _, _, _, _, Some(RequestInput::InputApp)) =>
+    match self.input_raw()?.get("redirect_uri") {
+      Some(json::Json::Str(s)) => if s == "" { None } else { Some(s) }
+      _ => None
+    }
+    _ => None
+  }
+}
+
+///|
+/// The brand a plugin's mark is drawn with (`plugin.brand`).
+pub fn AgentRequest::plugin_brand(self : AgentRequest) -> Option[String] {
+  part_str(self.raw, "plugin", "brand")
+}
+
+///|
+/// `agentRequests.shareLocation`'s body (agentRequests.ts:447): the position once, its accuracy as `accuracy_m` when
+/// the device gave one.
+pub fn agent_location_body(latitude : Double, longitude : Double, accuracy : Option[Double]) -> json::Json {
+  let pairs = [("latitude", json::Json::Float(latitude)), ("longitude", json::Json::Float(longitude))]
+  match accuracy {
+    Some(a) => pairs.push(("accuracy_m", json::Json::Float(a)))
+    None => ()
+  }
+  jobj(pairs)
+}
+
+///|
+/// The reply that owns each request's card (agentRequestAnchor.ts `groupAgentRequestsByAnchor`): the Agent's first reply
+/// after the person's message its turn served. A pending request whose reply has not come is the newest turn's (`None`);
+/// a finished one with no reply among the messages shows nowhere. `messages` are (id, whether the Agent's) in the
+/// thread's order; the answer is (request, its reply) oldest request first.
+pub fn anchor_agent_requests(requests : Array[AgentRequest], messages : Array[(String, Bool)]) -> Array[(AgentRequest, Option[String])] {
+  let sorted : Array[AgentRequest] = []
+  for r in requests {
+    sorted.push(r)
+    // (a stable insertion by `created_at`, none as 0: `toSorted((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))`)
+    let mut j = sorted.length() - 1
+    while j > 0 && sorted[j - 1].created_at.unwrap_or(0L) > sorted[j].created_at.unwrap_or(0L) {
+      let before = sorted[j - 1]
+      sorted[j - 1] = sorted[j]
+      sorted[j] = before
+      j -= 1
+    }
+  }
+  let out : Array[(AgentRequest, Option[String])] = []
+  for r in sorted {
+    let mut anchor : Option[String] = None
+    match r.source_message_id {
+      Some(src) => {
+        let mut at = -1
+        for i, m in messages {
+          if m.0 == src {
+            at = i
+          }
+        }
+        if at >= 0 {
+          let mut i = at + 1
+          while i < messages.length() {
+            if messages[i].1 {
+              anchor = Some(messages[i].0)
+              break
+            }
+            i += 1
+          }
+        }
+      }
+      None => ()
+    }
+    if anchor.is_some() || r.pending() {
+      out.push((r, anchor))
+    }
+  }
+  out
+}

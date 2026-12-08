@@ -1,5 +1,8 @@
 defmodule SalixAgent.InternalSessionFenceTelemetryTest do
+  require SystemsRuntime.Proc
+
   use SystemsClock.Case, async: false
+  import SystemsClock.Assertions, only: [settle_receive: 1]
 
   alias SalixAgent.{InternalSessionActor, InternalSessionStore, OwnershipCell}
   alias SalixAgent.InternalSessionStore.PGCodec
@@ -183,10 +186,10 @@ defmodule SalixAgent.InternalSessionFenceTelemetryTest do
     assert Map.keys(write_steps) |> Enum.sort() == ~w(kernel_commit notify pg_tx)a
   end
 
-  test "freeze caches archive_refs in Pending and started fence defers kernel commit until await" do
+  test "update freeze skips archive_refs and started fence defers kernel commit until await" do
     {agent, staged} = owned_session()
     pending = InternalSessionStore.PG.freeze(staged, 1)
-    assert is_map(pending.archive_refs)
+    assert pending.archive_refs == nil
 
     assert {:ok, %InternalSessionStore.FenceTask{task: bg_task} = fence} =
              InternalSessionStore.start_durable_fence(agent, @session, staged)
@@ -208,6 +211,179 @@ defmodule SalixAgent.InternalSessionFenceTelemetryTest do
              InternalSessionStore.PG.finish_storage({:storage_committed, pending, rev})
 
     assert committed.revision == rev
+    assert is_map(SalixAgent.InternalSession.get(committed.state, :archive_refs))
     _ = fence
+  end
+
+  defp trace_kernel_nif(fun) do
+    parent = SystemsRuntime.Proc.self()
+    tracer = SystemsRuntime.Proc.spawn(fn -> nif_trace_collector(parent, 0, 0, 0, 0) end)
+
+    :erlang.trace_pattern(
+      {SalixVerifiedKernel.Native, :session, 2},
+      [{:_, [], [{:return_trace}]}],
+      [:local]
+    )
+
+    :erlang.trace(parent, true, [:call, {:tracer, tracer}])
+
+    try do
+      result = fun.()
+      delivered = :erlang.trace_delivered(parent)
+      settle_receive({:trace_delivered, _, ^delivered})
+      SystemsRuntime.Proc.send(tracer, {:stats, parent})
+      settle_receive({:nif_trace_stats, calls, returns, bytes_in, bytes_out})
+      {result, %{calls: calls, returns: returns, bytes_in: bytes_in, bytes_out: bytes_out}}
+    after
+      :erlang.trace(parent, false, [:call])
+      :erlang.trace_pattern({SalixVerifiedKernel.Native, :session, 2}, false, [:local])
+      SystemsRuntime.Proc.exit(tracer, :kill)
+    end
+  end
+
+  defp nif_trace_collector(parent, calls, returns, bytes_in, bytes_out) do
+    SystemsRuntime.Proc.receive do
+      {:trace, ^parent, :call, {SalixVerifiedKernel.Native, :session, [_resident, req_bytes]}} ->
+        nif_trace_collector(
+          parent,
+          calls + 1,
+          returns,
+          bytes_in + byte_size(req_bytes),
+          bytes_out
+        )
+
+      {:trace, ^parent, :return_from, {SalixVerifiedKernel.Native, :session, 2},
+       {_next, resp_bytes}} ->
+        nif_trace_collector(
+          parent,
+          calls,
+          returns + 1,
+          bytes_in,
+          bytes_out + byte_size(resp_bytes)
+        )
+
+      {:stats, requester} ->
+        SystemsRuntime.Proc.send(
+          requester,
+          {:nif_trace_stats, calls, returns, bytes_in, bytes_out}
+        )
+    end
+  end
+
+  test "update fence freeze and kernel_commit transfer O(1) NIF bytes from 1k to 10k archive segments" do
+    agent = SalixAgent.TestSupport.new_agent_id()
+
+    build_working = fn segment_count ->
+      session_id = "ses1_" <> String.pad_leading(Integer.to_string(segment_count), 19, "0")
+
+      archive_refs =
+        Map.new(1..segment_count, fn i ->
+          {i,
+           %{
+             "first_seq" => i,
+             "last_seq" => i,
+             "object_key" => "segments/#{i}.etf.zst",
+             "encoding" => "etf_zstd",
+             "record_count" => 1,
+             "message_count" => 1,
+             "uncompressed_bytes" => 64
+           }}
+        end)
+
+      seed = SalixVerifiedKernel.Session.new(agent, session_id, %{created_at: 1})
+
+      exported =
+        try do
+          SalixVerifiedKernel.Session.export(seed)
+        after
+          :ok = SalixVerifiedKernel.Session.release(seed)
+        end
+
+      state =
+        exported
+        |> Map.merge(%{
+          archived_through: segment_count,
+          compacted_seq: segment_count,
+          last_seq: segment_count,
+          archive_refs: archive_refs
+        })
+        |> SalixVerifiedKernel.Session.open()
+
+      cursor =
+        try do
+          state
+          |> SalixVerifiedKernel.Session.start_revision(1)
+          |> SalixAgent.InternalSession.write_revision(
+            [%{"type" => "status", "session_id" => session_id, "status" => "active"}],
+            nil
+          )
+        after
+          :ok = SalixVerifiedKernel.Session.release(state)
+        end
+
+      {view, rev, _pending?} = SalixAgent.InternalSession.revision_view(cursor)
+
+      %InternalSessionStore.Revision{
+        state: view,
+        revision: rev,
+        cursor: cursor
+      }
+    end
+
+    measure = fn working, count ->
+      {pending, freeze_nif} =
+        trace_kernel_nif(fn ->
+          InternalSessionStore.PG.freeze(working, 1)
+        end)
+
+      assert pending.archive_refs == nil
+
+      {{:ok, committed}, commit_nif} =
+        try do
+          trace_kernel_nif(fn ->
+            InternalSessionStore.PG.finish_storage({:storage_committed, pending, 2})
+          end)
+        after
+          :ok = SalixAgent.InternalSession.release(pending.candidate.state)
+          :ok = SalixAgent.InternalSession.release(pending.candidate.cursor)
+        end
+
+      try do
+        preserved_refs = SalixAgent.InternalSession.get(committed.state, :archive_refs)
+        assert map_size(preserved_refs) == count
+        assert Map.has_key?(preserved_refs, count)
+      after
+        :ok = SalixAgent.InternalSession.release(committed.state)
+        :ok = SalixAgent.InternalSession.release(committed.cursor)
+      end
+
+      {freeze_nif, commit_nif}
+    end
+
+    working_1k = build_working.(1_000)
+    working_10k = build_working.(10_000)
+
+    try do
+      {freeze_1k, commit_1k} = measure.(working_1k, 1_000)
+      {freeze_10k, commit_10k} = measure.(working_10k, 10_000)
+
+      assert freeze_1k.calls > 0
+      assert freeze_1k.returns == freeze_1k.calls
+      assert freeze_1k.bytes_in > 0
+      assert freeze_1k.bytes_out > 0
+      assert commit_1k.calls > 0
+      assert commit_1k.returns == commit_1k.calls
+      assert commit_1k.bytes_in > 0
+      assert commit_1k.bytes_out > 0
+      assert freeze_10k == freeze_1k
+      assert commit_10k == commit_1k
+      assert freeze_10k.bytes_in < 4_096
+      assert freeze_10k.bytes_out < 4_096
+      assert commit_10k.bytes_in < 4_096
+      assert commit_10k.bytes_out < 4_096
+    after
+      :ok = SalixAgent.InternalSession.release(working_1k.cursor)
+      :ok = SalixAgent.InternalSession.release(working_10k.cursor)
+    end
   end
 end

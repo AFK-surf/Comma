@@ -22,6 +22,10 @@ pub enum CardState {
   Answered(comma_protocol::QuestionAnswer)
   // The answer did not go (its code); answering again sends it again.
   AnswerFailed(String)
+  // Never answered, and a newer question came after it (questionStates.ts `replaced`).
+  Replaced
+  // Never answered on its card: the person wrote in the chat instead (`replied`).
+  Replied
 }
 
 pub struct QuestionCardView {
@@ -40,6 +44,9 @@ pub struct ChatCards {
   // Requests whose decision or values are under way.
   pub requests_busy : Array[String]
   pub request_error : Option[String]
+  // Why each request's last answer from here was refused (request, the server's code: `forbidden` when it is not the
+  // person's to answer), until it is answered again (AgentRequestCard.tsx `failure`).
+  pub request_failures : Array[(String, String)]
 }
 
 pub fn Core::version_cards(self : Core) -> Int {
@@ -99,6 +106,106 @@ fn feed_key(group : String, conv : String) -> String {
   group + "/" + conv
 }
 
+// Whether a message of the person's carries a question's answer.
+fn has_answer(m : comma_protocol::SalixMessage) -> Bool {
+  for b in raw_blocks(m) {
+    if comma_protocol::decode_question_answer(b).is_some() {
+      return true
+    }
+  }
+  false
+}
+
+// The question a message asks, if it asks one (`questionOf`).
+fn question_of(m : comma_protocol::SalixMessage) -> Option[comma_protocol::QuestionCard] {
+  for b in raw_blocks(m) {
+    match comma_protocol::decode_question(b, m.message_id) {
+      Some(q) => return Some(q)
+      None => ()
+    }
+  }
+  None
+}
+
+// What became of the questions nobody answered on their cards (questionStates.ts `inTranscript`, :65-140, `stateFor`
+// :243): read from the newest message back, a question the person wrote after instead of answering (a reply to it, or
+// their next words with no Agent's message between) is `Replied`; one a newer question followed with nothing of the
+// person's between is `Replaced`. An answer and a reply to one message address that message alone: they close no other
+// card. A card bound outside the conversation (`independent`) is decided only by its own answer, and is no question to
+// the ones before it. A background station message (`station-task:`) stands between nothing. The person's words still
+// on their way count as theirs.
+fn settled_questions(c : ChatState) -> Map[String, CardState] {
+  let out : Map[String, CardState] = Map::new()
+  let answered : Map[String, Bool] = Map::new()
+  let replied_to : Map[String, Bool] = Map::new()
+  for m in c.messages {
+    if !m.is_user() {
+      continue
+    }
+    let mut explicit = false
+    for b in raw_blocks(m) {
+      match comma_protocol::decode_question_answer(b) {
+        Some(a) => {
+          answered.set(a.question_message_id, true)
+          explicit = true
+        }
+        None => ()
+      }
+    }
+    if !explicit {
+      match m.reply_to_message_id {
+        Some(r) => replied_to.set(r, true)
+        None => ()
+      }
+    }
+  }
+  let mut person = false
+  let mut later = false
+  for s in c.sends {
+    let plain = !s.client_request_id.starts_with("question-answer:")
+    // (one accepted is among the messages, or soon is: it is read there, where it stands)
+    match s.status {
+      SendStatus::Sending => if plain { person = true }
+      _ => ()
+    }
+  }
+  let mut i = c.messages.length() - 1
+  while i >= 0 {
+    let m = c.messages[i]
+    match (if m.is_user() { None } else { question_of(m) }) {
+      Some(q) =>
+      if !q.independent {
+        if !answered.contains(q.message_id) {
+          if replied_to.contains(q.message_id) || person {
+            out.set(q.message_id, CardState::Replied)
+          } else if later {
+            out.set(q.message_id, CardState::Replaced)
+          }
+        }
+        later = true
+        person = false
+      }
+      None =>
+      if m.is_user() {
+        if !has_answer(m) && m.reply_to_message_id.is_none() {
+          person = true
+          later = false
+        }
+      } else {
+        let station = match m.client_request_id {
+          Some(k) => k.starts_with("station-task:")
+          None => false
+        }
+        if !station {
+          person = false
+        }
+      }
+    }
+    i -= 1
+  }
+  out
+}
+
 pub fn Core::chat_cards(self : Core, conv : String) -> ChatCards {
   let questions : Array[QuestionCardView] = []
   let uis : Array[comma_protocol::DynamicUiBlock] = []
@@ -121,6 +228,25 @@ pub fn Core::chat_cards(self : Core, conv : String) -> ChatCards {
     }
     None => ()
   }
+  // (a question nothing was done to on its card: what the conversation after it says became of it)
+  if questions.length() > 0 {
+    match self.chats.get(conv) {
+      Some(c) => {
+        let settled = settled_questions(c)
+        for i, q in questions {
+          match q.state {
+            CardState::Open =>
+            match settled.get(q.card.message_id) {
+              Some(s) => questions[i] = QuestionCardView::{ card: q.card, state: s }
+              None => ()
+            }
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
   match self.live.feeds.get(feed_key(group, conv)) {
     Some(f) => {
       let busy : Array[String] = []
@@ -136,6 +262,7 @@ pub fn Core::chat_cards(self : Core, conv : String) -> ChatCards {
         requests_live: f.stream_id.is_some(),
         requests_busy: busy,
         request_error: f.action_error,
+        request_failures: f.failures,
       }
     }
     None =>
@@ -148,6 +275,7 @@ pub fn Core::chat_cards(self : Core, conv : String) -> ChatCards {
       requests_live: false,
       requests_busy: [],
       request_error: None,
+      request_failures: [],
     }
   }
 }
@@ -379,6 +507,9 @@ fn Core::on_dynamic_ui(self : Core, key : String, attempt : Int, r : Result[Byte
 // --- Agent requests --------------------------------------------------------------------------------------------------
 
 fn Core::watch_requests(self : Core, group : String, conv : String) -> Unit {
+  if comma_protocol::is_station_hosted_task_id(conv) {
+    return
+  }
   let key = feed_key(group, conv)
   let f = match self.live.feeds.get(key) {
     Some(f) => f
@@ -390,6 +521,7 @@ fn Core::watch_requests(self : Core, group : String, conv : String) -> Unit {
         loading: true,
         error: false,
         action_error: None,
+        failures: [],
         stream_id: None,
         reader: comma_protocol::SseReader::new(),
         retry: 0,
@@ -418,7 +550,7 @@ fn Core::unwatch_requests(self : Core, group : String, conv : String) -> Unit {
 }
 
 fn Core::open_feed(self : Core, f : ReqFeed) -> Unit {
-  if f.stream_id.is_some() || !f.watching {
+  if f.stream_id.is_some() || !f.watching || comma_protocol::is_station_hosted_task_id(f.conversation) {
     return
   }
   match self.open_stream(comma_protocol::agent_requests_events_path(f.group, f.conversation)) {
@@ -548,6 +680,16 @@ fn upsert_request(f : ReqFeed, a : comma_protocol::AgentRequest) -> Unit {
   f.requests = out
 }
 
+fn without_failure(all : Array[(String, String)], req : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for x in all {
+    if x.0 != req {
+      out.push(x)
+    }
+  }
+  out
+}
+
 fn Core::request_action(self : Core, group : String, conv : String, req : String, action : String, body : json::Json) -> Unit {
   let key = feed_key(group, conv)
   let f = match self.live.feeds.get(key) {
@@ -574,6 +716,7 @@ fn Core::request_action(self : Core, group : String, conv : String, req : String
   if self.live_request("POST", comma_protocol::agent_request_path(group, conv, req, action), Some(body), LiveReq::RequestAction(key, req)) {
     f.busy.push(req)
     f.action_error = None
+    f.failures = without_failure(f.failures, req)
     self.bump_cards()
   }
 }
@@ -599,7 +742,12 @@ fn Core::on_request_action(self : Core, key : String, req : String, r : Result[j
       Some(a) => upsert_request(f, a)
       None => ()
     }
-    Err(code) => f.action_error = Some(code)
+    Err(code) => {
+      f.action_error = Some(code)
+      let next = without_failure(f.failures, req)
+      next.push((req, code))
+      f.failures = next
+    }
   }
   self.bump_cards()
 }

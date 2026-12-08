@@ -1102,15 +1102,10 @@ defmodule SalixWeb.EnvDispatch do
 
   defp put_tasks_readiness(public), do: public
 
-  # A station whose computer is below Full access reports no Tasks capability,
-  # whatever station it runs (`metadataMessage` in
-  # systems/station/src/connector/connector.ts): its user raises Access and
-  # installs nothing. The Devices page reads `access` first in the same way.
-  defp tasks_readiness(%{"access" => access}) when access in ~w(off read),
-    do: "device_needs_access"
-
+  # A station below Full access says "device_needs_access": its user raises
+  # Access and installs nothing, as the Devices page says.
   defp tasks_readiness(capabilities),
-    do: SalixStore.StationReadiness.tasks_readiness(capabilities)
+    do: SalixStore.StationReadiness.tasks_readiness_with_access(capabilities)
 
   defp put_persistence_scope(entry) do
     if cloud_vm_entry?(entry) do

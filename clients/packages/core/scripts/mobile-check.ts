@@ -49,8 +49,10 @@ const here = dirname(fileURLToPath(import.meta.url));
  * `tailnet`, `task-shares`, `tasks-archive`, `voice`, and `proactive`), which pushed the bundle to 1,976,040 bytes.
  * Raised to 1_990_000 for Team Workspace local recording isolation and start-time workspace rebind in
  * `meeting/tasks.ts` / `meeting/recorder.ts` plus local archive i18n copy, which pushed the bundle to ~1,982 KB.
+ * Raised to 2_000_000 for localized meeting archive failure states, reactive locale refresh on `pendingSyncs`,
+ * and legacy `group_id` workspace lookup in `meeting/tasks.ts` / `meeting/errors.ts` (~1,990 KB).
  */
-const MAX_BUNDLE_BYTES = 1_990_000;
+const MAX_BUNDLE_BYTES = 2_000_000;
 const dir = mkdtempSync(join(tmpdir(), "comma-mobile-check-"));
 try {
   const script = join(dir, "core.js");

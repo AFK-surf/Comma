@@ -999,6 +999,24 @@ defmodule SalixVerifiedKernel.Session do
   end
 
   @doc false
+  def rebase_archive_commit(
+        {:verified_kernel, 1, :session_revision, cursor},
+        revision,
+        expected_through,
+        new_through,
+        added_catalog,
+        added_refs
+      ) do
+    args = {revision, expected_through, new_through, added_catalog, added_refs}
+
+    case SalixVerifiedKernel.invoke_session_revision(cursor, :rebase_archive_commit, args) do
+      {:ok, committed, {:done}} -> {:ok, {:verified_kernel, 1, :session_revision, committed}}
+      {:ok, _cursor, {:fallback}} -> :fallback
+      {:ok, _cursor, {:raised, reason}} -> raise_kernel(reason)
+    end
+  end
+
+  @doc false
   def add_input_hits({:verified_kernel, 1, :session_revision, cursor}, hits) do
     {:ok, next, {:done}} = SalixVerifiedKernel.invoke_session_revision(cursor, :input_hits, hits)
     {:verified_kernel, 1, :session_revision, next}

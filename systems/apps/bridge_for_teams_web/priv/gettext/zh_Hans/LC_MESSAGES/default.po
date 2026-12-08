@@ -2496,8 +2496,8 @@ msgstr "已断开这个 still.fail station。"
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
 #, elixir-autogen, elixir-format
-msgid "This Agent Swarm already has the maximum number of still.fail connections."
-msgstr "这个 Agent Swarm 的 still.fail 连接数已达上限。"
+msgid "This Agent Swarm already has a Monoid station. Disconnect it before you add another."
+msgstr "这个 Agent Swarm 已经连接了一个 Monoid station。请先断开它，再添加新的。"
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
 #, elixir-autogen, elixir-format
@@ -3206,6 +3206,41 @@ msgstr "组织共享池正在续期，请稍后重试。"
 msgid "Could not update or read always-on sandbox leases. Try again shortly."
 msgstr "无法读取或更新沙箱常驻租约，请稍后重试。"
 
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+#, elixir-autogen, elixir-format
+msgid "Monoid now runs this Agent Swarm as its Router."
+msgstr "Monoid 现在作为这个 Agent Swarm 的 Router。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+#, elixir-autogen, elixir-format
+msgid "This Agent Swarm's Router runs in the cloud again."
+msgstr "这个 Agent Swarm 的 Router 已回到云端运行。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+#, elixir-autogen, elixir-format
+msgid "Choose a connected Monoid station to take over, or turn the takeover off."
+msgstr "请选择一个已连接的 Monoid station 来接管，或关闭接管。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+#, elixir-autogen, elixir-format
+msgid "This Monoid station cannot take over yet. Connect it and update Monoid, then try again."
+msgstr "这个 Monoid station 暂时无法接管。请连接它并更新 Monoid，然后重试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+#, elixir-autogen, elixir-format
+msgid "This Agent Swarm is not active."
+msgstr "这个 Agent Swarm 不在活动状态。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+#, elixir-autogen, elixir-format
+msgid "Couldn't change the Monoid takeover."
+msgstr "无法更改 Monoid 接管。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+#, elixir-autogen, elixir-format
+msgid "This Agent Swarm has more than one Monoid station. Keep one and disconnect the others, then try again."
+msgstr "这个 Agent Swarm 有多个 Monoid station。请只保留一个、断开其他的，然后重试。"
+
 #: lib/bridge_for_teams_web/controllers/dashboard_usage.ex
 msgid "Only owners and admins can see usage."
 msgstr "只有所有者和管理员可以查看用量。"
@@ -3289,3 +3324,19 @@ msgstr "请从列表里选一个时区。"
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_tasks.ex
 msgid "Check the repeat: a cron needs five fields and an interval a whole number."
 msgstr "请检查重复规则：cron 需要五个字段，间隔需要是整数。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_data_policy.ex
+msgid "The inbound whitelist already holds 500 people. Remove someone before adding more."
+msgstr "入站白名单已满 500 人，请先移除成员再添加。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_data_policy.ex
+msgid "Choose up to 500 people or 50 departments from this Agent Swarm's Feishu or Lark connects."
+msgstr "请从此 Agent Swarm 的飞书或 Lark 连接中选择最多 500 位成员或 50 个部门。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_data_policy.ex
+msgid "This Feishu or Lark app lacks the %{scope} permission. Re-authorize the app in Swarm Connections or enable the scope and publish a new app version in the open platform."
+msgstr "该飞书或 Lark 应用缺少 %{scope} 权限。请前往「Swarm 连接」重新扫码授权，或在开放平台开通该权限并发布新版本。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_data_policy.ex
+msgid "Departments could not be read from Feishu or Lark right now. Check the app's Contacts permissions and data range in Swarm Connections, then try again."
+msgstr "暂时无法从飞书或 Lark 读取部门列表，请在「Swarm 连接」核对应用的通讯录权限与数据范围后重试。"

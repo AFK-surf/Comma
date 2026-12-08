@@ -9,18 +9,35 @@
 // Signed out, everything here goes; a workspace switched, all but this device's own (the reset, the recorder).
 
 ///|
-/// A channel as Plugins shows it: not set up on the server, off, waiting for the person (a code, a sign-in), or linked.
+/// A channel as Settings › Channels shows it: not read yet, not set up on the server, off, waiting for the person (a
+/// code, a sign-in), something for them to do (a failure, a connection that no longer works), or linked.
 #derive(Eq, Debug)
 pub enum ChannelState {
+  ChannelLoading
   ChannelUnavailable
   ChannelOff
   ChannelPending
+  ChannelAttention
   ChannelLinked
 }
 
 ///|
-/// One channel (imessage, line, telegram, linear, tailscale, signal, wechat): its state, who it is linked as, the code
-/// to send while it waits, the page it opens (add friend, bot, sign-in), and a line of detail.
+/// A Signal chat connected: its binding, name ("" none), a group's or a person's, when it was (Unix ms, 0 unknown), and
+/// the Signal number it talks with.
+#derive(Eq, Debug)
+pub struct SignalChat {
+  pub id : String
+  pub name : String
+  pub group : Bool
+  pub bound_ms : Int64
+  pub number : String
+}
+
+///|
+/// One channel (imessage, line, telegram, linear, tailnet, signal, wechat): its state, who it is linked as, the code to
+/// send while it waits (Signal: a new code's whole message), the page it opens (LINE's chat, Telegram's bot, what
+/// WeChat's QR code holds), and a line of detail (iMessage's line, LINE's account id, Telegram's bot, Linear's
+/// completion policy, WeChat's login status, Signal's number).
 #derive(Eq, Debug)
 pub struct ChannelRow {
   pub id : String
@@ -29,6 +46,57 @@ pub struct ChannelRow {
   pub code : String
   pub url : String
   pub detail : String
+  // A link there is, working or not; an attempt under way, the person's to finish or cancel.
+  pub linked : Bool
+  pub attempt : Bool
+  // Why it needs the person ("" nothing): `unread` its read failed, `failed` a change was refused, `repair` the link no
+  // longer works, `revoked` Linear's installation is gone.
+  pub issue : String
+  // The server's code for a start (iMessage) or a chat's disconnect (Signal) refused ("" none).
+  pub refused : String
+  // When the attempt's code ends (Unix ms, 0 none), and the account or number it goes with.
+  pub expires_ms : Int64
+  pub sender : String
+  // Linear's organization, and whether this person installed Comma there.
+  pub org : String
+  pub installer : Bool
+  // The server can make a connection: it is set up (Signal: it has a number), and that number is the workspace's own.
+  pub usable : Bool
+  pub own_number : Bool
+  // Signal's chats, and its codes not used yet (id, when each ends in Unix ms).
+  pub chats : Array[SignalChat]
+  pub claims : Array[(String, Int64)]
+}
+
+///|
+/// The time of day of a moment on this machine's clock: "9:46 AM", or in Chinese "09:46".
+pub fn clock_time(ms : Int64, zh : Bool) -> String {
+  time_of_day(local_ms(ms), zh)
+}
+
+///|
+/// A channel not read yet.
+pub fn channel_row_new(id : String) -> ChannelRow {
+  ChannelRow::{
+    id,
+    state: ChannelState::ChannelLoading,
+    who: "",
+    code: "",
+    url: "",
+    detail: "",
+    linked: false,
+    attempt: false,
+    issue: "",
+    refused: "",
+    expires_ms: 0L,
+    sender: "",
+    org: "",
+    installer: false,
+    usable: true,
+    own_number: false,
+    chats: [],
+    claims: [],
+  }
 }
 
 ///|
@@ -73,8 +141,9 @@ pub struct McpDefinition {
 pub struct ChannelsFeed {
   pub workspace : String
   pub channels : Array[ChannelRow]
-  // None: not read yet.
+  // None: not read yet, or (`keys_failed`) could not be.
   pub keys : Option[Array[InboundKey]]
+  pub keys_failed : Bool
   pub created : Option[CreatedKey]
   pub definitions : Array[McpDefinition]
   // The channels whose change is under way, and the last refused (channel, the server's code).
@@ -84,7 +153,7 @@ pub struct ChannelsFeed {
   pub peers : Array[String]
 }
 
-pub let channels_none : ChannelsFeed = ChannelsFeed::{ workspace: "", channels: [], keys: None, created: None, definitions: [], busy: [], failed: None, peers: [] }
+pub let channels_none : ChannelsFeed = ChannelsFeed::{ workspace: "", channels: [], keys: None, keys_failed: false, created: None, definitions: [], busy: [], failed: None, peers: [] }
 
 ///|
 /// A Task's or a document's public link.
@@ -108,20 +177,28 @@ pub struct ShareRow {
 }
 
 ///|
-/// A Task's always-on sandbox: on until (ISO), can be on, the workspace's quota.
+/// Workspace / Task always-on sandbox: target task, active lease task ids, on until (ISO), eligible to renew,
+/// optional seat quota `(limit, occupied)` (None absent vs Some((0, 0))), optional member credit cap & remaining
+/// credits, busy state, and renew_seq (incremented on each successful SetKeepalive so dialogs close only on success).
 #derive(Eq, Debug)
 pub struct Keepalive {
   pub task : String
+  pub task_ids : Array[String]
   pub active : Bool
   pub until : String
   pub eligible : Bool
-  pub limit : Int
-  pub occupied : Int
+  pub quota : Option[(Int, Int)]
+  pub cap_credits : Option[Int64]
+  pub remaining_credits : Option[Int64]
   pub busy : Bool
+  pub renew_seq : Int
 }
 
 ///|
-/// A Team Workspace member (or someone invited).
+/// A Team Workspace member (or someone invited): who they are, their role, their company workspace's status as the
+/// server names it (`binding_status`; "" none: `team_binding_state`), whether it is still pending, their monthly cap
+/// (and whether it is their own, not the organization's default) and usage, when they joined (ISO 8601, "" unknown),
+/// and their avatar's media key ("" none: `MoreCmd::LoadMedia`).
 #derive(Eq, Debug)
 pub struct TeamMemberRow {
   pub id : String
@@ -130,9 +207,44 @@ pub struct TeamMemberRow {
   pub role : String
   pub is_self : Bool
   pub pending : Bool
+  pub binding_status : String
   pub cap_credits : Option[Int64]
+  pub cap_is_custom : Bool
   pub monthly_used_credits : Option[Int64]
+  pub joined_at : String
+  pub avatar : String
 }
+
+pub let team_member_none : TeamMemberRow = TeamMemberRow::{
+  id: "",
+  name: "",
+  email: "",
+  role: "member",
+  is_self: false,
+  pending: false,
+  binding_status: "",
+  cap_credits: None,
+  cap_is_custom: false,
+  monthly_used_credits: None,
+  joined_at: "",
+  avatar: "",
+}
+
+///|
+/// A member's company workspace as the directory groups it (teamMembers.ts `memberBindingState`): `active`, `pending`
+/// (invited, signing up or being set up), `paused` (suspended or unbound), `none` (no workspace, or a status not known).
+pub fn team_binding_state(binding_status : String) -> String {
+  match binding_status {
+    "active" => "active"
+    "pending_signup" | "pending_acceptance" | "provisioning" => "pending"
+    "suspended" | "unbound" => "paused"
+    _ => "none"
+  }
+}
+
+///|
+/// The rows of one page of the member directory (TeamSettingsMembersTab.tsx `memberPageSize`).
+pub let team_member_page_size : Int = 20
 
 ///|
 /// The Team Workspace's directory, governance, and usage as read: name, slug, the person's role, whether they may
@@ -146,7 +258,28 @@ pub struct TeamFeed {
   pub can_manage : Bool
   pub member_count : Int
   pub seat_limit : Int
+  // The seats bought (None: not sold by the seat; 0: none bought), those taken, whether more are taken than bought,
+  // and the organization's console ("" none).
+  pub seats_purchased : Option[Int]
+  pub seats_occupied : Int
+  pub seats_over : Bool
+  pub console_url : String
+  // The default monthly cap of a member (None: none).
+  pub default_cap : Option[Int64]
+  // The page of the directory shown: its rows, and as the server answered it its view (`admin`, `directory`; "": no
+  // page read yet), how many members match, where it starts, its size, where the next starts (None: the last) and
+  // the search it answers.
   pub members : Array[TeamMemberRow]
+  pub page_view : String
+  pub page_total : Int
+  pub page_offset : Int
+  pub page_limit : Int
+  pub page_next : Option[Int]
+  pub page_query : String
+  // The member writes refused, each (its key (`team_write_key`), the server's code), and what a write's answer noted
+  // (`unchanged`, `pending_sync`, joined by a comma). A write under way is busy under `team:<key>`.
+  pub write_failed : Array[(String, String)]
+  pub write_notes : Array[(String, String)]
   pub busy : Array[String]
   pub slug_check : Option[(String, Bool, String)]
   pub created : Option[(String, String)]
@@ -178,7 +311,20 @@ pub let team_none : TeamFeed = TeamFeed::{
   can_manage: false,
   member_count: 0,
   seat_limit: 0,
+  seats_purchased: None,
+  seats_occupied: 0,
+  seats_over: false,
+  console_url: "",
+  default_cap: None,
   members: [],
+  page_view: "",
+  page_total: 0,
+  page_offset: 0,
+  page_limit: 0,
+  page_next: None,
+  page_query: "",
+  write_failed: [],
+  write_notes: [],
   busy: [],
   slug_check: None,
   created: None,
@@ -325,6 +471,301 @@ pub struct SkillRow {
 }
 
 ///|
+/// How the workspace's skills stand on Plugins' Skills tab (useWorkspaceSkills.ts `useWorkspaceSkillsState`, skills.ts
+/// `#value`): read (or kept from a read before), being read with none kept, or a read that failed with none kept.
+#derive(Eq, Debug)
+pub enum SkillsStatus {
+  SkillsLoading
+  SkillsFailed
+  SkillsReady
+}
+
+///|
+/// A skill as the Skills tab lists it: every skill of the workspace (those activated on each message too), its source
+/// family (`custom`, `imported`, `system`: PluginsRoute.tsx:391) its category.
+#derive(Eq, Debug)
+pub struct SkillCatalogRow {
+  pub id : String
+  pub name : String
+  pub description : String
+  pub source : String
+}
+
+///|
+/// The file a skill page shows, as it is read.
+#derive(Eq, Debug)
+pub enum SkillFileState {
+  SkillFileLoading
+  SkillFileShown(String)
+  SkillFileFailed
+}
+
+///|
+/// The skill page open (SkillDetailPage.tsx): its SKILL.md being read, failed or read (`content`, and its `files`, SKILL.md
+/// first), and the file shown.
+#derive(Eq, Debug)
+pub struct SkillPageFeed {
+  pub skill : String
+  pub status : SkillsStatus
+  pub content : String
+  pub files : Array[String]
+  pub path : String
+  pub file : SkillFileState
+}
+
+///|
+/// A row of a skill's file tree (SkillFileBrowser.tsx `buildSkillFileTree`): a file (its path) or a folder, its name and
+/// how deep it is; the entry file first, then files, then folders, each by name.
+#derive(Eq, Debug)
+pub struct SkillTreeRow {
+  pub path : String
+  pub name : String
+  pub depth : Int
+  pub folder : Bool
+}
+
+struct SkillTreeNode {
+  name : String
+  path : String
+  folder : Bool
+  kids : Array[SkillTreeNode]
+}
+
+// (by code unit: `a` before `b`)
+fn skill_name_before(a : String, b : String) -> Bool {
+  let n = if a.length() < b.length() { a.length() } else { b.length() }
+  for i in 0..<n {
+    let x = a.code_unit_at(i)
+    let y = b.code_unit_at(i)
+    if x != y {
+      return x < y
+    }
+  }
+  a.length() < b.length()
+}
+
+fn skill_tree_sort(nodes : Array[SkillTreeNode]) -> Unit {
+  let rank = fn(n : SkillTreeNode) { if n.path == "SKILL.md" { 0 } else if n.folder { 2 } else { 1 } }
+  // (a few files a level: in order by insertion)
+  for i in 1..<nodes.length() {
+    let mut j = i
+    while j > 0 {
+      let a = nodes[j - 1]
+      let b = nodes[j]
+      let before = if rank(b) != rank(a) { rank(b) < rank(a) } else { skill_name_before(b.name, a.name) }
+      if !before {
+        break
+      }
+      nodes[j - 1] = b
+      nodes[j] = a
+      j -= 1
+    }
+  }
+  for n in nodes {
+    skill_tree_sort(n.kids)
+  }
+}
+
+fn skill_tree_flat(nodes : Array[SkillTreeNode], depth : Int, out : Array[SkillTreeRow]) -> Unit {
+  for n in nodes {
+    out.push(SkillTreeRow::{ path: n.path, name: n.name, depth, folder: n.folder })
+    skill_tree_flat(n.kids, depth + 1, out)
+  }
+}
+
+///|
+/// A skill's files as its tree shows them, folders before what they hold.
+pub fn skill_file_tree(paths : Array[String]) -> Array[SkillTreeRow] {
+  let root : Array[SkillTreeNode] = []
+  for p in paths {
+    let segs : Array[String] = []
+    for seg in p.split("/") {
+      segs.push(seg.to_string())
+    }
+    let mut level = root
+    let mut at = ""
+    for i, name in segs {
+      at = if i == 0 { name } else { at + "/" + name }
+      let file = i == segs.length() - 1
+      let mut found : Option[SkillTreeNode] = None
+      for n in level {
+        if n.path == at {
+          found = Some(n)
+        }
+      }
+      let node = match found {
+        Some(n) => n
+        None => {
+          let n = SkillTreeNode::{ name, path: at, folder: !file, kids: [] }
+          level.push(n)
+          n
+        }
+      }
+      level = node.kids
+    }
+  }
+  skill_tree_sort(root)
+  let out : Array[SkillTreeRow] = []
+  skill_tree_flat(root, 0, out)
+  out
+}
+
+// (skillMarkdown.ts `normalizeNewlines`: no byte order mark, every line ending `\n`)
+fn skill_lines_normal(content : String) -> String {
+  let n = content.length()
+  let bom = "\u{FEFF}"
+  let start = if content.starts_with(bom) { bom.length() } else { 0 }
+  if content.index_of("\r") < 0 {
+    return if start == 0 { content } else { content.slice(start, n) }
+  }
+  let buf = StringBuilder::new()
+  let mut run = start
+  let mut i = start
+  while i < n {
+    if content.code_unit_at(i) == 0x0D {
+      buf.write_string(content.slice(run, i))
+      buf.write_string("\n")
+      if i + 1 < n && content.code_unit_at(i + 1) == 0x0A {
+        i += 1
+      }
+      run = i + 1
+    }
+    i += 1
+  }
+  buf.write_string(content.slice(run, n))
+  buf.to_string()
+}
+
+// (skillMarkdown.ts `frontMatterPattern` `^---\n([\s\S]*?)\n---(?:\n|$)`: the YAML between, and where the body starts)
+fn skill_front_matter(s : String) -> Option[(String, Int)] {
+  if !s.starts_with("---\n") {
+    return None
+  }
+  let n = s.length()
+  let mut i = 3
+  while i + 4 <= n {
+    if s.code_unit_at(i) == 0x0A && s.slice(i, i + 4) == "\n---" && (i + 4 == n || s.code_unit_at(i + 4) == 0x0A) {
+      let body_at = if i + 4 == n { n } else { i + 5 }
+      return Some((if i > 4 { s.slice(4, i) } else { "" }, body_at))
+    }
+    i += 1
+  }
+  None
+}
+
+fn skill_trim(s : String) -> String {
+  let n = s.length()
+  let mut a = 0
+  while a < n && is_skill_space(s.code_unit_at(a)) {
+    a += 1
+  }
+  let mut b = n
+  while b > a && is_skill_space(s.code_unit_at(b - 1)) {
+    b -= 1
+  }
+  s.slice(a, b)
+}
+
+fn is_skill_space(c : Int) -> Bool {
+  // (ASCII white space: the code units of other ones may be a part of another character's)
+  c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x0B || c == 0x0C
+}
+
+///|
+/// SKILL.md without its YAML front matter, for the page (skillMarkdown.ts `skillMarkdownBody`).
+pub fn skill_markdown_body(content : String) -> String {
+  let s = skill_lines_normal(content)
+  match skill_front_matter(s) {
+    Some((_, at)) => skill_trim(s.slice(at, s.length()))
+    None => skill_trim(s)
+  }
+}
+
+///|
+/// SKILL.md as it reads the same wherever it is pasted (skillMarkdown.ts `portableSkillMarkdown`): the front matter in a
+/// fenced `yaml` block (the fence longer than any run of backticks in it), under `# <name>` where the body brings no
+/// title of its own.
+pub fn portable_skill_markdown(name : String, content : String) -> String {
+  let s = skill_lines_normal(content)
+  let (front, body) = match skill_front_matter(s) {
+    Some((f, at)) => (skill_trim(f), skill_trim(s.slice(at, s.length())))
+    None => ("", skill_trim(s))
+  }
+  let mut longest = 0
+  let mut run = 0
+  for i in 0..<front.length() {
+    if front.code_unit_at(i) == 0x60 {
+      run += 1
+      if run > longest {
+        longest = run
+      }
+    } else {
+      run = 0
+    }
+  }
+  let mut fence = "```"
+  while fence.length() < longest + 1 {
+    fence = fence + "`"
+  }
+  let parts : Array[String] = []
+  let titled = body.length() >= 2 && body.code_unit_at(0) == 0x23 && is_skill_space(body.code_unit_at(1))
+  if !titled {
+    parts.push("# " + name)
+  }
+  if front != "" {
+    parts.push(fence + "yaml\n" + front + "\n" + fence)
+  }
+  if body != "" {
+    parts.push(body)
+  }
+  parts.join("\n\n") + "\n"
+}
+
+///|
+/// Salix's source families, in the order the Skills tab offers them (PluginsRoute.tsx:391): their ids.
+pub let skill_families : Array[String] = ["custom", "imported", "system"]
+
+///|
+/// The families the Skills tab offers as capsules: those a skill joins (Plugins.tsx `populatedSkillCategories`).
+pub fn skill_families_of(skills : Array[SkillCatalogRow]) -> Array[String] {
+  let out : Array[String] = []
+  for f in skill_families {
+    for s in skills {
+      if s.source == f {
+        out.push(f)
+        break
+      }
+    }
+  }
+  out
+}
+
+///|
+/// The family the Skills tab is scoped to ("" none): none while words are searched (a search spans them all) or with
+/// fewer than two families; else the one `chosen`, or the first (Plugins.tsx `activeSkillCategoryId`).
+pub fn skill_family_shown(skills : Array[SkillCatalogRow], chosen : String, query : String) -> String {
+  let fams = skill_families_of(skills)
+  if lower(query).trim(" ").to_string() != "" || fams.length() < 2 {
+    return ""
+  }
+  if fams.contains(chosen) { chosen } else { fams[0] }
+}
+
+///|
+/// The skills the tab lists (Plugins.tsx `filteredSkills`): of the family shown, `<name> <description>` holding the words.
+pub fn skills_listed(skills : Array[SkillCatalogRow], chosen : String, query : String) -> Array[SkillCatalogRow] {
+  let fam = skill_family_shown(skills, chosen, query)
+  let q = lower(query).trim(" ").to_string()
+  let out : Array[SkillCatalogRow] = []
+  for s in skills {
+    if (fam == "" || s.source == fam) && (q == "" || lower(s.name + " " + s.description).contains(q)) {
+      out.push(s)
+    }
+  }
+  out
+}
+
+///|
 /// What the composer's `@` offers: a Task or a hosted Drive file.
 #derive(Eq, Debug)
 pub enum MentionKind {
@@ -384,6 +825,33 @@ pub struct ReplyLink {
   pub message : String
   pub reply_to : String
   pub thread_root : String
+}
+
+///|
+/// Who wrote a message of the active chat thread, as its row needs to know (React ChatMessage's `role`, `actorRole`,
+/// `actorId`, `participantId`, `createdBy`, `authorName`, `platformSource`): `role` `router`, `worker`, `system` (Comma's
+/// own runtime), `member` (another person in a Task together) or `self` (the account's own); `actor` the agent's or the
+/// person's id; `participant` its participant ("" none said); `name` a guest's own name ("" none); `platform` whether it
+/// came from a chat platform; `root` its thread's root (messageRelationships.ts `messageThreadRoots`).
+#derive(Eq, Debug)
+pub struct ChatSender {
+  pub message : String
+  pub role : String
+  pub actor : String
+  pub participant : String
+  pub name : String
+  pub platform : Bool
+  pub root : String
+}
+
+///|
+/// Whether `a` and `b` are one sender's (messageRelationships.ts `sameMessageSender`): two participants said apart never
+/// are; else the same role, actor and platform.
+pub fn same_sender(a : ChatSender, b : ChatSender) -> Bool {
+  if a.participant != "" && b.participant != "" && a.participant != b.participant {
+    return false
+  }
+  a.role == b.role && a.actor == b.actor && a.platform == b.platform
 }
 
 ///|
@@ -505,6 +973,27 @@ pub struct TeamInvitationRow {
 }
 
 ///|
+/// A meeting recording waiting to upload, failed to upload, or with a post-upload archive outcome
+/// (`archive`: "" for upload/submission errors, else "missing" | "pending" | "error").
+#derive(Eq, Debug)
+pub struct MeetingPendingSync {
+  pub id : String
+  pub title : String
+  pub file_name : String
+  pub local_path : String
+  pub cloud_path : String
+  pub workspace_id : String
+  pub workspace_name : String
+  pub workspace_kind : String
+  pub status : String
+  pub archive : String
+  pub error : String
+  pub uploaded_parts : Int
+  pub total_parts : Int
+  pub task_id : String
+}
+
+///|
 /// What the core read, each value whole.
 #derive(Eq, Debug)
 pub enum MoreFeed {
@@ -517,6 +1006,9 @@ pub enum MoreFeed {
   SystemFiles(SystemFilesFeed)
   // the skills, being read
   Skills(Array[SkillRow], Bool)
+  // Plugins' Skills tab: every skill and how they stand; the skill page open (None: none)
+  SkillCatalog(Array[SkillCatalogRow], SkillsStatus)
+  SkillPage(Option[SkillPageFeed])
   Mentions(Array[MentionRow])
   // The workspace's Tasks together (ids).
   Together(Array[String])
@@ -524,6 +1016,7 @@ pub enum MoreFeed {
   Media(String, MediaState)
   ChatFiles(Array[ChatFile])
   ChatReplies(Array[ReplyLink])
+  ChatSenders(Array[ChatSender])
   Targets(Array[CollabTarget])
   Roster(Array[CollabMember])
   // a send or change by its key: sending | sent | failed:<why>
@@ -538,22 +1031,39 @@ pub enum MoreFeed {
   Abilities(Array[String])
   // The app's release channel ("dev", "staging", "prod"), from `CommaChannel::name()`.
   Channel(String)
+  // Web guest mode state: (available, signed_in_as_guest, signed_out_after_handoff).
+  GuestState(Bool, Bool, Bool)
   // The desktop's helpers as probed.
   Helpers(Array[HelperRow])
   // An IM guest claim's page as the host knows it.
   Claim(ClaimState)
   // Worker session execution history in the Chat Sidebar.
   SessionHistory(Option[SessionHistoryFeed])
+  SessionHistoryRich(Option[SessionHistoryRichFeed])
   // Credential-free Public Task / Document Share page state.
   PublicShare(PublicShareState)
   // Canonical participant activity / error status for the open conversation.
   ParticipantStatus(Option[ParticipantStatusFeed])
+  // What each shown conversation's thread shows past its messages, by thread ("home" or a Task's id).
+  ChatLive(Array[ChatLive])
   // Real participants reported by `task_participant_statuses` SSE across workspace tasks.
   TaskParticipants(Array[TaskParticipantRow])
   // Local WAV file path retained for the current/failed meeting recording (for RevealPath / offline recovery).
   MeetingLocalPath(String)
+  // Pending / failed meeting uploads & post-upload archive outcomes (Settings › Meeting recovery & #6831).
+  MeetingPendingSyncs(Array[MeetingPendingSync])
+  // Available desktop microphones and the selected device id ("" = system default, "off" = mic off, else device name).
+  MeetingDevices(Array[String], String)
+  // Whether opening/repairing the local recordings folder is in progress.
+  MeetingFolderOpening(Bool)
   // Installed plugin detail resources (stations, tool groups, personal sources).
   PluginDetail(PluginDetailFeed)
+  // What an install waits on from the person (its scan's code, or the credential it asks for), None nothing.
+  PluginInstall(Option[PluginInstallFeed])
+  // The MCP servers' read ("" not asked, loading, failed, ready), and how an MCP server's add ended ("" added, else
+  // the server's code).
+  McpLoad(String)
+  McpAdded(String)
   // Home "To decide" lightweight per-task message previews.
   TaskPreviews(Array[(String, TaskPreviewState)])
   // The Messages those previews read, for the command palette's (task, its thread; the core keeps the latest 16).
@@ -562,6 +1072,95 @@ pub enum MoreFeed {
   PaletteFound(Option[PaletteFound])
   // Per-group canonical Task board order (`GET/PUT /v1/comma/groups/{group}/task-order`).
   TaskOrders(Array[(String, Array[String])])
+  // What each Task's card wears beside its title (its labels, origin, pull request, Loop …), by Task.
+  TaskMeta(Array[TaskMeta])
+  // Each followed running Task's Worker's latest step, in words, by Task (TaskSteps, taskSteps.tsx).
+  TaskSteps(Array[(String, String)])
+  // The Task list's read: loading, failed, its next page failed.
+  TasksLoad(TasksLoad)
+  // The open Task's details beyond its listed self (None: no Task open).
+  TaskDetail(Option[TaskDetail])
+  // The Task Feed the core holds for the workspace (task_feed.pion).
+  TaskFeed(TaskFeedData)
+  // A Task's work beside its conversation (task_work.pion).
+  Work(WorkFeed)
+}
+
+///|
+/// Where a Task runs and its model, as its details name them (core `TaskRunInfo`, chat-contract ChatTaskRun): its place
+/// (`salix`, `cloud_vm`, `station` with its device and name, `sandbox` with its state and repository), its model
+/// (`platform`, `catalog` by name, `runtime` by provider and name; "" none said) and the model's maker ("" not said).
+#derive(Eq, Debug)
+pub struct TaskRunView {
+  pub place : String
+  pub device_id : String
+  pub place_name : String
+  pub sandbox_state : String
+  pub repo : String
+  pub model_kind : String
+  pub model_name : String
+  pub model_provider : String
+  pub vendor : String
+}
+
+///|
+/// A Worker session of a Task several work on (WorkerSessionsRoster.tsx): its label, model and runtime ("" not said),
+/// whether it is the primary one, its state and what it does now.
+#derive(Eq, Debug)
+pub struct TaskWorkerRow {
+  pub label : String
+  pub model : String
+  pub runtime : String
+  pub primary : Bool
+  pub state : String
+  pub status : String
+}
+
+///|
+/// A group of a Task's Activity (TaskActivitySection.tsx): what it followed (`brief`, `follow_up` with its first
+/// line, "" none) and when (ms, 0 not said), and its milestones' titles with when each was reached.
+#derive(Eq, Debug)
+pub struct TaskActivityRow {
+  pub request : String
+  pub text : String
+  pub at_ms : Int64
+  pub entries : Array[(String, Int64)]
+}
+
+///|
+/// The open Task's details beyond its listed self (TaskDetailsPanel.tsx's props): its id; its status's change by hand
+/// (`""`, `pending`, `failed`); a labels change under way and whether the last was refused; where it runs (None not
+/// said); its Worker sessions; a run switch under way, its last refusal's reason (`device_offline`, … `failed`; "" none)
+/// and the server's words, how many switches were taken; the `task_run_blocked` message that stands (its id and why);
+/// its Activity; its files and how their read went ("" not read, `ready`, `indexing`, `error`).
+#derive(Eq, Debug)
+pub struct TaskDetail {
+  pub id : String
+  pub status : String
+  pub labels_busy : Bool
+  pub labels_failed : Bool
+  pub run : Option[TaskRunView]
+  pub workers : Array[TaskWorkerRow]
+  pub switching : Bool
+  pub refusal : String
+  pub refusal_words : String
+  pub switched : Int
+  pub blocked : Option[(String, String)]
+  pub activity : Array[TaskActivityRow]
+  pub files : Array[TaskFileRow]
+  pub files_status : String
+}
+
+///|
+/// What a Task runs on next (ChatTaskRunChoice): its place (`salix`, `cloud_vm`, `station` with its device, `sandbox`)
+/// and its model (`model_kind` "" the place's default, `catalog` a catalog model's id, `runtime` a provider's model).
+#derive(Eq, Debug)
+pub struct TaskRunPick {
+  pub place : String
+  pub device_id : String
+  pub model_kind : String
+  pub model : String
+  pub provider : String
 }
 
 ///|
@@ -596,7 +1195,53 @@ pub struct PluginSourceRow {
   pub toolkit : String
   pub kind : String
   pub state : String
+  // The account in use ("" none), stored account labels (e.g. mailbox), every account's id, and the MCPs an MCP grant authorizes.
+  pub selected_account_id : String
+  pub account_labels : Array[String]
+  pub candidates : Array[String]
+  pub mcp_ids : Array[String]
   pub missing_scopes : Array[String]
+}
+
+///|
+/// An account of a source asked about, to be confirmed (`PluginAccountConfirmation`): its source's toolkit and who it is.
+#derive(Eq, Debug)
+pub struct PluginAccountCheck {
+  pub toolkit : String
+  pub identity : String
+}
+
+///|
+/// What an install waits on from the person (pluginInstall.tsx `PluginNotices`, one at a time): `kind` scan (its code,
+/// PluginScanDialog: `url`, `step` "" or "member"), or a credential (PluginCredentialsDialog: credentials a secret typed,
+/// show a connect line to copy (`value`), oauth_code a code pasted back after a sign-in at `help_url`) with its `label`,
+/// whether the plugin is installed (Update, else Connect), whether it is being sent, why it was refused (`refused`, a
+/// `plugin_failure_reason`) or the server's own words (`said`). `attempt` changes when a new sign-in replaces the last.
+#derive(Eq, Debug)
+pub struct PluginInstallFeed {
+  pub plugin_id : String
+  pub name : String
+  pub installed : Bool
+  pub kind : String
+  pub label : String
+  pub help_url : String
+  pub value : String
+  pub attempt : String
+  pub pending : Bool
+  pub refused : String
+  pub said : String
+  pub url : String
+  pub step : String
+}
+
+///|
+/// How the MCP server added last went (AddMcpServerDialog): asked, added, or refused with the server's code.
+#derive(Eq, Debug)
+pub enum McpAdding {
+  McpAddIdle
+  McpAddPending
+  McpAddDone
+  McpAddFailed(String)
 }
 
 ///|
@@ -612,8 +1257,13 @@ pub struct PluginDetailFeed {
   pub tool_groups_error : String
   pub tool_groups_busy : Bool
   pub sources : Array[PluginSourceRow]
+  // "" | load_failed | not_personal | confirm_failed
   pub sources_error : String
+  // The connection or binding being reconnected ("" none).
   pub sources_busy : String
+  pub confirmation : Option[PluginAccountCheck]
+  // What is asked of the server for the sources: ("prepare", account) or ("confirm", "").
+  pub sources_pending : Option[(String, String)]
 }
 
 ///|
@@ -714,6 +1364,42 @@ pub struct ParticipantStatusFeed {
   pub profile_name : String
   pub reset_at_ms : Int64
   pub updated_ms : Int64
+  // A team workspace's funding stop (team_member_cap | team_pool_exhausted; "").
+  pub exhaustion_scope : String
+  // While active: a loop's own wake, waiting (on a delegated Task), the tool its running call is ("" none), when that
+  // wait or call began (epoch ms, 0 none), the other conversations whose input it answers.
+  pub loop_wake : Bool
+  pub waiting : Bool
+  pub wait_tool : String
+  pub wait_started_ms : Int64
+  pub working : Array[String]
+}
+
+///|
+/// The round's live Activity frame as the thread words it (comma_protocol ChatActivity): `phase` thinking | messaging |
+/// execution, `status` running | failed; `public` its prose may be shown (`summary`, `goal`, `target`, the canonical
+/// `tool`).
+#derive(Eq, Debug)
+pub struct ActivityFeed {
+  pub phase : String
+  pub status : String
+  pub public : Bool
+  pub summary : String
+  pub goal : String
+  pub target : String
+  pub tool : String
+}
+
+///|
+/// What a conversation's thread shows past its messages (ConversationView.tsx `ParticipantStatusSlot`, its history
+/// window): its participant's canonical status, the round's Activity frame, and whether older messages can be read now
+/// (the server has more and none is being read).
+#derive(Eq, Debug)
+pub struct ChatLive {
+  pub thread : String
+  pub status : Option[ParticipantStatusFeed]
+  pub activity : Option[ActivityFeed]
+  pub older : Bool
 }
 
 ///|
@@ -723,6 +1409,7 @@ pub enum MoreCmd {
   // --- Channels and MCP servers (ConnectorCmd) ---
   OpenChannel(String)
   CloseChannel(String)
+  RefreshChannel(String)
   // (url, name)
   AddMcp(String, String)
   ConnectMcp(String)
@@ -748,7 +1435,15 @@ pub enum MoreCmd {
   // (tags, accept routes, the expected tailnet)
   ConnectTailnet(Array[String], Bool, String)
   DisconnectTailnet
+  NewSignalCode
+  // (a code not used yet, by its id); the new code's message no longer shown; (a chat's binding)
+  CancelSignalCode(String)
+  ForgetSignalCode
   DisconnectSignal(String)
+  StartWeChat
+  // (the pairing code)
+  VerifyWeChat(String)
+  CancelWeChat
   DisconnectWeChat
   CreateKey(String)
   RenameKey(String, String)
@@ -764,12 +1459,20 @@ pub enum MoreCmd {
   // (task, days: 0 the server's default)
   SetKeepalive(String, Int)
   EndKeepalive(String)
+  // Releases all workspace-level sandbox keepalive leases (`POST /coding/sandbox/keepalive/release`).
+  ReleaseWorkspaceKeepalive
   CheckSlug(String)
   CreateTeam(String, String)
   OpenTeam(String)
-  // (email, role)
+  // A page of the member directory (the search, where it starts): `team_member_page_size` rows.
+  TeamMembersPage(String, Int)
+  // (email, role; "": the role left to the server, as an invitation sent again leaves it)
   Invite(String, String)
   SetRole(String, String)
+  // (member, monthly cap in credits; -1: back to the organization's default)
+  SetMemberCap(String, Int64)
+  // (member: their company workspace suspended, the membership kept)
+  PauseMember(String)
   RemoveTeamMember(String)
   LeaveTeam
   ReadInvitations
@@ -787,6 +1490,8 @@ pub enum MoreCmd {
   CreateSystemFile(String)
   DeleteSystemFile(String, String)
   // --- The chat (ChatMoreCmd) ---
+  // The page of messages before the oldest a thread holds ("home" or a Task's id).
+  LoadOlder(String)
   LoadMedia(String)
   // Download a chat attachment or workspace file to Downloads: (media_key, file_name).
   DownloadChatFile(String, String)
@@ -795,17 +1500,28 @@ pub enum MoreCmd {
   SearchStep(String, Int)
   ClearSearch(String)
   OpenSkills
+  // The skills read again (Retry); a skill's page opened (its id; "" let go); one of its files shown (its path).
+  RefreshSkills
+  OpenSkill(String)
+  OpenSkillFile(String)
   // (thread, words after `@`)
   Mentions(String, String)
   ForwardTargets
   // (target group, target task, the message, key)
   Forward(String, String, String, String)
+  // The message sent into a new Task together started for it: the workspace ("" the one worked in), the people it
+  // starts with (their ids), the message, key (ForwardToCollaborationDialog.tsx `start`).
+  ForwardNew(String, Array[String], String, String)
   ReadMembers(String)
   AddPeople(String, Array[String])
   RemoveCollabMember(String, String)
   ResendInvite(String, String)
+  // A collaboration invitation answered (id, "accept" | "decline").
+  AnswerCollaboration(String, String)
   // A send that failed sent again (thread, its client request id).
   RetrySend(String, String)
+  // A send that failed left behind: taken out of the thread (thread, its client request id).
+  DiscardSend(String, String)
   // --- The composer's files from a paste or a drop: the thread they go with, (key, name, bytes) each; pasted ---
   Attach(String, Array[(String, String, Bytes)], Bool)
   RemoveAttachment(String)
@@ -840,14 +1556,27 @@ pub enum MoreCmd {
   PauseMeeting(Bool)
   RetryMeeting
   DiscardMeeting
+  // Settings › Meeting local recordings & recovery + microphone selector
+  OpenRecordingsFolder
+  RetryPendingSync(String, Bool)
+  DiscardPendingSync(String)
+  ListMeetingMics
+  SelectMeetingMic(String)
   // a recording kept on this device shown in the system's file manager (its path)
   RevealPath(String)
+  // a skill's Markdown saved where downloads go (its file name, its words), then opened (false) or shown in the system's
+  // file manager (true) (SkillDetailPage.tsx `showLocalCopy`, fileDownloads.ts `saveFileAndShow`)
+  SaveSkillMarkdown(String, String, Bool)
   // an IM guest claim: its link checked, the account connected (its token)
   CheckClaim(String)
   ConfirmClaim(String)
+  // Web guest mode (P2-207): start a guest session (PoW), or hand off guest session to sign up.
+  StartGuest
+  BeginGuestSignUp
   // worker session history (conversation, participant, optional before cursor); close viewer
   LoadSessionHistory(String, String, Option[String])
   CloseSessionHistory
+  StopSessionHistoryStream
   // credential-free Public Task Share (`/s/<token>`): initial load, load next page, download document/attachment
   LoadPublicShare(String)
   LoadPublicShareMore(String, Int64)
@@ -859,6 +1588,17 @@ pub enum MoreCmd {
   SetPluginToolGroup(String, String, Bool)
   // (plugin_id, connection_id, binding_id)
   ReauthorizePluginSource(String, String, String)
+  // A source's account to switch to or check: (plugin_id, toolkit, account); then confirmed, or let go.
+  PreparePluginSource(String, String, String)
+  ConfirmPluginSource(String)
+  CancelPluginSource(String)
+  // The credential an install waits for: (plugin_id, typed), or its form closed.
+  SubmitPluginCredentials(String, String)
+  ClosePluginCredentials
+  // An install's scan let go (PluginScanDialog's Cancel): plugin_id.
+  CancelPluginInstall(String)
+  // The MCP servers read again (their read failed).
+  ReloadMcp
   // Home "To decide" lightweight per-task message preview load/retry (task_id).
   LoadTaskPreview(String)
   // The command palette's words searched in the workspace's Group ("" let go).
@@ -866,6 +1606,24 @@ pub enum MoreCmd {
   // Per-group canonical Task board order (`core/src/task-order.ts`): load or set one bucket's visible order.
   LoadTaskOrder
   SetTaskOrder(String, Array[String])
+  // A Task's details (task_places.pion): its status ended by hand (`completed`, `cancelled`), its labels replaced, its
+  // run switched; what a switch may choose read again (the cloud's models and the devices' stations).
+  SetTaskStatus(String, String)
+  SetTaskLabels(String, Array[String])
+  SetTaskRun(String, TaskRunPick)
+  ReadTaskRunChoices
+  // The Task Feed (useTaskFeed.ts): shown (only what needs a person, or all), no longer shown, read again, its next
+  // page, the reader caught up to a time (epoch ms), an entry's review accepted (group, conversation, review version),
+  // a reply sent into an entry's conversation (group, conversation, words).
+  FeedShow(Bool)
+  FeedHide
+  FeedRefresh
+  FeedLoadMore
+  FeedMarkSeen(Int64)
+  FeedAccept(String, String, Int64)
+  FeedReply(String, String, String)
+  // What a Task's details and the sidebar's tabs ask (task_work.pion).
+  Work(WorkCmd)
 }
 
 ///|
@@ -897,9 +1655,14 @@ pub enum MoreAct {
   QuickSent(Option[String])
   // Onboarding begun (permissions asked, the shortcut known), an item answered, finished.
   OnboardingBegin(Bool, Bool)
+  OnboardingBeginDesktop(Bool, Bool)
+  OnboardingStart
+  OnboardingBack
   OnboardingAnswer(OnboardingResult)
+  OnboardingSetAssistantName(String)
   // The Open Comma shortcut pressed (or skipped) on its page.
   OnboardingShortcut
+  OnboardingSkipShortcut
   OnboardingFinish
   // The intro card closed (its ×, or Got it on its last tip): it ends wherever it was.
   OnboardingClose
@@ -911,6 +1674,10 @@ pub enum MoreAct {
   // A signed-out person chose to sign in from a claim's preview; the claim connected (its token).
   ClaimSignIn
   ClaimConfirm
+  // The composer's message sent while its files upload (thread, words, files: name and the upload's key).
+  QueueSend(String, String, Array[(String, String)])
+  // A long paste staged as a text for the next message of the thread (draftSnippets.ts `kind: "paste"`).
+  StagePaste(String, String)
 }
 
 ///|
@@ -925,6 +1692,9 @@ pub struct MoreState {
   system_files : signals::Signal[SystemFilesFeed]
   skills : signals::Signal[Array[SkillRow]]
   skills_loading : signals::Signal[Bool]
+  skill_catalog : signals::Signal[Array[SkillCatalogRow]]
+  skills_status : signals::Signal[SkillsStatus]
+  skill_page : signals::Signal[Option[SkillPageFeed]]
   mentions : signals::Signal[Array[MentionRow]]
   // The search bar open (its thread; "" closed), what the core found.
   search_for : signals::Signal[String]
@@ -942,6 +1712,7 @@ pub struct MoreState {
   media : signals::Signal[Array[(String, MediaState)]]
   chat_files : signals::Signal[Array[ChatFile]]
   chat_replies : signals::Signal[Array[ReplyLink]]
+  chat_senders : signals::Signal[Array[ChatSender]]
   targets : signals::Signal[Array[CollabTarget]]
   roster : signals::Signal[Array[CollabMember]]
   changes : signals::Signal[Array[(String, String)]]
@@ -960,6 +1731,8 @@ pub struct MoreState {
   dictation : signals::Signal[Dictation]
   // Words dictation gave the composer (one more serial each time), taken once.
   dictated : signals::Signal[(Int, String)]
+  // The composer a dictation is for, by the number the app gave it (0: none said, so every composer's).
+  dictation_for : signals::Signal[Int]
   reset : signals::Signal[AppReset]
   meeting : signals::Signal[MeetingRecorder]
   call : signals::Signal[VoiceCall]
@@ -967,8 +1740,15 @@ pub struct MoreState {
   onboarding : signals::Signal[Option[Onboarding]]
   meeting_paused : signals::Signal[Bool]
   meeting_local_path : signals::Signal[String]
+  meeting_pending_syncs : signals::Signal[Array[MeetingPendingSync]]
+  meeting_devices : signals::Signal[Array[String]]
+  meeting_selected_mic : signals::Signal[String]
+  meeting_folder_opening : signals::Signal[Bool]
   abilities : signals::Signal[Array[String]]
   channel : signals::Signal[String]
+  guest_available : signals::Signal[Bool]
+  guest_session : signals::Signal[Bool]
+  guest_handoff : signals::Signal[Bool]
   helpers : signals::Signal[Array[HelperRow]]
   // The route beyond the shell the page shows (None: the shell's own), an IM claim's state on it, and whether a
   // signed-out person chose to sign in from its preview.
@@ -976,12 +1756,25 @@ pub struct MoreState {
   claim : signals::Signal[ClaimState]
   claim_signing : signals::Signal[Bool]
   session_history : signals::Signal[Option[SessionHistoryFeed]]
+  session_history_rich : signals::Signal[Option[SessionHistoryRichFeed]]
+  history_stream_active : signals::Signal[Bool]
   public_share : signals::Signal[PublicShareState]
   participant_status : signals::Signal[Option[ParticipantStatusFeed]]
+  chat_live : signals::Signal[Array[ChatLive]]
   task_participants : signals::Signal[Array[TaskParticipantRow]]
   plugin_detail : signals::Signal[Option[PluginDetailFeed]]
+  plugin_install : signals::Signal[Option[PluginInstallFeed]]
+  mcp_load : signals::Signal[String]
+  mcp_adding : signals::Signal[McpAdding]
   task_previews : signals::Signal[Array[(String, TaskPreviewState)]]
   task_orders : signals::Signal[Array[(String, Array[String])]]
+  task_meta : signals::Signal[Array[TaskMeta]]
+  task_steps : signals::Signal[Array[(String, String)]]
+  tasks_load : signals::Signal[TasksLoad]
+  task_detail : signals::Signal[Option[TaskDetail]]
+  task_feed : signals::Signal[TaskFeedData]
+  // A Task's work beside its conversation (task_work.pion).
+  work : TaskWork
   mut serial : Int
 }
 
@@ -1062,6 +1855,8 @@ pub struct DraftSnippet {
   pub source : String
   pub app_id : String
   pub source_url : String
+  // A long paste (folded after the words as it is sent), not a Routine's text (sent as an attached text).
+  pub paste : Bool
 }
 
 ///|
@@ -1132,15 +1927,33 @@ pub fn compose_with_snippets(words : String, snippets : Array[DraftSnippet]) -> 
   if snippets.length() == 0 {
     return words
   }
+  // (the long pastes folded after the words, a blank line apart (`composeMessageWithSnippets`))
+  let parts : Array[String] = []
+  let typed = words.trim(" \t\r\n").to_string()
+  if typed != "" {
+    parts.push(typed)
+  }
+  for x in snippets {
+    if x.paste && x.text != "" {
+      parts.push(x.text)
+    }
+  }
+  let body = parts.join("\n\n")
   let blocks = StringBuilder::new()
-  for i, x in snippets {
-    if i > 0 {
+  let mut any = false
+  for x in snippets {
+    if x.paste {
+      continue
+    }
+    if any {
       blocks.write_string("\n\n")
     }
+    any = true
     blocks.write_string("Attached text" + (if x.source != "" { " from " + x.source } else { "" }) + ":\n" + quote_lines(x.text))
   }
-  let body = words.trim(" \t\r\n").to_string()
-  if body == "" {
+  if !any {
+    body
+  } else if body == "" {
     blocks.to_string()
   } else {
     blocks.to_string() + "\n\n" + body
@@ -1204,6 +2017,9 @@ pub fn MoreState::new() -> MoreState {
     system_files: signals::signal(system_files_none),
     skills: signals::signal([]),
     skills_loading: signals::signal(false),
+    skill_catalog: signals::signal([]),
+    skills_status: signals::signal(SkillsStatus::SkillsLoading),
+    skill_page: signals::signal(None),
     mentions: signals::signal([]),
     search_for: signals::signal(""),
     search_query: signals::signal(""),
@@ -1216,6 +2032,7 @@ pub fn MoreState::new() -> MoreState {
     media: signals::signal([]),
     chat_files: signals::signal([]),
     chat_replies: signals::signal([]),
+    chat_senders: signals::signal([]),
     targets: signals::signal([]),
     roster: signals::signal([]),
     changes: signals::signal([]),
@@ -1229,6 +2046,7 @@ pub fn MoreState::new() -> MoreState {
     preview_tabs: signals::signal(PreviewTabs::new()),
     dictation: signals::signal(Dictation::DictationIdle),
     dictated: signals::signal((0, "")),
+    dictation_for: signals::signal(0),
     reset: signals::signal(AppReset::Idle),
     meeting: signals::signal(MeetingRecorder::NotRecording),
     call: signals::signal(VoiceCall::NoCall),
@@ -1236,19 +2054,38 @@ pub fn MoreState::new() -> MoreState {
     onboarding: signals::signal(None),
     meeting_paused: signals::signal(false),
     meeting_local_path: signals::signal(""),
+    meeting_pending_syncs: signals::signal([]),
+    meeting_devices: signals::signal([]),
+    meeting_selected_mic: signals::signal(""),
+    meeting_folder_opening: signals::signal(false),
     abilities: signals::signal([]),
     channel: signals::signal("prod"),
+    guest_available: signals::signal(false),
+    guest_session: signals::signal(false),
+    guest_handoff: signals::signal(false),
     helpers: signals::signal([]),
     route: signals::signal(None),
     claim: signals::signal(ClaimState::ClaimLoading),
     claim_signing: signals::signal(false),
     session_history: signals::signal(None),
+    session_history_rich: signals::signal(None),
+    history_stream_active: signals::signal(false),
     public_share: signals::signal(PublicShareState::PublicShareLoading),
     participant_status: signals::signal(None),
+    chat_live: signals::signal([]),
     task_participants: signals::signal([]),
     plugin_detail: signals::signal(None),
+    plugin_install: signals::signal(None),
+    mcp_load: signals::signal(""),
+    mcp_adding: signals::signal(McpAdding::McpAddIdle),
     task_previews: signals::signal([]),
     task_orders: signals::signal([]),
+    task_meta: signals::signal([]),
+    task_steps: signals::signal([]),
+    tasks_load: signals::signal(tasks_load_none),
+    task_detail: signals::signal(None),
+    task_feed: signals::signal(task_feed_none),
+    work: TaskWork::new(),
     serial: 0,
   }
 }
@@ -1263,6 +2100,9 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.system_files.set(system_files_none)
   self.skills.set([])
   self.skills_loading.set(false)
+  self.skill_catalog.set([])
+  self.skills_status.set(SkillsStatus::SkillsLoading)
+  self.skill_page.set(None)
   self.mentions.set([])
   self.snippets.set([])
   self.together.set([])
@@ -1277,6 +2117,7 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.media.set([])
   self.chat_files.set([])
   self.chat_replies.set([])
+  self.chat_senders.set([])
   self.targets.set([])
   self.roster.set([])
   self.changes.set([])
@@ -1288,22 +2129,82 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.drafts.set([])
   self.preview_tabs.set(PreviewTabs::new())
   self.dictation.set(Dictation::DictationIdle)
+  self.dictation_for.set(0)
   self.quick.set(QuickChat::new())
   self.call.set(VoiceCall::NoCall)
   self.session_history.set(None)
+  self.session_history_rich.set(None)
+  self.history_stream_active.set(false)
   self.participant_status.set(None)
+  self.chat_live.set([])
   self.task_participants.set([])
   self.plugin_detail.set(None)
+  self.plugin_install.set(None)
+  self.mcp_load.set("")
+  self.mcp_adding.set(McpAdding::McpAddIdle)
   self.task_previews.set([])
   self.task_orders.set([])
+  self.task_meta.set([])
+  self.task_steps.set([])
+  self.tasks_load.set(tasks_load_none)
+  self.task_detail.set(None)
+  self.task_feed.set(task_feed_none)
+  self.work.forget()
   if all {
     self.reset.set(AppReset::Idle)
     self.meeting.set(MeetingRecorder::NotRecording)
     self.meeting_paused.set(false)
     self.meeting_local_path.set("")
+    self.meeting_pending_syncs.set([])
+    self.meeting_devices.set([])
+    self.meeting_selected_mic.set("")
+    self.meeting_folder_opening.set(false)
     self.onboarding.set(None)
     self.pending_task_link = None
   }
+}
+
+///|
+/// The key of a member write (`TeamFeed.write_failed`, `write_notes`; busy under `team:<key>`): `invite:<email>`,
+/// `role:<member>`, `cap:<member>`, `unbind:<member>`, `remove:<member>`. None: no member write.
+pub fn team_write_key(c : MoreCmd) -> Option[String] {
+  match c {
+    MoreCmd::Invite(e, _) => Some("invite:" + e)
+    MoreCmd::SetRole(id, _) => Some("role:" + id)
+    MoreCmd::SetMemberCap(id, _) => Some("cap:" + id)
+    MoreCmd::PauseMember(id) => Some("unbind:" + id)
+    MoreCmd::RemoveTeamMember(id) => Some("remove:" + id)
+    _ => None
+  }
+}
+
+///|
+/// Why the member write `key` was refused, as last read ("" not refused), and what its answer noted.
+pub fn AppModel::team_write(self : AppModel, key : String) -> (String, String) {
+  let t = self.more.team.get()
+  let mut failed = ""
+  let mut note = ""
+  for x in t.write_failed {
+    if x.0 == key {
+      failed = x.1
+    }
+  }
+  for x in t.write_notes {
+    if x.0 == key {
+      note = x.1
+    }
+  }
+  (failed, note)
+}
+
+fn without_pair(xs : Array[(String, String)], key : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for x in xs {
+    if x.0 != key {
+      out.push(x)
+    }
+  }
+  out
 }
 
 ///|
@@ -1317,20 +2218,25 @@ pub fn more_busy_key(c : MoreCmd) -> Option[String] {
     MoreCmd::ConnectTelegram | MoreCmd::CancelTelegram | MoreCmd::DisconnectTelegram => Some("channel:telegram")
     MoreCmd::ConnectLinear | MoreCmd::CancelLinear | MoreCmd::DisconnectLinear(_) | MoreCmd::SetLinearPolicy(_) => Some("channel:linear")
     MoreCmd::ConnectTailnet(_, _, _) | MoreCmd::DisconnectTailnet => Some("channel:tailnet")
-    MoreCmd::DisconnectSignal(_) => Some("channel:signal")
-    MoreCmd::DisconnectWeChat => Some("channel:wechat")
+    MoreCmd::NewSignalCode | MoreCmd::CancelSignalCode(_) | MoreCmd::DisconnectSignal(_) => Some("channel:signal")
+    MoreCmd::StartWeChat | MoreCmd::VerifyWeChat(_) | MoreCmd::CancelWeChat | MoreCmd::DisconnectWeChat => Some("channel:wechat")
     MoreCmd::CreateKey(_) => Some("key:new")
     MoreCmd::RenameKey(id, _) | MoreCmd::SetKeyActive(id, _) | MoreCmd::DeleteKey(id) => Some("key:" + id)
     MoreCmd::PublishShare(t, f) | MoreCmd::ResetShare(t, f) | MoreCmd::RevokeShare(t, f) => Some("share:" + t + ":" + f)
     MoreCmd::SetKeepalive(t, _) | MoreCmd::EndKeepalive(t) => Some("keepalive:" + t)
+    MoreCmd::ReleaseWorkspaceKeepalive => Some("keepalive:ws")
     MoreCmd::CreateTeam(_, _) => Some("team:create")
-    MoreCmd::Invite(e, _) => Some("team:invite:" + e)
-    MoreCmd::SetRole(id, _) | MoreCmd::RemoveTeamMember(id) => Some("team:" + id)
+    MoreCmd::Invite(_, _) | MoreCmd::SetRole(_, _) | MoreCmd::SetMemberCap(_, _) | MoreCmd::PauseMember(_) | MoreCmd::RemoveTeamMember(_) =>
+      match team_write_key(c) {
+        Some(k) => Some("team:" + k)
+        None => None
+      }
     MoreCmd::LeaveTeam => Some("team:leave")
     MoreCmd::AcceptInvitation(id, _) | MoreCmd::DeclineInvitation(id, _) => Some("invite:" + id)
     MoreCmd::WriteSystemFile(p, _, _) | MoreCmd::DeleteSystemFile(p, _) | MoreCmd::CreateSystemFile(p) => Some("sysfile:" + p)
     MoreCmd::AddPeople(t, _) => Some("collab:add:" + t)
     MoreCmd::RemoveCollabMember(t, id) | MoreCmd::ResendInvite(t, id) => Some("collab:" + t + ":" + id)
+    MoreCmd::AnswerCollaboration(id, _) => Some("answer:" + id)
     _ => None
   }
 }
@@ -1395,6 +2301,18 @@ pub fn AppModel::chat_file_by_key(self : AppModel, key : String) -> Option[ChatF
     }
   }
   None
+}
+
+// (the name of a file opened as a tab, for while what it is of is not read: the latest ones)
+fn AppModel::note_preview_name(self : AppModel, key : String, name : String) -> Unit {
+  let names : Array[(String, String)] = []
+  for n in signals::untracked(fn() { self.more.preview_names.get() }) {
+    if n.0 != key {
+      names.push(n)
+    }
+  }
+  names.push((key, name))
+  self.more.preview_names.set(latest(names, sidebar_hosts_kept * PREVIEW_TABS_MAX))
 }
 
 ///|
@@ -1470,7 +2388,10 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     MoreFeed::Channels(c) => {
       s.channels.set(c)
       let mut b = without_busy(busy, "channel:")
-      b = without_busy(b, "mcp:")
+      // (an MCP change waits until the core has its answer: its row's buttons stay waiting meanwhile)
+      if !c.busy.contains("mcp") {
+        b = without_busy(b, "mcp:")
+      }
       b = without_busy(b, "key:")
       s.busy.set(b)
     }
@@ -1490,8 +2411,8 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     MoreFeed::KeepaliveRead(k) => {
       s.keepalive.set(k)
       match k {
-        Some(x) => if !x.busy { s.busy.set(without_busy(busy, "keepalive:" + x.task)) }
-        None => s.busy.set(without_busy(busy, "keepalive:"))
+        Some(x) => if !x.busy { s.busy.set(without_busy(without_busy(busy, "keepalive:" + x.task), "keepalive:ws")) }
+        None => s.busy.set(without_busy(without_busy(busy, "keepalive:"), "keepalive:ws"))
       }
     }
     MoreFeed::Team(t) => {
@@ -1524,6 +2445,15 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
       s.skills.set(xs)
       s.skills_loading.set(loading)
     }
+    MoreFeed::SkillCatalog(xs, status) => {
+      if signals::untracked(fn() { s.skill_catalog.get() }) != xs {
+        s.skill_catalog.set(xs)
+      }
+      if signals::untracked(fn() { s.skills_status.get() }) != status {
+        s.skills_status.set(status)
+      }
+    }
+    MoreFeed::SkillPage(x) => if signals::untracked(fn() { s.skill_page.get() }) != x { s.skill_page.set(x) }
     MoreFeed::Mentions(xs) => s.mentions.set(xs)
     MoreFeed::Search(x) =>
       // (a search the bar no longer shows is not taken up; one opened from a palette hit shows that hit's Message
@@ -1565,12 +2495,27 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     }
     MoreFeed::ChatFiles(xs) => s.chat_files.set(xs)
     MoreFeed::ChatReplies(xs) => s.chat_replies.set(xs)
+    MoreFeed::ChatSenders(xs) => s.chat_senders.set(xs)
     MoreFeed::Targets(xs) => s.targets.set(xs)
     MoreFeed::Roster(xs) => {
       s.roster.set(xs)
       s.busy.set(without_busy(busy, "collab:"))
     }
-    MoreFeed::Change(key, st) => s.changes.set(with_pair(signals::untracked(fn() { s.changes.get() }), key, st))
+    MoreFeed::Change(key, st) => {
+      s.changes.set(with_pair(signals::untracked(fn() { s.changes.get() }), key, st))
+      if st != "sending" {
+        let cur = signals::untracked(fn() { s.busy.get() })
+        if cur.contains(key) {
+          let next : Array[String] = []
+          for b in cur {
+            if b != key {
+              next.push(b)
+            }
+          }
+          s.busy.set(next)
+        }
+      }
+    }
     MoreFeed::Lost(l) => s.lost.set(l)
     MoreFeed::Attachments(a) => s.attachments.set(a)
     MoreFeed::Together(xs) => if signals::untracked(fn() { s.together.get() }) != xs { s.together.set(xs) }
@@ -1578,16 +2523,44 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     MoreFeed::Drafts(ds) => s.drafts.set(ds)
     MoreFeed::Abilities(xs) => if signals::untracked(fn() { s.abilities.get() }) != xs { s.abilities.set(xs) }
     MoreFeed::Channel(ch) => if signals::untracked(fn() { s.channel.get() }) != ch { s.channel.set(ch) }
+    MoreFeed::GuestState(avail, is_guest, handoff) => {
+      if signals::untracked(fn() { s.guest_available.get() }) != avail {
+        s.guest_available.set(avail)
+      }
+      if signals::untracked(fn() { s.guest_session.get() }) != is_guest {
+        s.guest_session.set(is_guest)
+      }
+      if signals::untracked(fn() { s.guest_handoff.get() }) != handoff {
+        s.guest_handoff.set(handoff)
+      }
+    }
     MoreFeed::Helpers(xs) => if signals::untracked(fn() { s.helpers.get() }) != xs { s.helpers.set(xs) }
     MoreFeed::Claim(c) => s.claim.set(c)
     MoreFeed::SessionHistory(h) => s.session_history.set(h)
+    MoreFeed::SessionHistoryRich(h) => s.session_history_rich.set(h)
     MoreFeed::PublicShare(ps) => s.public_share.set(ps)
     MoreFeed::ParticipantStatus(ps) => s.participant_status.set(ps)
+    MoreFeed::ChatLive(xs) => if signals::untracked(fn() { s.chat_live.get() }) != xs { s.chat_live.set(xs) }
     MoreFeed::TaskParticipants(ps) => s.task_participants.set(ps)
     MoreFeed::MeetingLocalPath(p) => s.meeting_local_path.set(p)
+    MoreFeed::MeetingPendingSyncs(items) => s.meeting_pending_syncs.set(items)
+    MoreFeed::MeetingDevices(devs, sel) => {
+      s.meeting_devices.set(devs)
+      s.meeting_selected_mic.set(sel)
+    }
+    MoreFeed::MeetingFolderOpening(on) => s.meeting_folder_opening.set(on)
     MoreFeed::PluginDetail(pd) => s.plugin_detail.set(Some(pd))
+    MoreFeed::PluginInstall(pi) => if signals::untracked(fn() { s.plugin_install.get() }) != pi { s.plugin_install.set(pi) }
+    MoreFeed::McpLoad(l) => if signals::untracked(fn() { s.mcp_load.get() }) != l { s.mcp_load.set(l) }
+    MoreFeed::McpAdded(code) => s.mcp_adding.set(if code == "" { McpAdding::McpAddDone } else { McpAdding::McpAddFailed(code) })
     MoreFeed::TaskPreviews(tp) => s.task_previews.set(tp)
     MoreFeed::TaskOrders(to) => s.task_orders.set(to)
+    MoreFeed::TaskMeta(ms) => if signals::untracked(fn() { s.task_meta.get() }) != ms { s.task_meta.set(ms) }
+    MoreFeed::TaskSteps(ss) => if signals::untracked(fn() { s.task_steps.get() }) != ss { s.task_steps.set(ss) }
+    MoreFeed::TasksLoad(l) => if signals::untracked(fn() { s.tasks_load.get() }) != l { s.tasks_load.set(l) }
+    MoreFeed::TaskDetail(d) => if signals::untracked(fn() { s.task_detail.get() }) != d { s.task_detail.set(d) }
+    MoreFeed::TaskFeed(d) => if signals::untracked(fn() { s.task_feed.get() }) != d { s.task_feed.set(d) }
+    MoreFeed::Work(w) => return self.work_fed(w)
   }
   []
 }
@@ -1614,6 +2587,9 @@ fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
     None => ()
   }
   match c {
+    MoreCmd::Work(w) => self.note_work(w)
+    // (asked: what the last add ended with is no longer said)
+    MoreCmd::AddMcp(_, _) => s.mcp_adding.set(McpAdding::McpAddPending)
     MoreCmd::LoadMedia(key) =>
       match signals::untracked(fn() { self.media_of(key) }) {
         // (asked once: a refusal stays until the thread is read again)
@@ -1641,6 +2617,17 @@ fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
     }
     MoreCmd::ForgetCreatedKey => s.channels.set(ChannelsFeed::{ ..signals::untracked(fn() { s.channels.get() }), created: None })
     MoreCmd::LeaveTeam => s.team.set(TeamFeed::{ ..signals::untracked(fn() { s.team.get() }), leave_failed: "" })
+    // (a member write sent again: what the last one of its key said is let go, so its answer is read as its own)
+    MoreCmd::Invite(_, _) | MoreCmd::SetRole(_, _) | MoreCmd::SetMemberCap(_, _) | MoreCmd::PauseMember(_) | MoreCmd::RemoveTeamMember(_) =>
+      match team_write_key(c) {
+        Some(k) => {
+          let t = signals::untracked(fn() { s.team.get() })
+          if t.write_failed.length() > 0 || t.write_notes.length() > 0 {
+            s.team.set(TeamFeed::{ ..t, write_failed: without_pair(t.write_failed, k), write_notes: without_pair(t.write_notes, k) })
+          }
+        }
+        None => ()
+      }
     MoreCmd::RemoveAttachment(key) => s.attachments.set(signals::untracked(fn() { s.attachments.get() }).remove(key))
     MoreCmd::StageSnippet(thread, text, source, app_id, url) => {
       let now = signals::untracked(fn() { s.snippets.get() })
@@ -1653,7 +2640,7 @@ fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
       if !known && text != "" {
         s.serial = s.serial + 1
         let next = now.copy()
-        next.push(DraftSnippet::{ id: s.serial, thread, text, source, app_id, source_url: url })
+        next.push(DraftSnippet::{ id: s.serial, thread, text, source, app_id, source_url: url, paste: false })
         s.snippets.set(next)
       }
       return []
@@ -1674,8 +2661,16 @@ fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
         s.drafts.set(with_draft(now, thread, words))
       }
     }
-    MoreCmd::Forward(_, _, _, key) => s.changes.set(with_pair(signals::untracked(fn() { s.changes.get() }), key, "sending"))
-    MoreCmd::CloseSessionHistory => s.session_history.set(None)
+    MoreCmd::Forward(_, _, _, key) | MoreCmd::ForwardNew(_, _, _, key) => s.changes.set(with_pair(signals::untracked(fn() { s.changes.get() }), key, "sending"))
+    MoreCmd::LoadSessionHistory(_, _, _) => s.history_stream_active.set(true)
+    MoreCmd::CloseSessionHistory => {
+      s.session_history.set(None)
+      s.session_history_rich.set(None)
+      s.history_stream_active.set(false)
+    }
+    MoreCmd::StopSessionHistoryStream => {
+      s.history_stream_active.set(false)
+    }
     MoreCmd::SetTaskOrder(bucket, visible) => {
       // Optimistically update bucket order matching `core/src/task-order.ts` (`placed`) while the PUT is in flight.
       let cur = signals::untracked(fn() { s.task_orders.get() })
@@ -1784,12 +2779,15 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
   match a {
     MoreAct::PreviewOpen(k) => {
       s.preview_tabs.set(signals::untracked(fn() { s.preview_tabs.get() }).open(k))
+      self.sidebar_tab.set(SidebarTab::Files)
+      // (a message's file keeps its name on its tab while its conversation's files are read again)
+      match signals::untracked(fn() { self.chat_file_by_key(k) }) {
+        Some(f) => self.note_preview_name(k, f.name)
+        None => ()
+      }
       []
     }
-    MoreAct::PreviewClose(k) => {
-      s.preview_tabs.set(signals::untracked(fn() { s.preview_tabs.get() }).close(k))
-      []
-    }
+    MoreAct::PreviewClose(k) => self.sidebar_close(["file:" + k])
     MoreAct::Dictate(e) => {
       let before = signals::untracked(fn() { s.dictation.get() })
       let (next, text) = dictation_step(before, e)
@@ -1803,7 +2801,9 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
       }
       match (before, next) {
         (Dictation::DictationIdle, Dictation::Requesting) | (Dictation::DictationFailed(_), Dictation::Requesting) => [Effect::More(MoreCmd::StartDictation)]
-        (Dictation::Listening(_, _), Dictation::Finishing(_)) | (Dictation::Requesting, Dictation::DictationIdle) => [Effect::More(MoreCmd::StopDictation)]
+        // (stopped, or cancelled while it listens: the capture stops; a cancelled one's recording is never transcribed, the
+        // model no longer waiting on it)
+        (Dictation::Listening(_, _), Dictation::Finishing(_)) | (Dictation::Requesting, Dictation::DictationIdle) | (Dictation::Listening(_, _), Dictation::DictationIdle) => [Effect::More(MoreCmd::StopDictation)]
         _ => []
       }
     }
@@ -1821,7 +2821,18 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
     }
     MoreAct::Meeting(e) => {
       let before = signals::untracked(fn() { s.meeting.get() })
-      let next = meeting_step(before, e)
+      let effective = match e {
+        MeetingEvent::MeetingFound(app) => {
+          let mode = signals::untracked(fn() { self.pref("meetingStartRecording", "reminder") })
+          if mode == "auto" && before == MeetingRecorder::NotRecording {
+            MeetingEvent::Record(signals::untracked(fn() { self.clock.get() }))
+          } else {
+            MeetingEvent::MeetingFound(app)
+          }
+        }
+        _ => e
+      }
+      let next = meeting_step(before, effective)
       s.meeting.set(next)
       match next {
         MeetingRecorder::Recording(_, _) => ()
@@ -1844,6 +2855,10 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
           [Effect::More(MoreCmd::RecordMeeting)]
         }
         (MeetingRecorder::Recording(_, _), MeetingRecorder::Uploading(_)) => [Effect::More(MoreCmd::StopMeeting)]
+        (MeetingRecorder::Recording(_, _), MeetingRecorder::NotRecording) => {
+          s.meeting_local_path.set("")
+          [Effect::More(MoreCmd::DiscardMeeting)]
+        }
         (MeetingRecorder::UploadFailed(_, _), MeetingRecorder::Uploading(_)) => [Effect::More(MoreCmd::RetryMeeting)]
         (MeetingRecorder::UploadFailed(_, _), MeetingRecorder::NotRecording) => {
           s.meeting_local_path.set("")
@@ -1880,8 +2895,32 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
     }
     MoreAct::QuickSent(failed) => { s.quick.set(signals::untracked(fn() { s.quick.get() }).sent(failed)); [] }
     MoreAct::OnboardingBegin(permissions, shortcut) => {
-      let name = signals::untracked(fn() { self.account.get() }).name
-      s.onboarding.set(Some(Onboarding::new(permissions, shortcut, name).begin()))
+      let name = signals::untracked(fn() { self.assistant_name.get() })
+      let is_desktop = (permissions || shortcut) && !signals::untracked(fn() { self.can(web_sign_in) })
+      if is_desktop {
+        s.onboarding.set(Some(Onboarding::new_desktop(permissions, shortcut, name)))
+      } else {
+        s.onboarding.set(Some(Onboarding::new(permissions, shortcut, name).begin()))
+      }
+      []
+    }
+    MoreAct::OnboardingBeginDesktop(permissions, shortcut) => {
+      let name = signals::untracked(fn() { self.assistant_name.get() })
+      s.onboarding.set(Some(Onboarding::new_desktop(permissions, shortcut, name)))
+      []
+    }
+    MoreAct::OnboardingStart => {
+      match signals::untracked(fn() { s.onboarding.get() }) {
+        Some(o) => s.onboarding.set(Some(o.begin()))
+        None => ()
+      }
+      []
+    }
+    MoreAct::OnboardingBack => {
+      match signals::untracked(fn() { s.onboarding.get() }) {
+        Some(o) => s.onboarding.set(Some(o.back()))
+        None => ()
+      }
       []
     }
     MoreAct::OnboardingAnswer(r) => {
@@ -1891,9 +2930,35 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
       }
       []
     }
+    MoreAct::OnboardingSetAssistantName(raw) => {
+      let trimmed = raw.trim().to_string()
+      if trimmed == "" {
+        // Skipping preserves the existing assistant name without sending PATCH (P1-6).
+        self.onboarding_name_saving.set(false)
+        self.onboarding_name_error.set("")
+        let kept_name = signals::untracked(fn() { self.assistant_name.get() })
+        match signals::untracked(fn() { s.onboarding.get() }) {
+          Some(o) => s.onboarding.set(Some(o.answer(OnboardingResult::Named(kept_name, false))))
+          None => ()
+        }
+        []
+      } else {
+        // Wait for real PATCH confirmation before advancing to the next step (P1-6).
+        self.onboarding_name_saving.set(true)
+        self.onboarding_name_error.set("")
+        [Effect::RenameAssistant(trimmed)]
+      }
+    }
     MoreAct::OnboardingShortcut => {
       match signals::untracked(fn() { s.onboarding.get() }) {
         Some(o) => s.onboarding.set(Some(o.shortcut_pressed()))
+        None => ()
+      }
+      []
+    }
+    MoreAct::OnboardingSkipShortcut => {
+      match signals::untracked(fn() { s.onboarding.get() }) {
+        Some(o) => s.onboarding.set(Some(o.skip_shortcut()))
         None => ()
       }
       []
@@ -1910,6 +2975,9 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
         Some(o) => s.onboarding.set(Some(o.finish()))
         None => ()
       }
+      // P2-1: announce focus handoff to Home composer.
+      let rev = signals::untracked(fn() { self.onboarding_handoff_rev.get() })
+      self.onboarding_handoff_rev.set(rev + 1)
       []
     }
     MoreAct::MeetingPause(on) =>
@@ -1961,6 +3029,16 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
         }
         _ => []
       }
+    MoreAct::QueueSend(thread, words, files) => [Effect::SendAfterUploads(thread, words, files)]
+    MoreAct::StagePaste(thread, text) => {
+      if text != "" {
+        s.serial = s.serial + 1
+        let next = signals::untracked(fn() { s.snippets.get() }).copy()
+        next.push(DraftSnippet::{ id: s.serial, thread, text, source: "", app_id: "", source_url: "", paste: true })
+        s.snippets.set(next)
+      }
+      []
+    }
     _ => []
   }
 }
@@ -2011,11 +3089,13 @@ fn AppModel::more_thread_left(self : AppModel) -> Unit {
   s.roster.set([])
   s.keepalive.set(None)
   s.session_history.set(None)
+  s.session_history_rich.set(None)
   s.participant_status.set(None)
 }
 
-// (a key a Task open takes: K and M the Task before and after it on the board as the board lists them (its status
-// filter, its facets), while no field or modal has the keys; Cmd or Ctrl+F its find bar)
+// (a key a Task open takes: K and M the Task before and after it on the board as the board lists them (its columns in
+// turn, each in its saved order, its status filter, its facets: `task_sequence`), while no field or modal has the
+// keys; Cmd or Ctrl+F its find bar)
 fn AppModel::task_key(self : AppModel, press : KeyPress, typing : Bool, modal : Bool) -> Option[Array[Effect]] {
   let route = signals::untracked(fn() { self.route.get() })
   let (view, filter, open) = match route {
@@ -2032,17 +3112,11 @@ fn AppModel::task_key(self : AppModel, press : KeyPress, typing : Bool, modal : 
   if !plain || typing || (press.code != "KeyM" && press.code != "KeyK") {
     return None
   }
-  let hits = signals::untracked(fn() { self.task_facet_hits.get() })
-  let listed : Array[TaskItem] = []
-  for t in filter_tasks(signals::untracked(fn() { self.tasks.get() }), filter) {
-    match hits {
-      Some(h) => if h.contains(t.id) { listed.push(t) }
-      None => listed.push(t)
-    }
-  }
+  // (the board's reading order, column by column: TaskSequenceNavigator.tsx steps the Tasks page's cards)
+  let listed = signals::untracked(fn() { self.task_sequence() })
   let mut at = -1
-  for i, t in listed {
-    if t.id == open {
+  for i, id in listed {
+    if id == open {
       at = i
     }
   }
@@ -2050,7 +3124,7 @@ fn AppModel::task_key(self : AppModel, press : KeyPress, typing : Bool, modal : 
   if at < 0 || next < 0 || next >= listed.length() {
     return Some([])
   }
-  Some(self.dispatch(AppAction::Navigate(Route::Tasks(view, filter, Some(listed[next].id)))))
+  Some(self.dispatch(AppAction::Navigate(Route::Tasks(view, filter, Some(listed[next])))))
 }
 
 // --- What a composer's `@` writes for a thing named (mentionSerialization.ts) ----------------------------------------
@@ -2106,4 +3180,10 @@ pub fn model_mention_text(name : String, model_id : String) -> String {
 /// A person named to collaborate with (`shareMentionPlainText`, :141).
 pub fn share_mention_text(name : String, user_id : String) -> String {
   "[" + mention_label(name, user_id) + "](comma:share/" + user_id + ")"
+}
+
+///|
+/// A person's Comma asked through their grant (`requestMentionPlainText`, :96).
+pub fn request_mention_text(name : String, grant_id : String) -> String {
+  "[" + mention_label(name, grant_id) + "](comma:request/" + grant_id + ")"
 }

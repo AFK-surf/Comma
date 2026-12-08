@@ -1,0 +1,132 @@
+// Bridge round-trip tests for Wave E-19B:
+// - True cold start Home (never visited Nav::Plugins) -> TeamPlugins: GET /plugins publishes installed & catalog
+//   plugins into `m.plugins` (P1-283).
+// - True cold start Home (never visited Nav::Plugins) -> TeamMcp: GET /mcp-servers populates BOTH
+//   `m.more.channels.definitions` AND `m.mcp_servers` (P1-271).
+// - Concurrent in-flight Name PATCH while saving Slug PATCH: both PATCHes are sent on independent keys
+//   (`general:name` / `general:slug`) and their completion feedback never cross-contaminates.
+// - Default theme pins Desktop/Web first open to Light (P2-347).
+
+import "comma_app_state"
+import "comma_core"
+import "comma_ui"
+
+let TSW_WS : String = "/v1/comma/workspaces/ws_1"
+
+// Signed in on Home without ever navigating to Nav::Plugins (true cold start: `plugins_opened` is false,
+// `p.workspace` is empty, and neither GET /plugins nor GET /mcp-servers has been sent).
+fn tsw_cold_home() -> PcbRun {
+  let h = comma_core::FakeHost::new(test_info())
+  let s = comma_core::CoreSignals::new(h.core)
+  let opened : Array[String] = []
+  let held : Array[Bridge] = []
+  let settle = fn() {
+    let _ = s.apply(h.core)
+    for b in held {
+      b.sync()
+    }
+  }
+  let b = Bridge::new(BridgePorts::{
+    core: h.core,
+    signals: s,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      h.cmd(c)
+      let _ = s.apply(h.core)
+    },
+    open_url: fn(u : String) { opened.push(u) },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  })
+  held.push(b)
+  h.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"tok_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}")
+  settle()
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"W\",\"status\":\"ready\"},{\"id\":\"ws_2\",\"group_id\":\"g_2\",\"name\":\"V\",\"status\":\"ready\"}]}")
+  let _ = h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"W\"}}")
+  settle()
+  PcbRun::{ h, b, opened, settle }
+}
+
+test "Team Plugins cold start: Home -> TeamPlugins fetches catalog and publishes into m.plugins (P1-283)" {
+  let r = tsw_cold_home()
+  // True cold start: never visited Nav::Plugins, no prior GET /plugins.
+  let before = r.asks("GET", TSW_WS + "/plugins")
+  debug_assert(before == 0, "cold Home has not fetched GET /plugins yet (got \{before})")
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamPlugins))
+  (r.settle)()
+  debug_assert(r.asks("GET", TSW_WS + "/plugins") == 1, "TeamPlugins triggers a fresh GET /plugins")
+  r.answer("GET", TSW_WS + "/plugins", 200, pcb_catalog(true, false))
+  let ps = r.b.model.plugins.get()
+  debug_assert(ps.length() >= 2, "cold start TeamPlugins published plugins to model (got \{ps.length()})")
+  debug_assert(r.b.model.settings_net.get().team_admin.plugins_read == "ready", "plugins_read marked ready")
+}
+
+test "Team MCP cold start: Home -> TeamMcp fetches org definitions AND workspace connections into model (P1-271)" {
+  let r = tsw_cold_home()
+  // True cold start: never visited Nav::Plugins, no prior GET /mcp-servers.
+  let before = r.asks("GET", TSW_WS + "/mcp-servers")
+  debug_assert(before == 0, "cold Home has not fetched GET /mcp-servers yet (got \{before})")
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamMcp))
+  (r.settle)()
+  debug_assert(r.asks("GET", TSW_WS + "/mcp-servers") == 1, "TeamMcp triggers a fresh GET /mcp-servers")
+  let body = "{\"servers\":[{\"id\":\"srv_1\",\"name\":\"Linear Org MCP\",\"url\":\"https://mcp.linear.app/sse\",\"status\":\"connected\",\"tools\":14}],\"organization_servers\":[{\"id\":\"org_1\",\"name\":\"Linear Org MCP\",\"url\":\"https://mcp.linear.app/sse\",\"transport\":\"sse\",\"bound\":true,\"bound_groups_count\":2}]}"
+  r.answer("GET", TSW_WS + "/mcp-servers", 200, body)
+  let defs = r.b.model.more.channels.get().definitions
+  let conns = r.b.model.mcp_servers.get()
+  let rd = r.b.model.settings_net.get().team_admin.mcp_read
+  debug_assert(defs.length() == 1 && defs[0].id == "org_1" && defs[0].bound, "org definitions populated on cold start (defs=\{defs.length()}, conns=\{conns.length()}, mcp_read=\{rd})")
+  debug_assert(conns.length() == 1 && conns[0].id == "srv_1" && conns[0].tools == 14, "workspace MCP connections populated on cold start (got \{conns.length()})")
+  debug_assert(rd == "ready", "mcp_read marked ready")
+}
+
+test "Team General repeat save: concurrent Name + Slug PATCHes both send and do not cross-contaminate feedback" {
+  let r = tsw_cold_home()
+  let general_path = TSW_WS + "/team-admin/general"
+  // 1. Start saving Name; leave its PATCH in-flight.
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SaveTeamName("Acme Next"))))
+  (r.settle)()
+  debug_assert(r.b.model.settings_net.get().team_admin.write("general:name") == "busy", "name write is busy")
+  // 2. While Name PATCH is still in-flight, dispatch Slug PATCH.
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SaveTeamSlug("acme-next"))))
+  (r.settle)()
+  debug_assert(r.b.model.settings_net.get().team_admin.write("general:slug") == "busy", "slug write is independently busy")
+  // Assert BOTH PATCH requests were actually emitted with their distinct JSON bodies.
+  let mut saw_name = false
+  let mut saw_slug = false
+  for req in r.h.sent {
+    if req.req.method == "PATCH" && req.req.path == general_path {
+      match req.req.body {
+        Some(b) => {
+          if b == "{\"name\":\"Acme Next\"}" { saw_name = true }
+          if b == "{\"slug\":\"acme-next\"}" { saw_slug = true }
+        }
+        None => ()
+      }
+    }
+  }
+  debug_assert(saw_name && saw_slug, "both Name and Slug PATCHes sent concurrently (name=\{saw_name}, slug=\{saw_slug})")
+  // 3. Respond to Name PATCH first; Slug must remain busy and NOT consume Name's "ok".
+  let ok_body = "{\"org_id\":\"org_1\",\"name\":\"Acme Next\",\"slug\":\"acme-next\",\"default_locale\":null,\"has_icon\":false,\"icon_hash\":null,\"team_projection_version\":2}"
+  r.answer("PATCH", general_path, 200, ok_body)
+  let ta_mid = r.b.model.settings_net.get().team_admin
+  debug_assert(ta_mid.write("general:name").starts_with("ok"), "name write settled ok")
+  debug_assert(ta_mid.write("general:slug") == "busy", "slug write still busy while its own PATCH is in-flight")
+  // 4. Respond to Slug PATCH; now Slug settles ok too.
+  r.answer("PATCH", general_path, 200, ok_body)
+  debug_assert(r.b.model.settings_net.get().team_admin.write("general:slug").starts_with("ok"), "slug write settled ok after its own response")
+}
+
+test "Default theme pins first open to Light when unset, while Custom+System follows OS (P2-347)" {
+  comma_ui::set_dark(None)
+  let r = tsw_cold_home()
+  (r.settle)()
+  debug_assert(comma_ui::dark_override() == Some(false), "first open defaults to Light even when unset")
+  comma_ui::set_dark(None)
+}

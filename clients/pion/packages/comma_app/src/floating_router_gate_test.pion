@@ -1,0 +1,483 @@
+// Wave E-20A gate (React #6671): Home is the Decision Desk and Router Chat floats. The cold start makes no Router
+// chat (only the launcher); the launcher, ⌘J / Ctrl+J (from a field too) and the palette's Open Comma open and close
+// the window; Escape closes it; it expands and compacts at once, the choice kept and the open state not; a deck card's
+// action opens it on what it sent; the desk's two columns fold to one at 820; the day's briefing lists today's
+// meetings and the running Tasks.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn fr_page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0) -> ui::Tester {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w~, h~, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(600.0)
+  t
+}
+
+fn fr_words(t : ui::Tester) -> Array[String] {
+  let out : Array[String] = []
+  for d in t.drawn() {
+    if d.words != "" && d.alpha > 0.5 {
+      out.push(d.words)
+    }
+  }
+  out
+}
+
+fn fr_shows(t : ui::Tester, w : String) -> Bool {
+  fr_words(t).contains(w)
+}
+
+fn fr_at(t : ui::Tester, w : String) -> (Double, Double, Double, Double) {
+  for d in t.drawn() {
+    if d.words == w && d.alpha > 0.5 {
+      return (d.x, d.y, d.w, d.h)
+    }
+  }
+  debug_assert(false, "not drawn: " + w + " in " + fr_words(t).join(" | "))
+  (0.0, 0.0, 0.0, 0.0)
+}
+
+fn fr_press(t : ui::Tester, label : String) -> Unit {
+  match t.query(view::Role::Button, label~) {
+    Some(n) => {
+      let (x, y, w, h) = n.rect
+      t.tap(x + w / 2.0, y + h / 2.0)
+      t.run_shown(400.0)
+    }
+    None => debug_assert(false, "no button " + label + ": " + fr_words(t).join(" | "))
+  }
+}
+
+fn fr_composer(t : ui::Tester) -> Bool {
+  t.query(view::Role::TextField, label=msg("chat_composer_placeholder")) is Some(_)
+}
+
+fn fr_feed(items : Array[comma_app_state::RoutineItem]) -> comma_app_state::RoutinesFeed {
+  comma_app_state::RoutinesFeed::{
+    ..comma_app_state::routines_none,
+    workspace: "w",
+    state: "fresh",
+    cards: [comma_app_state::RoutineCard::{ id: "c1", title: "Today", template: "text-list@1", fallback_text: "", items }],
+  }
+}
+
+fn fr_row(id : String, title : String, url : String, detail : comma_app_state::RoutineDetail) -> comma_app_state::RoutineItem {
+  comma_app_state::RoutineItem::{
+    id,
+    title,
+    text: title,
+    action: Some(comma_app_state::RoutineAction::{ kind: "send_to_comma", label: "Reply", prompt: title, href: "" }),
+    source_id: "src-" + id,
+    source_url: url,
+    image_url: "",
+    detail: comma_app_state::RoutineDetail::{ ..detail, link_href: url },
+  }
+}
+
+fn fr_open_label() -> String {
+  msg("router_chat_open", args=[("name", "Comma")])
+}
+
+test "floating router: a cold start makes only the launcher; it, ⌘J and the palette open and close the window" {
+  let m = comma_app_state::AppModel::new(tasks=comma_app_state::fixture_tasks(), chat=comma_app_state::fixture_home_chat(), platform=comma_app_state::Platform::MacOS)
+  let t = fr_page(m)
+  // (Home is the desk: no Router chat in it, no composer anywhere, the launcher in the corner)
+  debug_assert(!fr_composer(t), "no Router composer at a cold start: " + fr_words(t).join(" | "))
+  debug_assert(fr_shows(t, "To decide"), "the deck on Home")
+  debug_assert(!fr_shows(t, msg("router_floating_title")), "the window closed")
+  let fab = match t.query(view::Role::Button, label=fr_open_label()) {
+    Some(n) => n.rect
+    None => {
+      debug_assert(false, "no launcher")
+      (0.0, 0.0, 0.0, 0.0)
+    }
+  }
+  // (44 round, `xl` from the route's bottom-right corner (the content panel's `xs` inset))
+  debug_assert(fab.2 == 44.0 && fab.3 == 44.0, "44px launcher: \{fab.0},\{fab.1},\{fab.2},\{fab.3}")
+  debug_assert((fab.0 + fab.2 - (1440.0 - 4.0 - 16.0)).abs() < 0.5 && (fab.1 + fab.3 - (900.0 - 4.0 - 16.0)).abs() < 0.5, "in the route's corner: \{fab.0},\{fab.1},\{fab.2},\{fab.3}")
+  fr_press(t, fr_open_label())
+  debug_assert(m.router_open(), "open")
+  debug_assert(fr_shows(t, msg("router_floating_title")) && fr_composer(t), "the window with Router Chat: " + fr_words(t).join(" | "))
+  debug_assert(fr_shows(t, "以上安排已同步到任务面板。"), "Home's thread tail in it: " + fr_words(t).join(" | "))
+  // (compact: 420 × 620, `xl` from the route's corner)
+  let shell = match t.query(view::Role::Group, label=msg("router_floating_title")) {
+    Some(n) => n.rect
+    None => (0.0, 0.0, 0.0, 0.0)
+  }
+  debug_assert(shell.2 == 420.0 && shell.3 == 620.0, "compact window: \{shell.0},\{shell.1},\{shell.2},\{shell.3}")
+  // (Escape closes it, the launcher back; let the closed window rest past rows_steady's return window before reopening via host Key)
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("Escape"), 0.0, false))
+  t.run_shown(2500.0)
+  debug_assert(!m.router_open() && !fr_shows(t, msg("router_floating_title")), "Escape closes it")
+  // (⌘J from a field: chords run while typing)
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyJ", mods="cmd"), 0.0, true))
+  t.run_shown(2500.0)
+  debug_assert(m.router_open(), "⌘J opens it from a field")
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyJ", mods="cmd"), 0.0, false))
+  t.run_shown(2500.0)
+  debug_assert(!m.router_open(), "⌘J again closes it")
+  // (the palette's Open Comma)
+  m.act(comma_app_state::AppAction::PaletteChoose(comma_app_state::PaletteEntry::PaletteAction(comma_app_state::Shortcut::ToggleCommaChat)))
+  t.run_shown(400.0)
+  debug_assert(m.router_open(), "the palette's Open Comma opens it")
+  // (the window kept made once opened: closed, its draft stays)
+  t.dispose()
+}
+
+test "floating router: expand and compact at once, the choice kept on the device, the open state never" {
+  let m = comma_app_state::AppModel::new(tasks=[], chat=comma_app_state::fixture_home_chat(), w=1600.0, h=1000.0)
+  let t = fr_page(m, w=1600.0, h=1000.0)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+  t.run_shown(400.0)
+  fr_press(t, msg("router_chat_expand"))
+  debug_assert(m.router_expanded() && m.pref(comma_app_state::router_expanded_pref, "") == "true", "expanded and kept")
+  let shell = match t.query(view::Role::Group, label=msg("router_floating_title")) {
+    Some(n) => n.rect
+    None => (0.0, 0.0, 0.0, 0.0)
+  }
+  debug_assert(shell.2 == 740.0 && shell.3 == 860.0, "expanded window: \{shell.0},\{shell.1},\{shell.2},\{shell.3}")
+  debug_assert(t.query(view::Role::Button, label=msg("router_chat_restore")) is Some(_), "Compact window offered")
+  fr_press(t, msg("router_chat_restore"))
+  debug_assert(!m.router_expanded(), "compact again")
+  t.dispose()
+  // (sizes kept inside the route, `xl` from each side)
+  debug_assert(comma_app_state::router_window_size(true, 700.0, 600.0, 16.0) == (668.0, 568.0), "clamped to the route")
+  debug_assert(comma_app_state::router_window_size(false, 1400.0, 900.0, 16.0) == (420.0, 620.0), "compact")
+  // (a new start opens closed, the expanded choice kept)
+  let m2 = comma_app_state::AppModel::new(tasks=[])
+  let _ = m2.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_expanded_pref, "true"))))
+  debug_assert(!signals::untracked(fn() { m2.router_open() }) && signals::untracked(fn() { m2.router_expanded() }), "closed at a start, expanded kept")
+}
+
+test "floating router: a deck card's action opens it; the floating layout off keeps Router Chat in Home" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = fr_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([fr_row("r-1", "Answer Kai about the launch", "https://acme.slack.com/archives/C1/p1", comma_app_state::RoutineDetail::{ ..comma_app_state::routine_detail_none, app_id: "slack", source_name: "Slack" })])))
+  t.run_shown(400.0)
+  fr_press(t, msg("home_review_edit_in_chat"))
+  debug_assert(m.router_open() && fr_composer(t), "Edit in chat opens the floating Router on its composer")
+  t.dispose()
+  // (the floating layout off: Home holds Router Chat beside the deck, nothing floats)
+  let m2 = comma_app_state::AppModel::new(tasks=[])
+  let _ = m2.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::floating_layout_pref, "false"))))
+  let t2 = fr_page(m2)
+  debug_assert(fr_composer(t2) && t2.query(view::Role::Button, label=fr_open_label()) is None, "the embedded Home: " + fr_words(t2).join(" | "))
+  t2.dispose()
+}
+
+test "home desk: two columns over 820, one at 820; the day's meetings and the Tasks running" {
+  let tasks = [
+    comma_app_state::TaskItem::{ id: "t-run-1", title: "Draft the release notes", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "Writing the highlights" },
+    comma_app_state::TaskItem::{ id: "t-run-2", title: "Book the venue", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 60000L, report: "" },
+    comma_app_state::TaskItem::{ id: "t-rev", title: "Smoke review", state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" },
+  ]
+  let m = comma_app_state::AppModel::new(tasks~, clock=comma_app_state::fixture_now_ms)
+  let t = fr_page(m)
+  let meeting = fr_row("r-meet", "Design review at 3pm", "https://calendar.google.com/calendar/event?eid=e1", comma_app_state::RoutineDetail::{
+    ..comma_app_state::routine_detail_none,
+    app_id: "googlecalendar",
+    source_name: "Google Calendar",
+    origin: comma_app_state::RoutineOrigin::{ ..comma_app_state::routine_origin_none, relationship: "invited_you", occurred_at: comma_app_state::fixture_now_ms },
+  })
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([meeting])))
+  t.run_shown(400.0)
+  // (the greeting: the date, good morning (09:46 UTC), what waits in singular form)
+  debug_assert(fr_shows(t, "Wed, Jul 3") && fr_shows(t, "Good morning, Lin.") && fr_shows(t, "1 item to decide"), "the greeting: " + fr_words(t).join(" | "))
+  // (two-column left column pins footer action to the column foot rather than right below In progress)
+  let (_mx, my, _mw, _mh) = fr_at(t, msg("home_daily_sources_add"))
+  debug_assert(my > 700.0, "footer action pinned to column bottom at 1440x900: y=\{my}")
+  // (Meetings: today's, its time closing the row; In progress: the running Tasks, newest first, not the one to review)
+  debug_assert(fr_shows(t, "15:00") && fr_shows(t, msg("home_daily_meetings")), "the meeting at 15:00")
+  let (_x1, y1, _w1, _h1) = fr_at(t, "Draft the release notes")
+  let (_x2, y2, _w2, _h2) = fr_at(t, "Book the venue")
+  debug_assert(y1 < y2 && fr_shows(t, "Writing the highlights") && !fr_shows(t, "Smoke review"), "running Tasks in order")
+  // (two columns: the greeting left of the deck, the date and To decide on one line)
+  let (gx, gy, _gw, _gh) = fr_at(t, "Wed, Jul 3")
+  let (dx, dy, _dw, _dh) = fr_at(t, "To decide")
+  debug_assert(gx < dx && (gy - dy).abs() < 1.0, "side by side on one line: \{gx},\{gy} \{dx},\{dy}")
+  // (a running Task opens it)
+  t.tap_text("Book the venue")
+  t.run_shown(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some("t-run-2")), "the Task opened")
+  t.dispose()
+  // (one column at 820: the deck under the greeting, and Meetings / In progress side by side between 600 and 820)
+  let m2 = comma_app_state::AppModel::new(tasks~, w=820.0 + 68.0 + 4.0, h=900.0)
+  let t2 = fr_page(m2, w=820.0 + 68.0 + 4.0)
+  let (ax, ay, _aw, _ah) = fr_at(t2, "To decide")
+  let (mx, my, _mw, _mh) = fr_at(t2, msg("home_daily_meetings"))
+  let (bx, by, _bw, _bh) = fr_at(t2, msg("home_daily_todos"))
+  debug_assert(ay > my && (ax - mx).abs() <= 4.0, "one column: the deck under the greeting: \{ax},\{ay} \{mx},\{my}")
+  debug_assert(bx > mx && (by - my).abs() < 1.0, "split groups at 820: \{mx},\{my} \{bx},\{by}")
+  t2.dispose()
+}
+
+test "home desk: times said in words, the date line, the greeting's hour" {
+  debug_assert(clock_in_text("Sync at 3:30 PM") == Some(("15:30", 930)), "12-hour")
+  debug_assert(clock_in_text("standup 9am") == Some(("09:00", 540)), "am")
+  debug_assert(clock_in_text("Review 14:05 today") == Some(("14:05", 845)), "24-hour")
+  debug_assert(clock_in_text("下午3点半 评审") == Some(("15:30", 930)), "Chinese afternoon, half")
+  debug_assert(clock_in_text("no time here") == None, "none")
+  debug_assert(greeting_date(comma_app_state::fixture_now_ms, false) == "Wed, Jul 3" && greeting_date(comma_app_state::fixture_now_ms, true) == "7月3日周三", "the date line")
+  debug_assert(calendar_url("https://meet.google.com/abc") && !calendar_url("https://example.com"), "meeting links")
+  debug_assert(desk_columns(1440.0) == (304.0, 560.0, 64.0), "the wide grid")
+}
+
+test "astra6864 visible Router composer must send to Home over a Task" {
+  let m = comma_app_state::AppModel::new(tasks=comma_app_state::fixture_tasks(), chat=comma_app_state::fixture_home_chat())
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4"))))
+  let t = fr_page(m)
+  fr_press(t, fr_open_label())
+  let (x, y, w, h) = match t.query(view::Role::Group, label=msg("router_floating_title")) { Some(n) => n.rect; None => (0.0, 0.0, 0.0, 0.0) }
+  debug_assert(w == 420.0 && h > 0.0, "opened real compact Router")
+  t.tap(x + w / 2.0, y + h - 42.0)
+  t.type_text("router-audit-fixture")
+  t.enter()
+  t.run_shown(400.0)
+  if fx.contains(comma_app_state::Effect::SendMessage("t-q4", "router-audit-fixture")) {
+    debug_assert(false, "WRONG_RECIPIENT: t-q4 received Router text")
+  }
+  debug_assert(fx.contains(comma_app_state::Effect::SendMessage("home", "router-audit-fixture")), "missing send to Home")
+  // InboxOpen control: still sends to Home, never the background Inbox thread
+  fx.clear()
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen("t-q4")))
+  t.run_shown(200.0)
+  t.tap(x + w / 2.0, y + h - 42.0)
+  t.type_text("router-inbox-fixture")
+  t.enter()
+  t.run_shown(400.0)
+  debug_assert(!fx.contains(comma_app_state::Effect::SendMessage("t-q4", "router-inbox-fixture")), "Inbox thread must not receive Router text")
+  debug_assert(fx.contains(comma_app_state::Effect::SendMessage("home", "router-inbox-fixture")), "Inbox control sends to Home")
+  t.dispose()
+}
+
+test "astra6864ws old workspace text must leave an open Router on workspace switch" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let t = fr_page(m)
+  fr_press(t, fr_open_label())
+  let (x, y, w, h) = match t.query(view::Role::Group, label=msg("router_floating_title")) { Some(n) => n.rect; None => (0.0, 0.0, 0.0, 0.0) }
+  t.tap(x + w / 2.0, y + h - 42.0)
+  t.type_text("workspace-A-fixture")
+  t.run_shown(400.0)
+  debug_assert(m.draft_for("home") == "workspace-A-fixture", "fixture entered")
+  m.act(comma_app_state::AppAction::WorkspaceSwitched)
+  t.run_shown(400.0)
+  t.tap(x + w / 2.0, y + h - 42.0)
+  t.enter()
+  t.run_shown(400.0)
+  debug_assert(!fx.contains(comma_app_state::Effect::SendMessage("home", "workspace-A-fixture")), "OLD_WORKSPACE_TEXT_SENT")
+  t.dispose()
+}
+
+test "floating router R2: legacy prefs, primary-only typing chords, background M/K blocked, sync unread clear" {
+  let m = comma_app_state::AppModel::new(tasks=comma_app_state::fixture_tasks(), chat=comma_app_state::fixture_home_chat())
+  // A01: legacy disable key "0" disables floating layout
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::floating_layout_legacy_pref, "0"))))
+  debug_assert(!m.floating_router_on(), "A01 legacy disable key")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::floating_layout_legacy_pref, "1"))))
+  debug_assert(m.floating_router_on(), "A01 re-enabled")
+  // A06/F02: legacy JSON keeps expanded, ignores open, malformed -> false
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_floating_legacy_pref, "{\"open\":true,\"expanded\":true}"))))
+  debug_assert(m.router_expanded() && !m.router_open(), "A06 legacy JSON expanded=true, open ignored")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_floating_legacy_pref, "{broken"))))
+  debug_assert(!m.router_expanded(), "F02 malformed JSON falls back to compact")
+  // A16: opening Router synchronously clears unread badge
+  m.router_unread.set(4L)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+  debug_assert(m.router_unread.get() == 0L, "A16 sync unread clear on open")
+  // F08: M/K blocked while typing in Router composer, allowed when focus returns to background Inbox
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen("t-q4")))
+  let fx_m_typing = m.dispatch(comma_app_state::AppAction::Key(comma_app_state::key("KeyM"), 100.0, true))
+  debug_assert(fx_m_typing.length() == 0, "F08 M blocked while typing in Router")
+  // B03/F04: while typing on macOS, Alt+J and Ctrl+J do NOT fire ToggleCommaChat even if bound
+  let alt_j = comma_app_state::shortcut_bindings("toggle-comma-chat=chord:alt:KeyJ", comma_app_state::Platform::MacOS)
+  debug_assert(comma_app_state::key_step(comma_app_state::keys_idle, comma_app_state::key("KeyJ", mods="alt"), 0.0, comma_app_state::Platform::MacOS, typing=true, bindings=alt_j).0 == None, "B03 Alt+J blocked while typing")
+  let ctrl_j = comma_app_state::shortcut_bindings("toggle-comma-chat=chord:ctrl:KeyJ", comma_app_state::Platform::MacOS)
+  debug_assert(comma_app_state::key_step(comma_app_state::keys_idle, comma_app_state::key("KeyJ", mods="ctrl"), 0.0, comma_app_state::Platform::MacOS, typing=true, bindings=ctrl_j).0 == None, "B03 Mac Ctrl+J blocked while typing")
+  debug_assert(comma_app_state::key_step(comma_app_state::keys_idle, comma_app_state::key("KeyJ", mods="cmd"), 0.0, comma_app_state::Platform::MacOS, typing=true).0 == Some(comma_app_state::Shortcut::ToggleCommaChat), "B03 Mac Cmd+J allowed while typing")
+}
+
+test "auditR2Desk team shows the NeedsReview card with no personal routine" {
+  let tasks = comma_app_state::fixture_tasks()
+  let m = comma_app_state::AppModel::new(tasks=tasks)
+  m.workspace_team.set(true)
+  let t = fr_page(m)
+  debug_assert(fr_shows(t, "To decide"), "Team desk visible")
+  let title = "冒烟任务"
+  let mut has_fixture = false
+  for row in m.tasks.get() {
+    if row.state == comma_app_state::TaskState::NeedsReview && row.title == title { has_fixture = true }
+  }
+  debug_assert(has_fixture, "Team review fixture present in model")
+  debug_assert(fr_shows(t, title), "TEAM_REVIEW_CARD_ABSENT")
+  t.dispose()
+}
+
+test "auditR2Desk malformed expanded preference starts compact" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("comma.router.floating.v1", "{\"expanded\":true,}"))))
+  let t = fr_page(m, w=1600.0, h=1000.0)
+  fr_press(t, fr_open_label())
+  let (w, h) = match t.query(view::Role::Group, label=msg("router_floating_title")) { Some(n) => (n.rect.2, n.rect.3); None => (0.0, 0.0) }
+  debug_assert(w == 420.0 && h == 620.0, "MALFORMED_PREF_EXPANDED")
+  t.dispose()
+}
+
+test "auditR3Delta Team initially requests no more than eight previews" {
+  let base = comma_app_state::fixture_tasks()[0]
+  let ts : Array[comma_app_state::TaskItem] = []
+  for i in 0..<12 {
+    let name = "review-" + i.to_string()
+    ts.push(comma_app_state::TaskItem::{ ..base, id: name, title: name, state: comma_app_state::TaskState::NeedsReview, report: "" })
+  }
+  let m = comma_app_state::AppModel::new(tasks=ts)
+  m.workspace_team.set(true)
+  let ids : Array[String] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { match e {
+    comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadTaskPreview(id)) => if !ids.contains(id) { ids.push(id) }
+    _ => ()
+  } })
+  let t = fr_page(m)
+  debug_assert(fr_shows(t, "To decide") && ids.length() > 0, "mounted Team preview cards")
+  debug_assert(ids.length() <= 8, "INITIAL_PREVIEW_COUNT=" + ids.length().to_string())
+  t.dispose()
+}
+
+test "auditR3Delta valid escaped property restores reference geometry" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("comma.router.floating.v1", "{\"exp\\u0061nded\":true}"))))
+  let t = fr_page(m, w=1600.0, h=1000.0)
+  fr_press(t, fr_open_label())
+  let (w, h) = match t.query(view::Role::Group, label=msg("router_floating_title")) { Some(n) => (n.rect.2, n.rect.3); None => (0.0, 0.0) }
+  debug_assert(w == 740.0 && h == 860.0, "MALFORMED_PREF_EXPANDED")
+  t.dispose()
+}
+
+test "auditR3Delta invalid leading zero restores reference geometry" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("comma.router.floating.v1", "{\"expanded\":true,\"v\":01}"))))
+  let t = fr_page(m, w=1600.0, h=1000.0)
+  fr_press(t, fr_open_label())
+  let (w, h) = match t.query(view::Role::Group, label=msg("router_floating_title")) { Some(n) => (n.rect.2, n.rect.3); None => (0.0, 0.0) }
+  debug_assert(w == 420.0 && h == 620.0, "MALFORMED_PREF_EXPANDED")
+  t.dispose()
+}
+
+test "meetingR3 first Team meeting arrives after Home mounted" {
+  let tasks = [
+    comma_app_state::TaskItem::{ id: "t-run-1", title: "Draft the release notes", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "Writing the highlights" },
+    comma_app_state::TaskItem::{ id: "t-run-2", title: "Book the venue", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 60000L, report: "" },
+    comma_app_state::TaskItem::{ id: "t-rev", title: "Smoke review", state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" },
+  ]
+  let m = comma_app_state::AppModel::new(tasks~, clock=comma_app_state::fixture_now_ms)
+  m.workspace_team.set(true)
+  let t = fr_page(m)
+  debug_assert(!fr_shows(t, msg("home_daily_meetings")), "initially no meeting group")
+  debug_assert(fr_shows(t, "Draft the release notes"), "day list mounted")
+  let meeting = fr_row("r-meet", "Design review at 3pm", "https://calendar.google.com/calendar/event?eid=e1", comma_app_state::RoutineDetail::{
+    ..comma_app_state::routine_detail_none,
+    app_id: "googlecalendar",
+    source_name: "Google Calendar",
+    origin: comma_app_state::RoutineOrigin::{ ..comma_app_state::routine_origin_none, relationship: "invited_you", occurred_at: comma_app_state::fixture_now_ms },
+  })
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([meeting])))
+  t.run_shown(400.0)
+  debug_assert(daily_meetings(routine_rows(m.recommendations.get()), m.clock.get()).length() == 1, "arrived meeting projected")
+  debug_assert(fr_shows(t, msg("home_daily_meetings")) && fr_shows(t, "15:00"), "NEW_TEAM_MEETING_NOT_SHOWN")
+  t.dispose()
+}
+
+test "home desk greeting subtitle uses singular for one item and plural for multiple" {
+  let m = comma_app_state::AppModel::new(tasks=[], clock=comma_app_state::fixture_now_ms)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([
+    fr_row("r-1", "Answer Kai", "https://acme.slack.com/archives/C1/p1", comma_app_state::routine_detail_none),
+  ])))
+  debug_assert(greeting_subtitle(m) == "1 item to decide", "singular: " + greeting_subtitle(m))
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([
+    fr_row("r-1", "Answer Kai", "https://acme.slack.com/archives/C1/p1", comma_app_state::routine_detail_none),
+    fr_row("r-2", "Review launch checklist", "https://acme.slack.com/archives/C1/p2", comma_app_state::routine_detail_none),
+  ])))
+  debug_assert(greeting_subtitle(m) == "2 items to decide", "plural: " + greeting_subtitle(m))
+}
+
+test "floating Router opens an existing long thread at its tail without Back to bottom" {
+  let long_reply = "Here is the weekly release plan.\n\n1. Merge release branch\n2. Update desktop guide\n3. Notify Lin\n\n```ts\nexport function greet(name: string): string {\n  const now = new Date().toISOString();\n  return `Hello, ${name} (${now})`;\n}\n```\n\n| Module | Status | Owner |\n| --- | --- | --- |\n| Web | Done | Lin |\n| Desktop | In progress | Kai |\n| Mobile | Queued | Ada |"
+  let m = comma_app_state::AppModel::new(tasks=[], chat=[
+    ctc_said("u-1", 0L, "Summarize this week's release plan."),
+    ctc_msg("a-1", "Comma", 5L, [comma_app_state::Part::Markdown(long_reply)]),
+  ])
+  let t = fr_page(m, w=1440.0, h=900.0)
+  fr_press(t, fr_open_label())
+  t.run_shown(500.0)
+  debug_assert(t.query(view::Role::Button, label=msg("chat_back_to_bottom")) is None, "opened at tail without Back to bottom")
+  debug_assert(fr_shows(t, "Queued"), "tail table row visible in floating Router")
+  t.dispose()
+}
+
+test "floating Router at 960x720 focuses active QuestionCard, scrolls it into view, and matches assistant column width" {
+  let card = comma_app_state::Card::Question("q-float", "How should we ship this release?", [
+    comma_app_state::Choice::{ id: "staging", label: "Staging first, then production", detail: "Verify on Staging before rolling out.", recommended: true },
+    comma_app_state::Choice::{ id: "prod", label: "Ship straight to production", detail: "Skip Staging.", recommended: false },
+    comma_app_state::Choice::{ id: "next", label: "Next week", detail: "Wait for desktop verification.", recommended: false },
+  ], comma_app_state::QuestionMeta::{ multi: false, allow_other: true, dismiss: false })
+  let m = comma_app_state::AppModel::new(tasks=[], chat=[
+    ctc_said("u-1", 0L, "Schedule release/1.4."),
+    ctc_msg("a-1", "Comma", 5L, [comma_app_state::Part::Markdown("Sure, confirm one thing first:"), comma_app_state::Part::Card(card)]),
+  ])
+  let t = fr_page(m, w=960.0, h=720.0)
+  fr_press(t, fr_open_label())
+  t.run_shown(600.0)
+  match t.focused() {
+    Some(s) => debug_assert(s.role == view::Role::Button && s.label == "Staging first, then production", "preselected radio took focus: " + t.focus_said())
+    None => debug_assert(false, "preselected radio took focus: none")
+  }
+  let (_cx, cy, cw, ch) = t.get(view::Role::Group, label="How should we ship this release?").rect
+  let (_ax, ay, _aw, ah) = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  debug_assert(cy >= ay && cy + ch <= ay + ah, "whole QuestionCard in view: card \{cy}..\{cy + ch}, thread \{ay}..\{ay + ah}")
+  debug_assert(cw <= 356.0 && cw >= 340.0, "QuestionCard width respects assistant action track: w=\{cw}")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_back_to_bottom")) is None, "no Back to bottom covering card")
+  t.dispose()
+}
+
+fn fr_stream_reply(chunks : Int) -> String {
+  let mut w = "Reply start."
+  for i in 0..<chunks {
+    w = w + "\n\nChunk \{i}: streaming reply paragraph."
+  }
+  w
+}
+
+test "floating Router keeps the user's question in view while the first reply streams into an empty thread" {
+  let m = comma_app_state::AppModel::new(tasks=[], chat=[])
+  let t = fr_page(m)
+  fr_press(t, fr_open_label())
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [ctc_said("u-1", 0L, "First ask")]))
+  t.run_shown(100.0)
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [ctc_said("u-1", 0L, "First ask"), ctc_reply("a-1", 5L, fr_stream_reply(20))]))
+  t.run_shown(200.0)
+  debug_assert(fr_shows(t, "First ask") && fr_shows(t, "Reply start."), "first streaming turn keeps user ask and reply start in view")
+  t.dispose()
+}
+
+test "floating Router opened on a just-sent user turn keeps that turn in view as its reply streams" {
+  let old = [ctc_said("u-0", 0L, "Old ask"), ctc_reply("a-0", 5L, "Old reply.\n\nMore."), ctc_said("u-1", 400L, "Sent ask")]
+  let m = comma_app_state::AppModel::new(tasks=[], chat=old)
+  let t = fr_page(m)
+  fr_press(t, fr_open_label())
+  let next = old.copy()
+  next.push(ctc_reply("a-1", 405L, fr_stream_reply(20)))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", next))
+  t.run_shown(200.0)
+  debug_assert(fr_shows(t, "Sent ask") && fr_shows(t, "Reply start."), "just-sent turn keeps user ask and reply start in view")
+  t.dispose()
+}

@@ -1,5 +1,5 @@
 import { useCall } from "@comma/core-client";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, type RefObject } from "react";
 
 /**
  * Advances the server's Home Router read position (`notifications.readRouter`)
@@ -15,10 +15,12 @@ export function useMarkHomeRouterRead({
   enabled,
   groupId,
   latestAssistantMessageId,
+  surfaceRef,
 }: {
   enabled: boolean;
   groupId?: string | undefined;
   latestAssistantMessageId?: string | undefined;
+  surfaceRef?: RefObject<HTMLElement | null> | undefined;
 }): void {
   const call = useCall();
   const acknowledgedRef = useRef<string | null>(null);
@@ -47,6 +49,25 @@ export function useMarkHomeRouterRead({
       });
     };
 
+    const acknowledgeOnInteraction = (event: Event) => {
+      const surface = surfaceRef?.current;
+      if (surface && event.target instanceof Node && !surface.contains(event.target)) {
+        return;
+      }
+      acknowledge();
+    };
+
+    const acknowledgeOnFocus = () => {
+      const surface = surfaceRef?.current;
+      if (surface && typeof document !== "undefined") {
+        const active = document.activeElement;
+        const activeRoute =
+          active instanceof Element ? active.closest(".comma-chat-route") : null;
+        if (activeRoute && activeRoute !== surface) return;
+      }
+      acknowledge();
+    };
+
     if (becameActive) {
       acknowledge();
     }
@@ -54,21 +75,21 @@ export function useMarkHomeRouterRead({
     if (typeof window === "undefined" || typeof document === "undefined") return;
 
     const onVisibilityChange = () => {
-      if (document.visibilityState !== "hidden") acknowledge();
+      if (document.visibilityState !== "hidden") acknowledgeOnFocus();
     };
 
-    window.addEventListener("focus", acknowledge);
-    window.addEventListener("pointerdown", acknowledge, { passive: true });
-    window.addEventListener("keydown", acknowledge);
-    window.addEventListener("wheel", acknowledge, { passive: true });
+    window.addEventListener("focus", acknowledgeOnFocus);
+    window.addEventListener("pointerdown", acknowledgeOnInteraction, { passive: true });
+    window.addEventListener("keydown", acknowledgeOnInteraction);
+    window.addEventListener("wheel", acknowledgeOnInteraction, { passive: true });
     document.addEventListener("visibilitychange", onVisibilityChange);
 
     return () => {
-      window.removeEventListener("focus", acknowledge);
-      window.removeEventListener("pointerdown", acknowledge);
-      window.removeEventListener("keydown", acknowledge);
-      window.removeEventListener("wheel", acknowledge);
+      window.removeEventListener("focus", acknowledgeOnFocus);
+      window.removeEventListener("pointerdown", acknowledgeOnInteraction);
+      window.removeEventListener("keydown", acknowledgeOnInteraction);
+      window.removeEventListener("wheel", acknowledgeOnInteraction);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [call, enabled, groupId, latestAssistantMessageId]);
+  }, [call, enabled, groupId, latestAssistantMessageId, surfaceRef]);
 }

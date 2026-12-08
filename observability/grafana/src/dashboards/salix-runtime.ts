@@ -1025,5 +1025,41 @@ export function buildSalixRuntime(environment: DashboardEnvironment) {
         "short",
       ),
     )
+    .withPanel(
+      statPanel(
+        environment,
+        629,
+        "Task work cut (24h)",
+        `${lazyContext} Times in the last 24 hours that Salix or a station told a Task that its Worker's work stopped without a result (salix_tasks_interrupted_total), by where the Worker runs (kind: worker is inside Salix) and why (reason). billing, turn_auth and turn_rate_limit (the allowance of every account the station could use ran out) are the Workspace's to fix; the others are the platform's or the model service's. A stop that writes no Message in the Task is not here: a Worker cut by a restart, a station older than this counter.${zeroFromStart}`,
+        { x: 0, y: 141, w: 8, h: 8 },
+        [
+          {
+            refId: "A",
+            expression:
+              'sum by (kind, reason) (increase(salix_tasks_interrupted_total{namespace="comma",workload="comma"}[24h])) > 0',
+            legend: "{{kind}} {{reason}}",
+          },
+        ],
+        "short",
+      ),
+    )
+    .withPanel(
+      timeSeriesPanel(
+        environment,
+        630,
+        "Task work cut per hour",
+        `${lazyContext} The same count over the last hour, by kind and reason. Read it against "Station Task first reply p95" and the sandbox panels above: a rise in sandbox_lost or sandbox_failed has its cause there; a rise in model_failed or turn_failed is the model service.${zeroFromStart}`,
+        { x: 8, y: 141, w: 16, h: 8 },
+        [
+          {
+            refId: "A",
+            expression:
+              'sum by (kind, reason) (increase(salix_tasks_interrupted_total{namespace="comma",workload="comma"}[1h]))',
+            legend: "{{kind}} {{reason}}",
+          },
+        ],
+        "short",
+      ),
+    )
     .build();
 }

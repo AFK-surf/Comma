@@ -5,7 +5,6 @@ defmodule CommaWeb.ProactiveTriggersTest do
     Proactive,
     ProactiveMeetingPrep,
     ProactiveWatch,
-    ProactiveWebRadar,
     RecommendationGoogleMemberSource,
     RecommendationOutlookMemberSource
   }
@@ -182,53 +181,7 @@ defmodule CommaWeb.ProactiveTriggersTest do
     end
   end
 
-  describe "ProactiveWebRadar" do
-    test "keeps only public HTTPS content URLs that literally mention the watched term, deduplicated and capped" do
-      search_fun = fn
-        "Medalsmith" ->
-          {:ok,
-           [
-             %{
-               "url" => "https://indiehacker.example/posts/medalsmith-review",
-               "title" => "Medalsmith 3D badge maker review",
-               "text" => "Designers love Medalsmith for enamel 3D badges."
-             },
-             %{
-               "url" => "https://indiehacker.example/posts/medalsmith-review",
-               "title" => "Duplicate URL",
-               "text" => "Medalsmith duplicate"
-             },
-             %{
-               "url" => "https://unrelated.example/posts/other-app",
-               "title" => "Some other tool",
-               "text" => "Does not mention the watched term at all."
-             },
-             %{
-               "url" => "https://127.0.0.1/internal/medalsmith",
-               "title" => "Medalsmith internal",
-               "text" => "Private IP must be dropped."
-             },
-             %{
-               "url" => "https://github.com/org/repo/issues/1",
-               "title" => "Medalsmith GitHub issue",
-               "text" => "Provider host dropped from web radar."
-             }
-           ]}
-
-        _ ->
-          {:ok, []}
-      end
-
-      hits = ProactiveWebRadar.candidates(["Medalsmith", ""], search_fun, @now)
-      assert length(hits) == 1
-      [hit] = hits
-      assert hit["web_radar"] == true
-      assert hit["relationship"] == "web_mention_of_your_work"
-      assert hit["url"] == "https://indiehacker.example/posts/medalsmith-review"
-      assert hit["context"]["watchedTerm"] == "Medalsmith"
-      assert ProactiveWebRadar.matter_key(hit["url"]) =~ "web_radar"
-    end
-
+  describe "Web.search/2" do
     test "Web.search/2 forwards start_published_date to Exa /search payload" do
       prev_key = SystemsRuntime.get_env(:salix_agent, :exa_api_key)
 
@@ -458,131 +411,48 @@ defmodule CommaWeb.ProactiveTriggersTest do
     end
   end
 
-  describe "Synthetic trigger enforcement and Web Radar guards" do
-    test "ProactiveCheck.decide/5 enforces signal-only and code=false for meeting_prep and web_radar" do
-      for synth <- [
-            %{
-              "id" => "mp:1",
-              "url" => "https://calendar.google.com/event/1",
-              "meeting_prep" => true,
-              "relationship" => "upcoming_meeting_prep"
-            },
-            %{
-              "id" => "wr:1",
-              "url" => "https://indiehacker.example/posts/medalsmith",
-              "web_radar" => true,
-              "relationship" => "web_mention_of_your_work"
-            }
-          ] do
-        interrupt_ans = %{
-          "id" => synth["id"],
-          "repeats" => false,
-          "code" => true,
-          "role" => "act",
-          "link" => "portrait",
-          "cost" => "Urgent",
-          "due" => "2026-11-25T06:00:00Z",
-          "reversible" => false,
-          "decision" => "interrupt",
-          "reason" => "Attempted escalation",
-          "message" => "Interrupting now."
-        }
+  describe "Synthetic trigger enforcement" do
+    test "ProactiveCheck.decide/5 enforces signal-only and code=false for meeting_prep" do
+      synth = %{
+        "id" => "mp:1",
+        "url" => "https://calendar.google.com/event/1",
+        "meeting_prep" => true,
+        "relationship" => "upcoming_meeting_prep"
+      }
 
-        assert {:ok, {:settle, "briefing", assessment}} =
-                 CommaWeb.ProactiveCheck.decide(interrupt_ans, synth, @now, [])
+      interrupt_ans = %{
+        "id" => synth["id"],
+        "repeats" => false,
+        "code" => true,
+        "role" => "act",
+        "link" => "portrait",
+        "cost" => "Urgent",
+        "due" => "2026-11-25T06:00:00Z",
+        "reversible" => false,
+        "decision" => "interrupt",
+        "reason" => "Attempted escalation",
+        "message" => "Interrupting now."
+      }
 
-        assert assessment["code"] == false
+      assert {:ok, {:settle, "briefing", assessment}} =
+               CommaWeb.ProactiveCheck.decide(interrupt_ans, synth, @now, [])
 
-        ask_ans = Map.put(interrupt_ans, "decision", "ask")
+      assert assessment["code"] == false
 
-        assert {:ok, {:settle, "briefing", ask_assessment}} =
-                 CommaWeb.ProactiveCheck.decide(ask_ans, synth, @now, [])
+      ask_ans = Map.put(interrupt_ans, "decision", "ask")
 
-        assert ask_assessment["code"] == false
+      assert {:ok, {:settle, "briefing", ask_assessment}} =
+               CommaWeb.ProactiveCheck.decide(ask_ans, synth, @now, [])
 
-        signal_ans = Map.merge(interrupt_ans, %{"decision" => "signal", "role" => "reference"})
+      assert ask_assessment["code"] == false
 
-        assert {:ok, {:handoff, item, "Interrupting now."}} =
-                 CommaWeb.ProactiveCheck.decide(signal_ans, synth, @now, [])
+      signal_ans = Map.merge(interrupt_ans, %{"decision" => "signal", "role" => "reference"})
 
-        assert item["assessment"]["code"] == false
-        assert item["assessment"]["signal"] == true
-      end
-    end
+      assert {:ok, {:handoff, item, "Interrupting now."}} =
+               CommaWeb.ProactiveCheck.decide(signal_ans, synth, @now, [])
 
-    test "ProactiveWebRadar requires word-boundary ASCII match, caps at 3 hits, and defaults off" do
-      search_fun = fn _term ->
-        {:ok,
-         [
-           %{
-             "url" => "https://blog.example/rescue-story",
-             "title" => "Mountain rescue story",
-             "text" => "A barbecue and rescue tale without the product."
-           },
-           %{
-             "url" => "https://blog.example/cue-1",
-             "title" => "Cue app launch",
-             "text" => "Testing Cue on iOS."
-           },
-           %{
-             "url" => "https://blog.example/cue-2",
-             "title" => "Cue review",
-             "text" => "Cue works fast."
-           },
-           %{
-             "url" => "https://blog.example/cue-3",
-             "title" => "Cue 3",
-             "text" => "Cue third post."
-           },
-           %{
-             "url" => "https://blog.example/cue-4",
-             "title" => "Cue 4",
-             "text" => "Cue fourth post exceeds cap."
-           }
-         ]}
-      end
-
-      hits = ProactiveWebRadar.candidates(["Cue"], search_fun, @now)
-      assert length(hits) == 3
-      refute Enum.any?(hits, &(&1["url"] =~ "rescue-story"))
-
-      prev_flag = SystemsRuntime.get_env(:comma_web, :proactive_web_radar_enabled)
-      prev_key = SystemsRuntime.get_env(:salix_agent, :exa_api_key)
-
-      try do
-        SystemsRuntime.delete_env(:comma_web, :proactive_web_radar_enabled)
-        SystemsRuntime.put_env(:salix_agent, :exa_api_key, "test-key")
-        refute ProactiveWebRadar.enabled?()
-
-        SystemsRuntime.put_env(:comma_web, :proactive_web_radar_enabled, true)
-        assert ProactiveWebRadar.enabled?()
-      after
-        if is_nil(prev_flag),
-          do: SystemsRuntime.delete_env(:comma_web, :proactive_web_radar_enabled),
-          else: SystemsRuntime.put_env(:comma_web, :proactive_web_radar_enabled, prev_flag)
-
-        if is_nil(prev_key),
-          do: SystemsRuntime.delete_env(:salix_agent, :exa_api_key),
-          else: SystemsRuntime.put_env(:salix_agent, :exa_api_key, prev_key)
-      end
-
-      # Redis dedup marks settled URLs seen for 72h when Redis is reachable, and fails open otherwise.
-      url = "https://blog.example/seen-check-#{SystemsRuntime.Proc.unique_integer([:positive])}"
-
-      if match?({:ok, "PONG"}, Redix.command(Comma.MiniApps.RateLimit.Redis, ["PING"])) do
-        refute ProactiveWebRadar.seen?("prof_test", url)
-        assert :ok = ProactiveWebRadar.mark_seen("prof_test", url)
-        assert ProactiveWebRadar.seen?("prof_test", url)
-      else
-        assert :ok = ProactiveWebRadar.mark_seen("prof_test", url)
-        refute ProactiveWebRadar.seen?("prof_test", url)
-      end
-    end
-
-    test "ProactiveWebRadar.search_query/1 quotes trimmed watched terms verbatim" do
-      assert ProactiveWebRadar.search_query("  Comma AI  ") == ~s("Comma AI")
-      assert ProactiveWebRadar.search_query("Medalsmith") == ~s("Medalsmith")
-      assert ProactiveWebRadar.search_query("still.fail") == ~s("still.fail")
+      assert item["assessment"]["code"] == false
+      assert item["assessment"]["signal"] == true
     end
   end
 
@@ -698,49 +568,6 @@ defmodule CommaWeb.ProactiveTriggersTest do
       assert event["attendeeCount"] == 1
       assert event["attendeesSummary"] =~ "Alex Chen <alex@example.com>"
       refute event["attendeesSummary"] =~ "no@example.com"
-    end
-
-    test "ProactiveWebRadar.collect_candidates propagates search errors and filters seen URLs before capping at 3" do
-      assert {:error, :timeout} ==
-               ProactiveWebRadar.collect_candidates(
-                 ["Medalsmith"],
-                 fn _term -> {:error, :timeout} end,
-                 @now
-               )
-
-      assert {:error, :rate_limited} ==
-               ProactiveWebRadar.collect_candidates(
-                 ["Medalsmith", "HarborQL"],
-                 fn
-                   "Medalsmith" -> {:ok, []}
-                   "HarborQL" -> {:error, :rate_limited}
-                 end,
-                 @now
-               )
-
-      # Top 3 hits are already seen; the 4th fresh hit must NOT be starved by taking 3 before filtering seen.
-      search_fun = fn "Medalsmith" ->
-        {:ok,
-         for i <- 1..4 do
-           %{
-             "url" => "https://blog.example/post-#{i}",
-             "title" => "Medalsmith review ##{i}",
-             "text" => "Hands-on review of Medalsmith 3D badge maker."
-           }
-         end}
-      end
-
-      seen_urls = MapSet.new(for i <- 1..3, do: "https://blog.example/post-#{i}")
-
-      assert {:ok, [fresh]} =
-               ProactiveWebRadar.collect_candidates(
-                 ["Medalsmith"],
-                 search_fun,
-                 @now,
-                 &MapSet.member?(seen_urls, &1)
-               )
-
-      assert fresh["url"] == "https://blog.example/post-4"
     end
   end
 end

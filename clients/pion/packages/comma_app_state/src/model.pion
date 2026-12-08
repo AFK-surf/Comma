@@ -67,31 +67,106 @@ pub enum LoginStage {
 }
 
 ///|
-/// A refusal sign-in shows: the address malformed (under the field), a server's words (under Continue, or under the
-/// code with a retry), or a security check to pass first (CaptchaChallenge: a dialog over the stage).
+/// A refusal sign-in shows: the address malformed (under the field), a server's words (under the stage, or under the
+/// code with a retry), Google's sign-in refused (under its button, which then says Retry Google sign-in), or a security
+/// check to pass first (CaptchaChallenge: a dialog over the stage).
 #derive(Eq, Debug)
 pub enum LoginTrouble {
   NoTrouble
   BadEmail
   Refused(String)
   CodeRejected(String)
+  GoogleRefused(String)
   SecurityCheck
+}
+
+///|
+/// What the session is, as the sign-in page shows it over the sign-in (AuthGate.tsx): ready to sign in (or signed
+/// in), signing out (`auth_signing_out`), a refused session being checked (`auth_checking_session`), the server not
+/// reached on a retryable probe (ConnectionRecovery: Cannot connect, Try again), or a problem the person retries
+/// (SessionRecoveryScreen: `auth_session_unconfirmed_title` over the problem's code, Try again).
+#derive(Eq, Debug)
+///|
+/// Host OS permission status reported by the desktop host (P1-8: never fabricated on click).
+#derive(Eq, Debug)
+pub enum PermStatus {
+  PermUnknown
+  PermDenied
+  PermGranted
+}
+
+#derive(Eq, Debug)
+pub struct HostPermissions {
+  pub available : Bool
+  pub accessibility : PermStatus
+  pub screen_recording : PermStatus
+  pub notifications : PermStatus
+}
+
+pub let host_permissions_default : HostPermissions = HostPermissions::{
+  available: false,
+  accessibility: PermStatus::PermUnknown,
+  screen_recording: PermStatus::PermUnknown,
+  notifications: PermStatus::PermUnknown,
+}
+
+///|
+/// Local compute node state reported by the host (P1-10: entry hidden when `available == false`).
+#derive(Eq, Debug)
+pub struct LocalComputeState {
+  pub available : Bool
+  pub status : String
+  pub workloads : Int
+  pub detail : String
+  pub busy : Bool
+}
+
+pub let local_compute_default : LocalComputeState = LocalComputeState::{
+  available: false,
+  status: "unknown",
+  workloads: 0,
+  detail: "",
+  busy: false,
+}
+
+#derive(Eq, Debug)
+pub enum SessionGate {
+  GateBooting
+  GateOpen
+  GateSigningOut
+  GateChecking
+  GateOffline
+  GateProblem(String)
 }
 
 ///|
 /// What the host does for the model (it does no IO itself).
 #derive(Eq, Debug)
 pub enum Effect {
+  // A code for the address: from the address step a new one (or the one under way for it), from the code step another.
   RequestCode(String)
   VerifyCode(String, String)
   StartGoogle
+  // The session asked again (`session.recover`): the stored sign-in read once more.
+  RetrySession
+  // Rename the workspace's Router assistant (PATCH /v1/comma/workspaces/:ws/agents/:agent_id).
+  RenameAssistant(String)
+  // Ask the desktop host to open/request a system permission or refresh local compute status.
+  RequestHostPermission(String)
+  LocalComputeRefresh
   OpenSearch
   SendMessage(String, String)
+  // A message sent while its files upload: its thread, its words, its files (name, the upload's key); it goes once
+  // they are all in (comma_core queued_send.pion).
+  SendAfterUploads(String, String, Array[(String, String)])
   StopRun(String)
   // A new Task (the New task panel's Create): its key (made once under it) and its first message.
   StartTask(String, String)
   // A new Collaborative Task: its key, workspace ("" = current), invited people user ids, and first message.
   StartCollaboration(String, String, Array[String], String)
+  // People's Task together (people_state.pion): its key, workspace, People's user ids, addresses of people not yet on
+  // Comma, and first message.
+  StartTogether(String, String, Array[String], Array[String], String)
   // A new Task in Comma's cloud on the model the New task window chose (new_task.pion): its key, its first message
   // and the model (a catalog model's id; "" Comma's built-in one, named).
   StartCloudTask(String, String, String)
@@ -105,6 +180,8 @@ pub enum Effect {
   AnswerCard(String, String)
   // A request card's values sent: the card and its fields' values.
   FillRequest(String, Array[(String, String)])
+  // What an Agent's request card asks of the host (surfaces.pion `AskFx`).
+  Ask(AskFx)
   // A plugin added (true) or taken out (false).
   SetPlugin(String, Bool)
   // A Mini App to run in its isolated web view (the host mounts it in the app's slot).
@@ -132,7 +209,8 @@ pub enum Effect {
   // --- The follow-ups (followups.pion) ---
   // A message sent as the reply to another: the thread, its words, the message it quotes.
   SendReply(String, String, String)
-  // Home's Routines read again from their sources now.
+  // Home's Routines started for workspace+timezone (`recommendations.start`) or refreshed (`recommendations.refresh`).
+  StartRecommendations
   RefreshRecommendations
   // A Routines row handled or dismissed: its source id and URL.
   HandleRecommendation(String, String)
@@ -152,13 +230,31 @@ pub enum Effect {
   RefreshChannels
   // What a page asks of the core's remaining capabilities or the host (more_state.pion).
   More(MoreCmd)
+  // Open a Mini App in the right panel pinned to a specific version:
+  // (app_id, version, conversation_id, collab_group, collab_task).
+  RunMiniAppVersion(String, Int64, String, String, String)
+  // Auto-probe a Mini App card on viewport entry: (app_id, version, collab_group, collab_task).
+  ProbeMiniAppCard(String, Int64, String, String)
+  // Publish a Task's Mini App version: (app_id, group_id, conversation_id, review_version, version, visibility).
+  PublishMiniAppVersion(String, String, String, Int64, Int64, String)
+  // Open a Mac app item in its native macOS app (macOS only).
+  OpenMacAppItem(MacAppItemCard)
+  // Dismiss the current personal workspace's credit warning in core.
+  DismissCreditWarning
+  // Watch (true) or unwatch (false) workspace credit warnings in core (`useCreditWarning.ts`).
+  WatchCreditWarning(Bool)
 }
+
+///|
+/// The notice that says where Home's Router chat is (`testId: "workspace-resolution"`): each takes the other's place.
+pub let home_resolution_notice : String = "workspace-resolution"
 
 ///|
 /// Everything that changes the model.
 #derive(Eq, Debug)
 pub enum AppAction {
   Navigate(Route)
+  ReplaceRoute(Route)
   Back
   Forward
   OpenSettings(SettingsTab)
@@ -171,6 +267,7 @@ pub enum AppAction {
   ToggleLeftRail
   ToggleRightSidebar
   SetTasksView(TasksView)
+  TasksSplit(TasksSplitAct)
   SetTaskFilter(Option[TaskState])
   SelectTask(Option[String])
   SetScheme(Scheme)
@@ -185,11 +282,43 @@ pub enum AppAction {
   // The code refused: try the same six characters again (LoginScreen.tsx handleRetry), or, with fewer, clear them.
   RetryCode
   UseDifferentEmail
+  // Back in the window after leaving it for Google's page (LoginScreen.tsx's blur then focus): the Google button free
+  // again, the sign-in still current.
+  GoogleReturned
+  // Another code for the address (Resend, once its countdown is done).
+  ResendCode
+  // What sign-in asked the server has its answer, with nothing more to show (a code sent again): the page free again.
+  LoginSettled
+  // The server said to wait on this address so many seconds (429 `retry-after`).
+  LoginCooldown(String, Int)
+  // The session as the sign-in page shows it, and whether a sign-out still waits on the server (revocation pending).
+  SessionShown(SessionGate, Bool)
+  // Try again on the session's problem.
+  RetrySession
+  // Multi-account kept on this device (`VaultBook.kept`): loaded from core, switch back, forget/remove, add new.
+  KeptAccountsLoaded(Array[(String, String)])
+  SwitchKeptAccount(String)
+  AccountSwitchFailed(String)
+  ForgetKeptAccount(String)
+  AccountForgetFailed(String)
+  AddAccount
+  // Direct SignedIn(A) -> SignedIn(B) identity switch (P1-5: resets onboarding & assistant name for B).
+  AccountSwitched(String)
+  // Router assistant rename confirmed/refused by server (P1-6).
+  AssistantRenamed(Bool, String)
+  // Host OS permission status & local compute state (P1-8, P1-10).
+  HostPermissionsLoaded(HostPermissions)
+  RequestHostPermission(String)
+  LocalComputeLoaded(LocalComputeState)
+  LocalComputeRefresh
+  // Device preferences have been loaded from the host store (guards first-run desktop onboarding auto-trigger).
+  PrefsReady
   SignedIn
   SignedOut
   WorkspaceSwitched
   TasksLoaded(Array[TaskItem])
-  Send(String)
+  // Send explicitly to a target thread ("home" for the Router chat, or a specific task/conversation id).
+  SendTo(String, String)
   SignOut
   AccountLoaded(Account)
   ChatLoaded(String, Array[Message])
@@ -197,12 +326,18 @@ pub enum AppAction {
   ThreadTitleLoaded(String, String)
   Clock(Int64)
   InboxStep(Int)
+  // The Inbox narrowed to one status (None: every status), and to what its filter's sections let through.
   SetInboxFilter(Option[TaskState])
+  SetInboxFilters(InboxFilters)
   // Only the unread rows in the Inbox, or every row (InboxView's "Unread only").
   SetInboxUnreadOnly(Bool)
   MarkRead(String)
   MarkUnread(String)
   MarkAllRead
+  MarkReadMany(Array[String])
+  HideLocalSentRequests(Array[(String, Int64)])
+  SetJoinedGrantTimes(Array[(String, Int64)])
+  NotificationsPopover(NotificationsPopoverAct)
   OpenPalette
   ClosePalette
   PaletteType(String)
@@ -214,11 +349,19 @@ pub enum AppAction {
   PalettePreview(String)
   PaletteChoose(PaletteEntry)
   SetSidebarTab(SidebarTab)
+  Sidebar(SidebarAct)
   ResizeSidebar(Double)
   CardPick(String, String)
   CardType(String, String, String)
   CardSubmit(Card)
   CardSkip(String)
+  // What a person does on an Agent's request card, and the host's position for one (surfaces.pion `AskAct`).
+  Ask(AskAct)
+  // Whether the workspace worked in is a Team Workspace, as the host knows it from the account's workspaces (told at
+  // start and on every switch, before any page reads its settings).
+  WorkspaceKind(Bool)
+  // A request accepted in the Inbox became a Task (request, task): the Task opens in the request's place.
+  InboxRequestAccepted(String, String)
   OpenDriveSpace(String)
   OpenDrivePath(Array[String])
   SetDriveView(DriveView)
@@ -230,6 +373,8 @@ pub enum AppAction {
   SetAppsView(AppsView)
   RunApp(Option[String])
   OpenPerson(Option[String])
+  // People's Task together (people_state.pion).
+  People(PeopleAct)
   // A link the system opened the app with (held until sign-in when it comes before).
   OpenLink(AppLink)
   // What the system says of the shell's preferences, as the app starts.
@@ -247,8 +392,22 @@ pub enum AppAction {
   DeleteInbox(Array[String])
   // The Inbox's next page asked for (`inbox_more` counts the asks; the host reads it).
   LoadMoreInbox
+  // A Task the server archived: the Inbox with it open is back at its list (InboxView.tsx archiveItem).
+  TaskArchived(String)
+  // A notice of the Inbox's that stays until it is taken away (useInboxSyncToasts.ts: its toast id, its title and
+  // the words under it, a Retry that reads the next page again); no title: the one under that id taken away.
+  InboxSaid(String, String, String, Bool)
   // How many of Home's Router chat replies are unread.
   RouterUnread(Int64)
+  // Where Home's Router chat is as the host resolves it ("loading", "provisioning", "ready", "failed"): said as
+  // RouteScreens.tsx's feedback says it; Retry from that notice; the words sent before it was known, given back as it
+  // failed (RouteScreens.tsx `setPendingDraft`).
+  HomeChatSaid(String)
+  RetryHomeChat
+  HomeWordsReturned(String)
+  // Files from outside held over the window where the host says (None: taken away or let go): what a composer lights
+  // for (AiInputShell.tsx `data-drop-active`).
+  FilesHeld(Option[(Double, Double)])
   // What became of cards as the host knows it (answered, sent, skipped): an open card keeps its pick.
   CardsLoaded(Array[CardMark])
   // Drive's spaces and entries as the host lists them.
@@ -298,8 +457,9 @@ pub enum AppAction {
   // The message the next send of its thread replies to, or none.
   SetReplyTarget(ReplyTarget)
   ClearReplyTarget
-  // Home's Routines as the core reads them; refreshed; a row (its id) handled or dismissed.
+  // Home's Routines as the core reads them; started (first GET); refreshed; a row (its id) handled or dismissed.
   RecommendationsLoaded(RoutinesFeed)
+  StartRecommendations
   RefreshRecommendations
   // The window came back to the front: Routines read again when a minute old.
   RevisitRecommendations
@@ -323,6 +483,8 @@ pub enum AppAction {
   OauthHandleCaptured(String)
   // The core's remaining capabilities and the app's lifecycles (more_state.pion).
   More(MoreAct)
+  // Chat rich cards, staged selection quotes, and quota reminders (chat_rich_cards.pion).
+  Rich(RichCardAct)
 }
 
 ///|
@@ -376,6 +538,16 @@ pub struct AppModel {
   email : signals::Signal[String]
   login : signals::Signal[LoginStage]
   trouble : signals::Signal[LoginTrouble]
+  // Sign-in waits on the server (LoginScreen.tsx `busy`): the address sent, a code checked, another code asked.
+  login_busy : signals::Signal[Bool]
+  // Google's sign-in failed: its button says Retry Google sign-in (`googleRetryAvailable`).
+  google_retry : signals::Signal[Bool]
+  // The address the server said to wait on, the seconds it said, and a count that moves with each time it said so.
+  login_cooldown : signals::Signal[(String, Int, Int)]
+  // How many codes have been sent (or gone back to): Resend's countdown starts again with each.
+  code_sent : signals::Signal[Int]
+  session_gate : signals::Signal[SessionGate]
+  revocation_pending : signals::Signal[Bool]
   tasks : signals::Signal[Array[TaskItem]]
   tasks_view : signals::Signal[TasksView]
   chat : signals::Signal[Array[Message]]
@@ -383,13 +555,22 @@ pub struct AppModel {
   threads : signals::Signal[Array[(String, Array[Message])]]
   thread_titles : signals::Signal[Array[(String, String)]]
   clock : signals::Signal[Int64]
-  inbox_filter : signals::Signal[Option[TaskState]]
+  inbox_filters : signals::Signal[InboxFilters]
   inbox_unread_only : signals::Signal[Bool]
   inbox_unread : signals::Signal[Array[String]]
+  inbox_hidden_sent : signals::Signal[Array[(String, Int64)]]
+  joined_grant_times : signals::Signal[Array[(String, Int64)]]
+  notifications_popover : signals::Signal[NotificationsPopoverMode]
   palette : signals::Signal[Option[Palette]]
   sidebar_width : signals::Signal[Double]
   sidebar_tab : signals::Signal[SidebarTab]
   cards : signals::Signal[Array[(String, CardState)]]
+  // What was done on each Agent request's card here (`AskLocal`), by the card's id.
+  asks : signals::Signal[Array[(String, AskLocal)]]
+  // The workspace worked in is a Team Workspace (`AppAction::WorkspaceKind`).
+  workspace_team : signals::Signal[Bool]
+  // The host's clock as last told for the request cards' countdowns (`AskAct::AskClock`; 0: not told).
+  asks_now : signals::Signal[Int64]
   spaces : Array[DriveSpace]
   // The people People lists until a host read the account's own (`settings_feed.people`): the fixture's, none on a
   // model a host drives.
@@ -405,6 +586,8 @@ pub struct AppModel {
   apps_view : signals::Signal[AppsView]
   app_running : signals::Signal[Option[String]]
   person_open : signals::Signal[Option[String]]
+  // People's Task together being written on the right (None: none).
+  together : signals::Signal[Option[TogetherDraft]]
   sinks : Array[(Effect) -> Unit]
   // The desktop shell: its preferences, the updater, the app's version, a link held until sign-in, and whether the
   // tasks were loaded once (the first load notifies nothing).
@@ -423,6 +606,13 @@ pub struct AppModel {
   inbox_feed : signals::Signal[Option[InboxFeed]]
   inbox_more : signals::Signal[Int]
   router_unread : signals::Signal[Int64]
+  // Home's Router chat as the host resolves it (HomeChatSaid), the Retries asked for (the host reads the count), and the
+  // words it gave back last (one more serial each, for Home's composer to take).
+  home_chat : signals::Signal[String]
+  home_retries : signals::Signal[Int]
+  home_returned : signals::Signal[(Int, String)]
+  // Where files from outside are held over the window now (FilesHeld).
+  files_held : signals::Signal[Option[(Double, Double)]]
   drive_spaces : signals::Signal[Array[DriveSpace]]
   // The New task panel (None: closed), and how many were opened (each one's key is new).
   new_task : signals::Signal[Option[NewTaskDraft]]
@@ -430,13 +620,20 @@ pub struct AppModel {
   // Settings' and People's reads, this device's preferences, the sidebar's search and the dialog open
   // (settings_state.pion).
   settings_feed : signals::Signal[SettingsFeed]
+  settings_net : signals::Signal[SettingsNet]
   prefs : signals::Signal[Array[(String, String)]]
   settings_query : signals::Signal[String]
   settings_dialog : signals::Signal[SettingsDialog]
+  // A picture picked for the avatar was not one it can be (Settings › Profile's avatar row says so).
+  avatar_refused : signals::Signal[Bool]
+  // The Chat Sidebar's tabs of each conversation (sidebar.pion).
+  sidebar : SidebarBook
   // One more after each `dispatch`: a host follows every change of the model through this one signal.
   rev : signals::Signal[Int]
   // The surfaces' own state (desk.pion).
   ui : SurfaceState
+  // Chat rich cards, staged selection quotes, and quota reminders (chat_rich_cards.pion).
+  rich : RichCardState
   // The follow-ups (followups.pion): the settled turn's suggestions, the thread they are for, the turn and the turn
   // whose were chosen or accepted (hidden until another), what a composer is to hold (serial, thread, words).
   suggestions : signals::Signal[Array[ChatSuggestion]]
@@ -465,6 +662,25 @@ pub struct AppModel {
   mut oauth_held : Option[String]
   // The core's remaining capabilities and the app's lifecycles (more_state.pion).
   more : MoreState
+  // Kept accounts on this device (`(user_id, email)`), available even while signed out on the login screen.
+  kept_accounts : signals::Signal[Array[(String, String)]]
+  switching_account : signals::Signal[String]
+  forgetting_account : signals::Signal[String]
+  // Authenticated principal user_id (P1-5: keys onboarding completion & identity switch isolation).
+  user_id : signals::Signal[String]
+  // Whether device prefs have settled (guards P1-240 first-run auto-onboarding).
+  prefs_ready : signals::Signal[Bool]
+  // Assistant display name & PATCH save state (P1-6).
+  assistant_name : signals::Signal[String]
+  onboarding_name_saving : signals::Signal[Bool]
+  onboarding_name_error : signals::Signal[String]
+  // Host OS permissions & local compute status (P1-8, P1-10).
+  host_permissions : signals::Signal[HostPermissions]
+  local_compute : signals::Signal[LocalComputeState]
+  // Incremented when desktop onboarding finishes via "Start chatting" (P2-1 focus handoff).
+  onboarding_handoff_rev : signals::Signal[Int]
+  // Tasks Split (`inbox`) view controlled selection, inline new-task composer, and rail width state (tasks_split.pion).
+  split : TasksSplitState
 }
 
 ///|
@@ -508,19 +724,36 @@ pub fn AppModel::new(
     email: signals::signal(""),
     login: signals::signal(if route == Route::Login { LoginStage::Email } else { LoginStage::SignedIn }),
     trouble: signals::signal(LoginTrouble::NoTrouble),
+    login_busy: signals::signal(false),
+    google_retry: signals::signal(false),
+    login_cooldown: signals::signal(("", 0, 0)),
+    code_sent: signals::signal(0),
+    session_gate: signals::signal(SessionGate::GateOpen),
+    revocation_pending: signals::signal(false),
     tasks: signals::signal(tasks),
-    tasks_view: signals::signal(TasksView::Board),
+    tasks_view: signals::signal(match route {
+      Route::Tasks(v, _, _) => v
+      Route::Login => TasksView::Board
+      _ => TasksView::Inbox
+    }),
     chat: signals::signal(chat),
     account: signals::signal(account),
     threads: signals::signal(threads),
     clock: signals::signal(clock),
-    inbox_filter: signals::signal(None),
+    inbox_filters: signals::signal(inbox_unfiltered()),
     inbox_unread_only: signals::signal(false),
     inbox_unread: signals::signal(unread),
+    inbox_hidden_sent: signals::signal([]),
+    joined_grant_times: signals::signal([]),
+    notifications_popover: signals::signal(NotificationsPopoverMode::Closed),
     palette: signals::signal(None),
     sidebar_width: signals::signal(chat_sidebar_default_width),
     sidebar_tab: signals::signal(SidebarTab::Context),
+    sidebar: SidebarBook::new(sidebar_host(route)),
     cards: signals::signal([]),
+    asks: signals::signal([]),
+    workspace_team: signals::signal(false),
+    asks_now: signals::signal(0L),
     spaces: spaces.copy(),
     known_people: people.copy(),
     files: signals::signal(files),
@@ -535,6 +768,7 @@ pub fn AppModel::new(
     apps_view: signals::signal(AppsView::Gallery),
     app_running: signals::signal(None),
     person_open: signals::signal(None),
+    together: signals::signal(None),
     sinks: [],
     desktop: signals::signal(desktop_prefs_default),
     update: signals::signal(update),
@@ -546,15 +780,22 @@ pub fn AppModel::new(
     inbox_feed: signals::signal(None),
     inbox_more: signals::signal(0),
     router_unread: signals::signal(0L),
+    home_chat: signals::signal(""),
+    home_retries: signals::signal(0),
+    home_returned: signals::signal((0, "")),
+    files_held: signals::signal(None),
     drive_spaces: signals::signal(spaces),
     new_task: signals::signal(None),
     new_tasks: 0,
     settings_feed: signals::signal(settings_feed_empty),
+    settings_net: signals::signal(settings_net_empty),
     prefs: signals::signal([]),
     settings_query: signals::signal(""),
     settings_dialog: signals::signal(SettingsDialog::NoDialog),
+    avatar_refused: signals::signal(false),
     rev: signals::signal(0),
     ui: SurfaceState::new(),
+    rich: RichCardState::new(),
     suggestions: signals::signal([]),
     suggestions_for: signals::signal(""),
     suggestions_turn: "",
@@ -577,6 +818,18 @@ pub fn AppModel::new(
     oauth_held: None,
     thread_titles: signals::signal([]),
     more: MoreState::new(),
+    kept_accounts: signals::signal([]),
+    switching_account: signals::signal(""),
+    forgetting_account: signals::signal(""),
+    user_id: signals::signal(""),
+    prefs_ready: signals::signal(false),
+    assistant_name: signals::signal(ASSISTANT_BRAND_NAME),
+    onboarding_name_saving: signals::signal(false),
+    onboarding_name_error: signals::signal(""),
+    host_permissions: signals::signal(host_permissions_default),
+    local_compute: signals::signal(local_compute_default),
+    onboarding_handoff_rev: signals::signal(0),
+    split: tasks_split_new(),
   }
   m.refold()
   m
@@ -589,7 +842,7 @@ pub fn AppModel::clamped_sidebar_width(self : AppModel) -> Double {
   let (w, _) = self.window.get()
   let r = self.route.get()
   let rail = self.left_rail_open.get() && rail_fits_frame(w, r.content_min_width(), chat_sidebar_open=self.right_sidebar_open.get())
-  sidebar_width_for(self.sidebar_width.get(), w, rail, r.content_min_width())
+  sidebar_drawn_width(self.sidebar_width.get(), w, rail, r.content_min_width())
 }
 
 ///|
@@ -608,6 +861,29 @@ pub fn AppModel::route_width(self : AppModel) -> Double {
 pub fn AppModel::rail_shown(self : AppModel) -> Bool {
   let (w, _) = self.window.get()
   self.left_rail_open.get() && rail_fits_frame(w, self.route.get().content_min_width(), chat_sidebar_open=self.right_sidebar_open.get())
+}
+
+// (send `words` with any staged attachments to an explicit `thread`, never depending on the background route)
+fn AppModel::send_to_thread(self : AppModel, thread : String, words : String) -> Array[Effect] {
+  let w = words.trim(" ").to_string()
+  if w == "" && signals::untracked(fn() { self.attachments_for(thread) }).length() == 0 {
+    return []
+  }
+  match self.words_with_attachments(thread, w) {
+    Some(all) =>
+      // (a reply target set for this thread: the message goes as its reply, once)
+      match signals::untracked(fn() { self.reply_target.get() }) {
+        Some(t) =>
+          if t.thread == thread {
+            self.reply_target.set(None)
+            [Effect::SendReply(thread, all, t.message_id)]
+          } else {
+            [Effect::SendMessage(thread, all)]
+          }
+        None => [Effect::SendMessage(thread, all)]
+      }
+    None => []
+  }
 }
 
 // (Home's folds for the width now)
@@ -642,6 +918,14 @@ fn AppModel::go(self : AppModel, r : Route) -> Unit {
   self.back_stack.push(now)
   self.forward_stack.clear()
   self.route.set(r)
+  match r {
+    Route::Tasks(_, _, Some(id)) | Route::Chat(id) =>
+      match find_task(signals::untracked(fn() { self.tasks.get() }), id) {
+        Some(t) if t.state == TaskState::NeedsReview => self.mark(id, false)
+        _ => ()
+      }
+    _ => ()
+  }
   self.refold()
   self.note_route()
 }
@@ -673,16 +957,12 @@ pub fn AppModel::palette_menus(self : AppModel) -> Array[MenuCommand] {
   let paused = self.more.meeting_paused.get()
   let on_drive = self.route.get() == Route::Place(Nav::Drive)
   let side_open = self.right_sidebar_open.get()
-  let tab_shown = match self.sidebar_tab.get() {
-    SidebarTab::Browser => self.ui.browser_tabs.get().length() > 0
-    SidebarTab::Files => self.more.preview_tabs.get().active != None
-    _ => false
-  }
+  let tab_shown = self.sidebar_view().active() != ""
   for c in menu_commands() {
     let on = match c {
       MenuCommand::CheckUpdates => self.update.get() != UpdateView::Checking
       MenuCommand::RecordStart =>
-        recording && (match meeting { MeetingRecorder::NotRecording | MeetingRecorder::Detected(_) => true; _ => false })
+        recording && (match meeting { MeetingRecorder::NotRecording | MeetingRecorder::Detected(_) | MeetingRecorder::UploadFailed(_, _) => true; _ => false })
       MenuCommand::RecordPause => recording && !paused && (match meeting { MeetingRecorder::Recording(_, _) => true; _ => false })
       MenuCommand::RecordResume => recording && paused && (match meeting { MeetingRecorder::Recording(_, _) => true; _ => false })
       MenuCommand::RecordStop => recording && (match meeting { MeetingRecorder::Recording(_, _) => true; _ => false })
@@ -704,7 +984,7 @@ fn AppModel::run_menu_command(self : AppModel, c : MenuCommand) -> Array[Effect]
   let now = signals::untracked(fn() { self.clock.get() })
   match c {
     MenuCommand::CheckUpdates => self.dispatch(AppAction::CheckUpdates)
-    MenuCommand::RecordStart => self.apply_more(MoreAct::Meeting(MeetingEvent::Record(now)))
+    MenuCommand::RecordStart => self.apply_more(MoreAct::Meeting(MeetingEvent::StartManual(now)))
     MenuCommand::RecordPause => self.apply_more(MoreAct::MeetingPause(true))
     MenuCommand::RecordResume => self.apply_more(MoreAct::MeetingPause(false))
     MenuCommand::RecordStop => self.apply_more(MoreAct::Meeting(MeetingEvent::StopRecording(now)))
@@ -718,29 +998,7 @@ fn AppModel::run_menu_command(self : AppModel, c : MenuCommand) -> Array[Effect]
       }
       fx
     }
-    MenuCommand::BrowserCloseTab =>
-      match signals::untracked(fn() { self.sidebar_tab.get() }) {
-        SidebarTab::Browser => {
-          let tabs = signals::untracked(fn() { self.ui.browser_tabs.get() })
-          let at = signals::untracked(fn() { self.ui.browser_at.get() })
-          let mut id = -1
-          for t in tabs {
-            if t.id == at {
-              id = t.id
-            }
-          }
-          if id < 0 && tabs.length() > 0 {
-            id = tabs[tabs.length() - 1].id
-          }
-          if id >= 0 { self.dispatch(AppAction::Surface(SurfaceAct::CloseBrowserTab(id))) } else { [] }
-        }
-        SidebarTab::Files =>
-          match signals::untracked(fn() { self.more.preview_tabs.get() }).active {
-            Some(k) => self.apply_more(MoreAct::PreviewClose(k))
-            None => []
-          }
-        _ => []
-      }
+    MenuCommand::BrowserCloseTab => self.sidebar_close([self.sidebar_now().active()])
     MenuCommand::GoRoutines => self.dispatch(AppAction::Navigate(Route::Home))
     MenuCommand::GoShortcuts => self.dispatch(AppAction::OpenSettings(SettingsTab::KeyboardShortcuts))
     MenuCommand::GoRecordingSettings => self.dispatch(AppAction::OpenSettings(SettingsTab::Meeting))
@@ -751,7 +1009,10 @@ fn shortcut_effect(self : AppModel, s : Shortcut) -> Array[Effect] {
   let tasks_view = signals::untracked(fn() { self.tasks_view.get() })
   match s {
     Shortcut::GoSettings => self.dispatch(AppAction::OpenSettings(SettingsTab::General))
-    Shortcut::GoCommaAssistant => self.dispatch(AppAction::Navigate(Route::Home))
+    Shortcut::GoCommaAssistant => {
+      self.notifications_popover.set(NotificationsPopoverMode::Closed)
+      self.dispatch(AppAction::Navigate(Route::Home))
+    }
     Shortcut::GoSearch => {
       // (the palette is the app's own; the host is told too, for a search it keeps of its own)
       // (the shortcut again while the palette shows closes it, the focus given back: CommandPaletteContext `toggle`)
@@ -761,15 +1022,36 @@ fn shortcut_effect(self : AppModel, s : Shortcut) -> Array[Effect] {
       let _ = self.dispatch(AppAction::OpenPalette)
       [Effect::OpenSearch]
     }
-    Shortcut::GoInbox => self.dispatch(AppAction::Navigate(Route::Place(Nav::Inbox)))
-    Shortcut::GoDrive => self.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
-    Shortcut::GoTasks => self.dispatch(AppAction::Navigate(route_of_nav(Nav::Tasks, view=tasks_view)))
-    Shortcut::GoPlugins => self.dispatch(AppAction::Navigate(Route::Place(Nav::Plugins)))
+    Shortcut::GoInbox =>
+      if signals::untracked(fn() { self.notifications_popover_enabled() }) {
+        self.dispatch(AppAction::NotificationsPopover(NotificationsPopoverAct::TogglePinned))
+      } else {
+        self.dispatch(AppAction::Navigate(Route::Place(Nav::Inbox)))
+      }
+    Shortcut::GoDrive => {
+      self.notifications_popover.set(NotificationsPopoverMode::Closed)
+      self.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
+    }
+    Shortcut::GoTasks => {
+      self.notifications_popover.set(NotificationsPopoverMode::Closed)
+      self.dispatch(AppAction::Navigate(route_of_nav(Nav::Tasks, view=tasks_view)))
+    }
+    Shortcut::GoPlugins => {
+      self.notifications_popover.set(NotificationsPopoverMode::Closed)
+      self.dispatch(AppAction::Navigate(Route::Place(Nav::Plugins)))
+    }
     Shortcut::NewTask => self.dispatch(AppAction::OpenNewTask)
     Shortcut::ToggleLeftSidebar => self.dispatch(AppAction::ToggleLeftRail)
     Shortcut::HistoryBack => self.dispatch(AppAction::Back)
     Shortcut::HistoryForward => self.dispatch(AppAction::Forward)
     Shortcut::ToggleRightSidebar => self.dispatch(AppAction::ToggleRightSidebar)
+    // (the floating Router opened or closed from any page; with the floating layout off, Home: useAppShortcutListener)
+    Shortcut::ToggleCommaChat =>
+      if signals::untracked(fn() { self.floating_router_on() }) {
+        self.dispatch(AppAction::Surface(SurfaceAct::RouterToggle))
+      } else {
+        self.dispatch(AppAction::Navigate(Route::Home))
+      }
     Shortcut::Escape =>
       // (Escape closes what is open: the palette, the New task dialog, Settings, a reply thread, then a task open beside
       // the board)
@@ -782,9 +1064,15 @@ fn shortcut_effect(self : AppModel, s : Shortcut) -> Array[Effect] {
         self.dispatch(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::NoDialog)))
       } else if signals::untracked(fn() { self.settings.get() }) != None {
         self.dispatch(AppAction::CloseSettings)
+      } else if signals::untracked(fn() { self.notifications_popover.get() }) != NotificationsPopoverMode::Closed {
+        // (#6870: global Escape closes Notifications popover after higher overlays)
+        self.dispatch(AppAction::NotificationsPopover(NotificationsPopoverAct::Close))
       } else if self.reply_open_here() {
         // (an open reply thread on the conversation shown: ConversationView.tsx closes it on Escape)
         self.dispatch(AppAction::ClearReplyTarget)
+      } else if signals::untracked(fn() { self.router_open() }) {
+        // (the floating Router's window, wherever the focus is (FloatingRouterChat.tsx's Escape))
+        self.dispatch(AppAction::Surface(SurfaceAct::RouterOpen(false)))
       } else {
         match signals::untracked(fn() { self.route.get() }) {
           Route::Tasks(v, f, Some(_)) => self.dispatch(AppAction::Navigate(Route::Tasks(v, f, None)))
@@ -801,8 +1089,11 @@ pub fn AppModel::reply_open_here(self : AppModel) -> Bool {
   match signals::untracked(fn() { self.reply_target.get() }) {
     Some(t) =>
       match signals::untracked(fn() { self.route.get() }) {
-        Route::Home => t.thread == "home"
+        // (Router Chat's: in the floating window while it is open, else on Home)
+        _ if t.thread == "home" && signals::untracked(fn() { self.router_open() }) => true
+        Route::Home => t.thread == "home" && !signals::untracked(fn() { self.floating_router_on() })
         Route::Tasks(_, _, Some(id)) => t.thread == id
+        Route::Tasks(TasksView::Inbox, _, None) => signals::untracked(fn() { self.split.selected.get() }) == Some(t.thread)
         Route::InboxOpen(id) => t.thread == id
         _ => false
       }
@@ -814,6 +1105,10 @@ pub fn AppModel::reply_open_here(self : AppModel) -> Bool {
 /// Changes the model by `a`; the effects the host is to carry out.
 pub fn AppModel::dispatch(self : AppModel, a : AppAction) -> Array[Effect] {
   let fx = self.apply(a)
+  // (a route gone to another conversation shows that conversation's sidebar)
+  for x in self.sidebar_follow() {
+    fx.push(x)
+  }
   self.rev.set(signals::untracked(fn() { self.rev.get() }) + 1)
   fx
 }
@@ -835,7 +1130,16 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       }
       none
     }
-    AppAction::Back =>
+    AppAction::ReplaceRoute(r) => {
+      // Replaces the active detail route without pushing history or firing Back (preserves pinned popover: D05).
+      self.landing = false
+      self.route.set(r)
+      self.refold()
+      self.note_route()
+      none
+    }
+    AppAction::Back => {
+      self.notifications_popover.set(NotificationsPopoverMode::Closed)
       match self.back_stack.pop() {
         Some(r) => {
           self.forward_stack.push(signals::untracked(fn() { self.route.get() }))
@@ -846,7 +1150,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         }
         None => none
       }
-    AppAction::Forward =>
+    }
+    AppAction::Forward => {
+      self.notifications_popover.set(NotificationsPopoverMode::Closed)
       match self.forward_stack.pop() {
         Some(r) => {
           self.back_stack.push(signals::untracked(fn() { self.route.get() }))
@@ -857,10 +1163,12 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         }
         None => none
       }
+    }
     AppAction::OpenSettings(t) => {
       if signals::untracked(fn() { self.login.get() }) != LoginStage::SignedIn {
         return none
       }
+      self.notifications_popover.set(NotificationsPopoverMode::Closed)
       let mut resolved = if signals::untracked(fn() { self.settings_feed.get().team }) {
         team_unavailable_redirect(t).unwrap_or(t)
       } else {
@@ -880,24 +1188,95 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.settings_dialog.set(SettingsDialog::NoDialog)
       none
     }
-    AppAction::Settings(sa) => self.apply_settings(sa)
+    AppAction::Settings(sa) => {
+      let prev_default = signals::untracked(fn() { self.tasks_default_view() })
+      let fx = self.apply_settings(sa)
+      // (the Tasks view last chosen on this device, as its preferences come: tasksSearch.ts readStoredTaskView;
+      // priority: explicit ?view= -> stored comma.tasks.view/tasksView -> floating layout on ? Split : Board)
+      match sa {
+        SettingsAction::PrefsLoaded(ps) => {
+          let was = signals::untracked(fn() { self.tasks_view.get() })
+          let default_v = signals::untracked(fn() { self.tasks_default_view() })
+          let kept = tasks_view_kept(ps, default_v)
+          if kept != was {
+            self.tasks_view.set(kept)
+            if !signals::untracked(fn() { self.split.explicit_view_param.get() }) {
+              match signals::untracked(fn() { self.route.get() }) {
+                Route::Tasks(v, f, sel) => if v == was { self.route.set(Route::Tasks(kept, f, sel)) }
+                _ => ()
+              }
+            }
+          }
+        }
+        SettingsAction::Do(SettingsCmd::SetPref(k, _)) if k == floating_layout_pref || k == floating_layout_legacy_pref => {
+          self.sync_tasks_default_view(prev_default)
+        }
+        _ => ()
+      }
+      fx
+    }
     AppAction::Key(press, at, typing) => {
       if signals::untracked(fn() { self.login.get() }) != LoginStage::SignedIn {
         return none
       }
+      // (a shortcut's keys being recorded take every key: SettingsShortcut.tsx)
+      match signals::untracked(fn() { self.settings_dialog.get() }) {
+        SettingsDialog::Recording(target) | SettingsDialog::ShortcutError(target, _) =>
+          if signals::untracked(fn() { self.settings.get() }) != None {
+            return self.record_key(target, press)
+          }
+        _ => ()
+      }
       let modal = signals::untracked(fn() { self.palette.get() }) != None || signals::untracked(fn() { self.settings.get() }) != None || signals::untracked(fn() { self.new_task.get() }) != None
-      // (in the Inbox, M and K step through its rows while no field or modal takes the keys: TaskSequenceNavigator)
+      let bg_blocked = modal || signals::untracked(fn() { self.router_open() })
+      // (a notification open in the Inbox: M and K step to the rows after and before it while no field or modal takes
+      // the keys, nothing where none is open (TaskSequenceNavigator: `shown`); Cmd or Ctrl+F its find, as a Task's)
       let plain = !press.meta && !press.control && !press.alt && !press.shift
-      let in_inbox = match signals::untracked(fn() { self.route.get() }) { Route::Place(Nav::Inbox) | Route::InboxOpen(_) => true; _ => false }
-      if in_inbox && plain && !typing && !modal && signals::untracked(fn() { self.keys.get() }) == keys_idle && (press.code == "KeyM" || press.code == "KeyK") {
-        return self.dispatch(AppAction::InboxStep(if press.code == "KeyM" { 1 } else { -1 }))
+      match signals::untracked(fn() { self.route.get() }) {
+        Route::InboxOpen(open) =>
+          if !bg_blocked {
+            if press.code == "KeyF" && (press.meta || press.control) && !press.alt && !press.shift {
+              return self.apply_more(MoreAct::SearchOpen(open))
+            }
+            if plain && !typing && signals::untracked(fn() { self.keys.get() }) == keys_idle && (press.code == "KeyM" || press.code == "KeyK") {
+              return self.dispatch(AppAction::InboxStep(if press.code == "KeyM" { 1 } else { -1 }))
+            }
+          }
+        Route::Tasks(TasksView::Inbox, _, None) =>
+          if !bg_blocked {
+            if press.code == "KeyF" && (press.meta || press.control) && !press.alt && !press.shift {
+              match signals::untracked(fn() { self.split.selected.get() }) {
+                Some(open) => return self.apply_more(MoreAct::SearchOpen(open))
+                None => ()
+              }
+            }
+            if plain && !typing && signals::untracked(fn() { self.keys.get() }) == keys_idle && (press.code == "KeyM" || press.code == "KeyK") {
+              if signals::untracked(fn() { self.split.selected.get() }) is Some(_) {
+                let ids = signals::untracked(fn() { self.tasks_split_sequence() })
+                return self.apply_tasks_split(TasksSplitAct::Step(if press.code == "KeyM" { 1 } else { -1 }, ids))
+              }
+            }
+          }
+        _ => ()
       }
       // (a Task open: K and M its neighbours on the board (TaskSequenceNavigator), Cmd/Ctrl+F its find bar)
-      match self.task_key(press, typing, modal) {
+      match self.task_key(press, typing, bg_blocked) {
         Some(fx) => return fx
         None => ()
       }
-      let (hit, next) = key_step(signals::untracked(fn() { self.keys.get() }), press, at, self.platform, typing=typing || modal)
+      // (the Chat Sidebar's tabs: application-menu.ts sidebarTabCommand, its window's keys before any page's)
+      match sidebar_key(press, self.platform) {
+        Some(k) if !modal =>
+          match self.sidebar_keyed(k) {
+            Some(fx) => {
+              self.keys.set(keys_idle)
+              return fx
+            }
+            None => ()
+          }
+        _ => ()
+      }
+      let (hit, next) = key_step(signals::untracked(fn() { self.keys.get() }), press, at, self.platform, typing~, modal~, bindings=signals::untracked(fn() { self.shortcut_table() }))
       self.keys.set(next)
       match hit {
         Some(s) => shortcut_effect(self, s)
@@ -927,23 +1306,33 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     AppAction::ToggleLeftRail => {
-      self.left_rail_open.set(!signals::untracked(fn() { self.left_rail_open.get() }))
+      // (SidebarContext.tsx toggleCollapsed: aims at the opposite of what currently shows, so
+      // two toggles in the same batch never drop the second and a narrow auto-fold restores cleanly.)
+      let next_open = !signals::untracked(fn() { self.rail_shown() })
+      self.left_rail_open.set(next_open)
       self.refold()
       none
     }
     AppAction::ToggleRightSidebar => {
-      self.right_sidebar_open.set(!signals::untracked(fn() { self.right_sidebar_open.get() }))
-      self.refold()
-      none
+      self.sidebar_opened(!signals::untracked(fn() { self.right_sidebar_open.get() }))
+      self.sidebar_read()
     }
     AppAction::SetTasksView(v) => {
       self.tasks_view.set(v)
+      self.split.explicit_view_param.set(false)
       match signals::untracked(fn() { self.route.get() }) {
         Route::Tasks(_, f, sel) => self.route.set(Route::Tasks(v, f, sel))
         _ => ()
       }
-      none
+      // (kept on this device, as its other preferences are: tasksSearch.ts storeTaskView; update both canonical and legacy keys)
+      let name = tasks_view_name(v)
+      let fx = self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(tasks_view_pref, name)))
+      for e in self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(tasks_view_legacy_pref, name))) {
+        fx.push(e)
+      }
+      fx
     }
+    AppAction::TasksSplit(act) => self.apply_tasks_split(act)
     AppAction::SetTaskFilter(f) => {
       match signals::untracked(fn() { self.route.get() }) {
         Route::Tasks(v, _, sel) => self.route.set(Route::Tasks(v, f, sel))
@@ -984,33 +1373,61 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     AppAction::SubmitEmail => {
       let e = signals::untracked(fn() { self.email.get() }).trim(" \t\r\n").to_string()
-      if e == "" {
+      // (one request at a time: Continue waits on its answer, LoginScreen.tsx `if (busy) return`)
+      if e == "" || signals::untracked(fn() { self.login_busy.get() }) {
         none
       } else if !email_shaped(e) {
         self.trouble.set(LoginTrouble::BadEmail)
         none
       } else {
+        self.login_busy.set(true)
+        self.google_retry.set(false)
+        if signals::untracked(fn() { self.login.get() }) == LoginStage::GooglePending {
+          self.login.set(LoginStage::Email)
+        }
         [Effect::RequestCode(e)]
       }
     }
     AppAction::ContinueWithGoogle => {
+      if signals::untracked(fn() { self.login.get() }) == LoginStage::GooglePending || signals::untracked(fn() { self.login_busy.get() }) {
+        return none
+      }
       self.login.set(LoginStage::GooglePending)
+      self.google_retry.set(false)
+      if signals::untracked(fn() { self.trouble.get() }) != LoginTrouble::NoTrouble {
+        self.trouble.set(LoginTrouble::NoTrouble)
+      }
       [Effect::StartGoogle]
+    }
+    AppAction::GoogleReturned => {
+      if signals::untracked(fn() { self.login.get() }) == LoginStage::GooglePending {
+        self.login.set(LoginStage::Email)
+      }
+      none
     }
     AppAction::CodeSent(addr) => {
       self.trouble.set(LoginTrouble::NoTrouble)
+      self.login_busy.set(false)
+      self.google_retry.set(false)
+      self.code_sent.set(signals::untracked(fn() { self.code_sent.get() }) + 1)
       self.login.set(LoginStage::Code(addr, ""))
       none
     }
     AppAction::TypeCode(code) =>
       match signals::untracked(fn() { self.login.get() }) {
-        LoginStage::Code(addr, _) => {
+        // (the code being checked stays as it is: the cells take nothing till the answer)
+        LoginStage::Code(addr, _) if !signals::untracked(fn() { self.login_busy.get() }) => {
           let c = normalize_code(code)
           self.login.set(LoginStage::Code(addr, c))
           if signals::untracked(fn() { self.trouble.get() }) != LoginTrouble::NoTrouble {
             self.trouble.set(LoginTrouble::NoTrouble)
           }
-          if c.length() == 6 { [Effect::VerifyCode(addr, c)] } else { none }
+          if c.length() == 6 {
+            self.login_busy.set(true)
+            [Effect::VerifyCode(addr, c)]
+          } else {
+            none
+          }
         }
         _ => none
       }
@@ -1018,14 +1435,23 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       if signals::untracked(fn() { self.login.get() }) == LoginStage::GooglePending {
         self.login.set(LoginStage::Email)
       }
+      match t {
+        LoginTrouble::GoogleRefused(_) => self.google_retry.set(true)
+        _ => ()
+      }
+      // (a security check holds the request it stands in front of; any other answer ends the wait)
+      if t != LoginTrouble::SecurityCheck {
+        self.login_busy.set(false)
+      }
       self.trouble.set(t)
       none
     }
     AppAction::RetryCode =>
       match signals::untracked(fn() { self.login.get() }) {
-        LoginStage::Code(addr, c) => {
+        LoginStage::Code(addr, c) if !signals::untracked(fn() { self.login_busy.get() }) => {
           self.trouble.set(LoginTrouble::NoTrouble)
           if c.length() == 6 {
+            self.login_busy.set(true)
             [Effect::VerifyCode(addr, c)]
           } else {
             self.login.set(LoginStage::Code(addr, ""))
@@ -1035,18 +1461,141 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         _ => none
       }
     AppAction::UseDifferentEmail => {
+      if signals::untracked(fn() { self.login_busy.get() }) {
+        return none
+      }
       self.trouble.set(LoginTrouble::NoTrouble)
       self.login.set(LoginStage::Email)
+      none
+    }
+    AppAction::ResendCode =>
+      match signals::untracked(fn() { self.login.get() }) {
+        LoginStage::Code(addr, _) if !signals::untracked(fn() { self.login_busy.get() }) => {
+          self.login_busy.set(true)
+          self.trouble.set(LoginTrouble::NoTrouble)
+          [Effect::RequestCode(addr)]
+        }
+        _ => none
+      }
+    AppAction::LoginSettled => {
+      self.login_busy.set(false)
+      none
+    }
+    AppAction::LoginCooldown(addr, seconds) => {
+      let (_, _, n) = signals::untracked(fn() { self.login_cooldown.get() })
+      self.login_cooldown.set((addr, seconds, n + 1))
+      none
+    }
+    AppAction::SessionShown(gate, pending) => {
+      if signals::untracked(fn() { self.session_gate.get() }) != gate {
+        self.session_gate.set(gate)
+      }
+      if signals::untracked(fn() { self.revocation_pending.get() }) != pending {
+        self.revocation_pending.set(pending)
+      }
+      none
+    }
+    AppAction::RetrySession => [Effect::RetrySession]
+    AppAction::KeptAccountsLoaded(accts) => {
+      if signals::untracked(fn() { self.kept_accounts.get() }) != accts {
+        self.kept_accounts.set(accts)
+      }
+      let fg = signals::untracked(fn() { self.forgetting_account.get() })
+      if fg != "" {
+        let mut still = false
+        for a in accts {
+          if a.0 == fg {
+            still = true
+          }
+        }
+        if !still {
+          self.forgetting_account.set("")
+        }
+      }
+      none
+    }
+    AppAction::SwitchKeptAccount(user_id) => {
+      self.switching_account.set(user_id)
+      self.login_busy.set(true)
+      self.trouble.set(LoginTrouble::NoTrouble)
+      [Effect::Settings(SettingsCmd::SwitchAccount(user_id))]
+    }
+    AppAction::AccountSwitchFailed(words) => {
+      self.switching_account.set("")
+      self.login_busy.set(false)
+      self.trouble.set(LoginTrouble::Refused(words))
+      none
+    }
+    AppAction::ForgetKeptAccount(user_id) => {
+      // P1-4: never optimistically remove the row; wait for vault snapshot confirmation.
+      self.forgetting_account.set(user_id)
+      self.trouble.set(LoginTrouble::NoTrouble)
+      [Effect::Settings(SettingsCmd::SignOutAccount(user_id))]
+    }
+    AppAction::AccountForgetFailed(words) => {
+      self.forgetting_account.set("")
+      self.trouble.set(LoginTrouble::Refused(words))
+      none
+    }
+    AppAction::AddAccount => [Effect::Settings(SettingsCmd::AddAccount)]
+    AppAction::AccountSwitched(uid) => {
+      // P1-5: Direct SignedIn(A) -> SignedIn(B) switch clears A's onboarding & assistant state BEFORE publishing B's user_id
+      // so reactive onboarding triggers observe onboarding == None for B.
+      self.more.onboarding.set(None)
+      self.assistant_name.set(ASSISTANT_BRAND_NAME)
+      self.onboarding_name_saving.set(false)
+      self.onboarding_name_error.set("")
+      self.switching_account.set("")
+      self.login_busy.set(false)
+      self.user_id.set(uid)
+      none
+    }
+    AppAction::AssistantRenamed(ok, value) => {
+      self.onboarding_name_saving.set(false)
+      if ok {
+        let resolved = onboarding_assistant_name(value)
+        self.assistant_name.set(resolved)
+        self.onboarding_name_error.set("")
+        match signals::untracked(fn() { self.more.onboarding.get() }) {
+          Some(o) => self.more.onboarding.set(Some(o.answer(OnboardingResult::Named(resolved, true))))
+          None => ()
+        }
+      } else {
+        self.onboarding_name_error.set(value)
+      }
+      none
+    }
+    AppAction::HostPermissionsLoaded(p) => {
+      if signals::untracked(fn() { self.host_permissions.get() }) != p {
+        self.host_permissions.set(p)
+      }
+      none
+    }
+    AppAction::RequestHostPermission(id) => [Effect::RequestHostPermission(id)]
+    AppAction::LocalComputeLoaded(lc) => {
+      if signals::untracked(fn() { self.local_compute.get() }) != lc {
+        self.local_compute.set(lc)
+      }
+      none
+    }
+    AppAction::LocalComputeRefresh => [Effect::LocalComputeRefresh]
+    AppAction::PrefsReady => {
+      if !signals::untracked(fn() { self.prefs_ready.get() }) {
+        self.prefs_ready.set(true)
+      }
       none
     }
     AppAction::SignedIn => {
       self.login.set(LoginStage::SignedIn)
       self.trouble.set(LoginTrouble::NoTrouble)
+      self.login_busy.set(false)
+      self.switching_account.set("")
+      self.google_retry.set(false)
       self.back_stack.clear()
       self.forward_stack.clear()
       self.router_known = false
       // (this device's default Home view, once its preferences are known: now, or as they come)
-      self.route.set(home_view_route(self.pref("defaultHomeView", "home"), signals::untracked(fn() { self.tasks_view.get() })))
+      self.route.set(self.landing_route())
       self.landing = true
       self.refold()
       // (a link that came while signed out opens now; an OAuth consent held resumes)
@@ -1068,6 +1617,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     AppAction::SignedOut => {
       self.more.forget(true)
+      self.rich.forget()
       self.tasks_known = false
       self.router_known = false
       self.landing = false
@@ -1075,14 +1625,24 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.login.set(LoginStage::Email)
       self.email.set("")
       self.trouble.set(LoginTrouble::NoTrouble)
+      self.login_busy.set(false)
+      self.switching_account.set("")
+      self.forgetting_account.set("")
+      self.user_id.set("")
+      self.assistant_name.set(ASSISTANT_BRAND_NAME)
+      self.onboarding_name_saving.set(false)
+      self.onboarding_name_error.set("")
+      self.google_retry.set(false)
       self.settings.set(None)
       self.settings_dialog.set(SettingsDialog::NoDialog)
       self.settings_query.set("")
       self.settings_feed.set(settings_feed_empty)
+      self.settings_net.set(settings_net_empty)
       self.palette.set(None)
       self.new_task.set(None)
       self.new_task_pending.set([])
       self.new_task_models.set([])
+      self.reset_tasks_split()
       self.back_stack.clear()
       self.forward_stack.clear()
       self.route.set(Route::Login)
@@ -1094,7 +1654,10 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.inbox_feed.set(None)
       self.inbox_unread.set([])
       self.router_unread.set(0L)
+      self.home_chat.set("")
       self.cards.set([])
+      self.asks.set([])
+      self.workspace_team.set(false)
       self.spaces.clear()
       self.drive_spaces.set([])
       self.files.set([])
@@ -1107,6 +1670,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.apps_query.set("")
       self.app_running.set(None)
       self.person_open.set(None)
+      self.together.set(None)
       self.ui.attachments.set([])
       self.ui.transfers.set([])
       self.ui.transfers_open.set(false)
@@ -1115,15 +1679,22 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.forget_deck()
       self.ui.recent.set([])
       self.ui.draft.set((0, ""))
+      self.ui.draft_queue.clear()
+      self.ui.router_open.set(false)
+      self.ui.workspace_gen.set(signals::untracked(fn() { self.ui.workspace_gen.get() }) + 1)
       self.ui.workspaces.set([])
       self.ui.workspace_id.set("")
-      self.ui.browser_tabs.set([])
-      self.ui.browser_at.set(0)
+      self.sidebar_forget()
       self.ui.notice.set(None)
+      self.ui.notice_queue.set([])
+      self.ui.sent_backfill_suppressed = []
       self.ui.voice.set(VoiceState::VoiceIdle)
       self.keys.set(keys_idle)
-      self.inbox_filter.set(None)
+      self.inbox_filters.set(inbox_unfiltered())
       self.inbox_unread_only.set(false)
+      self.inbox_hidden_sent.set([])
+      self.joined_grant_times.set([])
+      self.notifications_popover.set(NotificationsPopoverMode::Closed)
       self.ui.drive_filter.set(DriveFilter::FilterAll)
       self.ui.plugins_manage.set(false)
       self.ui.outline.set(false)
@@ -1134,6 +1705,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     AppAction::WorkspaceSwitched => {
       self.more.forget(false)
+      self.rich.forget()
+      self.reset_tasks_split()
+      self.ui.sent_backfill_suppressed = []
       self.tasks_known = false
       self.router_known = false
       self.tasks.set([])
@@ -1143,7 +1717,10 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.inbox_feed.set(None)
       self.inbox_unread.set([])
       self.router_unread.set(0L)
+      self.home_chat.set("")
       self.cards.set([])
+      self.asks.set([])
+      self.workspace_team.set(false)
       self.spaces.clear()
       self.drive_spaces.set([])
       self.files.set([])
@@ -1156,7 +1733,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.apps_query.set("")
       self.app_running.set(None)
       self.person_open.set(None)
+      self.together.set(None)
       self.settings_feed.set(settings_feed_empty)
+      self.settings_net.set(settings_net_empty)
       self.ui.attachments.set([])
       self.ui.transfers.set([])
       self.ui.transfers_open.set(false)
@@ -1165,8 +1744,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.forget_deck()
       self.ui.recent.set([])
       self.ui.draft.set((0, ""))
-      self.ui.browser_tabs.set([])
-      self.ui.browser_at.set(0)
+      self.ui.draft_queue.clear()
+      self.ui.workspace_gen.set(signals::untracked(fn() { self.ui.workspace_gen.get() }) + 1)
+      self.sidebar_forget()
       self.forget_followups()
       self.back_stack.clear()
       self.forward_stack.clear()
@@ -1202,34 +1782,14 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.tasks.set(ts)
       fx
     }
-    AppAction::Send(words) => {
-      let w = words.trim(" ").to_string()
-      let thread = self.thread_now()
-      if w == "" && signals::untracked(fn() { self.attachments_for(thread) }).length() == 0 {
-        return none
-      }
-      match self.words_with_attachments(thread, w) {
-        Some(all) =>
-          // (a reply target set for this thread: the message goes as its reply, once)
-          match signals::untracked(fn() { self.reply_target.get() }) {
-            Some(t) =>
-              if t.thread == thread {
-                self.reply_target.set(None)
-                [Effect::SendReply(thread, all, t.message_id)]
-              } else {
-                [Effect::SendMessage(thread, all)]
-              }
-            None => [Effect::SendMessage(thread, all)]
-          }
-        None => none
-      }
-    }
+    AppAction::SendTo(thread, words) => self.send_to_thread(thread, words)
     AppAction::SignOut => [Effect::SignOut]
     AppAction::AccountLoaded(a) => {
       self.account.set(a)
       none
     }
     AppAction::ChatLoaded(id, msgs) => {
+      self.settle_asks(msgs)
       let now = signals::untracked(fn() { self.threads.get() })
       let next : Array[(String, Array[Message])] = []
       for t in now {
@@ -1263,8 +1823,8 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     AppAction::InboxStep(step) => {
-      let rows = inbox_rows(signals::untracked(fn() { self.inbox_tasks() }), signals::untracked(fn() { self.inbox_filter.get() }))
       let current = match signals::untracked(fn() { self.route.get() }) { Route::InboxOpen(id) => Some(id); _ => None }
+      let rows = signals::untracked(fn() { self.inbox_sequence(current) })
       match inbox_step(rows, current, step) {
         Some(id) => {
           self.mark(id, false)
@@ -1282,7 +1842,12 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     AppAction::SetInboxFilter(f) => {
-      self.inbox_filter.set(f)
+      let now = signals::untracked(fn() { self.inbox_filters.get() })
+      self.inbox_filters.set(now.put(inbox_by_status, match f { Some(s) => Some([s.id()]); None => None }))
+      none
+    }
+    AppAction::SetInboxFilters(f) => {
+      self.inbox_filters.set(f)
       none
     }
     AppAction::SetInboxUnreadOnly(on) => {
@@ -1301,10 +1866,37 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.inbox_unread.set([])
       none
     }
+    AppAction::MarkReadMany(ids) => {
+      for id in ids {
+        self.mark(id, false)
+      }
+      none
+    }
+    AppAction::HideLocalSentRequests(items) => {
+      let from_mem = signals::untracked(fn() { self.inbox_hidden_sent.get() })
+      let from_pref = signals::untracked(fn() { decode_revision_marks(self.pref(inbox_deleted_marks_pref, "")) })
+      let next = merge_revision_marks(merge_revision_marks(from_pref, from_mem), items)
+      self.inbox_hidden_sent.set(next)
+      self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(inbox_deleted_marks_pref, encode_revision_marks(next))))
+    }
+    AppAction::SetJoinedGrantTimes(times) => {
+      self.joined_grant_times.set(times)
+      none
+    }
+    AppAction::NotificationsPopover(act) => {
+      let enabled = signals::untracked(fn() { self.notifications_popover_enabled() })
+      let cur = signals::untracked(fn() { self.notifications_popover.get() })
+      let next = notifications_popover_step(cur, act, enabled)
+      if next != cur {
+        self.notifications_popover.set(next)
+      }
+      none
+    }
     AppAction::OpenPalette => {
       if signals::untracked(fn() { self.login.get() }) != LoginStage::SignedIn {
         return none
       }
+      self.notifications_popover.set(NotificationsPopoverMode::Closed)
       self.palette.set(Some(Palette::{ query: "", active: 0 }))
       self.more.palette_preview.set("")
       none
@@ -1393,16 +1985,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
           let more = self.dispatch(AppAction::Navigate(Route::Tasks(tasks_view, None, Some(task))))
           let key = task_file_key(message, index)
           match found_file(found, task, message, index) {
-            Some(f) => {
-              let names : Array[(String, String)] = []
-              for n in signals::untracked(fn() { self.more.preview_names.get() }) {
-                if n.0 != key {
-                  names.push(n)
-                }
-              }
-              names.push((key, f.name))
-              self.more.preview_names.set(names)
-            }
+            Some(f) => self.note_preview_name(key, f.name)
             None => ()
           }
           for x in self.dispatch(AppAction::SetSidebarTab(SidebarTab::Files)) {
@@ -1433,18 +2016,32 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     AppAction::SetSidebarTab(t) => {
       self.sidebar_tab.set(t)
-      if !signals::untracked(fn() { self.right_sidebar_open.get() }) {
-        self.right_sidebar_open.set(true)
-        self.refold()
-      }
-      none
+      self.sidebar_opened(true)
+      self.sidebar_read()
     }
+    AppAction::Sidebar(act) => self.sidebar_acted(act)
     AppAction::ResizeSidebar(want) => {
       let (w, _) = signals::untracked(fn() { self.window.get() })
       let r = signals::untracked(fn() { self.route.get() })
-      let rail = signals::untracked(fn() { self.left_rail_open.get() })
+      let rail = signals::untracked(fn() { self.rail_shown() })
       self.sidebar_width.set(sidebar_width_for(want, w, rail, r.content_min_width()))
       self.refold()
+      none
+    }
+    AppAction::WorkspaceKind(team) => {
+      if signals::untracked(fn() { self.workspace_team.get() }) != team {
+        self.workspace_team.set(team)
+      }
+      none
+    }
+    AppAction::Ask(act) => self.ask(act)
+    AppAction::InboxRequestAccepted(request, task) => {
+      // (the Task takes the request's place in the pane and in the history: Back does not return to a request that
+      // no longer waits. One answered while another page shows opens nothing)
+      if signals::untracked(fn() { self.route.get() }) == Route::InboxOpen(inbox_request_id(request)) {
+        self.route.set(Route::InboxOpen(task))
+        self.refold()
+      }
       none
     }
     AppAction::CardPick(id, choice) => {
@@ -1487,6 +2084,8 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
             none
           }
         Card::Stages(_, _, _, _) => none
+        // (an Agent's request answers through `AppAction::Ask`)
+        Card::Agent(_) | Card::MiniApp(_) | Card::MacAppItem(_) => none
         // (a question's whole answer stays in its state, which the host reads: its picks and Other words)
         Card::Question(_, _, _, _) =>
           if question_blocked(c, s, images=signals::untracked(fn() { self.card_images(id) })) != "" {
@@ -1563,8 +2162,14 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     AppAction::OpenPerson(id) => {
       self.person_open.set(id)
+      // (a person pressed on the left leaves a Task together being written, PeopleRoute.tsx `setPane`)
+      match signals::untracked(fn() { self.together.get() }) {
+        Some(d) => if d.stage != TogetherStage::TogetherStarting { self.together.set(None) }
+        None => ()
+      }
       none
     }
+    AppAction::People(pa) => self.people_act(pa)
     AppAction::OpenLink(l) =>
       if signals::untracked(fn() { self.login.get() }) == LoginStage::SignedIn {
         self.open_link(l)
@@ -1653,6 +2258,47 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.inbox_more.set(signals::untracked(fn() { self.inbox_more.get() }) + 1)
       none
     }
+    AppAction::HomeChatSaid(status) => {
+      if signals::untracked(fn() { self.home_chat.get() }) != status {
+        self.home_chat.set(status)
+        // (RouteScreens.tsx WorkspaceResolutionFeedback: the workspace still being made, or its chat not read, said
+        // with Retry, one notice in the other's place)
+        let retry = [("common_retry", AppAction::RetryHomeChat)]
+        if status == "provisioning" {
+          self.say("", said="home_workspace_preparing", actions=retry, key=home_resolution_notice)
+        } else if status == "failed" {
+          self.say("", said="chat_unavailable", tone=NoticeTone::NoticeFailed, actions=retry, key=home_resolution_notice)
+        }
+      }
+      none
+    }
+    AppAction::FilesHeld(at) => {
+      if signals::untracked(fn() { self.files_held.get() }) != at {
+        self.files_held.set(at)
+      }
+      none
+    }
+    AppAction::RetryHomeChat => {
+      self.home_retries.set(signals::untracked(fn() { self.home_retries.get() }) + 1)
+      none
+    }
+    AppAction::HomeWordsReturned(words) => {
+      let (serial, _) = signals::untracked(fn() { self.home_returned.get() })
+      self.home_returned.set((serial + 1, words))
+      none
+    }
+    AppAction::TaskArchived(id) => {
+      // (`navigate({ replace: true, to: "/inbox" })`: no way back to the conversation that is gone)
+      if signals::untracked(fn() { self.route.get() }) == Route::InboxOpen(id) {
+        self.route.set(Route::Place(Nav::Inbox))
+        self.refold()
+      }
+      none
+    }
+    AppAction::InboxSaid(key, title, detail, retry) => {
+      self.say(title, detail~, tone=if title == "" { NoticeTone::NoticeInfo } else { NoticeTone::NoticeFailed }, actions=if retry { [("common_retry", AppAction::LoadMoreInbox)] } else { [] }, key~, stays=title != "")
+      none
+    }
     AppAction::RouterUnread(n) => {
       let was = signals::untracked(fn() { self.router_unread.get() })
       if was != n {
@@ -1668,13 +2314,35 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       }
     }
     AppAction::CardsLoaded(marks) => {
+      // (every mark in one change of the cards: several cards settled at once (two questions replaced by a third) tell
+      // their readers once, not once a card)
+      let now = signals::untracked(fn() { self.cards.get() })
+      let next : Array[(String, CardState)] = []
+      for x in now {
+        next.push(x)
+      }
+      let mut changed = false
       for k in marks {
-        if k.state.answer != CardAnswer::Open && self.card_answer(k.id) != k.state.answer {
-          self.edit_card(k.id, fn(_s : CardState) { k.state })
-        } else if k.state.failed && self.card_answer(k.id) != CardAnswer::Open {
-          // (an answer refused: the card open again with what was sent, QuestionCard.tsx `failed`)
-          self.edit_card(k.id, fn(_s : CardState) { k.state })
+        let mut at = -1
+        let mut answer = CardAnswer::Open
+        for i, x in next {
+          if x.0 == k.id {
+            at = i
+            answer = x.1.answer
+          }
         }
+        // (an answer refused: the card open again with what was sent, QuestionCard.tsx `failed`)
+        if (k.state.answer != CardAnswer::Open && answer != k.state.answer) || (k.state.failed && answer != CardAnswer::Open) {
+          if at >= 0 {
+            next[at] = (k.id, k.state)
+          } else {
+            next.push((k.id, k.state))
+          }
+          changed = true
+        }
+      }
+      if changed {
+        self.cards.set(next)
       }
       none
     }
@@ -1784,11 +2452,12 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     AppAction::Surface(sa) => self.surface(sa)
     AppAction::SuggestionsLoaded(_, _, _) | AppAction::AcceptSuggestion(_) | AppAction::ChooseSuggestion(_) |
     AppAction::SetReplyTarget(_) | AppAction::ClearReplyTarget | AppAction::RecommendationsLoaded(_) |
-    AppAction::RefreshRecommendations | AppAction::RevisitRecommendations | AppAction::HandleRecommendation(_) | AppAction::DismissRecommendation(_) |
+    AppAction::StartRecommendations | AppAction::RefreshRecommendations | AppAction::RevisitRecommendations | AppAction::HandleRecommendation(_) | AppAction::DismissRecommendation(_) |
     AppAction::SetTaskFacets(_) | AppAction::TaskFacetHits(_) | AppAction::TaskFacetOptionsLoaded(_) | AppAction::McpServersLoaded(_) | AppAction::TasksPaging(_) | AppAction::LoadMoreTasks |
     AppAction::ChatLoading(_) | AppAction::NewTaskSetTarget(_) | AppAction::NewTaskDevicesLoaded(_) |
     AppAction::OauthHandleCaptured(_) => self.followups(a)
     AppAction::More(x) => self.apply_more(x)
+    AppAction::Rich(x) => self.apply_rich(x)
   }
 }
 
@@ -1946,6 +2615,176 @@ pub fn AppModel::card_state(self : AppModel, c : Card) -> CardState {
   card_state_new(c)
 }
 
+///|
+/// What was done on the Agent request card `id` here.
+pub fn AppModel::ask_local(self : AppModel, id : String) -> AskLocal {
+  for x in self.asks.get() {
+    if x.0 == id {
+      return x.1
+    }
+  }
+  ask_local_blank()
+}
+
+///|
+/// The moment the request cards count their time left from: the host's clock as last told for them, else the model's.
+pub fn AppModel::ask_now(self : AppModel) -> Int64 {
+  let n = self.asks_now.get()
+  if n > 0L { n } else { self.clock.get() }
+}
+
+// (the values a card sent are let go once the server took them: its request no longer has an answer on its way nor a
+// refusal to show. RequestInputCard: "What they type ... is not kept after")
+fn AppModel::settle_asks(self : AppModel, msgs : Array[Message]) -> Unit {
+  let held = signals::untracked(fn() { self.asks.get() })
+  let mut any = false
+  for x in held {
+    if x.1.kept.length() > 0 {
+      any = true
+    }
+  }
+  if !any {
+    return
+  }
+  for m in msgs {
+    for p in m.parts {
+      match p {
+        Part::Card(Card::Agent(a)) =>
+          if !a.busy && a.failure == "" && signals::untracked(fn() { self.ask_local(a.id) }).kept.length() > 0 {
+            self.edit_ask(a.id, fn(l : AskLocal) { AskLocal::{ ..l, kept: [] } })
+          }
+        _ => ()
+      }
+    }
+  }
+}
+
+///|
+/// How many request cards' marks are kept: the oldest go first (a chat shows few at once).
+let asks_kept : Int = 64
+
+fn AppModel::edit_ask(self : AppModel, id : String, f : (AskLocal) -> AskLocal) -> Unit {
+  let now = signals::untracked(fn() { self.asks.get() })
+  let next : Array[(String, AskLocal)] = []
+  let mut was = ask_local_blank()
+  for x in now {
+    if x.0 == id {
+      was = x.1
+    } else {
+      next.push(x)
+    }
+  }
+  next.push((id, f(was)))
+  let kept : Array[(String, AskLocal)] = []
+  let from = if next.length() > asks_kept { next.length() - asks_kept } else { 0 }
+  for i, x in next {
+    if i >= from {
+      kept.push(x)
+    }
+  }
+  self.asks.set(kept)
+}
+
+// (an Agent request card's act: what it marks here and what it asks of the host. A request that no longer waits, or
+// one whose answer is on its way, takes none: AgentRequestCard's buttons are disabled or gone then)
+fn AppModel::ask(self : AppModel, act : AskAct) -> Array[Effect] {
+  let none : Array[Effect] = []
+  let now = signals::untracked(fn() { self.ask_now() })
+  let open = fn(a : AgentAsk) -> Bool { a.end(now) == AskEnd::AskOpen }
+  match act {
+    AskAct::AskDecline(a) => {
+      if !open(a) || a.busy {
+        return none
+      }
+      self.edit_ask(a.id, fn(l : AskLocal) { AskLocal::{ ..l, note: "", last: "decline" } })
+      [Effect::Ask(AskFx::Decline(a.id))]
+    }
+    AskAct::AskDecide(a, approved) => {
+      if !open(a) || a.busy {
+        return none
+      }
+      self.edit_ask(a.id, fn(l : AskLocal) { AskLocal::{ ..l, last: "decide" } })
+      [Effect::Ask(AskFx::Decide(a.id, approved))]
+    }
+    AskAct::AskSend(a, values) => {
+      let paste = match a.kind {
+        AskKind::AskFill(_, AskFill::FillPaste) => true
+        _ => false
+      }
+      let l = signals::untracked(fn() { self.ask_local(a.id) })
+      // (a pasted code already sent is being checked: it is not sent twice, AgentRequestCard.tsx:434)
+      if !open(a) || a.busy || !ask_ready(a, values) || (paste && l.sent && a.failure == "") {
+        return none
+      }
+      self.edit_ask(a.id, fn(l : AskLocal) { AskLocal::{ ..l, sent: paste, last: "fill", kept: values } })
+      [Effect::Ask(AskFx::Fill(a.id, values))]
+    }
+    AskAct::AskOpenPage(a) => {
+      if !open(a) || a.page == "" {
+        return none
+      }
+      let code = match a.kind {
+        AskKind::AskPage(_, code) => code
+        _ => ""
+      }
+      // (a pasted code's page opens beside its field: the card does not wait on the browser for it)
+      let waits = match a.kind {
+        AskKind::AskPage(_, _) => true
+        _ => false
+      }
+      if waits {
+        self.edit_ask(a.id, fn(l : AskLocal) { AskLocal::{ ..l, opened: true } })
+      }
+      [Effect::Ask(AskFx::OpenPage(a.page, code))]
+    }
+    AskAct::AskShare(a, always) => {
+      let l = signals::untracked(fn() { self.ask_local(a.id) })
+      if !open(a) || a.busy || l.locating {
+        return none
+      }
+      self.edit_ask(a.id, fn(l : AskLocal) { AskLocal::{ ..l, locating: true, note: "", last: "share" } })
+      [Effect::Ask(AskFx::Locate(a.id, always))]
+    }
+    AskAct::AskLocated(id, always, at) => {
+      if !signals::untracked(fn() { self.ask_local(id) }).locating {
+        return none
+      }
+      match at {
+        AskPosition::PositionDenied => {
+          self.edit_ask(id, fn(l : AskLocal) { AskLocal::{ ..l, locating: false, note: "denied" } })
+          none
+        }
+        AskPosition::PositionUnavailable => {
+          self.edit_ask(id, fn(l : AskLocal) { AskLocal::{ ..l, locating: false, note: "unavailable" } })
+          none
+        }
+        AskPosition::PositionAt(latitude, longitude, accuracy) => {
+          self.edit_ask(id, fn(l : AskLocal) { AskLocal::{ ..l, locating: false } })
+          [Effect::Ask(AskFx::ShareLocation(id, latitude, longitude, accuracy, always))]
+        }
+      }
+    }
+    AskAct::AskClock(ms) => {
+      if signals::untracked(fn() { self.asks_now.get() }) != ms {
+        self.asks_now.set(ms)
+      }
+      none
+    }
+    AskAct::AskInstall(a) =>
+      match a.kind {
+        AskKind::AskPlugin(plugin, workspace) =>
+          // (as on the Plugins page: an install waiting on the browser can be started again, one under way cannot)
+          if !open(a) || a.busy || (a.activity != "idle" && a.activity != "authorizing") { none } else { [Effect::Ask(AskFx::Install(plugin, workspace))] }
+        _ => none
+      }
+    AskAct::AskCancelScan(a) =>
+      match a.kind {
+        AskKind::AskPlugin(plugin, workspace) => [Effect::Ask(AskFx::CancelInstall(plugin, workspace))]
+        _ => none
+      }
+  }
+}
+
 fn AppModel::edit_card(self : AppModel, id : String, f : (CardState) -> CardState) -> Unit {
   let now = signals::untracked(fn() { self.cards.get() })
   let next : Array[(String, CardState)] = []
@@ -2085,19 +2924,43 @@ pub fn AppModel::notices_allowed(self : AppModel, router : Bool) -> Bool {
 }
 
 ///|
-/// The rows the Inbox shows: its status filter, then only the unread ones while "Unread only" is on.
+/// The rows the Inbox shows: what its filter lets through, then only the unread ones while "Unread only" is on.
 pub fn AppModel::inbox_shown(self : AppModel) -> Array[TaskItem] {
-  let rows = inbox_rows(self.inbox_tasks(), self.inbox_filter.get())
+  self.inbox_sequence(None)
+}
+
+///|
+/// The rows the open notification `current` steps through (TaskSequence: the list in the order it shows): the rows
+/// shown, and under "Unread only" `current` too, which opening it marked read, so it keeps its place among them and a
+/// step from it never goes to a row the list hides.
+pub fn AppModel::inbox_sequence(self : AppModel, current : Option[String]) -> Array[TaskItem] {
+  let rows = inbox_let_through(self.inbox_tasks(), self.more.task_meta.get(), self.inbox_filters.get())
   if !self.inbox_unread_only.get() {
     return rows
   }
+  let unread = self.inbox_unread.get()
   let out : Array[TaskItem] = []
   for t in rows {
-    if self.unread(t.id) {
+    if unread.contains(t.id) || current == Some(t.id) {
       out.push(t)
     }
   }
   out
+}
+
+///|
+/// The one status the Inbox is narrowed to (the phone's Status filter), None where it lets through none or several.
+pub fn AppModel::inbox_status(self : AppModel) -> Option[TaskState] {
+  match self.inbox_filters.get().chosen(inbox_by_status) {
+    Some(ids) => if ids.length() == 1 { task_state_of(ids[0]) } else { None }
+    None => None
+  }
+}
+
+///|
+/// Whether the Inbox hides rows by choice: a filter section narrows, or only the unread are shown.
+pub fn AppModel::inbox_narrowed(self : AppModel) -> Bool {
+  self.inbox_filters.get().filtered() || self.inbox_unread_only.get()
 }
 
 // The newest agent words of a chat, at most 160 characters (a notification's body).

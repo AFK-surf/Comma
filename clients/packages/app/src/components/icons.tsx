@@ -2,6 +2,8 @@ import {
   ArrowLeftIcon,
   ArrowRightIcon,
   ArrowUpIcon,
+  BellFilledIcon,
+  BellIcon,
   ChevronDownIcon,
   ClockIcon,
   EditBigIcon,
@@ -46,6 +48,7 @@ export type AppIconName =
   | "arrow-left"
   | "arrow-right"
   | "arrow-up"
+  | "bell"
   | "chevron-down"
   | "clock"
   | "drive"
@@ -76,6 +79,7 @@ const appIcons: Record<AppIconName, CentralAppIcon> = {
   "arrow-left": ArrowLeftIcon,
   "arrow-right": ArrowRightIcon,
   "arrow-up": ArrowUpIcon,
+  bell: BellIcon,
   "chevron-down": ChevronDownIcon,
   clock: ClockIcon,
   drive: Folder2Icon,
@@ -103,6 +107,7 @@ const appIcons: Record<AppIconName, CentralAppIcon> = {
 };
 
 const filledAppIcons: Partial<Record<AppIconName, CentralAppIcon>> = {
+  bell: BellFilledIcon,
   drive: Folder2FilledIcon,
   home: HomeFilledIcon,
   inbox: InboxFilledIcon,

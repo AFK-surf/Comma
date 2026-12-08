@@ -7,6 +7,7 @@
 import "comma_tokens"
 import "headless"
 import "signals"
+import "ui"
 import "view"
 
 ///|
@@ -105,7 +106,12 @@ pub fn hover_card_node(
     cause(fn() { is_open.set(on) })
   }, open_delay_ms=delay, close_delay_ms=close_delay)
   hc.trigger(anchor)
-  let _ = anchor.owns(forget)
+  let _ = anchor.owns(fn() {
+    forget()
+    if signals::untracked(fn() { is_open.get() }) {
+      is_open.set(false)
+    }
+  })
   // (a press on the trigger dismisses it, at once: HoverCard.tsx's dismissibleTrigger)
   anchor.reacts(fn() { anchor.pressed() }, fn(p : Bool) {
     if p && signals::untracked(fn() { is_open.get() }) {
@@ -114,9 +120,13 @@ pub fn hover_card_node(
   })
   let room = match boundary {
     Some(b) => fn() { match b.laid_size_told() { Some((w, _)) => hover_card_width(width, w); None => width } }
-    None => fn() { width }
+    None => fn() {
+      let ww = ui::window_size_now().0
+      if ww > 0.0 { hover_card_width(width, ww) } else { width }
+    }
   }
   let h = layer.holder(anchor)
+  escape_closes(h, fn() { is_open.get() }, shut)
   h.show(fn() { is_open.get() }, leave=comma_tokens::ms_hover_card_exit, fn(slot : view::View) -> Unit {
     let _ = slot.over(view::Live::Is(true)).points(view::Live::Is(false))
     let _ = hc.card(slot, fn() { label }, fn(c : view::View) -> Unit {
@@ -134,7 +144,7 @@ pub fn hover_card_node(
         None => None
       }
       let along = if end && boundary is None { view::Along::End } else { view::Along::Start }
-      let _ = c.beside(anchor.id(), side=side, along=along, offset=comma_tokens::space_md, piece?=piece)
+      let _ = c.beside(anchor.id(), side=side, along=along, offset=comma_tokens::space_md, padding=hover_card_boundary_padding, piece?=piece)
       let _ = c
       .width(view::Live::By(fn() { Some(room()) }))
       .padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))

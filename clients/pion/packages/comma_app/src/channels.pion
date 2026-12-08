@@ -1,0 +1,879 @@
+// Settings › Channels (AppSettingsRoute.tsx's `channels` category; useWeChatIntegration, SignalSettings,
+// IMessageSettings, useLineIntegration, useLinearIntegration): each channel a card of its own, as the core read it
+// (`ChannelRow`). What a page alone knows (an open menu, dialog or form, a countdown's seconds) is the page's and goes
+// with it. A code's countdown is one timer a second, over at the code's end or as the page leaves.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "paint"
+import "qrcode"
+import "signals"
+import "ui"
+import "view"
+
+// --- The QR code ---------------------------------------------------------------------------------------------------------
+
+///|
+/// `value`'s QR code as rectangles `size` wide with `margin` light modules around it, None where it is too long for one.
+/// Its dark modules lie in runs along the rows and again along the columns, so no light line shows where two meet.
+pub fn qr_rects(value : String, size : Double, margin : Int, ec : qrcode::EcLevel) -> Option[Array[paint::Rect]] {
+  let qr = match qrcode::encode(value, ec) {
+    Ok(q) => q
+    Err(_) => return None
+  }
+  let n = qr.width()
+  let whole = (n + 2 * margin).to_double()
+  // (each edge on a half point: whole pixels on a 2x screen)
+  let at = fn(i : Int) -> Double { ((i + margin).to_double() * size / whole * 2.0).round() / 2.0 }
+  let out : Array[paint::Rect] = []
+  for line in 0..<n {
+    for down in [false, true] {
+      let dark = fn(i : Int) -> Bool { if down { qr.get(line, i) } else { qr.get(i, line) } }
+      let mut i = 0
+      while i < n {
+        let from = i
+        while i < n && dark(i) {
+          i = i + 1
+        }
+        // (a lone module is its row's already)
+        if i > from && !(down && i == from + 1) {
+          let (a, b, c, d) = (at(from), at(i), at(line), at(line + 1))
+          out.push(if down { paint::rect(c, a, d - c, b - a, color=0x000000FFL) } else { paint::rect(a, c, b - a, d - c, color=0x000000FFL) })
+        }
+        i = i + 1
+      }
+    }
+  }
+  Some(out)
+}
+
+///|
+/// The QR code of `value` in `parent`, read out an image named `label`: its dark modules alone, black in both themes, so
+/// `parent` is the white tile a camera reads it on. Nothing where `value` is too long for one.
+pub fn qr_code_node(parent : view::View, value : () -> String, size : Double, label : () -> String, margin~ : Int = 0, ec~ : qrcode::EcLevel = qrcode::EcLevel::L) -> Unit {
+  let drawn = signals::computed(fn(_last : Option[Option[Array[paint::Rect]]]) { qr_rects(value(), size, margin, ec) }, loc="channels.pion:qr")
+  parent.show(fn() { drawn.get() != None }, fn(q : view::View) -> Unit {
+    let _ = q
+    .width(view::Live::Is(Some(size)))
+    .height(view::Live::Is(Some(size)))
+    .shrink(view::Live::Is(0.0))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Image, label=label())) }))
+    .rects(view::Live::By(fn() { drawn.get().unwrap_or([]) }))
+  })
+}
+
+// --- What a channel says -------------------------------------------------------------------------------------------------
+
+///|
+/// `m:ss` of `seconds` left (IMessageSettings.tsx formatRemaining).
+pub fn remaining_words(seconds : Int) -> String {
+  let s = if seconds < 0 { 0 } else { seconds }
+  let r = s % 60
+  (s / 60).to_string() + ":" + (if r < 10 { "0" } else { "" }) + r.to_string()
+}
+
+///|
+/// The Messages compose link to `line` with `code` in its body (IMessageSettings.tsx messagesLink).
+pub fn messages_link(line : String, code : String) -> String {
+  let out : Array[Byte] = []
+  let hex = "0123456789ABCDEF".to_bytes()
+  let bytes = code.to_bytes()
+  for i in 0..<bytes.length() {
+    let c = bytes[i].to_int()
+    // (`encodeURIComponent` keeps letters, digits and -_.!~*'())
+    if (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || [0x2D, 0x5F, 0x2E, 0x21, 0x7E, 0x2A, 0x27, 0x28, 0x29].contains(c) {
+      out.push(bytes[i])
+    } else {
+      out.push(0x25.to_byte())
+      out.push(hex[c / 16])
+      out.push(hex[c % 16])
+    }
+  }
+  let body = Bytes::new(out.length())
+  for i in 0..<out.length() {
+    body[i] = out[i]
+  }
+  "sms:" + line + "&body=" + body.to_string()
+}
+
+///|
+/// The account iMessage uses as the server takes it (IMessageSettings.tsx normalizeHandle): an email in lower case, a
+/// number without its spaces, dots, dashes and brackets.
+pub fn imessage_handle(typed : String) -> String {
+  let t = typed.trim(" \t\r\n").to_string()
+  if t.contains("@") {
+    return ascii_lower(t)
+  }
+  let out = StringBuilder::new()
+  for i in 0..<t.length() {
+    let x = t.slice(i, i + 1)
+    if ![" ", "\t", "(", ")", ".", "-"].contains(x) {
+      out.write_string(x)
+    }
+  }
+  out.to_string()
+}
+
+///|
+/// Whether `h` is a number with + and its country code, or an email (`E164`, `EMAIL`).
+pub fn imessage_handle_ok(h : String) -> Bool {
+  if h.starts_with("+") {
+    if h.length() < 8 || h.length() > 16 || h.code_unit_at(1) == 0x30 {
+      return false
+    }
+    for i in 1..<h.length() {
+      let c = h.code_unit_at(i)
+      if c < 0x30 || c > 0x39 {
+        return false
+      }
+    }
+    return true
+  }
+  let parts = h.split("@")
+  if parts.length() != 2 || parts[0].length() == 0 || h.contains(" ") || h.contains("\t") {
+    return false
+  }
+  let domain = parts[1].to_string()
+  let labels = domain.split(".")
+  let last = labels[labels.length() - 1].to_string()
+  if labels.length() < 2 || last.length() < 2 || domain.length() <= last.length() + 1 {
+    return false
+  }
+  for i in 0..<last.length() {
+    let c = last.code_unit_at(i)
+    if c < 0x61 || c > 0x7A {
+      return false
+    }
+  }
+  true
+}
+
+// (a refused iMessage start, in words the person can act on: useIMessageIntegration.tsx startErrorMessage)
+fn imessage_refusal(code : String) -> String {
+  match code {
+    // (a shared line asks for the account first: the form, not a failure)
+    "" | "imessage_handle_required" => ""
+    "invalid_imessage_handle" => msg("settings_imessage_invalid_account")
+    "imessage_capacity_reached" => msg("settings_imessage_no_lines")
+    "imessage_unavailable" => msg("settings_imessage_offline")
+    _ => msg("settings_imessage_failed")
+  }
+}
+
+///|
+/// A channel's state as its card says it and the state's tone; `expired`: its code's time is over.
+pub fn channel_status(r : comma_app_state::ChannelRow, expired : Bool) -> (String, comma_ui::Tone) {
+  if expired && r.attempt {
+    return (msg("settings_telegram_needs_attention"), comma_ui::Tone::Warning)
+  }
+  match r.state {
+    comma_app_state::ChannelState::ChannelLoading => (msg("settings_telegram_loading"), comma_ui::Tone::Gray)
+    comma_app_state::ChannelState::ChannelAttention => (msg("settings_telegram_needs_attention"), comma_ui::Tone::Warning)
+    comma_app_state::ChannelState::ChannelPending => (msg("settings_telegram_pending"), comma_ui::Tone::Blue)
+    comma_app_state::ChannelState::ChannelLinked => (msg("settings_telegram_connected"), comma_ui::Tone::Success)
+    _ => (msg("settings_telegram_disconnected"), comma_ui::Tone::Gray)
+  }
+}
+
+///|
+/// What a channel's card says under its name: only trouble or progress. `form`: iMessage's account form shows, which
+/// says its own refusal.
+pub fn channel_subtitle(r : comma_app_state::ChannelRow, expired : Bool, form : Bool) -> String {
+  let failed = r.issue == "unread" || r.issue == "failed"
+  let pending = r.state == comma_app_state::ChannelState::ChannelPending
+  if r.state == comma_app_state::ChannelState::ChannelLoading {
+    // (said as its state)
+    return ""
+  }
+  match r.id {
+    "telegram" =>
+      if failed {
+        msg("settings_telegram_action_failed")
+      } else if pending {
+        msg("settings_telegram_connecting")
+      } else if r.issue == "repair" {
+        msg("settings_telegram_repair_required")
+      } else if !r.usable {
+        msg("settings_telegram_unavailable")
+      } else {
+        ""
+      }
+    "linear" =>
+      if failed {
+        msg("settings_linear_action_failed")
+      } else if pending {
+        msg("settings_linear_connecting")
+      } else if r.issue == "revoked" {
+        msg("settings_linear_revoked")
+      } else if !r.usable {
+        msg("settings_linear_unavailable")
+      } else {
+        msg("settings_linear_description")
+      }
+    "wechat" =>
+      if failed {
+        msg("settings_wechat_failed")
+      } else {
+        match r.detail {
+          "need_verifycode" => msg("settings_wechat_verify_hint")
+          "binded_redirect" => msg("settings_wechat_already_bound")
+          "expired" | "verify_code_blocked" => msg("settings_wechat_expired")
+          "prepared" => msg("settings_telegram_repair_required")
+          "" => if r.issue == "repair" { msg("settings_telegram_repair_required") } else { "" }
+          _ => msg("settings_wechat_waiting")
+        }
+      }
+    "signal" =>
+      if r.issue == "unread" {
+        msg("settings_signal_error")
+      } else if failed {
+        msg("settings_signal_save_failed")
+      } else if !r.usable {
+        msg("settings_signal_no_number_description")
+      } else if r.attempt {
+        msg("settings_signal_waiting")
+      } else {
+        ""
+      }
+    id => {
+      let im = id == "imessage"
+      let refusal = if im && !form { imessage_refusal(r.refused) } else { "" }
+      if failed {
+        msg(if im { "settings_imessage_failed" } else { "settings_line_failed" })
+      } else if refusal != "" {
+        refusal
+      } else if r.attempt {
+        msg(if expired { "settings_imessage_code_expired" } else { "settings_imessage_waiting_reply" })
+      } else if r.issue == "repair" {
+        msg("settings_telegram_repair_required")
+      } else if !r.linked {
+        msg(if im { "settings_imessage_description" } else { "settings_line_description" })
+      } else {
+        ""
+      }
+    }
+  }
+}
+
+///|
+/// The control at the end of a channel's head.
+#derive(Eq, Debug)
+pub enum ChannelControl {
+  Connect
+  Cancel
+  Manage
+  Refresh
+  // Another code: LINE's once its own is over, Signal's for another chat.
+  NewCode
+}
+
+///|
+/// Which control a channel's card has.
+pub fn channel_control(r : comma_app_state::ChannelRow, expired : Bool) -> ChannelControl {
+  let unread = r.issue == "unread"
+  match r.id {
+    "telegram" | "linear" => if r.attempt { ChannelControl::Cancel } else if r.linked { ChannelControl::Manage } else { ChannelControl::Connect }
+    "wechat" =>
+      if r.attempt {
+        ChannelControl::Cancel
+      } else if r.linked {
+        ChannelControl::Manage
+      } else if unread {
+        ChannelControl::Refresh
+      } else {
+        ChannelControl::Connect
+      }
+    "signal" => if unread { ChannelControl::Refresh } else if r.linked { ChannelControl::NewCode } else { ChannelControl::Connect }
+    id =>
+      if unread {
+        ChannelControl::Refresh
+      } else if r.attempt {
+        if expired && id == "line" { ChannelControl::NewCode } else { ChannelControl::Cancel }
+      } else if r.linked {
+        ChannelControl::Manage
+      } else {
+        ChannelControl::Connect
+      }
+  }
+}
+
+// --- The page ------------------------------------------------------------------------------------------------------------
+
+// (a channel as the core read it; not read yet, loading)
+fn channel_row_of(m : comma_app_state::AppModel, id : String) -> comma_app_state::ChannelRow {
+  m.channel(id).unwrap_or(comma_app_state::channel_row_new(id))
+}
+
+fn channels_more(m : comma_app_state::AppModel, x : comma_app_state::MoreCmd) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(x)))
+}
+
+// (copyWithFeedback: the words on the clipboard, said)
+fn channels_copy(m : comma_app_state::AppModel, words : String) -> Unit {
+  ui::clipboard_set(words)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("common_copied"), "", comma_app_state::NoticeTone::NoticeDone)))
+}
+
+fn channels_open(m : comma_app_state::AppModel, url : String) -> Unit {
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(url)))
+}
+
+fn channels_category(c : view::View, f : Frame) -> Unit {
+  let m = f.model
+  // (a Team Workspace keeps Linear alone, personal IM staying in the personal workspace)
+  c.show(fn() { !m.settings_feed.get().team }, fn(p : view::View) -> Unit {
+    let _ = p.gap(view::Live::Is(comma_tokens::space_3xl))
+    for id in ["telegram", "wechat", "signal"] {
+      channel_card(p, f, id)
+    }
+    // (iMessage and LINE only where the server has them set up)
+    for ch in ["imessage", "line"] {
+      let id = ch
+      p.show(fn() { m.channel(id).is_some() }, fn(s : view::View) -> Unit { channel_card(s, f, id) })
+    }
+  })
+  channel_card(c, f, "linear")
+  channels_helpers(c, m)
+}
+
+fn channel_card(parent : view::View, f : Frame, id : String) -> Unit {
+  let m = f.model
+  // (the card's own row and wait, written only as they change: another channel's news reaches none of its parts)
+  let read = fn() { channel_row_of(m, id) }
+  let held = fn() { m.more.busy.get().contains("channel:" + id) || m.more.channels.get().busy.contains(id) }
+  let now = signals::signal(signals::untracked(read))
+  let waits = signals::signal(signals::untracked(held))
+  let row = fn() { now.get() }
+  let busy = fn() { waits.get() }
+  let more = fn(x : comma_app_state::MoreCmd) { channels_more(m, x) }
+  let _ = parent.box(fn(c : view::View) -> Unit {
+    c.reacts(read, fn(r : comma_app_state::ChannelRow) { now.set(r) }, at_start=false)
+    c.reacts(held, fn(on : Bool) { waits.set(on) }, at_start=false)
+    // (the code's end on this page's timeline, from the wall clock the bridge gave with it)
+    let due = signals::signal(0.0)
+    c.reacts(fn() { (row().expires_ms, m.clock.get()) }, fn(x : (Int64, Int64)) -> Unit {
+      due.set(if x.0 > 0L { c.cause_at() + (x.0 - x.1).to_double() } else { 0.0 })
+    })
+    let left = seconds_left(c, fn() { due.get() })
+    let expired = fn() { row().attempt && row().expires_ms > 0L && left.get() == 0 }
+    // (iMessage's account form: asked for by a shared line, or to change the number; away once a code is there)
+    let entering = signals::signal(false)
+    if id == "imessage" {
+      c.reacts(fn() { row().refused }, fn(code : String) { if code == "imessage_handle_required" { comma_ui::cause(fn() { entering.set(true) }) } }, at_start=false)
+      c.reacts(fn() { row().attempt }, fn(on : Bool) { if on { comma_ui::cause(fn() { entering.set(false) }) } }, at_start=false)
+    }
+    let form = fn() { entering.get() && !row().attempt }
+    let connect = match id {
+      "telegram" => comma_app_state::MoreCmd::ConnectTelegram
+      "wechat" => comma_app_state::MoreCmd::StartWeChat
+      "signal" => comma_app_state::MoreCmd::NewSignalCode
+      "imessage" => comma_app_state::MoreCmd::StartIMessage("")
+      "line" => comma_app_state::MoreCmd::StartLine
+      _ => comma_app_state::MoreCmd::ConnectLinear
+    }
+    let cancel = match id {
+      "telegram" => comma_app_state::MoreCmd::CancelTelegram
+      "wechat" => comma_app_state::MoreCmd::CancelWeChat
+      "imessage" => comma_app_state::MoreCmd::CancelIMessage
+      "line" => comma_app_state::MoreCmd::CancelLine
+      _ => comma_app_state::MoreCmd::CancelLinear
+    }
+    let (logo, title) = match id {
+      "telegram" => ("TelegramProviderLogo", msg("settings_telegram"))
+      "wechat" => ("WeChatProviderLogo", msg("settings_wechat"))
+      "signal" => ("SignalProviderLogo", msg("settings_signal"))
+      "imessage" => ("IMessageProviderLogo", msg("settings_imessage"))
+      "line" => ("LineProviderLogo", msg("settings_line"))
+      _ => ("LinearProviderLogo", msg("settings_linear"))
+    }
+    // (who may take Comma out of the Linear organization: its installer, and in a Team Workspace its owner or an admin)
+    let may_uninstall = fn() { row().installer && (!m.settings_feed.get().team || ["owner", "admin"].contains(m.more.team.get().role)) }
+    let replacing = signals::signal(false)
+    let removing = signals::signal(false)
+    if id == "telegram" || id == "linear" {
+      let (head, about) = if id == "telegram" { ("settings_telegram_replace_title", "settings_telegram_replace_description") } else { ("settings_linear_replace_title", "settings_linear_replace_description") }
+      channel_dialog(c, f, replacing, fn() { msg(head) }, fn() { msg(about) }, fn() { msg("settings_telegram_reconnect") }, comma_ui::Hierarchy::Primary, busy, fn() {
+        comma_ui::cause(fn() { replacing.set(false) })
+        more(connect)
+      })
+    }
+    if id == "linear" {
+      channel_dialog(c, f, removing, fn() { msg("settings_linear_uninstall_title", args=[("organization", if row().org == "" { "Linear" } else { row().org })]) }, fn() { msg("settings_linear_uninstall_description") }, fn() { msg("settings_linear_uninstall") }, comma_ui::Hierarchy::Destructive, busy, fn() {
+        comma_ui::cause(fn() { removing.set(false) })
+        more(comma_app_state::MoreCmd::DisconnectLinear(true))
+      })
+    }
+    let manage = fn() -> Array[comma_ui::MenuRow] {
+      let reconnect = fn(press : () -> Unit) { comma_ui::menu_item(msg("settings_telegram_reconnect"), press) }
+      let disconnect = fn(x : comma_app_state::MoreCmd) { comma_ui::menu_item(msg("settings_telegram_disconnect"), fn() { more(x) }, danger=true) }
+      let refresh = comma_ui::menu_item(msg("settings_imessage_refresh"), fn() { more(comma_app_state::MoreCmd::RefreshChannel(id)) })
+      match id {
+        "telegram" => [reconnect(fn() { comma_ui::cause(fn() { replacing.set(true) }) }), disconnect(comma_app_state::MoreCmd::DisconnectTelegram)]
+        "wechat" => [reconnect(fn() { more(connect) }), disconnect(comma_app_state::MoreCmd::DisconnectWeChat), refresh]
+        "imessage" => [disconnect(comma_app_state::MoreCmd::DisconnectIMessage), refresh]
+        "line" => [disconnect(comma_app_state::MoreCmd::DisconnectLine), reconnect(fn() { more(connect) })]
+        _ => {
+          let rows = [reconnect(fn() { comma_ui::cause(fn() { replacing.set(true) }) }), disconnect(comma_app_state::MoreCmd::DisconnectLinear(false))]
+          if may_uninstall() {
+            rows.push(comma_ui::menu_item(msg("settings_linear_uninstall"), fn() { comma_ui::cause(fn() { removing.set(true) }) }, danger=true))
+          }
+          rows
+        }
+      }
+    }
+    let details = fn() -> Array[(String, String, Option[() -> Unit])] {
+      let r = row()
+      let or_none = fn(s : String) { if s == "" { msg("settings_telegram_disconnected") } else { s } }
+      match id {
+        "telegram" => [
+          (msg("settings_telegram_account"), or_none(r.who), None),
+          (msg("settings_telegram_bot"), if r.detail == "" { "—" } else { "@" + r.detail }, if r.url == "" { None } else { Some(fn() { channels_open(m, r.url) }) }),
+        ]
+        "linear" => [(msg("settings_linear_organization"), or_none(r.org), None), (msg("settings_linear_account"), or_none(r.who), None)]
+        "wechat" => if r.who == "" { [] } else { [(msg("settings_wechat_account"), r.who, None)] }
+        "imessage" => if r.linked { [(msg("settings_imessage_account"), r.who, None)] } else { [] }
+        "line" => if r.linked { [(msg("settings_line_account"), r.who, None)] } else { [] }
+        _ => []
+      }
+    }
+    let live_linear = fn() { row().linked && row().org != "" && row().issue != "revoked" }
+    let note = fn() {
+      match id {
+        "telegram" => msg(if row().linked { "settings_telegram_private_chat_note" } else { "settings_telegram_setup_note" })
+        "wechat" => msg("settings_wechat_scope")
+        "signal" => msg("settings_signal_scope")
+        // (a code's panel already says what to do; the scope is for deciding to connect)
+        "imessage" => if row().attempt && !expired() { "" } else { msg("settings_imessage_photon_scope") }
+        "line" => if row().attempt && !expired() { "" } else { msg("settings_line_scope") }
+        _ => msg(if live_linear() { "settings_linear_installed_note" } else { "settings_linear_setup_note" })
+      }
+    }
+    section(c, "", fn(card : view::View) {
+      integration_row(card, logo, title, fn() { channel_status(row(), expired()) }, fn() { channel_subtitle(row(), expired(), form()) }, fn(x : view::View) {
+        x.switch_by(fn() { channel_control(row(), expired()) }, fn(b : view::View, k : ChannelControl) -> Unit {
+          match k {
+            ChannelControl::Connect => row_button(b, fn() { msg("settings_telegram_connect") }, fn() { more(connect) }, busy=fn() { busy() || !row().usable || row().state == comma_app_state::ChannelState::ChannelLoading || form() })
+            // (iMessage's and LINE's cancel is quiet, a link: `tone: "quiet"`)
+            ChannelControl::Cancel => row_button(b, fn() { msg("settings_telegram_cancel_connect") }, fn() { more(cancel) }, busy=fn() { if id == "telegram" || id == "linear" { false } else { busy() } }, hierarchy=if id == "imessage" || id == "line" { comma_ui::Hierarchy::LinkGray } else { comma_ui::Hierarchy::SecondaryGray })
+            ChannelControl::Refresh => row_button(b, fn() { msg("settings_imessage_refresh") }, fn() { more(comma_app_state::MoreCmd::RefreshChannel(id)) }, busy=busy)
+            ChannelControl::NewCode => row_button(b, fn() { msg(if id == "signal" { "settings_signal_new_code" } else { "settings_imessage_new_code" }) }, fn() { more(connect) }, busy=fn() { busy() || !row().usable })
+            ChannelControl::Manage => {
+              let open = signals::signal(false)
+              let trigger = comma_ui::button_node(b, fn() { msg("settings_telegram_manage") }, fn() { comma_ui::cause(fn() { open.set(!open.untracked()) }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=busy)
+              // (made in Settings' own layer the first time it opens: that layer is made after the page)
+              let made = [false]
+              trigger.reacts(fn() { open.get() }, fn(on : Bool) {
+                if on && !made[0] {
+                  made[0] = true
+                  comma_ui::menu_node(f.layer, trigger, open, manage, label=title + " " + msg("settings_telegram_manage"), along=view::Along::End, ground_first=true)
+                }
+              })
+            }
+          }
+        })
+      }, details~, content=fn(body : view::View) {
+        match id {
+          "wechat" => wechat_content(body, m, row, busy)
+          "signal" => signal_content(body, f, row, busy)
+          "imessage" => imessage_content(body, m, row, busy, fn() { left.get() }, expired, form, entering)
+          "line" => line_content(body, m, row, fn() { left.get() }, expired)
+          "linear" => linear_content(body, f, row, busy, live_linear, may_uninstall, removing)
+          _ => ()
+        }
+      }, note~, loading=fn() { row().state == comma_app_state::ChannelState::ChannelLoading })
+    })
+  })
+}
+
+// (a question of a channel's, made in Settings' own layer the first time it opens and shut as the page leaves)
+fn channel_dialog(c : view::View, f : Frame, open : signals::Signal[Bool], title : () -> String, about : () -> String, act : () -> String, look : comma_ui::Hierarchy, busy : () -> Bool, press : () -> Unit) -> Unit {
+  let made = [false]
+  c.reacts(fn() { open.get() }, fn(on : Bool) {
+    if on && !made[0] {
+      made[0] = true
+      comma_ui::dialog_node(f.layer, open, title, description=about, actions=fn(a : view::View) {
+        let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) })
+        let _ = comma_ui::dialog_action_node(a, act, press, hierarchy=look, disabled=busy)
+      })
+    }
+  })
+  let _ = c.owns(fn() { open.set(false) })
+}
+
+// (a code under way side by side, wrapping where narrow: its QR code, then what to do)
+fn code_sides(body : view::View, make : (view::View) -> Unit) -> Unit {
+  let _ = body.box(fn(r : view::View) -> Unit {
+    let _ = r.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_xl))).gap(view::Live::Is(comma_tokens::space_xl)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+    make(r)
+  })
+}
+
+// (`rounded-md border border-secondary bg-white p-sm` round a 112 px code)
+fn small_qr(parent : view::View, value : () -> String, label : String) -> Unit {
+  let _ = parent.box(fn(fig : view::View) -> Unit {
+    let _ = fig.shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))
+    comma_ui::face(fig, fn() { comma_tokens::radius_md }, fn() { 0xFFFFFFFFL }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) })
+    qr_code_node(fig, value, 112.0, fn() { label })
+  })
+}
+
+// (a code's head: what it is and the time it has left, then the steps)
+fn code_head(parent : view::View, title : String, left : () -> Int, steps : () -> String) -> Unit {
+  let _ = parent.box(fn(h : view::View) -> Unit {
+    let _ = h.gap(view::Live::Is(comma_tokens::space_xs))
+    let _ = h.box(fn(t : view::View) -> Unit {
+      let _ = t.row(view::Live::Is(true)).wraps(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_md)).lies_along(view::Live::Is(view::Lies::Between))
+      let _ = words_node(t, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+      let _ = words_node(t, fn() { msg("settings_imessage_expires_in", args=[("time", remaining_words(left()))]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+    })
+    let _ = words_node(h, steps, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+  })
+}
+
+// (`h-6 w-6 p-xs`: a 24 px copy button)
+fn copy_button(parent : view::View, m : comma_app_state::AppModel, label : String, value : () -> String) -> Unit {
+  let b = comma_ui::icon_button_node(parent, ic("CopyIcon"), fn() { msg(label) }, fn() { channels_copy(m, signals::untracked(value)) }, size=comma_ui::Size::Xs)
+  let _ = b.width(view::Live::Is(Some(comma_ui::tw(6.0)))).height(view::Live::Is(Some(comma_ui::tw(6.0)))).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
+}
+
+// (LineCodePanel: the code opens the chat with `link <code>` typed in)
+fn line_content(body : view::View, m : comma_app_state::AppModel, row : () -> comma_app_state::ChannelRow, left : () -> Int, expired : () -> Bool) -> Unit {
+  body.show(fn() { row().attempt && !expired() }, fn(p : view::View) -> Unit {
+    let command = fn() { "link " + row().code }
+    let _ = p.gap(view::Live::Is(comma_tokens::space_md)).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("settings_line_code_title")))))
+    code_head(p, msg("settings_line_code_title"), left, fn() { msg("settings_line_code_steps", args=[("code", row().code)]) })
+    code_sides(p, fn(r : view::View) {
+      small_qr(r, fn() { row().url }, msg("settings_line_qr_label"))
+      let _ = r.box(fn(t : view::View) -> Unit {
+        let _ = t.gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Start)))
+        t.show(fn() { row().detail != "" }, fn(w : view::View) -> Unit {
+          let _ = words_node(w, fn() { msg("settings_line_manual", args=[("id", row().detail)]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+        })
+        let _ = t.box(fn(k : view::View) -> Unit {
+          let _ = k.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+          let _ = words_node(k, command, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+          copy_button(k, m, "settings_imessage_copy_code", command)
+        })
+        let _ = comma_ui::button_node(t, fn() { msg("settings_line_open") }, fn() { channels_open(m, signals::untracked(row).url) }, hierarchy=comma_ui::Hierarchy::LinkColor, size=comma_ui::Size::Sm, trailing=ic("ArrowUpRightIcon"))
+      })
+    })
+  })
+}
+
+// (IMessageCodePanel and IMessageAccountForm)
+fn imessage_content(
+  body : view::View,
+  m : comma_app_state::AppModel,
+  row : () -> comma_app_state::ChannelRow,
+  busy : () -> Bool,
+  left : () -> Int,
+  expired : () -> Bool,
+  form : () -> Bool,
+  entering : signals::Signal[Bool],
+) -> Unit {
+  let more = fn(x : comma_app_state::MoreCmd) { channels_more(m, x) }
+  let link = fn() { messages_link(row().detail, row().code) }
+  body.show(fn() { row().attempt && !expired() }, fn(p : view::View) -> Unit {
+    let _ = p.gap(view::Live::Is(comma_tokens::space_md)).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("settings_imessage_code_title")))))
+    code_head(p, msg("settings_imessage_code_title"), left, fn() {
+      let from = row().sender
+      if from == "" { msg("settings_imessage_code_steps_any") } else { msg("settings_imessage_code_steps", args=[("phone", from)]) }
+    })
+    code_sides(p, fn(r : view::View) {
+      small_qr(r, link, msg("settings_imessage_qr_label"))
+      let _ = r.box(fn(t : view::View) -> Unit {
+        let _ = t.gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Start)))
+        let _ = words_node(t, fn() { msg("settings_imessage_manual_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+        // (`grid-cols-[auto_auto_auto] gap-x-md`: the line and the code, each with its copy)
+        let _ = t.box(fn(g : view::View) -> Unit {
+          let _ = g.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md))
+          let column = fn(make : (view::View, Int) -> Unit) {
+            let _ = g.box(fn(col : view::View) -> Unit {
+              for at in 0..<2 {
+                let _ = col.box(fn(cell : view::View) -> Unit {
+                  let _ = cell.height(view::Live::Is(Some(comma_ui::tw(6.0)))).lies_along(view::Live::Is(view::Lies::Middle))
+                  make(cell, at)
+                })
+              }
+            })
+          }
+          let value = fn(at : Int) { if at == 0 { row().detail } else { row().code } }
+          column(fn(cell : view::View, at : Int) { let _ = words_node(cell, fn() { msg(if at == 0 { "settings_imessage_line_label" } else { "settings_imessage_code_label" }) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }) })
+          column(fn(cell : view::View, at : Int) { let _ = words_node(cell, fn() { value(at) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=if at == 0 { comma_tokens::weight_regular } else { comma_tokens::weight_medium }) })
+          column(fn(cell : view::View, at : Int) { copy_button(cell, m, if at == 0 { "settings_imessage_copy_number" } else { "settings_imessage_copy_code" }, fn() { value(at) }) })
+        })
+        let _ = comma_ui::button_node(t, fn() { msg("settings_imessage_open_messages") }, fn() { channels_open(m, signals::untracked(link)) }, hierarchy=comma_ui::Hierarchy::LinkColor, size=comma_ui::Size::Sm, trailing=ic("ArrowUpRightIcon"))
+      })
+    })
+  })
+  // (its time over: another code from the same account, or another account)
+  body.show(fn() { row().attempt && expired() }, fn(p : view::View) -> Unit {
+    let _ = p.gap(view::Live::Is(comma_tokens::space_md))
+    let _ = words_node(p, fn() { msg("settings_imessage_code_expired") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+    let _ = p.box(fn(b : view::View) -> Unit {
+      let _ = b.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_sm))).gap(view::Live::Is(comma_tokens::space_sm))
+      row_button(b, fn() { msg("settings_imessage_new_code") }, fn() { more(comma_app_state::MoreCmd::StartIMessage(signals::untracked(row).sender)) }, busy~, hierarchy=comma_ui::Hierarchy::Primary)
+      b.show(fn() { row().sender != "" }, fn(x : view::View) -> Unit {
+        row_button(x, fn() { msg("settings_imessage_change_number") }, fn() {
+          comma_ui::cause(fn() { entering.set(true) })
+          more(comma_app_state::MoreCmd::CancelIMessage)
+        }, busy~)
+      })
+    })
+  })
+  body.show(form, fn(p : view::View) -> Unit {
+    let field = ui::Field::new(text=signals::untracked(row).who)
+    let tried = signals::signal(false)
+    let submitted = signals::signal("")
+    let typed = fn() { imessage_handle(field.text()) }
+    // (a refusal belongs to the account it refused: another one typed, it goes)
+    let refusal = fn() { if submitted.get() != "" && typed() == submitted.get() { imessage_refusal(row().refused) } else { "" } }
+    let bad = fn() { refusal() != "" || (tried.get() && !imessage_handle_ok(typed())) }
+    let submit = fn() {
+      let h = signals::untracked(typed)
+      tried.set(true)
+      if imessage_handle_ok(h) && !signals::untracked(busy) {
+        submitted.set(h)
+        more(comma_app_state::MoreCmd::StartIMessage(h))
+      }
+    }
+    let _ = p.gap(view::Live::Is(comma_tokens::space_md))
+    let _ = words_node(p, fn() { msg("settings_imessage_handle_intro") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+    said_field(p, field, msg("settings_imessage_handle_label"), "name@example.com", busy, bad, fn() {
+      if refusal() != "" { refusal() } else if bad() { msg("settings_imessage_handle_invalid") } else { msg("settings_imessage_handle_hint") }
+    }, submit, fn(_t : String) { () })
+    let _ = p.box(fn(b : view::View) -> Unit {
+      let _ = b.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_sm))).gap(view::Live::Is(comma_tokens::space_sm))
+      row_button(b, fn() { msg("settings_imessage_get_code") }, submit, busy=fn() { busy() || typed() == "" }, hierarchy=comma_ui::Hierarchy::Primary)
+      row_button(b, fn() { msg("settings_profile_cancel") }, fn() { comma_ui::cause(fn() { entering.set(false) }) }, busy~)
+    })
+  })
+}
+
+// (InputField with words under it that change: a hint, or what is wrong in error ink)
+fn said_field(p : view::View, field : ui::Field, label : String, placeholder : String, disabled : () -> Bool, bad : () -> Bool, said : () -> String, submit : () -> Unit, edited : (String) -> Unit) -> Unit {
+  let _ = p.box(fn(c : view::View) -> Unit {
+    // (`w-80 max-w-full gap-1.5`)
+    let _ = c.width(view::Live::Is(Some(comma_ui::tw(80.0)))).max_width(view::Live::Is(Some(comma_ui::tw(80.0))), within=true).gap(view::Live::Is(comma_ui::tw(1.5)))
+    let _ = words_node(c, fn() { label }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+    let _ = comma_ui::input_node(c, field, placeholder~, label~, disabled~, invalid=bad, edited~, submitted=fn(_t : String) { submit() })
+    c.show(fn() { said() != "" }, fn(w : view::View) -> Unit {
+      let _ = words_node(w, said, comma_tokens::type_small, fn() { if bad() { comma_ui::colors().text_error_primary } else { comma_ui::colors().text_tertiary } }, wrap=true)
+    })
+  })
+}
+
+// (useWeChatIntegration's content: the QR code, the pairing code WeChat may ask for, and what ends an attempt)
+fn wechat_content(body : view::View, m : comma_app_state::AppModel, row : () -> comma_app_state::ChannelRow, busy : () -> Bool) -> Unit {
+  let more = fn(x : comma_app_state::MoreCmd) { channels_more(m, x) }
+  body.show(fn() { row().detail != "" }, fn(p : view::View) -> Unit {
+    code_sides(p, fn(r : view::View) {
+      r.show(fn() { row().url != "" }, fn(fig : view::View) -> Unit {
+        // (`rounded-lg border-[0.5px] border-primary overflow-hidden`: the code's quiet zone is the tile)
+        let _ = fig.shrink(view::Live::Is(0.0)).clips(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::border_width_0_5, comma_tokens::border_width_0_5, comma_tokens::border_width_0_5, comma_tokens::border_width_0_5)))
+        comma_ui::face(fig, fn() { comma_tokens::radius_lg }, fn() { 0xFFFFFFFFL }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+        qr_code_node(fig, fn() { row().url }, 192.0, fn() { msg("settings_wechat_qr_label") }, margin=4, ec=qrcode::EcLevel::M)
+      })
+      let _ = r.box(fn(t : view::View) -> Unit {
+        // (`min-w-0 flex-1 basis-48 space-y-md`)
+        let _ = t.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(comma_ui::tw(48.0)))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Start)))
+        let _ = words_node(t, fn() { msg("settings_wechat_scan") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+        let _ = words_node(t, fn() { msg("settings_wechat_expiry") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, wrap=true)
+        t.show(fn() { row().detail == "need_verifycode" }, fn(v : view::View) -> Unit {
+          let _ = v.gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Start)))
+          let field = ui::Field::new()
+          let verify = fn() {
+            let code = field.text()
+            if code != "" && !signals::untracked(busy) {
+              more(comma_app_state::MoreCmd::VerifyWeChat(code))
+            }
+          }
+          // (one answered leaves the field for the next; one that failed keeps what was typed)
+          v.reacts(busy, fn(on : Bool) { if !on && signals::untracked(row).issue == "" { field.set("") } }, at_start=false)
+          said_field(v, field, msg("settings_wechat_verify_code"), "", busy, fn() { false }, fn() { "" }, verify, fn(t : String) {
+            let digits = pairing_digits(t)
+            if digits != t {
+              field.set(digits)
+            }
+          })
+          row_button(v, fn() { msg("settings_wechat_verify") }, verify, busy=fn() { busy() || field.text() == "" })
+        })
+        t.show(fn() { ["expired", "verify_code_blocked", "binded_redirect"].contains(row().detail) }, fn(v : view::View) -> Unit {
+          row_button(v, fn() { msg("settings_wechat_new_code") }, fn() { more(comma_app_state::MoreCmd::StartWeChat) }, busy~)
+        })
+        t.show(fn() { row().issue == "unread" || row().detail == "prepared" }, fn(v : view::View) -> Unit {
+          row_button(v, fn() { msg("settings_imessage_refresh") }, fn() { more(comma_app_state::MoreCmd::RefreshChannel("wechat")) }, busy~)
+        })
+      })
+    })
+  })
+}
+
+///|
+/// A pairing code as its field takes it: digits, 16 at most.
+pub fn pairing_digits(typed : String) -> String {
+  let out = StringBuilder::new()
+  let mut n = 0
+  for i in 0..<typed.length() {
+    let c = typed.code_unit_at(i)
+    if c >= 0x30 && c <= 0x39 && n < 16 {
+      out.write_string(typed.slice(i, i + 1))
+      n = n + 1
+    }
+  }
+  out.to_string()
+}
+
+// (useSignalIntegration's Row: a title over its line, what acts on it at the end)
+fn signal_line(parent : view::View, title : () -> String, about : () -> String, act : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(r : view::View) -> Unit {
+    let _ = r.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+    let _ = r.box(fn(t : view::View) -> Unit {
+      let _ = t.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(comma_ui::tw(40.0)))).min_width(view::Live::Is(Some(0.0)))
+      let _ = words_node(t, title, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
+      let _ = words_node(t, about, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+    })
+    act(r)
+  })
+}
+
+// (a chat's name, or what it is)
+fn signal_name(x : comma_app_state::SignalChat) -> String {
+  if x.name != "" { x.name } else { msg(if x.group { "settings_signal_chat_group" } else { "settings_signal_chat_person" }) }
+}
+
+fn signal_content(body : view::View, f : Frame, row : () -> comma_app_state::ChannelRow, busy : () -> Bool) -> Unit {
+  let m = f.model
+  let more = fn(x : comma_app_state::MoreCmd) { channels_more(m, x) }
+  // (the chat the question is about (its binding, its name), and whether its disconnect was asked: shut once the chat
+  // is gone, open with what went wrong where it was refused)
+  let ending = signals::signal(("", ""))
+  let asking = signals::signal(false)
+  let asked = signals::signal(false)
+  channel_dialog(body, f, asking, fn() { msg("settings_signal_disconnect_title") }, fn() {
+    if asked.get() && row().refused != "" { msg("settings_signal_save_failed") } else { msg("settings_signal_disconnect_description", args=[("name", ending.get().1)]) }
+  }, fn() { msg("settings_signal_disconnect") }, comma_ui::Hierarchy::Destructive, busy, fn() {
+    asked.set(true)
+    more(comma_app_state::MoreCmd::DisconnectSignal(ending.untracked().0))
+  })
+  body.reacts(fn() {
+    let id = ending.get().0
+    let mut there = id == ""
+    for x in row().chats {
+      if x.id == id {
+        there = true
+      }
+    }
+    there
+  }, fn(there : Bool) { if !there { comma_ui::cause(fn() { asking.set(false) }) } }, at_start=false)
+  let read = fn() { let r = row(); r.state != comma_app_state::ChannelState::ChannelLoading && (r.usable || r.linked || r.issue != "unread") }
+  // (SignalCodePanel over CreatedSecretPanel: the message to send, shown once)
+  body.show(fn() { row().code != "" }, fn(p : view::View) -> Unit {
+    let copied = signals::signal(false)
+    let _ = p.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg))).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("settings_signal_code_title")))))
+    comma_ui::face(p, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) })
+    let _ = p.box(fn(h : view::View) -> Unit {
+      let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+      let _ = comma_ui::badge_node(h, fn() { msg("settings_signal_code_badge") }, tone=comma_ui::Tone::Warning)
+      let _ = words_node(h, fn() { row().sender }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+    })
+    let _ = words_node(p, fn() { msg("settings_signal_code_description", args=[("number", row().sender)]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+    let _ = p.box(fn(v : view::View) -> Unit {
+      let _ = v.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+      comma_ui::face(v, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().bg_primary })
+      let _ = words_node(v, fn() { row().code }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, wrap=true)
+    })
+    let _ = p.box(fn(b : view::View) -> Unit {
+      let _ = b.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_sm))).gap(view::Live::Is(comma_tokens::space_sm))
+      let _ = comma_ui::button_node(b, fn() { msg(if copied.get() { "common_copied" } else { "settings_signal_copy_message" }) }, fn() {
+        channels_copy(m, signals::untracked(row).code)
+        copied.set(true)
+      }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("CopyIcon"))
+      row_button(b, fn() { msg("settings_inbound_api_done") }, fn() { more(comma_app_state::MoreCmd::ForgetSignalCode) }, hierarchy=comma_ui::Hierarchy::Primary)
+    })
+  })
+  // (the codes not used yet, then the chats)
+  body.show(fn() { row().claims.length() > 0 || row().chats.length() > 0 }, fn(h : view::View) -> Unit {
+    h.switch_by(fn() { (row().claims, row().chats, locale()) }, fn(l : view::View, k : (Array[(String, Int64)], Array[comma_app_state::SignalChat], comma_i18n::Locale)) -> Unit {
+      let zh = k.2 == comma_i18n::Locale::ZhCn
+      let _ = l.gap(view::Live::Is(comma_tokens::space_md)).says(view::Live::Is(Some(view::said(view::Role::List, label=msg("settings_signal_chats")))))
+      for x in k.0 {
+        let (claim, ends) = x
+        signal_line(l, fn() { msg("settings_signal_pending_code") }, fn() { msg("settings_signal_pending_code_description", args=[("time", comma_app_state::clock_time(ends, zh))]) }, fn(a : view::View) {
+          row_button(a, fn() { msg("settings_signal_cancel_code") }, fn() { more(comma_app_state::MoreCmd::CancelSignalCode(claim)) }, busy~)
+        })
+      }
+      for x in k.1 {
+        let chat = x
+        let name = signal_name(chat)
+        let about = msg("settings_signal_chat_details", args=[
+          ("kind", msg(if chat.group { "settings_signal_chat_group" } else { "settings_signal_chat_person" })),
+          ("date", if chat.bound_ms <= 0L { "—" } else { comma_app_state::task_short_date(chat.bound_ms, zh) }),
+          ("number", if chat.number == "" { "—" } else { chat.number }),
+        ])
+        signal_line(l, fn() { name }, fn() { about }, fn(a : view::View) {
+          let b = comma_ui::button_node(a, fn() { msg("settings_signal_disconnect") }, fn() {
+            ending.set((chat.id, name))
+            asked.set(false)
+            comma_ui::cause(fn() { asking.set(true) })
+          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=busy)
+          let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=msg("settings_signal_disconnect") + " (" + name + ")")) }))
+        })
+      }
+    })
+  })
+  body.show(read, fn(n : view::View) -> Unit {
+    signal_line(n, fn() { msg("settings_signal_number_row") }, fn() {
+      let r = row()
+      if r.detail == "" { msg("settings_signal_number_none") } else { msg(if r.own_number { "settings_signal_number_own" } else { "settings_signal_number_platform" }, args=[("number", r.detail)]) }
+    }, fn(_a : view::View) { () })
+  })
+}
+
+// (useLinearIntegration's content: what becomes of an issue once its Task completes; or, the person's own account
+// unlinked, the organization's installation they may still remove)
+fn linear_content(body : view::View, f : Frame, row : () -> comma_app_state::ChannelRow, busy : () -> Bool, live : () -> Bool, may_uninstall : () -> Bool, removing : signals::Signal[Bool]) -> Unit {
+  body.show(live, fn(p : view::View) -> Unit {
+    let _ = p.gap(view::Live::Is(comma_ui::tw(1.5))).lines_up(view::Live::Is(Some(view::Along::Start)))
+    let _ = words_node(p, fn() { msg("settings_linear_completion") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+    let _ = choice(p, f.layer, msg("settings_linear_completion"), fn() {
+      [("unchanged", msg("settings_linear_completion_unchanged")), ("in_review", msg("settings_linear_completion_in_review")), ("done", msg("settings_linear_completion_done"))]
+    }, fn() { let d = row().detail; if d == "" { "unchanged" } else { d } }, fn(id : String) {
+      if id != signals::untracked(row).detail {
+        channels_more(f.model, comma_app_state::MoreCmd::SetLinearPolicy(id))
+      }
+    }, width=comma_ui::tw(80.0), disabled=busy)
+  })
+  body.show(fn() { let r = row(); r.installer && !r.linked && !r.attempt && r.org != "" }, fn(p : view::View) -> Unit {
+    let _ = p.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+    let _ = p.box(fn(t : view::View) -> Unit {
+      let _ = t.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(comma_ui::tw(40.0)))).min_width(view::Live::Is(Some(0.0)))
+      let _ = words_node(t, fn() { msg("settings_linear_installed_by_you", args=[("organization", row().org)]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+    })
+    p.show(may_uninstall, fn(x : view::View) -> Unit {
+      row_button(x, fn() { msg("settings_linear_uninstall") }, fn() { comma_ui::cause(fn() { removing.set(true) }) }, busy~)
+    })
+  })
+}
+
+// (what this computer adds (the desktop's optional helpers), as the desktop found them; elsewhere none are listed)
+fn channels_helpers(c : view::View, m : comma_app_state::AppModel) -> Unit {
+  let _ = c.box(fn(col : view::View) -> Unit {
+    col.switch_by(fn() { (m.more.helpers.get(), locale()) }, fn(s : view::View, k : (Array[comma_app_state::HelperRow], comma_i18n::Locale)) -> Unit {
+      let helpers = k.0
+      if helpers.length() == 0 {
+        return
+      }
+      section(s, en_zh("This computer", "本机能力"), fn(card : view::View) {
+        for i, h in helpers {
+          let (name, about) = helper_text(h.name)
+          row(card, name, if h.found { about } else { h.reason }, fn(x : view::View) {
+            let _ = comma_ui::badge_node(x, fn() { if h.found { en_zh("Available", "可用") } else { en_zh("Not installed", "未安装") } }, tone=if h.found { comma_ui::Tone::Success } else { comma_ui::Tone::Gray })
+          }, last=i == helpers.length() - 1)
+        }
+      })
+    })
+  })
+}

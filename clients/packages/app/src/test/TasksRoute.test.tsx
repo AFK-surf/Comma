@@ -33,6 +33,7 @@ import {
   type TaskViewModel,
 } from "../components/tasks/TasksRoute";
 import { NewTaskDialogProvider } from "../components/tasks/station/NewTaskDialogContext";
+import { setFloatingLayoutEnabled } from "../components/home/floatingLayoutPreference";
 import { validateTasksSearch } from "../components/tasks/tasksSearch";
 import {
   createProductInboxProjectionHarness,
@@ -91,6 +92,7 @@ describe("TasksRoute", () => {
     render(
       <CommaI18nProvider locale="zh-CN">
         <TaskWorkspacePanel
+          initialView="board"
           tasks={[
             {
               ...taskFixture(),
@@ -151,7 +153,7 @@ describe("TasksRoute", () => {
     };
     const projection = createProductInboxProjectionHarness({ initial: result });
     installNativeBridgeMock({ platform: "electron" });
-    const { router } = renderTasksRoute(projection.controller);
+    const { router } = renderTasksRoute(projection.controller, "/tasks?view=board");
 
     await flush();
     expect(screen.getByText("Comma 本地聊天验收清单")).toBeInTheDocument();
@@ -198,7 +200,7 @@ describe("TasksRoute", () => {
       },
     });
     installNativeBridgeMock({ platform: "electron" });
-    const { router } = renderTasksRoute(projection.controller);
+    const { router } = renderTasksRoute(projection.controller, "/tasks?view=board");
     await flush();
     expect(screen.getByText("Kept by Salix")).toBeInTheDocument();
     const card = screen.getByRole("button", { name: "Fix the build on Studio" });
@@ -222,7 +224,7 @@ describe("TasksRoute", () => {
     });
     installNativeBridgeMock({ platform: "electron" });
 
-    const { unmount } = renderTasksRoute(projection.controller);
+    const { unmount } = renderTasksRoute(projection.controller, "/tasks?view=board");
 
     await flush();
     expect(screen.getByText("No tasks")).toBeVisible();
@@ -258,7 +260,7 @@ describe("TasksRoute", () => {
     });
     installNativeBridgeMock({ platform: "electron" });
 
-    const { unmount } = renderTasksRoute(projection.controller);
+    const { unmount } = renderTasksRoute(projection.controller, "/tasks?view=board");
 
     await flush();
     expect(screen.getByText("No tasks")).toBeVisible();
@@ -369,7 +371,7 @@ describe("TasksRoute", () => {
       });
     const intersections = controlIntersections();
     try {
-      renderTasksRoute(projection.controller);
+      renderTasksRoute(projection.controller, "/tasks?view=board");
 
       await flush();
       expect(screen.getByText("First task")).toBeInTheDocument();
@@ -633,7 +635,7 @@ describe("TasksRoute", () => {
     installNativeBridgeMock({ platform: "electron" });
     const { router } = renderTasksRoute(
       projection.controller,
-      "/tasks?platform=slack",
+      "/tasks?platform=slack&view=board",
       workLabels()
     );
     await flush();
@@ -714,7 +716,11 @@ describe("TasksRoute", () => {
       },
     });
     installNativeBridgeMock({ platform: "electron" });
-    const { router } = renderTasksRoute(projection.controller, "/tasks", workLabels());
+    const { router } = renderTasksRoute(
+      projection.controller,
+      "/tasks?view=board",
+      workLabels()
+    );
     await flush();
     // A card names whom its request came from by avatar and name, in place of the Request chip.
     const rexCard = screen.getByRole("button", { name: /Rex task/ });
@@ -764,7 +770,11 @@ describe("TasksRoute", () => {
       },
     });
     installNativeBridgeMock({ platform: "electron" });
-    const { router } = renderTasksRoute(projection.controller, "/tasks", workLabels());
+    const { router } = renderTasksRoute(
+      projection.controller,
+      "/tasks?view=board",
+      workLabels()
+    );
     await flush();
 
     expect(screen.getByText("Plain task")).toBeInTheDocument();
@@ -1126,7 +1136,11 @@ describe("TasksRoute", () => {
       },
     });
     installNativeBridgeMock({ platform: "electron" });
-    const { router } = renderTasksRoute(projection.controller, "/tasks", workLabels());
+    const { router } = renderTasksRoute(
+      projection.controller,
+      "/tasks?view=board",
+      workLabels()
+    );
     await flush();
     const card = screen.getByRole("button", { name: /Morning digest/ });
     expect(
@@ -1370,7 +1384,7 @@ describe("TasksRoute", () => {
   it("keeps the chosen view after the user opens a Task and returns to Tasks", async () => {
     const { router } = renderTasksRoute();
     await flush();
-    expect(currentView()).toBe("board");
+    expect(currentView()).toBe("inbox");
 
     await user().click(
       document.querySelector<HTMLElement>('[data-slot="task-view-action"]')!
@@ -1789,7 +1803,7 @@ describe("TasksRoute", () => {
       },
     });
     installNativeBridgeMock({ platform: "electron" });
-    const { router } = renderTasksRoute(projection.controller, "/tasks");
+    const { router } = renderTasksRoute(projection.controller, "/tasks?view=board");
     await flush();
 
     const monoidCard = screen.getByRole("button", { name: /Build Monoid release/ });
@@ -1835,6 +1849,175 @@ describe("TasksRoute", () => {
     expect(screen.getByText("Cloud summary task")).toBeInTheDocument();
     expect(screen.queryByText("Build Monoid release")).toBeNull();
     expect(screen.queryByText("Triage Slack incident on Monoid")).toBeNull();
+  });
+
+  it("renders a decoupled Tasks Inbox split view on /tasks with inline New Task composer and live Task detail pane", async () => {
+    const projection = createProductInboxProjectionHarness({
+      initial: {
+        activeWorkspaceId: "w1",
+        items: [
+          taskInboxItem("cnv_inbox_1", "Prepare Q4 board deck"),
+          taskInboxItem("cnv_inbox_2", "Review API rollout"),
+        ],
+        source: "live-sync",
+      },
+    });
+    const { router } = renderTasksRoute(projection.controller, "/tasks");
+    await flush();
+
+    // Defaults to Split view on /tasks (completely decoupled from /inbox).
+    expect(router.state.location.pathname).toBe("/tasks");
+    expect(currentView()).toBe("inbox");
+    expect(localStorage.getItem("comma.tasks.view")).toBeNull();
+
+    // Switching away and back to Split persists the view preference.
+    await user().click(screen.getByRole("button", { name: "Board view" }));
+    await user().click(screen.getByRole("menuitemradio", { name: "Board" }));
+    await flush();
+    expect(currentView()).toBe("board");
+    expect(localStorage.getItem("comma.tasks.view")).toBe("board");
+
+    await user().click(screen.getByRole("button", { name: "List view" }));
+    await user().click(screen.getByRole("menuitemradio", { name: "Split" }));
+    await flush();
+
+    expect(router.state.location.pathname).toBe("/tasks");
+    expect(currentView()).toBe("inbox");
+    expect(localStorage.getItem("comma.tasks.view")).toBe("inbox");
+
+    // Left rail lists workspace Tasks; right pane centers the inline New Task composer card.
+    const rail = screen.getByTestId("tasks-inbox-rail");
+    expect(within(rail).getByText("Prepare Q4 board deck")).toBeInTheDocument();
+    expect(within(rail).getByText("Review API rollout")).toBeInTheDocument();
+    expect(
+      await screen.findByTestId("tasks-inbox-empty-new-task-composer")
+    ).toBeInTheDocument();
+
+    // Clicking a Task row opens its live Task conversation in the right pane while staying on /tasks.
+    await user().click(
+      within(rail).getByRole("button", { name: "Prepare Q4 board deck" })
+    );
+    await flush();
+    expect(router.state.location.pathname).toBe("/tasks");
+    expect(
+      screen.getByTestId("tasks-inbox-detail-chat-cnv_inbox_1")
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("tasks-inbox-empty-new-task-composer")).toBeNull();
+    // Top-right + New task stays in Inbox view; detail header restores native M / K sequence paging.
+    expect(screen.getByRole("button", { name: "New task" })).toBeEnabled();
+    expect(screen.getByTestId("task-sequence-position")).toHaveTextContent("1 / 2");
+
+    // Pressing M pages to the next Task in the rail without leaving /tasks.
+    await user().keyboard("m");
+    await flush();
+    expect(
+      screen.getByTestId("tasks-inbox-detail-chat-cnv_inbox_2")
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("task-sequence-position")).toHaveTextContent("2 / 2");
+
+    // Pressing K pages back to the previous Task.
+    await user().keyboard("k");
+    await flush();
+    expect(
+      screen.getByTestId("tasks-inbox-detail-chat-cnv_inbox_1")
+    ).toBeInTheDocument();
+
+    // Top-right + New task returns the right pane to the inline New task panel
+    // (title, subtitle and composer) instead of opening a dialog.
+    await user().click(screen.getByRole("button", { name: "New task" }));
+    await flush();
+    expect(screen.queryByTestId("tasks-inbox-detail-chat-cnv_inbox_1")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByTestId("tasks-inbox-empty-header")).toHaveTextContent(
+      "Start a new task"
+    );
+    expect(
+      await screen.findByTestId("tasks-inbox-empty-new-task-composer")
+    ).toBeInTheDocument();
+  });
+
+  it("shows who else is on a Task in the Tasks Inbox rail, and nothing on one's own", async () => {
+    const projection = createProductInboxProjectionHarness({
+      initial: {
+        activeWorkspaceId: "w1",
+        source: "live-sync",
+        items: [
+          {
+            ...taskInboxItem("task-together", "Shared launch plan"),
+            together: ["u_ann", "u_bo"],
+          },
+          {
+            ...taskInboxItem("task-request", "Rex request"),
+            origin: "task_request",
+            requestedBy: { id: "u_rex", name: "Rex" },
+          },
+          { ...taskInboxItem("task-own", "My own task"), origin: "comma" },
+        ],
+      },
+    });
+    renderTasksRoute(projection.controller, "/tasks?view=inbox");
+    await flush();
+
+    const rail = screen.getByTestId("tasks-inbox-rail");
+    const row = (name: string) => within(rail).getByRole("button", { name });
+    expect(
+      within(row("Shared launch plan")).getByTestId("task-card-together")
+    ).toBeVisible();
+    expect(
+      within(row("Rex request")).getByTestId("task-inbox-row-request")
+    ).toHaveAccessibleName("From Rex");
+    const own = row("My own task");
+    expect(own.querySelector('[data-slot="task-list-item-badges"]')).toBeNull();
+  });
+
+  it("shows the inline New Task composer in Tasks Inbox view even when the workspace has zero tasks", async () => {
+    const projection = createProductInboxProjectionHarness({
+      initial: {
+        activeWorkspaceId: "w1",
+        items: [],
+        source: "live-sync",
+      },
+    });
+    renderTasksRoute(projection.controller, "/tasks?view=inbox");
+    await flush();
+
+    expect(screen.getByTestId("tasks-inbox-view")).toBeInTheDocument();
+    expect(screen.getByTestId("tasks-inbox-rail")).toHaveTextContent("No tasks");
+    expect(
+      await screen.findByTestId("tasks-inbox-empty-new-task-composer")
+    ).toBeInTheDocument();
+    // A title and subtitle say this starts a background Agent Task tracked by Router.
+    const header = screen.getByTestId("tasks-inbox-empty-header");
+    expect(within(header).getByRole("heading")).toHaveTextContent("Start a new task");
+    expect(header).toHaveTextContent("track progress anytime in Router");
+    // The toolbar keeps + New task even with no Tasks.
+    expect(screen.getByRole("button", { name: "New task" })).toBeEnabled();
+    // Passive inline mount must not steal focus away from navigation/shell shortcuts (⌘B).
+    const composerTextarea = within(
+      screen.getByTestId("tasks-inbox-empty-new-task-composer")
+    ).getByRole("textbox");
+    expect(composerTextarea).not.toHaveFocus();
+  });
+
+  it("defaults Tasks to Board when the floating layout feature flag is off", async () => {
+    setFloatingLayoutEnabled(false);
+    try {
+      const projection = createProductInboxProjectionHarness({
+        initial: {
+          activeWorkspaceId: "w1",
+          items: [taskInboxItem("task-1", "Board task")],
+          source: "live-sync",
+        },
+      });
+      renderTasksRoute(projection.controller, "/tasks");
+      await flush();
+
+      expect(currentView()).toBe("board");
+      expect(screen.queryByTestId("tasks-inbox-view")).toBeNull();
+      expect(screen.getByRole("button", { name: /Board task/ })).toBeVisible();
+    } finally {
+      setFloatingLayoutEnabled(true);
+    }
   });
 });
 

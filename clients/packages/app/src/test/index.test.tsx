@@ -1,4 +1,4 @@
-import { setHomeDeskEnabled } from "../components/home/homeDeskPreference";
+import { setFloatingLayoutEnabled } from "../components/home/floatingLayoutPreference";
 import type {
   CoreClient,
   ProductInboxItem,
@@ -101,6 +101,7 @@ describe("CommaApp", () => {
     }
     window.history.replaceState(null, "", "/");
     window.location.hash = "";
+    setFloatingLayoutEnabled(true);
     localStorage.clear();
     vi.unstubAllGlobals();
   });
@@ -121,7 +122,9 @@ describe("CommaApp", () => {
     await user.click(screen.getByRole("link", { name: "Home" }));
     await settle();
     expect(window.location.hash).toBe("#/");
-    expect(screen.getByTestId("home-responsive-layout")).toBeVisible();
+    expect(screen.getByTestId("home-first-principles")).toBeVisible();
+    expect(screen.getByTestId("fp-greeting-column")).toBeVisible();
+    expect(screen.getByTestId("floating-router-button")).toBeVisible();
   });
 
   it("redirects /people and saved people home view to Home until Debug People is enabled", async () => {
@@ -192,10 +195,87 @@ describe("CommaApp", () => {
     renderCommaApp();
     await settle();
     expect(window.location.hash).toBe("#/inbox");
+    expect(screen.getByRole("link", { name: "Notifications" })).toHaveAttribute(
+      "aria-current",
+      "page"
+    );
+  });
+
+  it("treats a legacy saved inbox default view as Home when floating layout is on and honors it when off", async () => {
+    seedCommaSession();
+    localStorage.setItem(
+      commaClientSettingsStorageKey,
+      JSON.stringify({ ...defaultCommaClientSettings, defaultHomeView: "inbox" })
+    );
+    const withFloating = renderCommaApp();
+    await settle();
+    expect(["", "#/"]).toContain(window.location.hash);
+    expect(screen.getByTestId("home-first-principles")).toBeVisible();
+    withFloating.unmount();
+
+    // Explicit `#/inbox` deep link still opens the Inbox page even with floating layout on.
+    window.location.hash = "#/inbox";
+    const explicitDeepLink = renderCommaApp();
+    await settle();
+    expect(window.location.hash).toBe("#/inbox");
+    explicitDeepLink.unmount();
+
+    // Turning off the floating layout flag restores launching into `#/inbox`.
+    setFloatingLayoutEnabled(false);
+    window.location.hash = "#/";
+    renderCommaApp();
+    await settle();
+    expect(window.location.hash).toBe("#/inbox");
     expect(screen.getByRole("link", { name: "Inbox" })).toHaveAttribute(
       "aria-current",
       "page"
     );
+  });
+
+  it("opens a cross-workspace Home deep link without render-looping when Personal is already selected", async () => {
+    seedCommaSession();
+    const personal = {
+      groupId: "grp_personal",
+      id: "wsp_personal",
+      kind: "standard" as const,
+      name: "Personal",
+    };
+    const team = {
+      groupId: "grp_team",
+      id: "wsp_team",
+      kind: "team" as const,
+      name: "Team",
+    };
+    let selectedId = personal.id;
+    app.topic("workspace", () => ({
+      selected: selectedId,
+      status: "ready",
+      workspace: selectedId === team.id ? team : personal,
+    }));
+    app.topic("workspaces", () => ({
+      activeWorkspaceId: selectedId,
+      status: "ready",
+      workspaces: [personal, team],
+    }));
+
+    window.location.hash = `#/?workspace=${team.id}`;
+    renderCommaApp();
+    await settle();
+
+    // Window bar and floating Home render cleanly without React #301.
+    expect(screen.getByTestId("comma-window-bar")).toBeVisible();
+    expect(screen.getByTestId("home-first-principles")).toBeVisible();
+    expect(screen.getByTestId("floating-router-button")).toBeVisible();
+
+    // Explicitly switching workspaces afterward releases the pinned override without looping.
+    selectedId = team.id;
+    act(() => {
+      app.changed("workspace");
+      app.changed("workspaces");
+    });
+    await settle();
+    expect(screen.getByTestId("comma-window-bar")).toBeVisible();
+    expect(screen.getByTestId("home-first-principles")).toBeVisible();
   });
 
   it("renders passwordless login before the app shell", async () => {
@@ -601,9 +681,8 @@ describe("CommaApp", () => {
     expect(localStorage.getItem(legacyUserAdminStorageKey)).toBeNull();
   });
 
-  it("renders the Figma shell layout with the Home route", async () => {
-    // This test verifies the legacy 3-column Figma shell rails opt-out.
-    setHomeDeskEnabled(false);
+  it("returns to Two-Hemisphere Home, classic Inbox, and Tasks Board when the floating layout flag is off", async () => {
+    setFloatingLayoutEnabled(false);
     seedCommaSession();
     renderCommaApp();
     await settle();
@@ -615,19 +694,21 @@ describe("CommaApp", () => {
       "aria-current",
       "page"
     );
-    const home = screen.getByTestId("home-responsive-layout");
-    expect(home).toContainElement(screen.getByTestId("home-greet-rail"));
+    // Rail returns to classic Inbox link (not Notifications bell popover), and no floating Router mounts.
+    expect(screen.getByRole("link", { name: "Inbox" })).toBeVisible();
+    expect(screen.queryByTestId("notifications-bell")).toBeNull();
+    expect(screen.queryByTestId("floating-router-button")).toBeNull();
+
+    const home = screen.getByTestId("home-desk-layout");
+    expect(home).toContainElement(screen.getByTestId("fp-router-hemisphere"));
     expect(home).toContainElement(screen.getByTestId("chat-empty"));
     expect(home).toContainElement(screen.getByTestId("home-tasks-rail"));
-    expect(home).toContainElement(screen.getByTestId("home-tasks-section"));
+    expect(home).toContainElement(screen.getByTestId("fp-deck-hemisphere"));
     // Inside the shell Home carries no content header of its own; the chat
     // surface is the labelled region.
     const homeSurface = screen.getByRole("region", { name: "Comma assistant" });
     expect(homeSurface).toHaveAttribute("data-variant", "home");
     expect(screen.getByRole("group", { name: "AI input" })).toBeInTheDocument();
-    expect(
-      screen.getByRole("heading", { level: 2, name: "Tasks" })
-    ).toBeInTheDocument();
     expect(
       screen.queryByRole("heading", { name: "What do you want to do" })
     ).not.toBeInTheDocument();
@@ -640,6 +721,29 @@ describe("CommaApp", () => {
     );
     expect(screen.queryByRole("button", { name: "Send" })).toBeNull();
     expect(screen.getByRole("button", { name: "Voice input" })).toBeEnabled();
+
+    // Tasks defaults back to Board when the floating layout flag is off.
+    await user.click(screen.getByRole("link", { name: "Tasks" }));
+    await settle();
+    expect(window.location.hash).toBe("#/tasks");
+    expect(
+      document
+        .querySelector('[data-slot="task-view-action"]')
+        ?.getAttribute("data-current-view")
+    ).toBe("board");
+    expect(screen.queryByTestId("tasks-inbox-view")).toBeNull();
+  });
+
+  it("falls back existing retired home desk opt-out users to the new default-on floating layout", async () => {
+    localStorage.setItem("comma.home.desk.v1", "0");
+    seedCommaSession();
+    scriptChat(app);
+    renderCommaApp();
+    await settle();
+
+    expect(screen.getByTestId("fp-greeting-column")).toBeVisible();
+    expect(screen.getByTestId("floating-router-button")).toBeVisible();
+    expect(screen.getByTestId("notifications-bell")).toBeVisible();
   });
 
   it("opens and sends to the workspace named by a Quick Chat Home link", async () => {
@@ -702,6 +806,8 @@ describe("CommaApp", () => {
     renderCommaApp();
     await settle();
 
+    await user.click(screen.getByTestId("floating-router-button"));
+    await settle();
     await user.type(
       screen.getByRole("textbox", { name: "AI prompt" }),
       "你好，第二条聊天测试"
@@ -914,15 +1020,16 @@ describe("CommaApp", () => {
         )
     ).toEqual([
       "Go to Comma assistant",
-      "Go to Inbox",
+      "Open Notifications",
       "Go to Tasks",
       "Go to Drive",
       "Go to Plugin",
+      "Open Comma",
       "Go to Settings",
       "Toggle left sidebar",
       "Toggle right sidebar",
     ]);
-    const inbox = within(actions).getByRole("option", { name: /Go to Inbox/ });
+    const inbox = within(actions).getByRole("option", { name: /Open Notifications/ });
     expect(
       Array.from(inbox.querySelectorAll("kbd"), (keycap) => keycap.textContent)
     ).toEqual(["G", "I"]);
@@ -937,19 +1044,19 @@ describe("CommaApp", () => {
 
     dispatchCommandPaletteShortcut();
     await settle();
-    await user.type(screen.getByRole("combobox", { name: "Search Comma" }), "inbox");
+    await user.type(screen.getByRole("combobox", { name: "Search Comma" }), "drive");
     await settle();
 
-    const inbox = screen.getByRole("option", { name: /Go to Inbox/ });
-    expect(screen.getAllByRole("option")).toEqual([inbox]);
-    expect(inbox).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByText("Inbox", { selector: "mark" })).toBeVisible();
+    const drive = screen.getByRole("option", { name: /Go to Drive/ });
+    expect(screen.getAllByRole("option")).toEqual([drive]);
+    expect(drive).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByText("Drive", { selector: "mark" })).toBeVisible();
 
     await user.keyboard("{Enter}");
     await settle();
 
     expect(screen.queryByRole("dialog", { name: "Search Comma" })).toBeNull();
-    expect(window.location.hash).toBe("#/inbox");
+    expect(window.location.hash).toBe("#/drive");
   });
 
   it("toggles the right sidebar from the palette", async () => {
@@ -1529,7 +1636,7 @@ describe("CommaApp", () => {
     renderCommaApp();
     await settle();
 
-    const homeBeforeSettings = screen.getByTestId("home-responsive-layout");
+    const homeBeforeSettings = screen.getByTestId("home-first-principles");
     const windowBar = screen.getByTestId("comma-window-bar");
     const sidebar = screen.getByRole("complementary", { name: "App sidebar" });
     const content = screen.getByRole("region", { name: "Content" });
@@ -1571,7 +1678,7 @@ describe("CommaApp", () => {
     expect(settingsDialog.closest("[inert]")).toBeNull();
     expect(settingsButton).toHaveAttribute("data-selected", "true");
     // Home keeps painting behind the modal rather than being swapped out.
-    expect(screen.getByTestId("home-responsive-layout")).toBe(homeBeforeSettings);
+    expect(screen.getByTestId("home-first-principles")).toBe(homeBeforeSettings);
     expect(homeBeforeSettings).toBeVisible();
     expect(homeBeforeSettings.closest("[inert]")).toBeNull();
 
@@ -1580,7 +1687,7 @@ describe("CommaApp", () => {
 
     expect(screen.queryByRole("dialog", { name: "Settings sections" })).toBeNull();
     expect(["", "#/"]).toContain(window.location.hash);
-    expect(screen.getByTestId("home-responsive-layout")).toBe(homeBeforeSettings);
+    expect(screen.getByTestId("home-first-principles")).toBe(homeBeforeSettings);
     expect(settingsButton).toHaveAttribute("data-selected", "false");
     expect(screen.getByRole("link", { name: "Home" })).toHaveAttribute(
       "aria-current",
@@ -1593,14 +1700,14 @@ describe("CommaApp", () => {
     renderCommaApp();
     await settle();
 
-    const home = screen.getByTestId("home-responsive-layout");
+    const home = screen.getByTestId("home-first-principles");
     expect(home).toBeVisible();
 
     fireEvent.keyDown(window, { code: "KeyG" });
     fireEvent.keyDown(window, { code: "KeyT" });
     await settle();
     expect(window.location.hash).toBe("#/tasks");
-    expect(home).toBe(screen.getByTestId("home-responsive-layout"));
+    expect(home).toBe(screen.getByTestId("home-first-principles"));
     // The browser skips the retained Home's rendering (jsdom does not render,
     // so it cannot say Home is unseen).
     const pausedHome = home.closest<HTMLElement>(
@@ -1612,7 +1719,7 @@ describe("CommaApp", () => {
     await user.click(screen.getByRole("link", { name: "Home" }));
     await settle();
     expect(window.location.hash).toBe("#/");
-    expect(screen.getByTestId("home-responsive-layout")).toBe(home);
+    expect(screen.getByTestId("home-first-principles")).toBe(home);
     expect(home).toBeVisible();
     expect(home.closest("[inert]")).toBeNull();
   });
@@ -1638,7 +1745,7 @@ describe("CommaApp", () => {
     window.location.hash = "#/";
     await settle();
 
-    expect(screen.getByTestId("home-responsive-layout")).toBeInTheDocument();
+    expect(screen.getByTestId("home-first-principles")).toBeInTheDocument();
     expect(tasks.retain).toHaveBeenCalled();
     expect(app.subscribed()).toContain("pluginNotices");
   });
@@ -1713,7 +1820,7 @@ describe("CommaApp", () => {
     renderCommaApp();
     await settle();
 
-    expect(screen.getByTestId("home-responsive-layout")).toBeInTheDocument();
+    expect(screen.getByTestId("home-first-principles")).toBeInTheDocument();
     // The rail opens the modal in place, so reach the routed form of Settings
     // the way a deep link does.
     await act(async () => {
@@ -1731,7 +1838,7 @@ describe("CommaApp", () => {
 
     expect(["", "#/"]).toContain(window.location.hash);
     expect(screen.queryByRole("dialog", { name: "Settings sections" })).toBeNull();
-    expect(screen.getByTestId("home-responsive-layout")).toBeVisible();
+    expect(screen.getByTestId("home-first-principles")).toBeVisible();
   });
 
   it("steps back and forward through the Settings pages the user opened", async () => {
@@ -1906,6 +2013,7 @@ describe("CommaApp", () => {
     const slot = screen.getByTestId("comma-sidebar-slot");
     const sidebar = screen.getByTestId("comma-sidebar");
     const content = screen.getByRole("region", { name: "Content" });
+    const outlet = screen.getByTestId("comma-route-outlet");
 
     expect(slot).toHaveAttribute("data-collapsed", "false");
     expect(sidebar).toHaveAttribute("data-collapsed", "false");
@@ -1914,9 +2022,10 @@ describe("CommaApp", () => {
       "--comma-sidebar-rail-width": "68px",
     });
     expect(content).toHaveAttribute("data-sidebar-collapsed", "false");
-    expect(content).toHaveClass("bg-main-panel-bg");
-    expect(content).not.toHaveClass("border-[0.5px]");
-    expect(content).not.toHaveClass("border-primary");
+    expect(content).toHaveClass("comma-content-split");
+    expect(outlet).toHaveClass("bg-main-panel-bg");
+    expect(outlet).not.toHaveClass("border-[0.5px]");
+    expect(outlet).not.toHaveClass("border-primary");
     expect(toggle).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByRole("button", { name: "Back" })).toBeInTheDocument();
 
@@ -2037,13 +2146,15 @@ describe("CommaApp", () => {
     const nav = within(sidebar).getByRole("navigation", { name: "Primary" });
     const links = within(nav).getAllByRole("link");
 
-    // The web reads the Workspace's Drive too, so its rail has Drive; People stays hidden until enabled in Debug.
+    // Inbox is merged into Tasks (as Inbox view); People stays hidden until enabled in Debug.
     expect(links).toHaveLength(6);
-    ["Home", "Inbox", "Tasks", "Drive", "Apps", "Plugins"].forEach((name, index) => {
-      expect(links[index]).toHaveAccessibleName(name);
-      expect(links[index]).toHaveAttribute("data-slot", "left-rail-item");
-      expect(links[index]).toHaveClass("comma-sidebar-link");
-    });
+    ["Home", "Notifications", "Tasks", "Drive", "Apps", "Plugins"].forEach(
+      (name, index) => {
+        expect(links[index]).toHaveAccessibleName(name);
+        expect(links[index]).toHaveAttribute("data-slot", "left-rail-item");
+        expect(links[index]).toHaveClass("comma-sidebar-link");
+      }
+    );
     expect(links.map((link) => link.getAttribute("href"))).toEqual([
       "#/",
       "#/inbox",
@@ -2070,7 +2181,7 @@ describe("CommaApp", () => {
     ]);
     expect(
       within(nav)
-        .getByRole("link", { name: "Inbox" })
+        .getByRole("link", { name: "Notifications" })
         .querySelector('[data-slot="left-rail-item-badge"]')
     ).toBeNull();
     expect(screen.queryByRole("link", { name: "Search" })).toBeNull();
@@ -2087,15 +2198,33 @@ describe("CommaApp", () => {
     expect(settingsButton).toHaveAttribute("data-selected", "false");
     expect(settingsButton.querySelector(".comma-user-avatar")).toHaveTextContent("PE");
 
+    // G then I pins the Notifications popover beside the rail, without leaving the page.
     fireEvent.keyDown(window, { code: "KeyG" });
     fireEvent.keyDown(window, { code: "KeyI" });
     await settle();
 
-    expect(window.location.hash).toBe("#/inbox");
-    expect(within(nav).getByRole("link", { name: "Inbox" })).toHaveAttribute(
-      "aria-current",
-      "page"
+    expect(screen.getByTestId("notifications-popover")).toHaveAttribute(
+      "data-mode",
+      "pinned"
     );
+    expect(["", "#/"]).toContain(window.location.hash);
+    expect(within(nav).getByRole("link", { name: "Notifications" })).toHaveAttribute(
+      "data-selected",
+      "true"
+    );
+    // Again closes it.
+    fireEvent.keyDown(window, { code: "KeyG" });
+    fireEvent.keyDown(window, { code: "KeyI" });
+    await settle();
+    expect(screen.getByTestId("notifications-popover")).toHaveAttribute(
+      "data-open",
+      "false"
+    );
+
+    fireEvent.keyDown(window, { code: "KeyG" });
+    fireEvent.keyDown(window, { code: "KeyD" });
+    await settle();
+    expect(window.location.hash).toBe("#/drive");
     expect(within(nav).getByRole("link", { name: "Home" })).not.toHaveAttribute(
       "aria-current"
     );
@@ -2103,19 +2232,19 @@ describe("CommaApp", () => {
     await user.click(settingsButton);
     await settle();
 
-    // The modal marks its rail item selected without taking the route: Inbox
+    // The modal marks its rail item selected without taking the route: Drive
     // is still the location behind it (the rail itself is hidden from the
     // accessibility tree for as long as the modal is open).
     expect(settingsButton).toHaveAttribute("data-selected", "true");
-    expect(window.location.hash).toBe("#/inbox");
-    expect(within(nav).queryByRole("link", { name: "Inbox" })).toBeNull();
-    expect(nav.querySelector('a[href="#/inbox"]')).toHaveAttribute(
+    expect(window.location.hash).toBe("#/drive");
+    expect(within(nav).queryByRole("link", { name: "Drive" })).toBeNull();
+    expect(sidebar.querySelector('a[href="#/drive"]')).toHaveAttribute(
       "aria-current",
       "page"
     );
   });
 
-  it("hosts history, the Chat Sidebar toggle, recent tasks and the search hint in the window bar", async () => {
+  it("hosts history, the Chat Sidebar toggle and the search hint in the window bar", async () => {
     seedCommaSession();
     const { container } = renderCommaApp();
     await settle();
@@ -2131,9 +2260,12 @@ describe("CommaApp", () => {
     expect(content).not.toContainElement(windowBar);
     // The web shell has no traffic lights, so history leads the row.
     expect(screen.queryByTestId("comma-native-window-controls")).toBeNull();
-    for (const name of ["Back", "Forward", "Recent tasks"]) {
+    for (const name of ["Back", "Forward"]) {
       expect(windowBar).toContainElement(screen.getByRole("button", { name }));
     }
+    expect(
+      within(windowBar).queryByRole("button", { name: "Recent tasks" })
+    ).toBeNull();
     expect(windowBar).toContainElement(chatToggle);
     expect(content).not.toContainElement(chatToggle);
     expect(chatToggle).toHaveClass("comma-chat-sidebar-toggle");
@@ -2155,7 +2287,7 @@ describe("CommaApp", () => {
     expect(window.location.hash).not.toBe("#/search");
   });
 
-  it("shows a circular unread badge on the Inbox tab when Inbox has unread items", async () => {
+  it("shows a circular unread badge on the Inbox rail item when Inbox has unread items", async () => {
     seedCommaSession();
     const productInbox = createProductInboxProjectionHarness({
       initial: productInboxResult(
@@ -2176,8 +2308,15 @@ describe("CommaApp", () => {
     await settle();
 
     const sidebar = screen.getByRole("complementary", { name: "App sidebar" });
-    const inbox = within(sidebar).getByRole("link", { name: "Inbox" });
-    expect(inbox.querySelector('[data-slot="left-rail-item-badge"]')).not.toBeNull();
+    const inboxLink = within(sidebar).getByRole("link", { name: "Notifications" });
+    expect(
+      inboxLink.querySelector('[data-slot="left-rail-item-badge"]')
+    ).toBeInTheDocument();
+    expect(
+      within(sidebar)
+        .getByRole("link", { name: "Tasks" })
+        .querySelector('[data-slot="left-rail-item-badge"]')
+    ).toBeNull();
     expect(
       within(sidebar)
         .getByRole("link", { name: "Home" })
@@ -2202,7 +2341,297 @@ describe("CommaApp", () => {
       );
     });
     await settle();
-    expect(inbox.querySelector('[data-slot="left-rail-item-badge"]')).toBeNull();
+    expect(inboxLink.querySelector('[data-slot="left-rail-item-badge"]')).toBeNull();
+  });
+
+  it("shows Notifications beside the rail on hover, pins it on a press and opens a Task's own page from it", async () => {
+    seedCommaSession();
+    const workspace = { groupId: "grp-notify", id: "wsp-notify", name: "Personal" };
+    const productInbox = createProductInboxProjectionHarness({
+      initial: productInboxResult(workspace, [
+        {
+          group_id: "grp-notify",
+          id: "cnv-review",
+          kind: "agent_task",
+          status: "needs_review",
+          title: "Review draft",
+          updated_at: 10,
+        },
+        {
+          group_id: "grp-notify",
+          id: "cnv-done",
+          kind: "agent_task",
+          status: "completed",
+          title: "Done task",
+          updated_at: 9,
+        },
+      ]),
+    });
+    renderCommaApp(productInbox.controller);
+    await settle();
+
+    // Nothing of the popover exists until it first opens.
+    expect(screen.queryByTestId("notifications-popover")).toBeNull();
+    const bell = screen.getByTestId("notifications-bell");
+
+    // Resting on the bell opens it; leaving both the bell and the popover closes it.
+    fireEvent.pointerEnter(bell);
+    await advance(200);
+    const popover = screen.getByTestId("notifications-popover");
+    expect(popover).toHaveAttribute("data-mode", "hover");
+    // The popover's header must never mark itself a native window drag region,
+    // or Electron steals pointer hit-testing and fires pointerleave on hover.
+    expect(popover.querySelector('[data-slot="content-header"]')).toHaveAttribute(
+      "data-window-drag-region",
+      "false"
+    );
+    expect(
+      within(popover).getByRole("heading", { name: "Notifications" })
+    ).toBeVisible();
+    fireEvent.pointerLeave(bell);
+    fireEvent.pointerEnter(popover);
+    await advance(200);
+    expect(popover).toHaveAttribute("data-mode", "hover");
+
+    // Opening a portaled header menu (Filter) holds the hover popover open
+    // even when the pointer leaves the popover onto the portaled menu, and
+    // dismissing the menu outside lets the hover popover close cleanly.
+    const filterTrigger = within(popover).getByTestId("inbox-filter-trigger");
+    await user.click(filterTrigger);
+    await settle();
+    expect(filterTrigger).toHaveAttribute("aria-expanded", "true");
+    fireEvent.pointerLeave(popover);
+    await advance(300);
+    expect(popover).toHaveAttribute("data-mode", "hover");
+    expect(popover).toHaveAttribute("data-open", "true");
+    await user.keyboard("{Escape}");
+    await advance(300);
+    expect(filterTrigger).toHaveAttribute("aria-expanded", "false");
+    expect(popover).toHaveAttribute("data-open", "false");
+
+    // Re-open on hover and verify ordinary pointerLeave still closes it.
+    fireEvent.pointerEnter(bell);
+    await advance(200);
+    expect(popover).toHaveAttribute("data-mode", "hover");
+    fireEvent.pointerLeave(bell);
+    fireEvent.pointerEnter(popover);
+    await advance(200);
+    fireEvent.pointerLeave(popover);
+    await advance(200);
+    expect(popover).toHaveAttribute("data-open", "false");
+
+    // A press pins it: leaving does not close it, and it renders no header close button.
+    await user.click(within(bell).getByRole("link", { name: "Notifications" }));
+    await settle();
+    expect(popover).toHaveAttribute("data-mode", "pinned");
+    expect(within(popover).queryByTestId("notifications-close")).toBeNull();
+    fireEvent.pointerLeave(bell);
+    await advance(400);
+    expect(popover).toHaveAttribute("data-mode", "pinned");
+    expect(within(popover).getByText("Done task")).toBeVisible();
+
+    // Unreads keeps only what still waits for the person.
+    await user.click(within(popover).getByRole("switch", { name: "Unreads" }));
+    await settle();
+    expect(within(popover).queryByText("Done task")).toBeNull();
+    expect(within(popover).getByText("Review draft")).toBeVisible();
+
+    // A Task's row opens its own page; a pinned popover stays for the next one.
+    await user.click(within(popover).getByRole("link", { name: "Review draft" }));
+    await settle();
+    expect(window.location.hash).toBe("#/tasks/wsp-notify/grp-notify/cnv-review");
+    expect(popover).toHaveAttribute("data-mode", "pinned");
+
+    // Escape on the bell that pinned it closes it.
+    await user.click(within(bell).getByRole("link", { name: "Notifications" }));
+    await settle();
+    expect(popover).toHaveAttribute("data-open", "false");
+    await user.click(within(bell).getByRole("link", { name: "Notifications" }));
+    await settle();
+    expect(popover).toHaveAttribute("data-mode", "pinned");
+    fireEvent.keyDown(within(bell).getByRole("link", { name: "Notifications" }), {
+      key: "Escape",
+    });
+    await settle();
+    expect(popover).toHaveAttribute("data-open", "false");
+    await user.click(within(bell).getByRole("link", { name: "Notifications" }));
+    await settle();
+    expect(popover).toHaveAttribute("data-mode", "pinned");
+
+    // A second press on the bell closes a pinned popover.
+    await user.click(within(bell).getByRole("link", { name: "Notifications" }));
+    await settle();
+    expect(popover).toHaveAttribute("data-open", "false");
+
+    // Clicking outside a pinned popover closes it.
+    await user.click(within(bell).getByRole("link", { name: "Notifications" }));
+    await settle();
+    expect(popover).toHaveAttribute("data-mode", "pinned");
+    await user.click(screen.getByRole("region", { name: "Content" }));
+    await settle();
+    expect(popover).toHaveAttribute("data-open", "false");
+
+    // Switching to another tab in the left rail closes a pinned popover.
+    await user.click(within(bell).getByRole("link", { name: "Notifications" }));
+    await settle();
+    expect(popover).toHaveAttribute("data-mode", "pinned");
+    await user.click(screen.getByRole("link", { name: "Drive" }));
+    await settle();
+    expect(window.location.hash).toBe("#/drive");
+    expect(popover).toHaveAttribute("data-open", "false");
+
+    // Switching to another tab via keyboard shortcut also closes a pinned popover.
+    fireEvent.keyDown(window, { code: "KeyG" });
+    fireEvent.keyDown(window, { code: "KeyI" });
+    await settle();
+    expect(popover).toHaveAttribute("data-mode", "pinned");
+    fireEvent.keyDown(window, { code: "KeyG" });
+    fireEvent.keyDown(window, { code: "KeyT" });
+    await settle();
+    expect(window.location.hash).toBe("#/tasks");
+    expect(popover).toHaveAttribute("data-open", "false");
+
+    // Opening a row from a hover popover closes the popover.
+    await user.click(screen.getByRole("link", { name: "Drive" }));
+    await settle();
+    fireEvent.pointerEnter(bell);
+    await advance(200);
+    expect(popover).toHaveAttribute("data-mode", "hover");
+    await user.click(within(popover).getByRole("link", { name: "Review draft" }));
+    await settle();
+    expect(window.location.hash).toBe("#/tasks/wsp-notify/grp-notify/cnv-review");
+    expect(popover).toHaveAttribute("data-open", "false");
+  });
+
+  it("keeps the floating bottom-right Router launcher and mini-window persistent across routes", async () => {
+    seedCommaSession();
+    scriptChat(app);
+    renderCommaApp();
+    await settle();
+
+    // Home renders left greeting + right decision desk (no inline Router column).
+    expect(screen.getByTestId("fp-greeting-column")).toBeVisible();
+    expect(screen.getByTestId("fp-greeting-title")).toBeVisible();
+    expect(screen.getByTestId("fp-deck-hemisphere")).toBeVisible();
+    expect(screen.queryByTestId("fp-router-hemisphere")).toBeNull();
+
+    const trigger = screen.getByTestId("floating-router-button");
+    const win = screen.getByTestId("floating-router-window");
+    // The launcher and the window are siblings: the window opens with
+    // opacity and transform only and never resizes the launcher.
+    expect(win.contains(trigger)).toBe(false);
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(win).toHaveAttribute("data-open", "false");
+
+    await user.click(trigger);
+    await settle();
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    expect(trigger.parentElement).toHaveAttribute("aria-hidden", "true");
+    expect(win).toHaveAttribute("data-open", "true");
+    expect(win).toHaveAttribute("data-expanded", "false");
+
+    await user.click(screen.getByTestId("floating-router-expand"));
+    expect(win).toHaveAttribute("data-expanded", "true");
+
+    // Navigate away to Tasks and Drive: the floating Router stays open and mounted.
+    await user.click(screen.getByRole("link", { name: "Tasks" }));
+    await settle();
+    expect(window.location.hash).toBe("#/tasks");
+    expect(screen.getByTestId("floating-router-window")).toBe(win);
+    expect(win).toHaveAttribute("data-open", "true");
+
+    await user.click(screen.getByRole("link", { name: "Drive" }));
+    await settle();
+    expect(window.location.hash).toBe("#/drive");
+    expect(screen.getByTestId("floating-router-window")).toBe(win);
+    expect(win).toHaveAttribute("data-open", "true");
+
+    // Collapse button tooltip advertises Esc; Escape closes the mini-window
+    // both from the underlying page and from inside it.
+    await user.hover(screen.getByTestId("floating-router-close"));
+    await advance(400);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(/Esc/);
+    await user.unhover(screen.getByTestId("floating-router-close"));
+
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    await settle();
+    expect(win).toHaveAttribute("data-open", "false");
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+
+    await user.click(trigger);
+    await settle();
+    expect(win).toHaveAttribute("data-open", "true");
+    fireEvent.keyDown(win, { key: "Escape" });
+    await settle();
+    expect(win).toHaveAttribute("data-open", "false");
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("opens and closes the floating Comma window with the Open Comma shortcut, from a composer too", async () => {
+    seedCommaSession();
+    scriptChat(app);
+    renderCommaApp();
+    await settle();
+
+    const win = screen.getByTestId("floating-router-window");
+    expect(win).toHaveAttribute("data-open", "false");
+
+    dispatchPrimaryChord("KeyJ");
+    await settle();
+    expect(win).toHaveAttribute("data-open", "true");
+
+    // The primary-modifier chord also runs while the Comma composer has focus.
+    const composer = await within(win).findByRole("textbox", { name: "AI prompt" });
+    composer.focus();
+    dispatchPrimaryChord("KeyJ", { target: composer });
+    await settle();
+    expect(win).toHaveAttribute("data-open", "false");
+  });
+
+  it("updates Tasks and Home daily to-dos in real time when a Task is created while the floating Router is open", async () => {
+    seedCommaSession();
+    const workspace = { groupId: "grp-live", id: "wsp-live", name: "Personal" };
+    const productInbox = createProductInboxProjectionHarness({
+      initial: productInboxResult(workspace, []),
+    });
+    renderCommaApp(productInbox.controller);
+    await settle();
+
+    // Open Tasks and expand the persistent floating Router over it.
+    await user.click(screen.getByRole("link", { name: "Tasks" }));
+    await settle();
+    await user.click(screen.getByTestId("floating-router-button"));
+    await settle();
+    expect(screen.getByTestId("floating-router-window")).toHaveAttribute(
+      "data-open",
+      "true"
+    );
+
+    // Emit a newly created Task from the workspace's live stream (as happens
+    // when Router spawns a Task): Tasks board updates immediately without reload.
+    productInbox.emit(
+      productInboxResult(workspace, [
+        {
+          group_id: workspace.groupId,
+          id: "conv-router-live",
+          kind: "agent_task",
+          status: "active",
+          title: "Draft Q4 launch notes",
+          updated_at: 1_765_073_000_000,
+        },
+      ])
+    );
+    await settle();
+
+    expect(await screen.findByText("Draft Q4 launch notes")).toBeInTheDocument();
+
+    // Returning to Home also shows the new running Task in the left daily to-dos.
+    await user.click(screen.getByRole("link", { name: "Home" }));
+    await settle();
+    const dailyTodos = await screen.findAllByTestId("fp-daily-todo-row");
+    expect(
+      dailyTodos.some((row) => row.textContent?.includes("Draft Q4 launch notes"))
+    ).toBe(true);
   });
 });
 
@@ -2504,7 +2933,10 @@ function dispatchCommandPaletteShortcut() {
   dispatchPrimaryChord("KeyK");
 }
 
-function dispatchPrimaryChord(code: string, { altKey = false } = {}) {
+function dispatchPrimaryChord(
+  code: string,
+  { altKey = false, target = window as Window | Element } = {}
+) {
   const platform = `${
     (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData
       ?.platform ?? ""
@@ -2513,7 +2945,7 @@ function dispatchPrimaryChord(code: string, { altKey = false } = {}) {
     platform.includes("mac") ||
     platform.includes("iphone") ||
     platform.includes("ipad");
-  fireEvent.keyDown(window, {
+  fireEvent.keyDown(target, {
     altKey,
     code,
     ctrlKey: !usesCommandAsPrimary,

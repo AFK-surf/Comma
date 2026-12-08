@@ -1,3 +1,4 @@
+import Std.Data.HashMap.Basic
 import VerifiedKernel.Session.Lifecycle
 
 namespace VerifiedKernel.Session.StorageDelta
@@ -46,6 +47,31 @@ def control (state : Term) : KernelM Term := do
   let projected := selected state controlFields
   return projected.put (b "async_tool_calls") (← calls state)
 
+def controlChanges (before after : Term) (all : Bool) : KernelM Term := do
+  let pairs ← controlFields.filterMapM (fun name => do
+    if name == "async_tool_calls" then
+      let beforeRaw := (← field before "async_tool_calls").default empty
+      let afterRaw := (← field after "async_tool_calls").default empty
+      let beforeRefs := (← field before "async_result_refs").default empty
+      let afterRefs := (← field after "async_result_refs").default empty
+      if !all && beforeRaw == afterRaw && beforeRefs == afterRefs then
+        return none
+      let afterCalls ← calls after
+      if all then
+        return some (b name, afterCalls)
+      let beforeCalls ← calls before
+      if beforeCalls != afterCalls then
+        return some (b name, afterCalls)
+      else
+        return none
+    else
+      let value := after.get (a name)
+      if all || before.get (a name) != value then
+        return some (b name, value)
+      else
+        return none)
+  return .map pairs
+
 def mapChanges (before after : Term) (all : Bool) : KernelM Term := do
   let pairs ← entries after
   return .map (pairs.filter (fun (key, value) => all || !before.has key || before.get key != value))
@@ -84,12 +110,23 @@ def captureDedupe (before after event : Term) : KernelM (List Term) := do
   return keys.map (fun key => Term.tuple [key, queueId])
 
 def queuePuts (before after : Term) (all : Bool) : KernelM Term := do
-  let previous ← normalizeQueue ((← field before "input_queue").default (list []))
   let current ← normalizeQueue ((← field after "input_queue").default (list []))
-  let rows ← current.filterM (fun row => do
-    if all then return true
+  if all then return list current
+  let previous ← normalizeQueue ((← field before "input_queue").default (list []))
+  let mut byInt : Std.HashMap Int Term := {}
+  let mut otherPrev : List (Term × Term) := []
+  for row in previous do
     let key ← queueItemId row
-    let old ← previous.findM? (fun old => return (← queueItemId old) == key)
+    match key with
+    | .integer k =>
+      if !byInt.contains k then byInt := byInt.insert k row
+    | _ => otherPrev := (key, row) :: otherPrev
+  otherPrev := otherPrev.reverse
+  let rows ← current.filterM (fun row => do
+    let key ← queueItemId row
+    let old := match key with
+      | .integer k => byInt.get? k
+      | _ => (otherPrev.find? (fun pair => pair.1 == key)).map Prod.snd
     return old != some row)
   return list rows
 
@@ -97,8 +134,18 @@ def queuePuts (before after : Term) (all : Bool) : KernelM Term := do
 def queueRemoves (before after : Term) : KernelM Term := do
   let previous ← normalizeQueue ((← field before "input_queue").default (list []))
   let current ← normalizeQueue ((← field after "input_queue").default (list []))
-  let keys ← current.mapM queueItemId
-  let removed ← previous.filterM (fun row => return !keys.contains (← queueItemId row))
+  let mut presentInt : Std.HashSet Int := {}
+  let mut presentOther : List Term := []
+  for row in current do
+    let key ← queueItemId row
+    match key with
+    | .integer k => presentInt := presentInt.insert k
+    | _ => presentOther := key :: presentOther
+  let removed ← previous.filterM (fun row => do
+    let key ← queueItemId row
+    return match key with
+      | .integer k => !presentInt.contains k
+      | _ => !presentOther.contains key)
   return list (← removed.mapM queueItemId)
 
 def records (state : Term) (afterSeq : Int) : KernelM Term := do
@@ -150,12 +197,11 @@ def committedView (state : Term) : KernelM Term := do
   write state [("input_dedupe", cache), ("context_provider_states", providers)]
 
 /-- This projection grants no authority to delete hot records or publish archives. -/
-def project (before after : Term) (all : Bool) (dedupeAdd : List Term) : KernelM Term := do
+def project (before after : Term) (all : Bool) (dedupeAdd : List Term) (archiveChanged : Bool := true) : KernelM Term := do
   let after ← withCompactedStates after
-  let beforeControl ← control before
-  let afterControl ← control after
-  let context := selected after contextFields
-  let context := if all || selected before contextFields != context then context else nil
+  let controlPut ← controlChanges before after all
+  let contextChanged := all || contextFields.any (fun name => before.get (a name) != after.get (a name))
+  let context := if contextChanged then selected after contextFields else nil
   let sources := (← field after "conversation_sources").default empty
   let previousSources := (← field before "conversation_sources").default empty
   let initialDedupe ← if all then do
@@ -165,14 +211,15 @@ def project (before after : Term) (all : Bool) (dedupeAdd : List Term) : KernelM
   let removed ← if all then pure (list []) else queueRemoves before after
   let baselineSeq ← field before "last_seq"
   let appended ← records after (if all then 0 else integerValue baselineSeq)
+  let archivesAdd ← if !all && !archiveChanged then pure (list []) else archiveAdds before after all
   return .map [(b "kind", if all then b "create" else b "update"),
     (b "columns", changed before after columnFields all),
-    (b "control_put", ← mapChanges beforeControl afterControl all),
+    (b "control_put", controlPut),
     (b "context", context), (b "inputs_put", ← queuePuts before after all),
     (b "inputs_remove", removed),
     (b "dedupe_add", list (initialDedupe ++ dedupeAdd)),
     (b "sources_put", ← mapChanges previousSources sources all),
     (b "records", appended),
-    (b "archives_add", ← archiveAdds before after all)]
+    (b "archives_add", archivesAdd)]
 
 end VerifiedKernel.Session.StorageDelta

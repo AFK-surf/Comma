@@ -1,4 +1,4 @@
-import { setHomeDeskEnabled } from "../components/home/homeDeskPreference";
+import { setFloatingLayoutEnabled } from "../components/home/floatingLayoutPreference";
 import userEvent from "@testing-library/user-event";
 import {
   chordKeybinding,
@@ -288,7 +288,7 @@ describe("authenticated session layout", () => {
   });
 
   afterEach(() => {
-    setHomeDeskEnabled(true);
+    setFloatingLayoutEnabled(true);
     localStorage.removeItem(commaClientSettingsStorageKey);
     vi.unstubAllGlobals();
     initializeCommaI18n(["en"]);
@@ -608,9 +608,9 @@ describe("authenticated session layout", () => {
     expect(routeErrors).toEqual([]);
   });
 
-  it("keeps Home rail folding live after a same-session lease remount", async () => {
-    // This test exercises the legacy 3-column Home rail folding opt-out.
-    setHomeDeskEnabled(false);
+  it("keeps the Two-Hemisphere Home deck narrow-folding live after a same-session lease remount", async () => {
+    // Opt out of the floating Router layout to exercise the embedded Two-Hemisphere Home.
+    setFloatingLayoutEnabled(false);
     const observers = new Set<ResizeObserverProbe>();
     class ResizeObserverProbe {
       targets = new Set<Element>();
@@ -652,10 +652,9 @@ describe("authenticated session layout", () => {
     );
     renderSessionApp(controller, router);
     await flush();
-    const original = screen.getByTestId("home-responsive-layout");
-    const route = original.closest(".comma-chat-route")!.parentElement!;
-    Object.defineProperty(route, "clientWidth", { value: 961 });
-    act(() => deliverResize(route));
+    const original = screen.getByTestId("home-first-principles");
+    Object.defineProperty(original, "clientWidth", { configurable: true, value: 780 });
+    act(() => deliverResize(original));
     expect(screen.getByTestId("home-tasks-rail")).toHaveAttribute(
       "data-folded",
       "true"
@@ -663,40 +662,38 @@ describe("authenticated session layout", () => {
 
     await act(() => controller.lifecycle.reconcile({ reason: "manual_retry" }));
     await flush();
-    const replacement = screen.getByTestId("home-responsive-layout");
+    const replacement = screen.getByTestId("home-first-principles");
     expect(replacement).not.toBe(original);
-    const replacementRoute = replacement.closest(".comma-chat-route")!.parentElement!;
-    Object.defineProperty(replacementRoute, "clientWidth", { value: 961 });
-    act(() => deliverResize(replacementRoute));
-    const greeting = screen.getByTestId("home-greet-rail");
-
-    // A preview does not commit the preference to React until pointer release.
-    // Its live geometry must reach the observer attached to the new Home tree.
-    act(() => {
-      replacement.style.setProperty("--comma-home-greet-preferred", "260px");
-      deliverResize(greeting);
+    Object.defineProperty(replacement, "clientWidth", {
+      configurable: true,
+      value: 780,
     });
+    act(() => deliverResize(replacement));
+    expect(screen.getByTestId("home-tasks-rail")).toHaveAttribute(
+      "data-folded",
+      "true"
+    );
+
+    Object.defineProperty(replacement, "clientWidth", {
+      configurable: true,
+      value: 1400,
+    });
+    act(() => deliverResize(replacement));
     expect(screen.getByTestId("home-tasks-rail")).toHaveAttribute(
       "data-folded",
       "false"
     );
-    act(() => {
-      replacement.style.setProperty("--comma-home-greet-preferred", "320px");
-      deliverResize(greeting);
-    });
-    expect(screen.getByTestId("home-tasks-rail")).toHaveAttribute(
-      "data-folded",
-      "true"
-    );
 
     // A paused Home can remount while Settings is open. The first measurement
-    // on return must replace the retained folds even when both rails now fit.
+    // on return must replace the retained fold state.
     await act(() => router.navigate({ to: "/settings" }));
     await act(() => controller.lifecycle.reconcile({ reason: "manual_retry" }));
     await flush();
-    const pausedHome = screen.getByTestId("home-responsive-layout");
-    const pausedRoute = pausedHome.closest(".comma-chat-route")!.parentElement!;
-    Object.defineProperty(pausedRoute, "clientWidth", { value: 1400 });
+    const pausedDesk = screen.getByTestId("home-first-principles");
+    Object.defineProperty(pausedDesk, "clientWidth", {
+      configurable: true,
+      value: 1400,
+    });
     await act(() => router.navigate({ to: "/" }));
     expect(screen.getByTestId("home-tasks-rail")).toHaveAttribute(
       "data-folded",

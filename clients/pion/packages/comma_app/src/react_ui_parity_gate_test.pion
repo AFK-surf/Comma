@@ -16,6 +16,7 @@ import "view"
 fn gate_page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0) -> ui::Tester {
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
+  router_in_home(m)
   let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=w, h=h, theme=comma_ui::ui_theme, platform=0)
   t.run_shown(600.0)
   t
@@ -103,6 +104,7 @@ test "parity gate: Mermaid's card offers Preview and Source (MarkdownStream), ne
   t.dispose()
   // (in Chinese its controls speak Chinese too: the chat hands Mermaid the app's locale)
   set_locale(comma_i18n::Locale::ZhCn)
+  router_in_home(m)
   let tz = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
   tz.run_shown(600.0)
   debug_assert(msg("markdown_preview") != "Preview" && gate_named(tz, msg("markdown_preview")).length() == 1 && gate_named(tz, "Preview").length() == 0, "Preview in Chinese:\n\{gate_dump(tz)}")
@@ -140,7 +142,8 @@ test "parity gate: a Task's header holds its title, Share and Show task details;
   for n in t.semantics() {
     let (x, y, w, h) = n.rect
     if x >= sx - 400.0 && (y + h / 2.0 - mid).abs() < 6.0 && w > 0.0 && (n.role == view::Role::Button || n.role == view::Role::Combobox || n.role == view::Role::Switch) {
-      if n.label != msg("task_share_button") && n.label != msg("task_panel_toggle") {
+      // (the Task's place among the board's and its arrows (TaskSequenceNavigator.tsx) are ConversationRoute's header too)
+      if n.label != msg("task_share_button") && n.label != msg("task_panel_toggle") && n.label != msg("task_sequence_next") && n.label != msg("task_sequence_previous") {
         others.push(n.label)
       }
     }
@@ -446,6 +449,7 @@ test "parity gate: the browser's code step verifies six figures once; its field 
   comma_ui::set_dark(Some(true))
   let d = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
   d.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::web_sign_in]))))
+  router_in_home(d)
   let td = ui::Tester::tree(fn(root : view::View) { app_root(root, d) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
   td.run_shown(600.0)
   let mut field_bg = -1L
@@ -522,7 +526,8 @@ test "parity gate: tall chat code blocks (>480px) reveal Expand (N lines) on hov
 }
 
 test "parity gate: ChatTaskPanel running popover has header + close X, survives live TasksLoaded, and auto-closes at 0 running" {
-  let m = comma_app_state::AppModel::new()
+  // (Home's dock holds the Tasks its chat made: ChatTaskDock's `useChatCreatedTasks`)
+  let m = comma_app_state::AppModel::new(chat=[comma_app_state::Message::{ id: "m-made", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::TaskCard("t-q4"), comma_app_state::Part::TaskCard("t-trip"), comma_app_state::Part::TaskCard("t-live-run")] }])
   let t = gate_page(m)
   t.tap_text("2 running")
   t.run_shown(300.0)
@@ -555,7 +560,7 @@ test "parity gate: ChatTaskPanel running popover has header + close X, survives 
   }
   m.act(comma_app_state::AppAction::TasksLoaded(done_tasks))
   t.run_shown(300.0)
-  debug_assert(!gate_shows(t, "Sync staging metrics") && t.query(view::Role::Button, label=msg("chat_dock_close")) is None, "0 running tasks auto-closes popover")
+  debug_assert(!gate_shows(t, title3) && t.query(view::Role::Button, label=msg("chat_dock_close")) is None, "0 running tasks auto-closes popover")
   t.dispose()
 }
 
@@ -609,7 +614,7 @@ test "parity gate: ChatTaskPanel focus strip opens task, +N opens attention popo
     mk("r-2", "Confirm staging budget", comma_app_state::TaskState::NeedsReview),
     mk("p-1", "Build client bundle", comma_app_state::TaskState::InProgress),
     mk("l-1", "Hourly health check", comma_app_state::TaskState::Loops),
-  ])
+  ], chat=[comma_app_state::Message::{ id: "m-made", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::TaskCard("p-1"), comma_app_state::Part::TaskCard("l-1")] }])
   let t = gate_page(m)
   // +1 button opens attention popover with both NeedsReview tasks
   let more_aria = msg("chat_dock_attention_more_aria", args=[("formattedCount", "2")])
@@ -643,7 +648,7 @@ test "parity gate: ChatTaskPanel focus strip opens task, +N opens attention popo
   // 2) Loops-only active tasks use chat_dock_active_loops_count ("1 Loop")
   let ml = comma_app_state::AppModel::new(tasks=[
     mk("l-only", "Nightly backup loop", comma_app_state::TaskState::Loops),
-  ])
+  ], chat=[comma_app_state::Message::{ id: "m-made", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::TaskCard("l-only")] }])
   let tl = gate_page(ml)
   debug_assert(gate_shows(tl, "1 Loop"), "loops-only dock pill shows 1 Loop: \{gate_words(tl).join(" | ")}")
   tl.dispose()

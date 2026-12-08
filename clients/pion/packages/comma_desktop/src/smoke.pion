@@ -233,7 +233,7 @@ pub fn smoke(w : World, url : String) -> Int {
             mark("chat_history_live")
             stage = 4
             send_at = ms_since(t0)
-            act(comma_app_state::AppAction::Send("hello there"))
+            act(comma_app_state::AppAction::SendTo("cnv_1", "hello there"))
           }
           None => ()
         }
@@ -298,7 +298,7 @@ pub fn smoke(w : World, url : String) -> Int {
         // Home's Router chat resolved: words sent at Home go to it.
         if core.home_chat().status == "ready" {
           stage = 21
-          act(comma_app_state::AppAction::Send("plan my week"))
+          act(comma_app_state::AppAction::SendTo("home", "plan my week"))
         }
       } else if stage == 21 {
         if said_in(signals::untracked(fn() { m.chat.get() }), "plan my week") && stub_report(w, url).contains("\"home_message\": \"plan my week\"") {

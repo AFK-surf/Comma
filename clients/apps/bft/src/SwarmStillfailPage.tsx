@@ -1,5 +1,6 @@
 import { Button } from "@comma/ui/components/Button";
 import { Dropdown } from "@comma/ui/components/dropdown";
+import { Toggle } from "@comma/ui/components/toggle";
 import { useEffect, useRef, useState } from "react";
 import type { BftSwarmStillfail } from "./api";
 import { CodeBlock, CopyButton, writeErrorMessage } from "./dialogs";
@@ -57,11 +58,11 @@ function taskState(task: StillfailTask): {
 }
 
 /**
- * An Agent Swarm's still.fail stations, each one still.fail workspace
- * connected through its Comma connect with a line this page gives: whether it
- * is connected now, and what still.fail's agents spent by person, of every
- * station or of one. Admins make a line, disconnect one station, or remove
- * them all.
+ * An Agent Swarm's Monoid: one card for the two things an admin does here,
+ * connecting the swarm's one Monoid workspace and choosing whether it is the
+ * swarm's Router, then its tasks and usage once it has connected. A swarm
+ * that connected several stations before sees them listed until an admin
+ * disconnects all but one.
  */
 export function SwarmStillfailPage({
   org,
@@ -75,173 +76,393 @@ export function SwarmStillfailPage({
   onRetry: () => void;
 }) {
   const api = useApi();
-  const { data, resource, stale } = useLastReady(first);
+  const { resource, stale } = useLastReady(first);
   const confirm = useConfirm();
   const [busy, setBusy] = useState(false);
   // The line made last, shown until the page is left: it is not given again.
   const [line, setLine] = useState<string | null>(null);
   const path = projectHref(org, project, "/stillfail");
 
-  const fail = (error: unknown) => {
-    setBusy(false);
-    showFlash({ kind: "error", text: writeErrorMessage(error) ?? "" }, path);
-    onRetry();
-  };
-
-  const makeLine = () => {
+  const run = (write: () => Promise<unknown>) => {
     setBusy(true);
-    api.stillfailLine(org, project).then((made) => {
-      setBusy(false);
-      setLine(made.line);
-    }, fail);
+    write().then(
+      () => {
+        setBusy(false);
+        onRetry();
+      },
+      (error: unknown) => {
+        setBusy(false);
+        showFlash({ kind: "error", text: writeErrorMessage(error) ?? "" }, path);
+        onRetry();
+      }
+    );
   };
 
-  const remove = () => {
-    setBusy(true);
-    api.removeStillfail(org, project).then(({ notice }) => {
-      setBusy(false);
-      setLine(null);
-      showFlash({ kind: "info", text: notice }, path);
-      onRetry();
-    }, fail);
-  };
+  const makeLine = () =>
+    run(() => api.stillfailLine(org, project).then((made) => setLine(made.line)));
 
-  const disconnect = (station: Station) =>
+  // A station that never connected goes without asking: nothing of it is lost.
+  const cancel = (station: Station) =>
+    run(() =>
+      api.removeStillfailStation(org, project, station.id).then(() => setLine(null))
+    );
+
+  const remakeLine = (station: Station) =>
+    run(() =>
+      api
+        .removeStillfailStation(org, project, station.id)
+        .then(() => api.stillfailLine(org, project))
+        .then((made) => setLine(made.line))
+    );
+
+  const removeAll = () =>
+    run(() => api.removeStillfail(org, project).then(() => setLine(null)));
+
+  const disconnect = (station: Station, router: boolean) =>
     confirm.ask({
       title: t.disconnectTitle,
-      description: t.disconnectBody(stationName(station)),
+      description: router
+        ? `${t.disconnectBody(stationName(station))} ${t.disconnectRouter}`
+        : t.disconnectBody(stationName(station)),
       confirmLabel: t.disconnect,
       action: () =>
-        api.removeStillfailStation(org, project, station.id).then(({ notice }) => {
-          showFlash({ kind: "info", text: notice }, path);
+        api.removeStillfailStation(org, project, station.id).then(() => {
+          setLine(null);
           onRetry();
         }),
     });
 
+  const setRouter = (station: Station, on: boolean) =>
+    confirm.ask({
+      title: on ? t.routerOnTitle : t.routerOffTitle,
+      description: on ? t.routerOnBody(stationName(station)) : t.routerOffBody,
+      confirmLabel: on ? t.routerOnConfirm : t.routerOffConfirm,
+      action: () =>
+        api
+          .setStillfailTakeover(
+            org,
+            project,
+            on ? { enabled: true, device_id: station.id } : { enabled: false }
+          )
+          .then(onRetry),
+    });
+
   return (
     <SettingsPage
-      description={data ? t.description(data.project.name) : undefined}
+      description={null}
       onRetry={onRetry}
       resource={resource}
       title={t.title}
       wide
     >
-      {(page) => (
-        <>
-          {stale ? <StaleNotice onRetry={onRetry} /> : null}
-          <Stations
-            busy={busy}
-            line={line}
-            manage={page.project.role === "admin"}
-            onDisconnect={disconnect}
-            onLine={makeLine}
-            onRemove={remove}
-            page={page}
-          />
-          <Tasks org={org} page={page} project={project} />
-          <Usage org={org} page={page} project={project} />
-          {confirm.dialog}
-        </>
-      )}
+      {(page) => {
+        const manage = page.project.role === "admin";
+        const [only] = page.stations;
+        const connected = page.stations.some(
+          (station) => station.connected_at !== null
+        );
+        return (
+          <div className="bft-stillfail-page">
+            {stale ? <StaleNotice onRetry={onRetry} /> : null}
+            {page.stations.length > 1 ? (
+              <LegacyStations
+                busy={busy}
+                manage={manage}
+                onDisconnect={(station) => disconnect(station, false)}
+                onRemoveAll={removeAll}
+                stations={page.stations}
+              />
+            ) : (
+              <MonoidCard
+                busy={busy}
+                line={line}
+                manage={manage}
+                onCancel={cancel}
+                onConnect={makeLine}
+                onDisconnect={disconnect}
+                onRefresh={onRetry}
+                onRemakeLine={remakeLine}
+                onRouter={setRouter}
+                station={only ?? null}
+                takeover={page.takeover}
+              />
+            )}
+            {connected ? (
+              <>
+                <Tasks org={org} page={page} project={project} />
+                <Usage org={org} page={page} project={project} />
+              </>
+            ) : null}
+            {confirm.dialog}
+          </div>
+        );
+      }}
     </SettingsPage>
   );
 }
 
-function Stations({
-  page,
+// While the card waits for a new station to connect, it reads the page again
+// this often, for at most `waitPolls` reads, only while the tab is visible:
+// one admin's tab, at most 120 bounded reads of the swarm's one Group.
+const waitPollMs = 5_000;
+const waitPolls = 120;
+
+function useWaitPoll(waiting: boolean, refresh: () => void) {
+  const latest = useRef(refresh);
+  latest.current = refresh;
+  useEffect(() => {
+    if (!waiting) return undefined;
+    let left = waitPolls;
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      left -= 1;
+      if (left <= 0) window.clearInterval(timer);
+      latest.current();
+    }, waitPollMs);
+    return () => window.clearInterval(timer);
+  }, [waiting]);
+}
+
+type CardState = "none" | "waiting" | "offline" | "update" | "online" | "router";
+
+function cardState(
+  station: Station | null,
+  takeover: BftSwarmStillfail["takeover"]
+): CardState {
+  if (!station) return "none";
+  if (station.connected_at === null && !station.connected) return "waiting";
+  if (takeover?.enabled && takeover.device_id === station.id)
+    return station.connected ? (takeover.ready ? "router" : "update") : "offline";
+  if (!station.connected) return "offline";
+  return takeover?.station_ready === false ? "update" : "online";
+}
+
+const badges: Record<
+  Exclude<CardState, "none" | "waiting">,
+  { label: string; tone?: "ok" | "warn" }
+> = {
+  online: { label: t.badgeOnline, tone: "ok" },
+  offline: { label: t.badgeOffline },
+  update: { label: t.badgeUpdate, tone: "warn" },
+  router: { label: t.badgeRouter, tone: "ok" },
+};
+
+/**
+ * The swarm's Monoid in one card: a button to connect it; the line to paste
+ * while it has not connected; then its name and state with Disconnect, and
+ * below a divider the switch that makes it the swarm's Router.
+ */
+function MonoidCard({
+  station,
+  takeover,
   manage,
   busy,
   line,
-  onLine,
-  onRemove,
+  onConnect,
+  onCancel,
+  onRemakeLine,
   onDisconnect,
+  onRouter,
+  onRefresh,
 }: {
-  page: BftSwarmStillfail;
+  station: Station | null;
+  takeover: BftSwarmStillfail["takeover"];
   manage: boolean;
   busy: boolean;
   line: string | null;
-  onLine: () => void;
-  onRemove: () => void;
-  onDisconnect: (station: Station) => void;
+  onConnect: () => void;
+  onCancel: (station: Station) => void;
+  onRemakeLine: (station: Station) => void;
+  onDisconnect: (station: Station, router: boolean) => void;
+  onRouter: (station: Station, on: boolean) => void;
+  onRefresh: () => void;
 }) {
-  const { stations } = page;
-  const hasOffline = stations.some(
-    (station) => !station.connected && station.connected_at !== null
-  );
+  const state = cardState(station, takeover);
+  useWaitPoll(state === "waiting" && manage, onRefresh);
+
+  if (state === "none" && line === null) {
+    return (
+      <section aria-label={t.title} className="bft-monoid-card">
+        <p className="bft-monoid-intro">{manage ? t.intro : t.introMember}</p>
+        {manage ? (
+          <div>
+            <Button hierarchy="primary" isDisabled={busy} onPress={onConnect} size="sm">
+              {t.connect}
+            </Button>
+          </div>
+        ) : null}
+      </section>
+    );
+  }
+
+  // A line just made shows at once, before the page lists its station.
+  if (state === "none" || state === "waiting" || !station) {
+    return (
+      <section aria-label={t.title} className="bft-monoid-card">
+        {manage && line !== null ? (
+          <>
+            <p className="bft-monoid-intro">{t.lineHint}</p>
+            <div className="bft-monoid-line">
+              <CodeBlock label={t.line} text={line} />
+              <CopyButton label={t.line} text={line} />
+            </div>
+          </>
+        ) : manage ? (
+          <p className="bft-monoid-intro">{t.lineLost}</p>
+        ) : null}
+        <div className="bft-monoid-row">
+          <output className="bft-status" data-tone="warn">
+            {t.waiting}
+          </output>
+          {manage && station ? (
+            <div className="bft-inline-actions">
+              {line === null ? (
+                <Button
+                  hierarchy="secondary-gray"
+                  isDisabled={busy}
+                  onPress={() => onRemakeLine(station)}
+                  size="xs"
+                >
+                  {t.newLine}
+                </Button>
+              ) : null}
+              <Button
+                hierarchy="tertiary-gray"
+                isDisabled={busy}
+                onPress={() => onCancel(station)}
+                size="xs"
+              >
+                {t.cancel}
+              </Button>
+            </div>
+          ) : null}
+        </div>
+      </section>
+    );
+  }
+
+  const router = takeover?.enabled === true && takeover.device_id === station.id;
+  const badge = badges[state];
+  const blocked = !router && (state === "offline" || state === "update");
+  const hint = router
+    ? state === "offline"
+      ? t.routerOffline
+      : state === "update"
+        ? t.routerUpdate
+        : t.routerHint
+    : state === "offline"
+      ? t.routerNeedsOnline
+      : state === "update"
+        ? t.routerUpdate
+        : t.routerHint;
 
   return (
+    <section aria-label={t.title} className="bft-monoid-card">
+      <div className="bft-monoid-row">
+        <div className="bft-monoid-identity">
+          <strong>{stationName(station)}</strong>
+          <span className="bft-status" data-tone={badge.tone}>
+            {badge.label}
+          </span>
+        </div>
+        {manage ? (
+          <Button
+            hierarchy="secondary-gray"
+            isDisabled={busy}
+            onPress={() => onDisconnect(station, router)}
+            size="xs"
+          >
+            {t.disconnect}
+          </Button>
+        ) : null}
+      </div>
+      <div className="bft-monoid-setting">
+        <div className="bft-monoid-setting-text">
+          <span className="bft-monoid-setting-label">{t.routerLabel}</span>
+          <span className="bft-monoid-setting-hint">{hint}</span>
+        </div>
+        <Toggle
+          aria-label={t.routerLabel}
+          checked={router}
+          disabled={!manage || busy || blocked}
+          onChange={() => onRouter(station, !router)}
+          size="sm"
+        />
+      </div>
+    </section>
+  );
+}
+
+/**
+ * The stations of a swarm that connected several before it took one Monoid
+ * workspace: each to disconnect, or all at once, until one is left.
+ */
+function LegacyStations({
+  stations,
+  manage,
+  busy,
+  onDisconnect,
+  onRemoveAll,
+}: {
+  stations: Station[];
+  manage: boolean;
+  busy: boolean;
+  onDisconnect: (station: Station) => void;
+  onRemoveAll: () => void;
+}) {
+  return (
     <FormSection title={t.stations}>
-      {stations.length === 0 ? (
-        <p className="bft-quiet bft-quiet-inline">
-          {manage ? t.noStations : t.noStationsMember}
-        </p>
-      ) : (
-        <table className="bft-table">
-          <thead>
-            <tr>
-              <th scope="col">{t.name}</th>
-              <th scope="col">{t.state}</th>
-              <th scope="col">{t.since}</th>
+      <p className="bft-quiet bft-quiet-inline">{t.severalStations(stations.length)}</p>
+      <table className="bft-table">
+        <thead>
+          <tr>
+            <th scope="col">{t.name}</th>
+            <th scope="col">{t.state}</th>
+            <th scope="col">{t.since}</th>
+            {manage ? (
+              <th className="bft-col-actions bft-stillfail-col-actions" scope="col">
+                <span className="bft-sr-only">{t.actions}</span>
+              </th>
+            ) : null}
+          </tr>
+        </thead>
+        <tbody>
+          {stations.map((station) => (
+            <tr key={station.id}>
+              <td>{stationName(station)}</td>
+              <td>{station.connected ? t.badgeOnline : t.badgeOffline}</td>
+              <td>
+                {station.connected_at
+                  ? formatRelative(new Date(station.connected_at).toISOString())
+                  : t.never}
+              </td>
               {manage ? (
-                <th className="bft-col-actions" scope="col">
-                  <span className="bft-sr-only">{t.actions}</span>
-                </th>
+                <td className="bft-col-actions bft-stillfail-col-actions">
+                  <Button
+                    aria-label={t.disconnectFor(stationName(station))}
+                    hierarchy="tertiary-gray"
+                    isDisabled={busy}
+                    onPress={() => onDisconnect(station)}
+                    size="xs"
+                  >
+                    {t.disconnect}
+                  </Button>
+                </td>
               ) : null}
             </tr>
-          </thead>
-          <tbody>
-            {stations.map((station) => (
-              <tr key={station.id}>
-                <td>{stationName(station)}</td>
-                <td>{station.connected ? t.connected : t.offline}</td>
-                <td>
-                  {station.connected_at
-                    ? formatRelative(new Date(station.connected_at).toISOString())
-                    : t.never}
-                </td>
-                {manage ? (
-                  <td className="bft-col-actions">
-                    <Button
-                      aria-label={t.disconnectFor(stationName(station))}
-                      hierarchy="tertiary-gray"
-                      isDisabled={busy}
-                      onPress={() => onDisconnect(station)}
-                      size="xs"
-                    >
-                      {t.disconnect}
-                    </Button>
-                  </td>
-                ) : null}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      )}
-      {hasOffline ? (
-        <p className="bft-quiet bft-quiet-inline">{t.offlineNotice}</p>
-      ) : null}
-      {manage && line !== null ? (
-        <div>
-          <p className="bft-quiet bft-quiet-inline">{t.lineHint}</p>
-          <CodeBlock label={t.line} text={line} />
-          <CopyButton label={t.line} text={line} />
-        </div>
-      ) : null}
+          ))}
+        </tbody>
+      </table>
       {manage ? (
         <div className="bft-inline-actions">
-          <button className="bft-btn" disabled={busy} onClick={onLine} type="button">
-            {busy ? t.working : t.addStation}
+          <button
+            className="bft-btn"
+            disabled={busy}
+            onClick={onRemoveAll}
+            type="button"
+          >
+            {t.remove}
           </button>
-          {stations.length > 1 ? (
-            <button
-              className="bft-btn"
-              disabled={busy}
-              onClick={onRemove}
-              type="button"
-            >
-              {t.remove}
-            </button>
-          ) : null}
         </div>
       ) : null}
     </FormSection>

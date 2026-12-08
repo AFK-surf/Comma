@@ -11,13 +11,7 @@ import "comma_icons"
 import "comma_protocol"
 import "json"
 import "signals"
-
-// A decision card's choices (an Agent request: allow or deny) and a page card's (open the page in the browser).
-let ALLOW : String = "allow"
-
-let DENY : String = "deny"
-
-let OPEN_PAGE : String = "open"
+import "ui"
 
 // The largest file Drive's preview reads as text (bytes): a larger one keeps its placeholder.
 let PREVIEW_MAX_BYTES : Int64 = 524288L
@@ -40,7 +34,15 @@ fn Bridge::areas_from_model(self : Bridge, route : comma_app_state::Route) -> Un
   let send = self.ports.dispatch
   let place = place_of(route)
   // (nothing opens before the workspace is known: the core has nowhere to open it)
-  if place == self.place_seen || self.workspace_seen == "" {
+  if self.workspace_seen == "" {
+    return
+  }
+  // (the floating Router opened on another page first: its chat opened then, as Home would)
+  if !self.home_opened && self.model.router_chat_shown() {
+    self.home_opened = true
+    send(comma_core::CoreCmd::OpenHomeChat)
+  }
+  if place == self.place_seen {
     return
   }
   self.place_seen = place
@@ -76,7 +78,27 @@ fn Bridge::home_from_core(self : Bridge) -> Unit {
   if !self.home_opened {
     return
   }
+  // (Retry from the notice that said it could not be read or was still being made: resolved again)
+  let retries = self.model.home_retries.get()
+  if retries != self.home_retries_seen {
+    self.home_retries_seen = retries
+    (self.ports.dispatch)(comma_core::CoreCmd::OpenHomeChat)
+  }
   let v = self.ports.core.home_chat()
+  // (where its resolution is, as RouteScreens.tsx's feedback says it; words sent before it was known given back to the
+  // composer as it fails: the core sends none of them)
+  if v.status != self.home_status_seen {
+    self.home_status_seen = v.status
+    self.model_do(comma_app_state::AppAction::HomeChatSaid(v.status))
+    if v.status == "ready" {
+      self.home_waiting.clear()
+    } else if v.status == "failed" && self.home_waiting.length() > 0 {
+      let words = self.home_waiting.join("\n\n")
+      self.home_waiting.clear()
+      self.model_do(comma_app_state::AppAction::HomeWordsReturned(words))
+      self.model_do(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::RestoreLastQuotes("home")))
+    }
+  }
   let _ = self.ports.signals.cards_version.get()
   let conv = v.conversation_id.unwrap_or("")
   let th = if conv == "" || v.chat.is_none() { thread_of(v.chat) } else { self.chat_with_cards(conv, self.home_refs) }
@@ -95,15 +117,27 @@ fn Bridge::home_from_core(self : Bridge) -> Unit {
     Some(c) => c.group_id
     None => ""
   }
-  let shown = self.model.route.get() == comma_app_state::Route::Home
+  // (Router Chat in front: the floating window open, else Home with the floating layout off)
+  let shown = self.model.router_chat_shown()
   self.watch_home((if shown && conv != "" { group } else { "" }), (if shown && group != "" { conv } else { "" }))
   if v.unread_count != self.home_unread_seen {
     self.home_unread_seen = v.unread_count
     self.model_do(comma_app_state::AppAction::RouterUnread(v.unread_count))
   }
-  // (Home shown: its unread replies are read, once for each newest reply)
+  // (Router Chat shown: mark read only on activation or real Router interaction (useMarkHomeRouterRead), never
+  // automatically for newly arriving unread while unattended; after a 503 failure, next interaction retries same id)
+  let interact_rev = signals::untracked(fn() { self.model.ui.router_interact_rev.get() })
+  let newly_shown = shown && !self.home_shown_seen
+  let interacted = shown && interact_rev != self.home_read_focus_req
+  self.home_shown_seen = shown
+  if interacted {
+    self.home_read_focus_req = interact_rev
+  }
+  if !shown {
+    self.home_read_for = ""
+  }
   let latest = v.latest_message_id.unwrap_or("")
-  if v.unread_count > 0L && latest != self.home_read_for && self.model.route.get() == comma_app_state::Route::Home {
+  if (newly_shown || interacted) && v.unread_count > 0L && (latest != self.home_read_for || v.read_error != None) {
     self.home_read_for = latest
     (self.ports.dispatch)(comma_core::CoreCmd::MarkHomeRead)
   }
@@ -119,7 +153,9 @@ fn Bridge::inbox_from_core(self : Bridge) -> Unit {
   for it in v.items {
     match state_of(it.task) {
       Some(st) => {
-        rows.push(task_item(it.task, st))
+        // (a row's second line is what its Agent last said (tasks.ts `latestAgentText`), never another's last message)
+        let row = task_item(it.task, st)
+        rows.push(if it.task.latest_agent_text.unwrap_or("").trim() == "" { comma_app_state::TaskItem::{ ..row, report: "" } } else { row })
         self.inbox_ids.set(it.task.id, it.id)
         if it.unread {
           unread.push(it.task.id)
@@ -128,7 +164,7 @@ fn Bridge::inbox_from_core(self : Bridge) -> Unit {
       None => ()
     }
   }
-  let feed = comma_app_state::InboxFeed::{ rows, unread, has_more: v.has_more, loading_more: v.loading_more }
+  let feed = comma_app_state::InboxFeed::{ rows, unread, has_more: v.has_more, loading_more: v.loading_more, more_error: v.more_error.unwrap_or("") }
   let same = match self.inbox_seen {
     Some(f) => f == feed
     None => false
@@ -245,7 +281,36 @@ fn attach(msgs : Array[comma_app_state::Message], id : String, part : comma_app_
 fn Bridge::chat_with_cards(self : Bridge, conv : String, refs : Map[String, CardRef]) -> Array[comma_app_state::Message] {
   let core = self.ports.core
   let view = core.chat_view(conv)
-  let msgs = thread_of(view)
+  let mut review_version : Int64 = 0L
+  for t in self.tasks_seen {
+    if t.id == conv {
+      review_version = t.review_version.unwrap_or(0L)
+      break
+    }
+  }
+  if review_version <= 0L {
+    for e in core.task_feed().entries {
+      if e.conversation_id == conv && e.review_version > 0L {
+        review_version = e.review_version
+        break
+      }
+    }
+  }
+  let mut collab_group = ""
+  let mut collab_task = ""
+  match core.extra().collabs {
+    Some(cs) => {
+      for c in cs {
+        if c.task_id == conv {
+          collab_group = c.group_id
+          collab_task = c.task_id
+          break
+        }
+      }
+    }
+    None => ()
+  }
+  let msgs = thread_of(view, review_version~, collab_group~, collab_task~)
   let group = match view {
     Some(v) => v.group_id
     None => ""
@@ -281,17 +346,7 @@ fn Bridge::chat_with_cards(self : Bridge, conv : String, refs : Map[String, Card
     }
     attach(msgs, d.message_id, part)
   }
-  if group != "" {
-    for r in cards.requests {
-      match request_card(group, conv, r) {
-        Some((card, ref_)) => {
-          refs.set(card.id(), ref_)
-          attach(msgs, r.source_message_id.unwrap_or(""), comma_app_state::Part::Card(card))
-        }
-        None => ()
-      }
-    }
-  }
+  self.attach_requests(msgs, group, conv, cards, refs)
   msgs
 }
 
@@ -380,73 +435,292 @@ fn ui_card(id : String, title : String, v : json::Json) -> Option[comma_app_stat
   }
 }
 
-fn choice(id : String, label : String, detail : String, recommended : Bool) -> comma_app_state::Choice {
-  comma_app_state::Choice::{ id, label, detail, recommended }
+// `PROVIDER_NAMES` (AgentRequestCard.tsx:46): the account names the cards show; others their id, capitalized.
+fn provider_name(provider : String) -> String {
+  match provider {
+    "github" => "GitHub"
+    "google" => "Google"
+    "linear" => "Linear"
+    "notion" => "Notion"
+    "slack" => "Slack"
+    "feishu" => "Feishu"
+    _ => if provider == "" { "" } else { upper_ascii(provider.slice(0, 1).to_string()) + provider.slice(1, provider.length()).to_string() }
+  }
 }
 
-// An Agent's request as a card in its chat (AgentRequestCard): a secret, a secret's named fields, an app's id and
-// secret or a pasted value filled in on the card, a sign-in finished on the provider's page, a phone or a plugin allowed
-// or denied, a location declined (this client cannot share one). None for one the card cannot offer (a sign-in with no
-// page and nothing to fill in).
-fn request_card(group : String, conv : String, r : comma_protocol::AgentRequest) -> Option[(comma_app_state::Card, CardRef)] {
+// `CLI_BRANDS` (AgentRequestCard.tsx:122): the brands of the command-line tools people log in to most.
+fn cli_brand(alias : String) -> String {
+  match alias {
+    "gh" => "github"
+    "lark" | "lark-cli" => "lark"
+    _ => ""
+  }
+}
+
+// An Agent's request as its card (AgentRequestCard): what it asks and how the server says it stands, with what the core
+// knows of the person's answer to it (on its way, refused) and, for a plugin, what the Plugins page's install is at.
+fn Bridge::request_card(self : Bridge, r : comma_protocol::AgentRequest, cards : comma_core::ChatCards) -> comma_app_state::AgentAsk {
   let id = "rq:" + r.id
-  match r.kind {
-    comma_protocol::AgentRequestKind::OAuth(provider, alias, reason, _, page, input) => {
-      let name = if alias != "" { alias } else { provider }
+  let base = match r.kind {
+    comma_protocol::AgentRequestKind::OAuth(provider, alias, reason, scopes, page, input) => {
+      let name = provider_name(provider)
+      // (`requestTitle`, AgentRequestCard.tsx:87; `requestMark` :128)
+      let (account, title, brand, icon) = if provider == "cli" {
+        (comma_app_state::AskAccount::AccountCli, comma_app::msg("agent_request_login_title", args=[("name", alias)]), cli_brand(alias), "GlobeIcon")
+      } else if provider == "secret" {
+        (comma_app_state::AskAccount::AccountSecret, comma_app::msg("agent_request_fill_title", args=[("name", r.label().unwrap_or(alias))]), alias, "SignInKeyIcon")
+      } else {
+        (comma_app_state::AskAccount::AccountProvider, comma_app::msg("agent_request_connect_title", args=[("name", name)]), provider, "GlobeIcon")
+      }
       let field = fn(n : String, label : String, secret : Bool, optional : Bool) {
         comma_app_state::RequestField::{ name: n, label, secret, optional }
       }
-      let fields : Array[comma_app_state::RequestField] = match input {
-        Some(comma_protocol::RequestInput::InputSecret(_)) => [field(comma_protocol::FILL_VALUE, name, true, false)]
-        Some(comma_protocol::RequestInput::InputPaste) => [field(comma_protocol::FILL_VALUE, name, false, false)]
+      let secret_name = match input {
+        Some(comma_protocol::RequestInput::InputSecret(Some(l))) | Some(comma_protocol::RequestInput::InputSecretFields(Some(l), _)) => l
+        _ => alias
+      }
+      let kind = match input {
+        Some(comma_protocol::RequestInput::InputSecret(_)) => comma_app_state::AskKind::AskFill([field(comma_protocol::FILL_VALUE, secret_name, true, false)], comma_app_state::AskFill::FillSecret)
         Some(comma_protocol::RequestInput::InputSecretFields(_, fs)) => {
           let out : Array[comma_app_state::RequestField] = []
           for f in fs {
             out.push(field(f.name, f.label, f.secret, f.optional))
           }
-          out
+          comma_app_state::AskKind::AskFill(out, comma_app_state::AskFill::FillSecret)
         }
+        Some(comma_protocol::RequestInput::InputPaste) =>
+        comma_app_state::AskKind::AskFill([field(comma_protocol::FILL_VALUE, comma_app::msg("agent_request_login_code"), false, false)], comma_app_state::AskFill::FillPaste)
         Some(comma_protocol::RequestInput::InputApp) =>
-        [
-          field(comma_protocol::APP_CLIENT_ID, comma_app::msg("agent_request_app_id"), false, false),
-          field(comma_protocol::APP_CLIENT_SECRET, comma_app::msg("agent_request_app_secret"), true, false),
-        ]
-        _ => []
+        comma_app_state::AskKind::AskFill(
+          [
+            field(comma_protocol::APP_CLIENT_ID, comma_app::msg("agent_request_app_id"), false, false),
+            field(comma_protocol::APP_CLIENT_SECRET, comma_app::msg("agent_request_app_secret"), true, false),
+          ],
+          comma_app_state::AskFill::FillApp,
+        )
+        Some(comma_protocol::RequestInput::InputDevice(code)) => comma_app_state::AskKind::AskPage(false, code)
+        // (a secret with no input on the card is filled in on Comma's own form, AgentRequestCard.tsx:803)
+        _ => comma_app_state::AskKind::AskPage(provider == "secret", "")
       }
-      if fields.length() > 0 {
-        Some((comma_app_state::Card::Request(id, comma_app::msg("agent_request_fill_title", args=[("name", name)]), reason, fields), CardRef::InputRef(group, conv, r.id)))
-      } else {
-        match page {
-          Some(u) =>
-          Some((
-            comma_app_state::Card::Question(id, comma_app::msg("agent_request_connect_title", args=[("name", name)]), [choice(OPEN_PAGE, comma_app::msg("agent_request_authorize"), reason, true)], comma_app_state::question_plain),
-            CardRef::PageRef(group, conv, r.id, u),
-          ))
-          None => None
-        }
+      comma_app_state::AgentAsk::{
+        ..comma_app_state::agent_ask(id, kind, title, reason=reason),
+        account,
+        brand,
+        icon,
+        name,
+        page: page.unwrap_or(""),
+        help: r.help_url().unwrap_or(""),
+        redirect: r.redirect_uri().unwrap_or(""),
+        // (`account`, AgentRequestCard.tsx:804: the alias when it names more than the provider; a CLI shows none)
+        alias: if provider != "cli" && alias != provider { alias } else { "" },
+        scopes: if provider == "cli" { [] } else { scopes },
+        connected: r.account().unwrap_or(""),
       }
     }
     comma_protocol::AgentRequestKind::Location(reason) =>
-    Some((comma_app_state::Card::Question(id, comma_app::msg("agent_request_location_title"), [choice(DENY, comma_app::msg("agent_request_decline"), reason, false)], comma_app_state::question_plain), CardRef::DecisionRef(group, conv, r.id)))
+    comma_app_state::AgentAsk::{ ..comma_app_state::agent_ask(id, comma_app_state::AskKind::AskLocation, comma_app::msg("agent_request_location_title"), reason=reason), icon: "MapPinIcon" }
     comma_protocol::AgentRequestKind::Phone(title, target, _) => {
       let phone = if title != "" { title } else { target }
-      Some((
-        comma_app_state::Card::Question(id, comma_app::msg("agent_request_phone_title", args=[("phone", phone)]), [
-          choice(ALLOW, comma_app::msg("agent_request_phone_allow"), "", true),
-          choice(DENY, comma_app::msg("agent_request_phone_deny"), "", false),
-        ], comma_app_state::question_plain),
-        CardRef::DecisionRef(group, conv, r.id),
-      ))
+      comma_app_state::AgentAsk::{
+        ..comma_app_state::agent_ask(id, comma_app_state::AskKind::AskPhone(target.starts_with("simulator:")), comma_app::msg("agent_request_phone_title", args=[("phone", phone)])),
+        icon: "PhoneDynamicIslandIcon",
+        name: phone,
+      }
     }
-    comma_protocol::AgentRequestKind::PluginInstall(_, name, reason, _) =>
-    Some((
-      comma_app_state::Card::Question(id, comma_app::msg("agent_request_plugin_title", args=[("name", name)]), [
-        choice(ALLOW, comma_app::msg("agent_request_phone_allow"), reason, true),
-        choice(DENY, comma_app::msg("agent_request_phone_deny"), "", false),
-      ], comma_app_state::question_plain),
-      CardRef::DecisionRef(group, conv, r.id),
-    ))
+    comma_protocol::AgentRequestKind::PluginInstall(plugin, name, reason, workspace) => {
+      // (the Plugins page's install of it, while the catalog shown is that workspace's: PluginRequestCard `row`)
+      let view = self.ports.core.plugins()
+      let mut activity = "idle"
+      let mut brand = r.plugin_brand().unwrap_or("")
+      if view.workspace_id == Some(workspace) {
+        for row in view.plugins {
+          if row.plugin.id == plugin {
+            activity = row.activity
+            if brand == "" {
+              brand = row.plugin.brand.unwrap_or("")
+            }
+          }
+        }
+      }
+      // (an install by a scan: its code's step and link, as the Plugins page's scan dialog shows them)
+      let scan = match self.ports.core.plugin_install() {
+        Some(i) if i.kind == "scan" && i.plugin == plugin && view.workspace_id == Some(workspace) => Some((i.step, i.url))
+        _ => None
+      }
+      comma_app_state::AgentAsk::{
+        ..comma_app_state::agent_ask(id, comma_app_state::AskKind::AskPlugin(plugin, workspace), comma_app::msg("agent_request_plugin_title", args=[("name", name)]), reason=reason),
+        brand: if brand == "" { plugin } else { brand },
+        icon: "PuzzleIcon",
+        name,
+        activity,
+        scan,
+      }
+    }
   }
+  let mut failure = ""
+  for f in cards.request_failures {
+    if f.0 == r.id {
+      failure = f.1
+    }
+  }
+  comma_app_state::AgentAsk::{
+    ..base,
+    status: r.status,
+    outcome: r.outcome.unwrap_or(""),
+    expires_at: r.expires_at,
+    busy: cards.requests_busy.contains(r.id),
+    failure,
+  }
+}
+
+// Each request's card in the reply that owns it, after its text (`groupAgentRequestsByAnchor`): the Agent's first reply
+// after the message its turn served. One still asked whose reply has not come is the newest turn's: a message of the
+// Agent's own at the thread's end. A finished one whose turn is not among the messages shows nowhere.
+fn Bridge::attach_requests(self : Bridge, msgs : Array[comma_app_state::Message], group : String, conv : String, cards : comma_core::ChatCards, refs : Map[String, CardRef]) -> Unit {
+  if self.ask_install != "" || self.ask_watch != "" {
+    self.ask_installs()
+  }
+  if group == "" || cards.requests.length() == 0 {
+    return
+  }
+  let shown : Array[(String, Bool)] = []
+  for m in msgs {
+    // (a reply still streaming is no message yet: the card does not jump into it and out again)
+    if !m.id.starts_with("draft:") {
+      shown.push((m.id, m.from != ""))
+    }
+  }
+  // (a request that waits with a deadline: the model is told the clock its countdown starts from, a second at most
+  // behind: told once per sync, nothing each frame)
+  for r in cards.requests {
+    if r.pending() && r.expires_at.is_some() {
+      let now = self.ports.core.now_ms()
+      if now > 0L && signals::untracked(fn() { self.model.asks_now.get() }) != now {
+        self.model_do(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskClock(now)))
+      }
+      break
+    }
+  }
+  let tail : Array[comma_app_state::Part] = []
+  for x in comma_protocol::anchor_agent_requests(cards.requests, shown) {
+    let card = comma_app_state::Card::Agent(self.request_card(x.0, cards))
+    refs.set(card.id(), CardRef::AskRef(group, conv, x.0.id))
+    match x.1 {
+      Some(reply) => attach(msgs, reply, comma_app_state::Part::Card(card))
+      None => tail.push(comma_app_state::Part::Card(card))
+    }
+  }
+  if tail.length() > 0 {
+    let at = if msgs.length() > 0 { msgs[msgs.length() - 1].at_ms } else { 0L }
+    msgs.push(comma_app_state::Message::{ id: "card:requests", from: "Comma", at_ms: at, parts: tail })
+  }
+}
+
+// The install a request's card asked for, carried out once the catalog lists the plugin (one the catalog does not
+// hold is dropped); then followed until it is over.
+fn Bridge::ask_installs(self : Bridge) -> Unit {
+  let view = self.ports.core.plugins()
+  if !view.loaded {
+    return
+  }
+  let activity = fn(id : String) -> Option[String] {
+    for row in view.plugins {
+      if row.plugin.id == id {
+        return Some(row.activity)
+      }
+    }
+    None
+  }
+  if self.ask_install != "" {
+    let id = self.ask_install
+    self.ask_install = ""
+    match activity(id) {
+      Some(_) => {
+        self.ask_watch = id
+        self.set_plugin(id, true)
+        return
+      }
+      None => ()
+    }
+  }
+  if self.ask_watch != "" && activity(self.ask_watch).unwrap_or("idle") == "idle" {
+    self.ask_watch = ""
+  }
+}
+
+// What an Agent request's card asks of the host (`Effect::Ask`), by the request its card stands for.
+fn Bridge::ask_effect(self : Bridge, fx : comma_app_state::AskFx) -> Unit {
+  let send = self.ports.dispatch
+  let request = fn(id : String) -> Option[(String, String, String)] {
+    match self.card_ref(id) {
+      Some(CardRef::AskRef(group, conv, req)) => Some((group, conv, req))
+      _ => None
+    }
+  }
+  match fx {
+    comma_app_state::AskFx::Decline(id) =>
+    match request(id) {
+      Some((group, conv, req)) => send(comma_core::CoreCmd::DeclineRequest(group, conv, req))
+      None => ()
+    }
+    comma_app_state::AskFx::Decide(id, approved) =>
+    match request(id) {
+      Some((group, conv, req)) => send(comma_core::CoreCmd::DecideRequest(group, conv, req, approved))
+      None => ()
+    }
+    comma_app_state::AskFx::Fill(id, values) =>
+    match request(id) {
+      Some((group, conv, req)) => send(comma_core::CoreCmd::SubmitRequest(group, conv, req, values.to_imm()))
+      None => ()
+    }
+    comma_app_state::AskFx::OpenPage(page, copy) => {
+      if copy != "" {
+        ui::clipboard_set(copy)
+      }
+      (self.ports.open_url)(page)
+    }
+    comma_app_state::AskFx::Locate(id, always) =>
+    match self.locate {
+      Some(ask) => ask(id, always)
+      // (a host with no way to read its position says so at once: nothing is waited on)
+      None => self.model_do(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskLocated(id, always, comma_app_state::AskPosition::PositionUnavailable)))
+    }
+    // (`always` also turns on Settings' Share location where the client has it: this one keeps no such setting yet)
+    comma_app_state::AskFx::ShareLocation(id, latitude, longitude, accuracy, _always) =>
+    match request(id) {
+      Some((group, conv, req)) => send(comma_core::CoreCmd::ShareRequestLocation(group, conv, req, latitude, longitude, accuracy))
+      None => ()
+    }
+    // (the Plugins page's install, of the workspace worked in: a request of another workspace's plugin is added there)
+    comma_app_state::AskFx::Install(plugin, workspace) =>
+    if self.ports.core.current_workspace() == Some(workspace) {
+      // (the catalog may never have been read: no Plugins page was shown. It is read, and the install goes once it
+      // lists the plugin: `Bridge::ask_installs`)
+      self.plugins_opened = true
+      send(comma_core::CoreCmd::OpenPlugins)
+      self.ask_install = plugin
+      self.ask_installs()
+    }
+    // (its scan let go, as the scan dialog's Cancel: a plugin the scan already installed stays)
+    comma_app_state::AskFx::CancelInstall(plugin, workspace) =>
+    if self.ports.core.current_workspace() == Some(workspace) {
+      send(comma_core::CoreCmd::CancelPluginInstall(plugin))
+    }
+  }
+}
+
+///|
+/// The host's way to read this device's position for a location request (the card, whether always): it answers with
+/// `Bridge::located`. A host that gives none has none, and the card says so.
+pub fn Bridge::on_locate(self : Bridge, ask : (String, Bool) -> Unit) -> Unit {
+  self.locate = Some(ask)
+}
+
+///|
+/// The host's answer to `on_locate` for the card `id`.
+pub fn Bridge::located(self : Bridge, id : String, always : Bool, at : comma_app_state::AskPosition) -> Unit {
+  self.model_do(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskLocated(id, always, at)))
+  self.sync()
 }
 
 // What became of the open chat's cards as the core knows it: an answered question, a request no longer pending.
@@ -486,6 +760,10 @@ fn Bridge::marks_of(self : Bridge, conv : String, refs : Map[String, CardRef]) -
       }
       // Its answer refused: the card open again with what was sent (its picks, its Other words), its images kept
       // under the card for the answer sent again (QuestionCard.tsx `failed`, conversationChannel.ts:1295).
+      comma_core::CardState::Replaced =>
+        marks.push(comma_app_state::CardMark::{ id: q.card.message_id, state: comma_app_state::CardState::{ ..comma_app_state::card_state_blank(), answer: comma_app_state::CardAnswer::Replaced } })
+      comma_core::CardState::Replied =>
+        marks.push(comma_app_state::CardMark::{ id: q.card.message_id, state: comma_app_state::CardState::{ ..comma_app_state::card_state_blank(), answer: comma_app_state::CardAnswer::Replied } })
       comma_core::CardState::AnswerFailed(_) => {
         let (pick, picks, other_on, other) = match self.ports.core.card_answer_sent(q.card.message_id) {
           Some(a) =>
@@ -500,23 +778,6 @@ fn Bridge::marks_of(self : Bridge, conv : String, refs : Map[String, CardRef]) -
         marks.push(comma_app_state::CardMark::{ id: q.card.message_id, state })
       }
       _ => ()
-    }
-  }
-  for r in cards.requests {
-    if !r.pending() {
-      let id = "rq:" + r.id
-      let outcome = r.outcome.unwrap_or("")
-      let done = r.status == "completed" && outcome != "declined" && outcome != "denied"
-      let answer = match refs.get(id) {
-        Some(CardRef::InputRef(_, _, _)) => if done { comma_app_state::CardAnswer::Sent } else { comma_app_state::CardAnswer::Skipped }
-        Some(CardRef::PageRef(_, _, _, _)) => if done { comma_app_state::CardAnswer::Picked(OPEN_PAGE) } else { comma_app_state::CardAnswer::Skipped }
-        _ => if done { comma_app_state::CardAnswer::Picked(ALLOW) } else { comma_app_state::CardAnswer::Skipped }
-      }
-      let pick = match answer {
-        comma_app_state::CardAnswer::Picked(p) => p
-        _ => ""
-      }
-      marks.push(comma_app_state::CardMark::{ id, state: comma_app_state::CardState::{ ..comma_app_state::card_state_blank(), pick: pick, answer: answer } })
     }
   }
   marks
@@ -613,7 +874,7 @@ pub fn drive_listing(v : comma_core::DriveView, text : Map[String, String]) -> (
   let spaces : Array[comma_app_state::DriveSpace] = []
   for sp in v.spaces {
     let name = if sp.name != "" { sp.name } else { comma_app::msg("drive_task_files_space") }
-    spaces.push(comma_app_state::DriveSpace::{ id: sp.id, name, remote: sp.remote, synced: sp.remote })
+    spaces.push(comma_app_state::DriveSpace::{ id: sp.id, name, remote: sp.remote, synced: sp.remote, writable: sp.writable })
   }
   let files : Array[comma_app_state::DriveFile] = []
   let folders : Map[String, Bool] = Map::new()
@@ -692,6 +953,9 @@ fn Bridge::drive_from_core(self : Bridge) -> Unit {
   }
   let (spaces, files) = drive_listing(v, self.drive_text)
   self.model_do(comma_app_state::AppAction::DriveLoaded(spaces, files))
+  // (whether the listing is still read, why it failed, whether the server cut it short: the page says so, never an
+  // empty folder for what could not be read)
+  self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveStatus(comma_app_state::DriveLoad::{ loading: v.loading, error: v.error.unwrap_or(""), truncated: v.truncated })))
 }
 
 // A file previewed: a Markdown or code file's text read (once, until the listing says it changed), the bytes of one
@@ -769,8 +1033,10 @@ pub fn plugin_rows(v : comma_core::PluginsView) -> Array[comma_app_state::Plugin
   for row in v.plugins {
     let p = row.plugin
     let tools : Array[String] = []
+    let mcp_ids : Array[String] = []
     for r in p.mcps {
       tools.push(r.name)
+      mcp_ids.push(r.id)
     }
     let skills : Array[String] = []
     for r in p.skills {
@@ -793,10 +1059,16 @@ pub fn plugin_rows(v : comma_core::PluginsView) -> Array[comma_app_state::Plugin
       category: p.category,
       status,
       tools,
+      mcp_ids,
       skills,
       stations: p.stations,
       tool_groups: p.tool_groups,
       locked: p.locked,
+      // (a line shown for the member to copy is no credential of theirs: PluginsRoute.tsx:313)
+      credential: match p.credential_setup {
+        Some(c) if c.format != "show" => c.label
+        _ => ""
+      },
     })
   }
   out
@@ -823,19 +1095,33 @@ pub fn plugins_feed(v : comma_core::PluginsView) -> comma_app_state::PluginsFeed
   comma_app_state::PluginsFeed::{ load, acting }
 }
 
+fn reauthorized_connection_name(connection : String) -> String {
+  match connection {
+    "gmail-composio" => "Gmail"
+    "googlecalendar-composio" => "Google Calendar"
+    "googledrive-composio" => "Google Drive"
+    "slack-composio" => "Slack"
+    _ => ""
+  }
+}
+
 // What an install or an uninstall ended with, as PluginNotices says it (pluginInstall.tsx:115 `sayNotice`, :70
 // `reasonDescription`): the toast's title and its words.
-fn plugin_notice_words(n : comma_core::PluginNotice) -> (String, String) {
+fn plugin_notice_words(n : comma_core::PluginNotice, _plugins : Array[comma_core::PluginRow]) -> (String, String) {
   match n.kind {
-    "install_failed" => (comma_app::msg("plugins_install_failed"), match n.reason {
-      "busy" => comma_app::msg("plugins_error_busy")
-      "not_configured" => comma_app::msg("plugins_error_not_configured")
-      "forbidden" => comma_app::msg("plugins_error_forbidden")
-      "not_found" => comma_app::msg("plugins_error_not_found")
-      "unavailable" => comma_app::msg("plugins_error_unavailable")
-      "credential_rejected" => comma_app::msg("plugins_credentials_rejected")
-      _ => comma_app::msg("plugins_error_generic")
-    })
+    "reauthorized" => {
+      let name = reauthorized_connection_name(n.message)
+      if name != "" {
+        (comma_app::msg("plugins_reauthorized_named", args=[("name", name)]), "")
+      } else {
+        (comma_app::msg("plugins_reauthorized"), "")
+      }
+    }
+    "install_failed" => (comma_app::msg("plugins_install_failed"), comma_app::plugin_failure_words(n.reason))
+    "reauthorize_failed" => (comma_app::msg("plugins_reauthorize_failed"), comma_app::plugin_failure_words(n.reason))
+    // (PluginStations.tsx:47, PluginToolGroups.tsx:42)
+    "station_disconnect_failed" => (comma_app::msg("plugins_station_disconnect_failed", args=[("name", if n.message == "" { comma_app::msg("plugins_station_unnamed") } else { n.message })]), "")
+    "tool_group_save_failed" => (comma_app::msg("plugins_tool_group_save_failed", args=[("name", n.message)]), "")
     "install_timed_out" => (comma_app::msg("plugins_install_request_timed_out"), "")
     "authorization_timed_out" => (comma_app::msg("plugins_install_authorization_timed_out"), "")
     "not_personal" => (comma_app::msg("plugins_personal_source_not_personal"), "")
@@ -843,9 +1129,15 @@ fn plugin_notice_words(n : comma_core::PluginNotice) -> (String, String) {
   }
 }
 
-// Plugins, or Settings (whose Plugins page installs too), shown: the pages an install is started from.
+// Plugins, Settings (whose Plugins page installs too), or Desktop Onboarding's Connect Apps step shown:
+// the pages an install is started from (keeps OAuth completion polling active).
 fn Bridge::plugins_in_view(self : Bridge) -> Bool {
-  self.model.settings.get().is_some() || place_of(self.model.route.get()) == "plugins"
+  let onboarding_apps = match self.model.more.onboarding.get() {
+    Some(o) => o.phase == comma_app_state::OnboardingPhase::Conversation && o.card == Some("apps")
+    None => false
+  }
+  // (an install a request's card started is followed from the chat, as the Plugins page follows its own)
+  self.model.settings.get().is_some() || place_of(self.model.route.get()) == "plugins" || onboarding_apps || self.ask_watch != "" || self.ask_install != ""
 }
 
 fn Bridge::plugins_from_core(self : Bridge) -> Unit {
@@ -865,8 +1157,9 @@ fn Bridge::plugins_from_core(self : Bridge) -> Unit {
   let v = core.plugins()
   self.model_do(comma_app_state::AppAction::PluginsFed(plugin_rows(v), plugins_feed(v)))
   for n in core.take_plugin_notices() {
-    let (title, words) = plugin_notice_words(n)
-    self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(title, words, comma_app_state::NoticeTone::NoticeFailed)))
+    let (title, words) = plugin_notice_words(n, v.plugins)
+    let tone = if n.kind == "reauthorized" { comma_app_state::NoticeTone::NoticeDone } else { comma_app_state::NoticeTone::NoticeFailed }
+    self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(title, words, tone)))
   }
   // (the workspace's MCP servers: Plugins' MCPs tab)
   let servers : Array[comma_app_state::McpServerItem] = []
@@ -900,7 +1193,12 @@ fn Bridge::set_plugin(self : Bridge, id : String, on : Bool) -> Unit {
 fn Bridge::new_task_from_core(self : Bridge) -> Unit {
   let core = self.ports.core
   let draft = signals::untracked(fn() { self.model.new_task.get() })
-  let open = draft is Some(_)
+  let split_inline = match signals::untracked(fn() { self.model.route.get() }) {
+    comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, _, None) =>
+      signals::untracked(fn() { self.model.split.selected.get() }) is None
+    _ => false
+  }
+  let open = draft is Some(_) || split_inline
   if open && !self.new_task_open {
     self.new_task_open = true
     (self.ports.dispatch)(comma_core::CoreCmd::ReadTaskModels)
@@ -927,6 +1225,12 @@ fn Bridge::new_task_from_core(self : Bridge) -> Unit {
       }
     None => ()
   }
+  if signals::untracked(fn() { self.model.split.inline_stage.get() }) == comma_app_state::NewTaskStage::NewTaskStarting {
+    let key = signals::untracked(fn() { self.model.split.inline_draft_key.get() })
+    if key != "" {
+      self.start_told(key, false)
+    }
+  }
   for p in signals::untracked(fn() { self.model.new_task_pending.get() }) {
     if !p.failed {
       self.start_told(p.key, false)
@@ -937,10 +1241,58 @@ fn Bridge::new_task_from_core(self : Bridge) -> Unit {
 // (what the core says of the Task under `key`, told the model once it is made or refused)
 fn Bridge::start_told(self : Bridge, key : String, asking : Bool) -> Unit {
   match self.ports.core.started_task(key) {
-    Some(comma_core::StartState::Started(_, conv)) => self.model_do(comma_app_state::AppAction::NewTaskStarted(key, conv))
+    Some(comma_core::StartState::Started(group, conv)) => {
+      let split_key = signals::untracked(fn() { self.model.split.inline_draft_key.get() })
+      if split_key != "" && split_key == key {
+        self.model_do(comma_app_state::AppAction::TasksSplit(comma_app_state::TasksSplitAct::InlineStarted(key, group, conv)))
+      } else {
+        self.model_do(comma_app_state::AppAction::NewTaskStarted(key, conv))
+      }
+    }
     Some(comma_core::StartState::StartFailed(code, detail)) =>
       self.model_do(comma_app_state::AppAction::NewTaskFailed(key, if asking { if detail != "" { detail } else { comma_app::msg("task_requests_failed") } } else { start_refusal_words(code, detail) }))
     _ => ()
+  }
+}
+
+// People's Task together as the core knows it: made (it opens), or refused with the words People says
+// (startFailure.ts: never a server's code).
+fn Bridge::people_together_from_core(self : Bridge) -> Unit {
+  match signals::untracked(fn() { self.model.together.get() }) {
+    Some(d) =>
+      if d.stage == comma_app_state::TogetherStage::TogetherStarting {
+        match self.ports.core.started_task(d.key) {
+          Some(comma_core::StartState::Started(_, conv)) => self.model_do(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherStarted(d.key, conv)))
+          Some(comma_core::StartState::StartFailed(code, detail)) => self.model_do(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherFailed(d.key, together_refusal_words(code, detail))))
+          _ => ()
+        }
+      }
+    None => ()
+  }
+}
+
+///|
+/// Why a Task together did not start, in words (startFailure.ts:34): the daily invite limit, a billing refusal's reason,
+/// already started (409), what was given (400), else that it could not start.
+pub fn together_refusal_words(code : String, detail : String) -> String {
+  if code == "invite_daily_limit_reached" {
+    comma_app::msg("people_start_failed_invite_daily_limit")
+  } else if comma_core::start_billing_refusal(code) {
+    if detail == "insufficient_credits" || code == "budget_exhausted" {
+      comma_app::msg("people_start_failed_credits")
+    } else if detail == "account_inactive" {
+      comma_app::msg("people_start_failed_account_inactive")
+    } else if detail == "missing_account" {
+      comma_app::msg("people_start_failed_account_missing")
+    } else {
+      comma_app::msg("people_start_failed_billing_unavailable")
+    }
+  } else if code == "conflict" || code == "http_409" {
+    comma_app::msg("people_start_failed_started")
+  } else if code == "http_400" {
+    comma_app::msg("people_start_failed_input")
+  } else {
+    comma_app::msg("people_start_failed")
   }
 }
 
@@ -962,6 +1314,8 @@ fn start_refusal_words(code : String, detail : String) -> String {
     } else {
       comma_app::msg("station_task_create_billing_unavailable")
     }
+  } else if code == "github_not_connected" {
+    comma_app::msg("coding_github_not_connected")
   } else if code == "rate_limited" || code == "http_429" {
     comma_app::msg("station_task_create_rate_limited")
   } else {

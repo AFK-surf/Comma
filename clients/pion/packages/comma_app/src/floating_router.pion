@@ -1,0 +1,389 @@
+// The floating Comma Router (packages/app router-floating/FloatingRouterChat.tsx, styles/router-floating.css): over
+// the route's bottom-right corner on every signed-in page, a quiet 44px launcher and, in the same corner, Router Chat
+// in a window of its own (420 × 620 compact, 740 × 860 expanded, kept inside the route `--router-edge-inset` from each
+// side). The two are siblings. The window opens and closes by opacity and transform only (no size, corner or blur in
+// motion), switches its size at once, and makes Router Chat (Home's thread, its questions, cards and requests, the
+// composer with its mentions, dictation and queued sends) only the first time it opens: nothing of it at a cold start.
+
+import "comma_app_state"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (router-floating.css `--router-edge-inset`: spacing-xl from the route's edges)
+let router_edge_inset : Double = comma_tokens::space_xl
+
+// (`.comma-router-popover-header`: 44 high; its buttons (`.comma-router-header-btn`) 28 square, the mark's box 18)
+let router_header_height : Double = 44.0
+
+let router_header_button : Double = 28.0
+
+// (`.comma-router-fab-badge`: 18 high, `padding 0 5px`, 11px semibold tabular, `top: -3px; right: -3px`)
+let router_badge_side : Double = 18.0
+
+///|
+/// How far the floating Router's corner sits from the window's right edge: the content panel's `xs` inset and the Chat
+/// Sidebar while it is open beside the route (AppLayout.tsx: the floating layer is the route outlet's, not the frame's).
+pub fn router_corner_right(m : comma_app_state::AppModel) -> Double {
+  comma_tokens::space_xs + (if m.right_sidebar_open.get() { m.clamped_sidebar_width() } else { 0.0 })
+}
+
+///|
+/// The route outlet's room the floating Router lives in: its width, and its height under the window bar.
+pub fn router_room(m : comma_app_state::AppModel) -> (Double, Double) {
+  let (_w, h) = m.window.get()
+  (m.route_width(), h - comma_app_state::window_bar_height - comma_tokens::space_xs)
+}
+
+///|
+/// The floating Router's window size now (compact or expanded, inside the route).
+pub fn router_window_now(m : comma_app_state::AppModel) -> (Double, Double) {
+  let (rw, rh) = router_room(m)
+  comma_app_state::router_window_size(m.router_expanded(), rw, rh, router_edge_inset)
+}
+
+///|
+/// Whether what is modal over the app covers the floating Router now (the command palette, New task, Settings): it
+/// floats under them in the React app; here it steps aside while they show.
+pub fn router_covered(m : comma_app_state::AppModel) -> Bool {
+  m.palette.get() != None || m.new_task.get() != None || m.settings.get() != None
+}
+
+///|
+/// The floating Router in `f`'s layer while the floating layout is on: the launcher and the window over the route's
+/// bottom-right corner, taking presses only where they are.
+pub fn floating_router(f : Frame) -> Unit {
+  let m = f.model
+  let l = f.layer.node()
+  l.show(fn() { m.floating_router_on() }, fn(holder : view::View) -> Unit {
+    // (each read once for all its parts, so a change of the model's signals reaches a handful of readers here;
+    // when the window is closed only the bottom-right launcher is shown, so avoid subscribing to route width until open;
+    // remember the last clamped open size so closing from expanded or a narrow route never snaps to 420×620 on frame 1)
+    let open = holder.memo_by(fn() { m.router_open() }, fn(a, b) { a == b })
+    let covered = holder.memo_by(fn() { router_covered(m) }, fn(a, b) { a == b })
+    let last_size : signals::Ref[(Double, Double)] = signals::ref_new(comma_app_state::router_compact_size)
+    let size = holder.memo_by(fn() {
+      if open() {
+        let (_, _, lw, lh) = l.rect()
+        let (rw, rh) = if lw > 0.0 && lh > 0.0 {
+          let right = router_corner_right(m)
+          let left = if m.rail_shown() { comma_app_state::left_rail_width } else { comma_tokens::space_xs }
+          (lw - left - right, lh - comma_app_state::window_bar_height - comma_tokens::space_xs)
+        } else {
+          router_room(m)
+        }
+        let s = comma_app_state::router_window_size(m.router_expanded(), rw, rh, router_edge_inset)
+        last_size.v = s
+        s
+      } else {
+        last_size.v
+      }
+    }, fn(a, b) { a == b })
+    let r = RouterLive::{ open, covered, size }
+    let clear = router_eased(holder, fn() { !covered() }, comma_tokens::ms_state_change, comma_tokens::ease_surface_smooth_out, comma_tokens::ms_state_change, comma_tokens::ease_surface_smooth_out)
+    let _ = holder.alpha(view::Live::By(fn() { clear.shown(holder) })).hides(view::Live::By(covered))
+    // (the route outlet's rectangle: under the window bar, its right edge the content panel's (less the Chat Sidebar))
+    let _ = holder
+    .over(view::Live::Is(true))
+    .points(view::Live::Is(false))
+    .padding(view::Live::By(fn() {
+      let right = router_corner_right(m)
+      let left = if open() {
+        let (w, _h) = m.window.get()
+        let l = w - right - m.route_width()
+        if l < 0.0 { 0.0 } else { l }
+      } else {
+        0.0
+      }
+      (left, comma_app_state::window_bar_height, right, comma_tokens::space_xs)
+    }))
+    let _ = holder.box(fn(area : view::View) -> Unit {
+      let _ = area.fill().points(view::Live::Is(false))
+      router_launcher(area, f, r)
+      router_window(area, f, r)
+    })
+  })
+}
+
+// (the floating Router's state as its parts read it: open, covered by what is modal, the window's size)
+struct RouterLive {
+  open : () -> Bool
+  covered : () -> Bool
+  size : () -> (Double, Double)
+}
+
+// (an eased 0..1 that is where `on` says from the start, going `in_ms` up and `out_ms` down on `ease`: the
+// launcher's and the window's own transitions, never played as they are made)
+fn router_eased(v : view::View, on : () -> Bool, in_ms : Double, in_ease : comma_tokens::Bezier, out_ms : Double, out_ease : comma_tokens::Bezier) -> comma_ui::Eased {
+  let e = comma_ui::Eased::new(if signals::untracked(on) { 1.0 } else { 0.0 })
+  v.reacts(on, fn(now : Bool) -> Unit {
+    if now {
+      e.go(v, 1.0, in_ms, in_ease)
+    } else {
+      e.go(v, 0.0, out_ms, out_ease)
+    }
+  }, at_start=false)
+  e
+}
+
+// The launcher (`.comma-router-trigger-host`, `.comma-router-trigger`): a fixed 44px circle `xl` from the route's
+// corner, popup-primary (dark: popup-secondary) on a 1px border-primary ring (18% text-primary into it under the
+// pointer: only its colours change, no motion), shadow-lg with a 1px hairline under it (dark: shadow-xl), the product
+// mark 20 across; gone (opacity, no presses) while the window is open. Its tooltip names it with its shortcut (⌘J /
+// Ctrl+J); its badge counts the Router's unread replies.
+fn router_launcher(area : view::View, f : Frame, r : RouterLive) -> Unit {
+  let m = f.model
+  let fab = comma_app_state::router_fab_size
+  let _ = area.box(fn(host : view::View) -> Unit {
+    // (`.comma-router-trigger-host`: opacity over `--router-open-duration` on the open ease, `--router-close-duration`
+    // as the window opens over it)
+    let seen = router_eased(host, fn() { !(r.open)() }, comma_tokens::ms_spatial_move, comma_tokens::ease_surface_smooth_out, comma_tokens::ms_state_change, comma_tokens::ease_surface_smooth_out)
+    let _ = host
+    .over(view::Live::Is(true), edges=(None, None, Some(router_edge_inset), Some(router_edge_inset)))
+    .width(view::Live::Is(Some(fab)))
+    .height(view::Live::Is(Some(fab)))
+    .points(view::Live::By(fn() { !(r.open)() && !(r.covered)() }))
+    // (read out and pressed only while the window is closed: `aria-hidden`, `inert`)
+    .hides(view::Live::By(r.open))
+    .alpha(view::Live::By(fn() { seen.shown(host) }))
+    let label = fn() {
+      let n = m.router_unread.get()
+      let name = comma_app_state::ASSISTANT_BRAND_NAME
+      if n > 0L && !(r.open)() {
+        msg("router_chat_open_unread", args=[("count", n.to_string()), ("name", name)])
+      } else {
+        msg("router_chat_open", args=[("name", name)])
+      }
+    }
+    let button = plain_button(host, label, fn() {
+      if !signals::untracked(r.open) {
+        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+      }
+    }, fn(b : view::View) {
+      let _ = b.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=label(), expanded=(r.open)())) }))
+      comma_ui::face(b, fn() { fab / 2.0 }, fn() {
+        let c = comma_ui::colors()
+        if comma_ui::is_dark() { c.bg_popup_secondary } else { c.bg_popup_primary }
+      }, edge=fn() {
+        let c = comma_ui::colors()
+        let hovered = b.pointed() && ui::pointing() == ui::Pointing::Mouse
+        (comma_tokens::border_width_default, if hovered { comma_ui::mix(c.text_primary, 0.18, c.border_primary) } else { c.border_primary })
+      }, shadow=fn() {
+        if comma_ui::is_dark() {
+          comma_tokens::shadow_dark_xl()
+        } else {
+          let hair = comma_tokens::ShadowLayer::{ x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: comma_ui::alpha(comma_ui::colors().text_primary, 0.06) }
+          let out = comma_tokens::shadow_lg()
+          out.push(hair)
+          out
+        }
+      })
+      b.switch_by(fn() { !(r.open)() && router_typing(m) }, fn(slot : view::View, busy : Bool) -> Unit {
+        if busy {
+          let _ = comma_logo_animation_node(slot, comma_tokens::space_2xl, fn() { comma_ui::colors().text_primary })
+        } else {
+          let _ = comma_ui::product_mark_node(slot, side=comma_tokens::space_2xl, ink=fn() { comma_ui::colors().text_primary }, label="")
+        }
+      })
+    })
+    comma_ui::tooltip_node(f.layer, button, label, side=view::Side::Left, shortcut_by=fn() {
+      comma_app_state::binding_caps(comma_app_state::binding_in(signals::untracked(fn() { m.shortcut_table() }), comma_app_state::Shortcut::ToggleCommaChat), m.platform)
+    })
+    // (restore focus to the launcher when the floating window closes without a modal covering it: A08)
+    host.reacts(r.open, fn(now : Bool) -> Unit {
+      if !now && !signals::untracked(r.covered) {
+        let _ = button.ask_focus()
+      }
+    }, at_start=false)
+    // (`.comma-router-fab-badge`: on the top-trailing rim, brand-solid with a 2px main-panel ring and shadow-xs, white
+    // 11px semibold tabular digits (99+ past 99); fading out over the close duration as it goes, its last count kept)
+    let shown_count : signals::Ref[Int64] = signals::ref_new(0L)
+    let badge_on = fn() { m.router_unread.get() > 0L && !(r.open)() }
+    let _ = host.box(fn(badge : view::View) -> Unit {
+      let lit = router_eased(badge, badge_on, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+      let _ = badge
+      .over(view::Live::Is(true), edges=(None, Some(-3.0), Some(-3.0), None))
+      .height(view::Live::Is(Some(router_badge_side)))
+      .min_width(view::Live::Is(Some(router_badge_side)))
+      .padding(view::Live::Is((5.0, 0.0, 5.0, 0.0)))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .points(view::Live::Is(false))
+      .alpha(view::Live::By(fn() { lit.shown(badge) }))
+      comma_ui::face(badge, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_brand_solid }, shadow=fn() {
+        let ring = comma_tokens::ShadowLayer::{ x: 0.0, y: 0.0, blur: 0.0, spread: 2.0, color: comma_ui::colors().main_panel_bg }
+        let out = [ring]
+        for s in comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) {
+          out.push(s)
+        }
+        out
+      })
+      let _ = words_node(badge, fn() {
+        let n = m.router_unread.get()
+        if n > 0L {
+          shown_count.v = n
+        }
+        comma_app_state::router_badge_text(shown_count.v)
+      }, role_of(11.0, 11.0, tracking=-0.01), fn() { comma_ui::colors().text_white }, weight=comma_tokens::weight_semibold)
+    })
+  })
+}
+
+// The window (`.comma-router-shell`): `xl` from the route's corner, its fixed size (compact or expanded, at once),
+// 1px border-primary, rounded 2xl, main-panel ground, shadow-2xl (dark: 3xl), clipped; closed it is transparent and
+// 8px low at 0.98 from its bottom-right corner, taking no press; opening over `--motion-duration-spatial-move` on
+// surface-smooth-out, closing over `--motion-duration-state-change` ease-out; its ground whole before its words show.
+fn router_window(area : view::View, f : Frame, r : RouterLive) -> Unit {
+  let m = f.model
+  let open = r.open
+  // (Router Chat made the first time the window opens, then kept: FloatingRouterChat.tsx `hasMountedPanel`)
+  let mounted = signals::signal(signals::untracked(open))
+  area.reacts(open, fn(on : Bool) -> Unit {
+    if on && !signals::untracked(fn() { mounted.get() }) {
+      mounted.set(true)
+    }
+  })
+  let _ = area.box(fn(shell : view::View) -> Unit {
+    let e = router_eased(shell, open, comma_tokens::ms_spatial_move, comma_tokens::ease_surface_smooth_out, comma_tokens::ms_state_change, css_ease_out)
+    let _ = shell
+    .over(view::Live::Is(true), edges=(None, None, Some(router_edge_inset), Some(router_edge_inset)))
+    .width(view::Live::By(fn() { Some((r.size)().0) }))
+    .height(view::Live::By(fn() { Some((r.size)().1) }))
+    .points(view::Live::By(fn() { open() && !(r.covered)() }))
+    // (closed: read out by nothing and pressed by nothing (`aria-hidden`, `inert`))
+    .hides(view::Live::By(fn() { !open() }))
+    .alpha(view::Live::By(fn() { comma_ui::ground_share(e.shown(shell)) }))
+    .scale(view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { 0.98 + 0.02 * e.shown(shell) } }), about=view::Pivot::At(1.0, 1.0))
+    .offset(view::Live::By(fn() { if ui::reduced_motion() { (0.0, 0.0) } else { (0.0, 8.0 * (1.0 - e.shown(shell))) } }))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=msg("router_floating_title"))) }))
+    .on_press(fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterInteract)) })
+    comma_ui::face(shell, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().main_panel_bg }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_2xl, comma_tokens::shadow_dark_3xl) })
+    // (`.comma-router-window-stage`: the header over the conversation, clipped to the window's corner; made the first
+    // time the window opens, so a cold start keeps only the empty shell and zero header buttons/tooltips)
+    let _ = shell.box(fn(stage : view::View) -> Unit {
+      let _ = stage
+      .fill()
+      .radius(view::Live::Is(comma_tokens::radius_2xl))
+      .clips(view::Live::Is(true))
+      .alpha(view::Live::By(fn() { comma_ui::words_share(e.shown(shell)) }))
+      let moving = stage.memo_by(fn() { e.shown(shell) < 0.99 }, fn(a, b) { a == b })
+      stage.show(fn() { mounted.get() }, fn(content : view::View) -> Unit {
+        let _ = content.fill()
+        router_header(content, f)
+        let _ = content.box(fn(body : view::View) -> Unit {
+          let _ = body.fill()
+          chat_floating.provide_by(body, fn() { true })
+          chat_in_motion.provide_by(body, moving)
+          home_chat_column(body, f, [], true, narrow=fn() { true }, focus_when=open)
+        })
+      }, at_once=true)
+    })
+    // (its 1px border-primary over what it holds)
+    let _ = shell.box(fn(ring : view::View) -> Unit {
+      let _ = ring
+      .over(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .radius(view::Live::Is(comma_tokens::radius_2xl))
+      .edge(view::Live::By(fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }))
+    })
+  })
+}
+
+// (whether the Home Router is currently thinking or streaming a reply: A03/A05)
+fn router_typing(m : comma_app_state::AppModel) -> Bool {
+  match chat_live_of(m, "home") {
+    Some(l) => {
+      let active = match l.status { Some(p) => p.state == "active" && !p.loop_wake; None => false }
+      let running = match l.activity { Some(a) => a.status == "running"; None => false }
+      active || running
+    }
+    None => false
+  }
+}
+
+// (CSS's `ease-out`)
+let css_ease_out : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.0, y1: 0.0, x2: 0.58, y2: 1.0 }
+
+// The window's header (`.comma-router-popover-header`): 44 high, `padding 0 md 0 lg`, a 0.5px border-primary rule
+// under it on main-panel-bg; the product mark 16 in an 18 box and Comma Router (sm medium primary, one line) `sm`
+// apart; Expand window (Expand45, Compact window with Minimize45 once expanded) and Minimize (Minus, its tooltip with
+// Esc) `xxs` apart.
+fn router_header(stage : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let _ = stage.box(fn(h : view::View) -> Unit {
+    let _ = h
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_md))
+    .height(view::Live::Is(Some(router_header_height)))
+    .shrink(view::Live::Is(0.0))
+    .padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_md, 0.0)))
+    .ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+    let _ = h.box(fn(rule : view::View) -> Unit {
+      let _ = rule
+      .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0)))
+      .height(view::Live::Is(Some(comma_tokens::border_width_0_5)))
+      .points(view::Live::Is(false))
+      .ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+    })
+    let _ = h.box(fn(id : view::View) -> Unit {
+      let _ = id.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = id.box(fn(mark : view::View) -> Unit {
+        let _ = mark.width(view::Live::Is(Some(18.0))).height(view::Live::Is(Some(18.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        mark.switch_by(fn() { m.router_open() && router_typing(m) }, fn(slot : view::View, busy : Bool) -> Unit {
+          if busy {
+            let _ = comma_logo_animation_node(slot, comma_tokens::space_xl, fn() { comma_ui::colors().text_primary })
+          } else {
+            let _ = comma_ui::product_mark_node(slot, side=comma_tokens::space_xl, ink=fn() { comma_ui::colors().text_primary }, label="")
+          }
+        })
+      })
+      let _ = id.box(fn(t : view::View) -> Unit {
+        let _ = t.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = words_node(t, fn() { msg("router_floating_title") }, comma_tokens::type_scale_text_sm, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+      })
+    })
+    let _ = h.box(fn(ctl : view::View) -> Unit {
+      let _ = ctl.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs)).shrink(view::Live::Is(0.0))
+      let expanded = ctl.memo_by(fn() { m.router_expanded() }, fn(a, b) { a == b })
+      let expand_label = fn() { if expanded() { msg("router_chat_restore") } else { msg("router_chat_expand") } }
+      let ex = router_header_button(ctl, expand_label, fn() {
+        let next = !signals::untracked(expanded)
+        m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_expanded_pref, if next { "true" } else { "false" }))))
+      }, expanded, ic("Minimize45Icon"), ic("Expand45Icon"))
+      comma_ui::tooltip_node(f.layer, ex, expand_label, side=view::Side::Top)
+      let close_label = fn() { msg("router_chat_close", args=[("name", msg("router_floating_title"))]) }
+      let close = router_header_button(ctl, close_label, fn() {
+        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(false)))
+      }, fn() { true }, ic("MinusIcon"), ic("MinusIcon"))
+      comma_ui::tooltip_node(f.layer, close, close_label, side=view::Side::Top, shortcut=["Esc"])
+    })
+  })
+}
+
+// (`.comma-router-header-btn`: 28 square, rounded md, its glyph 14 tertiary; under the pointer bg-secondary-hover and
+// primary over 140ms; pressed to 0.94 over 90ms)
+fn router_header_button(parent : view::View, label : () -> String, press : () -> Unit, glyph : () -> Bool, on_icon : comma_icons::Icon, off_icon : comma_icons::Icon) -> view::View {
+  plain_button(parent, label, press, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { b.pressed() || (b.pointed() && ui::pointing() == ui::Pointing::Mouse) }, 140.0, css_ease)
+    let _ = b
+    .width(view::Live::Is(Some(router_header_button)))
+    .height(view::Live::Is(Some(router_header_button)))
+    .shrink(view::Live::Is(0.0))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .radius(view::Live::Is(comma_tokens::radius_md))
+    .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(b)) }))
+    comma_ui::press_scale(b, 0.94)
+    b.switch_by(glyph, fn(g : view::View, on : Bool) -> Unit {
+      let _ = comma_ui::icon_node(g, if on { on_icon } else { off_icon }, 14.0, fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_primary, hand.shown(b), c.text_tertiary) })
+    })
+  })
+}
+
+// (CSS's `ease`)
+let css_ease : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 }

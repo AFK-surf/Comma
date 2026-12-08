@@ -1,5 +1,6 @@
 import type { Server } from "node:http";
 import { recordElectronOnboardingCompleted } from "../../../e2e/helpers/electron-profile";
+import { openFloatingRouter } from "../../../e2e/helpers/floating-router";
 import { expect } from "../../../e2e/helpers/native-expect";
 import { closeElectronTestApp } from "./close-electron-test-app";
 import { type Locator, type Page } from "@playwright/test";
@@ -319,7 +320,7 @@ test(
       }, sourcePaths);
 
       const appWindow = await productWindow(launched.app);
-      const content = appWindow.getByRole("region", { name: "Content" });
+      const content = await openFloatingRouter(appWindow);
       await content.getByRole("button", { name: "Add attachment" }).click();
 
       await expect.poll(() => stub.uploads.length).toBe(4);
@@ -845,6 +846,7 @@ test(
       );
       expect(await serverSessionStatus(apiBaseUrl, capturedBearer)).toBe(200);
 
+      await openFloatingRouter(appWindow);
       await expect
         .poll(async () => (await chatState(appWindow)).sessions[0]?.workspaceId)
         .not.toBeUndefined();
@@ -949,6 +951,7 @@ test.describe("real Comma chat streaming smoke", () => {
         launched.userDataDir
       );
 
+      const content = await openFloatingRouter(appWindow);
       await expect
         .poll(async () => {
           const runtime = await chatState(appWindow!);
@@ -958,7 +961,6 @@ test.describe("real Comma chat streaming smoke", () => {
         })
         .toBe(true);
 
-      const content = appWindow.getByRole("region", { name: "Content" });
       const composer = content.getByRole("textbox", { name: "AI prompt" });
       await expect(composer).toBeVisible();
       await appWindow.bringToFront();
@@ -1265,9 +1267,9 @@ test(
     try {
       const firstWindow = await productWindow(launched.app);
       const secondWindow = await openSecondProductWindow(launched.app, firstWindow);
-      const secondContent = secondWindow.getByRole("region", { name: "Content" });
       await expectSignedInShellAs(firstWindow, runtimeAccountA.email);
       await expectSignedInShellAs(secondWindow, runtimeAccountA.email);
+      const secondContent = await openFloatingRouter(secondWindow);
 
       const accountAStartup = "Account A second-window startup";
       const secondStartupComposer = secondContent.getByRole("textbox", {
@@ -1309,6 +1311,7 @@ test(
       await expectSignedInShellAs(firstWindow, runtimeAccountB.email);
       await expectSignedInShellAs(secondWindow, runtimeAccountB.email);
       await expect.poll(() => sessionSignedIn(secondWindow)).toBe(true);
+      await openFloatingRouter(secondWindow);
 
       const accountBPrompt = "Account B remains writable in the second window";
       const accountBComposer = secondContent.getByRole("textbox", {
@@ -1364,7 +1367,7 @@ test(
 
     try {
       const appWindow = await productWindow(launched.app);
-      const content = appWindow.getByRole("region", { name: "Content" });
+      const content = await openFloatingRouter(appWindow);
       const composer = content.getByRole("textbox", { name: "AI prompt" });
       const prompt = "Runtime 500 failed send";
       await expect(composer).toBeVisible();
@@ -1468,7 +1471,7 @@ test(
 
     try {
       const appWindow = await productWindow(launched.app);
-      const content = appWindow.getByRole("region", { name: "Content" });
+      const content = await openFloatingRouter(appWindow);
       await expect(content.getByRole("textbox", { name: "AI prompt" })).toBeVisible();
       await expect.poll(() => stub.accountBEventClientCount).toBe(1);
 
@@ -1764,7 +1767,7 @@ test(
 
     try {
       const appWindow = await productWindow(launched.app);
-      let content = appWindow.getByRole("region", { name: "Content" });
+      let content = await openFloatingRouter(appWindow);
       await expect(content.getByRole("textbox", { name: "AI prompt" })).toBeVisible();
       await expect.poll(() => stub.accountBEventClientCount).toBe(1);
 
@@ -1783,7 +1786,7 @@ test(
       ).toBeVisible();
 
       await appWindow.reload({ waitUntil: "domcontentloaded" });
-      content = appWindow.getByRole("region", { name: "Content" });
+      content = await openFloatingRouter(appWindow);
       await expect(content.getByRole("textbox", { name: "AI prompt" })).toBeVisible();
       await expect(
         content.getByText("Keep this question after refresh", { exact: true })
@@ -1831,7 +1834,7 @@ test(
 
     try {
       const appWindow = await productWindow(launched.app);
-      let content = appWindow.getByRole("region", { name: "Content" });
+      let content = await openFloatingRouter(appWindow);
       await expect(
         content.getByText("History loaded from Salix", { exact: true })
       ).toBeVisible();
@@ -1845,7 +1848,7 @@ test(
         userDataDir: launched.userDataDir,
       });
       const restartedWindow = await productWindow(restarted.app);
-      content = restartedWindow.getByRole("region", { name: "Content" });
+      content = await openFloatingRouter(restartedWindow);
       await expect(
         content.getByText("History loaded from Salix", { exact: true })
       ).toBeVisible();

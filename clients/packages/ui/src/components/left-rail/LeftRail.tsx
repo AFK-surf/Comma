@@ -75,7 +75,7 @@ const LeftRailItemContent = ({ item }: { item: LeftRailItem }) => (
       {item.badge ? (
         <span
           aria-hidden="true"
-          className="pointer-events-none absolute right-1 top-0.5 size-[7.2px] rounded-full bg-utility-brand-400 shadow-[0_0_0_1.5px_var(--color-bg-window)]"
+          className="pointer-events-none absolute right-1 top-0.5 size-[7.2px] rounded-full bg-brand-solid shadow-[0_0_0_1.5px_var(--color-bg-window)]"
           data-slot="left-rail-item-badge"
         />
       ) : null}

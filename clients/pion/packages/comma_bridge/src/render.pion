@@ -23,6 +23,9 @@ pub fn key_press_of(code : Int, mods : Int) -> Option[comma_app_state::KeyPress]
     "BracketLeft"
   } else if code == 1000 + 93 {
     "BracketRight"
+  } else if code == ui::key_tab && mods / ui::mod_ctrl % 2 == 1 {
+    // (⌃Tab and ⌃⇧Tab, the Chat Sidebar's: Tab alone is the focus's)
+    "Tab"
   } else {
     ""
   }
@@ -107,10 +110,16 @@ pub fn render_app(root : view::View, b : Bridge) -> Unit {
 /// Settings or the New task window itself), as React Aria's overlays take it, so a menu or a dialog closes before what
 /// it is in does.
 pub fn escape_left_to_settings(m : comma_app_state::AppModel, code : Int, mods : Int) -> Bool {
-  code == ui::key_escape && mods == 0 && signals::untracked(fn() { m.palette.get() == None && (m.settings.get() != None || m.new_task.get() != None) })
+  code == ui::key_escape && mods == 0 && signals::untracked(fn() {
+    m.palette.get() == None &&
+      (m.settings.get() != None || m.new_task.get() != None || m.notifications_popover.get() != comma_app_state::NotificationsPopoverMode::Closed)
+  })
 }
 
-fn handle_window_key(root : view::View, b : Bridge, code : Int, mods : Int) -> Bool {
+///|
+/// A window's key handed to the model: taken (true) where it did something there, else left to the page, the field
+/// and the system.
+pub fn handle_window_key(root : view::View, b : Bridge, code : Int, mods : Int) -> Bool {
   if escape_left_to_settings(b.model, code, mods) {
     return false
   }
@@ -118,18 +127,23 @@ fn handle_window_key(root : view::View, b : Bridge, code : Int, mods : Int) -> B
     None => false
     Some(k) => {
       let (r0, p0, n0, s0) = signals::untracked(fn() { (b.model.route.get(), b.model.palette.get(), b.model.new_task.get(), b.model.settings.get()) })
-      let (l0, rs0, k0) = signals::untracked(fn() { (b.model.left_rail_open.get(), b.model.right_sidebar_open.get(), b.model.keys.get()) })
+      let (l0, rs0, k0, np0) = signals::untracked(fn() { (b.model.left_rail_open.get(), b.model.right_sidebar_open.get(), b.model.keys.get(), b.model.notifications_popover.get()) })
+      let (ro0, rt0) = signals::untracked(fn() { (b.model.ui.router_open.get(), b.model.reply_target.get()) })
+      let v0 = signals::untracked(fn() { b.model.sidebar_view() })
       // (a field being typed in keeps its letters: the model reads no sequence then)
       let typing = ui::focused_editor_in_node(root)
       b.act(comma_app_state::AppAction::Key(k, hostapi::now(), typing))
       let (r1, p1, n1, s1) = signals::untracked(fn() { (b.model.route.get(), b.model.palette.get(), b.model.new_task.get(), b.model.settings.get()) })
-      let (l1, rs1, k1) = signals::untracked(fn() { (b.model.left_rail_open.get(), b.model.right_sidebar_open.get(), b.model.keys.get()) })
-      r0 != r1 || p0 != p1 || n0 != n1 || s0 != s1 || l0 != l1 || rs0 != rs1 || k0 != k1
+      let (l1, rs1, k1, np1) = signals::untracked(fn() { (b.model.left_rail_open.get(), b.model.right_sidebar_open.get(), b.model.keys.get(), b.model.notifications_popover.get()) })
+      let (ro1, rt1) = signals::untracked(fn() { (b.model.ui.router_open.get(), b.model.reply_target.get()) })
+      let v1 = signals::untracked(fn() { b.model.sidebar_view() })
+      r0 != r1 || p0 != p1 || n0 != n1 || s0 != s1 || l0 != l1 || rs0 != rs1 || k0 != k1 || ro0 != ro1 || rt0 != rt1 || v0 != v1 || np0 != np1
     }
   }
 }
 
-// The window's shortcuts (Cmd/Ctrl+K, Cmd+,, Cmd+B, G then C/I/T/D/P, Escape), taken before a page or a field.
+// The window's shortcuts (Cmd/Ctrl+K, Cmd+,, Cmd+B, G then C/I/T/D/P, Escape, the Chat Sidebar's Ctrl+Tab and Cmd+W),
+// taken before a page or a field.
 pub fn install_keys(root : view::View, b : Bridge) -> Unit {
   ui::set_window_key_handler(fn(code : Int, mods : Int) -> Bool {
     handle_window_key(root, b, code, mods)

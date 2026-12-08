@@ -33,11 +33,11 @@ test "reply target: the next send of its thread goes as the reply, once; another
   let m = fu_model()
   let _ = m.dispatch(AppAction::Navigate(Route::Chat("t1")))
   let _ = m.dispatch(AppAction::SetReplyTarget(ReplyTarget::{ message_id: "m9", thread: "t1", from: "Kai", excerpt: "When?" }))
-  debug_assert(m.dispatch(AppAction::Send("Friday")) == [Effect::SendReply("t1", "Friday", "m9")], "sent as a reply")
+  debug_assert(m.dispatch(AppAction::SendTo("t1", "Friday")) == [Effect::SendReply("t1", "Friday", "m9")], "sent as a reply")
   debug_assert(m.reply_target.get() == None, "used once")
-  debug_assert(m.dispatch(AppAction::Send("Again")) == [Effect::SendMessage("t1", "Again")], "plain afterwards")
+  debug_assert(m.dispatch(AppAction::SendTo("t1", "Again")) == [Effect::SendMessage("t1", "Again")], "plain afterwards")
   let _ = m.dispatch(AppAction::SetReplyTarget(ReplyTarget::{ message_id: "m9", thread: "t2", from: "", excerpt: "" }))
-  debug_assert(m.dispatch(AppAction::Send("Here")) == [Effect::SendMessage("t1", "Here")], "another thread's target not used")
+  debug_assert(m.dispatch(AppAction::SendTo("t1", "Here")) == [Effect::SendMessage("t1", "Here")], "another thread's target not used")
   let _ = m.dispatch(AppAction::ClearReplyTarget)
   debug_assert(m.reply_target.get() == None, "cleared")
   let _ = m.dispatch(AppAction::SetReplyTarget(ReplyTarget::{ message_id: "", thread: "t1", from: "", excerpt: "" }))
@@ -73,7 +73,7 @@ test "routines: refresh once at a time; handled and dismissed rows leave at once
 
 test "tasks: facets chosen once, the next page asked once while there is one, a task switch loads" {
   let m = fu_model()
-  let f = TaskFacetChoice::{ labels: ["bug"], origins: [], client_platforms: ["ios"] }
+  let f = task_facets_none.put(task_by_label, Some(["bug"])).put(task_by_client_platform, Some(["ios"]))
   debug_assert(m.dispatch(AppAction::SetTaskFacets(f)) == [Effect::SetTaskFacets(f)], "facets")
   debug_assert(m.dispatch(AppAction::SetTaskFacets(f)) == [], "the same again: nothing")
   debug_assert(m.dispatch(AppAction::LoadMoreTasks) == [], "no next page")

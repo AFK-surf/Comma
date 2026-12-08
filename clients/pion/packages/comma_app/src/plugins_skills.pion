@@ -1,0 +1,476 @@
+// Plugins' Skills (packages/app plugins/PluginsRoute.tsx:391-482 over ui plugins/Plugins.tsx PluginCatalog's Skills
+// tab, plugins/SkillDetailPage.tsx, ui plugins/SkillFileBrowser.tsx, plugins/skillMarkdown.ts):
+// - the tab: while the workspace's skills are read with none kept, PageLoading's mark; a read that failed with none kept
+//   says so (`role=alert`) over Retry, which reads them again; then the source families a skill joins as capsules
+//   (Custom, Imported, System, the first chosen; none while words are searched, which span them all, nor with fewer
+//   than two) over the skills of the family shown, each a PluginListItem with the cube glyph that opens its page. The
+//   rows are a window of the list (made as they come to show), each kept while its skill is listed as it is: a
+//   keystroke takes away the rows that stop matching and makes only those that come to show, never the list again;
+// - a skill's page: Back to skills, the header (the cube, its name, its family or "Skill"; `⋯` and Try in Chat, which
+//   opens Home's composer on `/<id> `), its description, then Instructions: SKILL.md being read, failed, or the file
+//   browser (the skill's files as a tree, SKILL.md first, the file shown as `/<path>` over its words: Markdown rendered
+//   without its front matter, or its source as numbered lines; Rendered / Source for a Markdown file). `⋯`: Open and
+//   Show in Finder (the desktop app: SKILL.md saved to Downloads as `<id>.md`, then opened or shown) and Copy Markdown
+//   (portableSkillMarkdown's text, and a toast).
+//
+// Bounds: the catalog is the core's (one read per workspace, fresh five minutes); one skill page at a time, its files
+// read once each and at most comma_core's SKILL_FILES_KEPT kept; the page lets go of its skill as it closes.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "markdown"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+// (a source family in the reader's words, PluginsRoute.tsx:391; none of them: "Skill", SkillDetailPage.tsx:211)
+fn skill_family_words(id : String) -> String {
+  match id {
+    "custom" => msg("plugins_skills_category_custom")
+    "imported" => msg("plugins_skills_category_imported")
+    "system" => msg("plugins_skills_category_system")
+    _ => msg("plugins_skills_kind")
+  }
+}
+
+// (PageLoading: `flex size-full flex-1 items-center justify-center p-xl`, the Comma mark `size-8 text-disabled`, said
+// as loading)
+fn skill_page_loading(parent : view::View, pad : (Double, Double, Double, Double)) -> Unit {
+  let _ = parent.box(fn(room : view::View) -> Unit {
+    let _ = room.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is(pad)).says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("common_loading")))))
+    let _ = comma_logo_animation_node(room, comma_ui::tw(8.0), fn() { comma_ui::colors().text_disabled })
+  })
+}
+
+// (`<output className="block px-md text-sm text-quaternary">`)
+fn skill_output(parent : view::View, words : String, px : Double) -> Unit {
+  let _ = parent.box(fn(o : view::View) -> Unit {
+    let _ = o.padding(view::Live::Is((px, 0.0, px, 0.0))).says(view::Live::Is(Some(view::said(view::Role::Status, label=words))))
+    let _ = words_node(o, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true)
+  })
+}
+
+///|
+/// How tall a skill's row is taken to be before it is laid out (PluginListItem: `p-md` round the md artwork).
+pub let skill_row_est : Double = comma_tokens::space_md * 2.0 + 44.0
+
+///|
+/// The skills the Skills tab lists, each by its id and words (none before they are read: the head says how they stand).
+/// `chosen` the family chosen (the page's own, kept while it shows). A row is kept while its key is: a keystroke makes
+/// only the rows that come to be listed, and a skill whose words change is made again alone.
+pub fn skill_keys(m : comma_app_state::AppModel, chosen : signals::Signal[String]) -> Array[String] {
+  if m.more.skills_status.get() != comma_app_state::SkillsStatus::SkillsReady {
+    return []
+  }
+  let out : Array[String] = []
+  for s in comma_app_state::skills_listed(m.more.skill_catalog.get(), chosen.get(), m.plugin_query.get()) {
+    out.push(s.id + "\u{0}" + s.name + "\u{0}" + s.description + "\u{0}" + s.source)
+  }
+  out
+}
+
+///|
+/// The row of the skill keyed `key` (skill_keys) in the Skills tab's list, made as it comes to show; `open` its page
+/// opened. It reads no signal: what it shows is its key's.
+pub fn skill_block(parent : view::View, key : String, open : (String) -> Unit) -> Unit {
+  let parts : Array[String] = []
+  for x in key.split("\u{0}") {
+    parts.push(x.to_string())
+  }
+  if parts.length() < 4 {
+    return
+  }
+  skill_list_row(parent, comma_app_state::SkillCatalogRow::{ id: parts[0], name: parts[1], description: parts[2], source: parts[3] }, open)
+}
+
+///|
+/// The Skills tab's part above its rows in `body`: how the skills stand (read, being read, failed), the families, or
+/// that none matches.
+pub fn skills_tab_head(body : view::View, m : comma_app_state::AppModel, chosen : signals::Signal[String]) -> Unit {
+  body.switch_by(fn() { m.more.skills_status.get() }, fn(v : view::View, st : comma_app_state::SkillsStatus) -> Unit {
+    let _ = v.gap(view::Live::Is(comma_tokens::space_2xl))
+    match st {
+      comma_app_state::SkillsStatus::SkillsLoading => skill_page_loading(v, (comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl))
+      // (PluginsRoute.tsx:464: `flex flex-col items-center gap-md px-md py-3xl`, the words `role=alert text-sm
+      // text-secondary` over Retry (secondary-gray sm))
+      comma_app_state::SkillsStatus::SkillsFailed => {
+        let _ = v.box(fn(e : view::View) -> Unit {
+          let _ = e.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_3xl, comma_tokens::space_md, comma_tokens::space_3xl)))
+          let w = words_node(e, fn() { msg("plugins_skills_load_failed") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+          let _ = w.says(view::Live::Is(Some(view::said(view::Role::Alert, label=msg("plugins_skills_load_failed")))))
+          let _ = comma_ui::button_node(e, fn() { msg("common_retry") }, fn() { skills_do(m, comma_app_state::MoreCmd::RefreshSkills) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+        })
+      }
+      comma_app_state::SkillsStatus::SkillsReady => skills_families_node(v, m, chosen)
+    }
+  })
+}
+
+fn skills_do(m : comma_app_state::AppModel, c : comma_app_state::MoreCmd) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c)))
+}
+
+// (the families as capsules (`flex flex-wrap gap-xs`, each `rounded-md px-md py-xs text-sm font-medium`, the one shown
+// `bg-secondary text-primary`, the others `text-quaternary hover:text-secondary`), or that none matches; the skills
+// listed are the catalog's own rows under this head, `gap-xs`)
+fn skills_families_node(v : view::View, m : comma_app_state::AppModel, chosen : signals::Signal[String]) -> Unit {
+  let shown_family = fn() { comma_app_state::skill_family_shown(m.more.skill_catalog.get(), chosen.get(), m.plugin_query.get()) }
+  v.show(fn() { shown_family() != "" }, fn(caps : view::View) -> Unit {
+    let _ = caps.says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("plugins_skills_categories")))))
+    caps.switch_by(fn() { comma_app_state::skill_families_of(m.more.skill_catalog.get()) }, fn(row : view::View, fams : Array[String]) -> Unit {
+      let _ = row.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_xs))).gap(view::Live::Is(comma_tokens::space_xs))
+      for f in fams {
+        let id = f
+        let pressed = fn() { shown_family() == id }
+        let _ = plain_button(row, fn() { skill_family_words(id) }, fn() { comma_ui::cause(fn() { chosen.set(id) }) }, fn(b : view::View) {
+          let hand = comma_ui::eased_by(b, fn() { ui::pointing() == ui::Pointing::Mouse && comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+          let _ = b.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { if pressed() { comma_ui::colors().bg_secondary } else { 0L } }))
+          let _ = words_node(b, fn() { skill_family_words(id) }, comma_tokens::type_small, fn() {
+            let c = comma_ui::colors()
+            if pressed() { c.text_primary } else { comma_ui::mix(c.text_secondary, hand.shown(b), c.text_quaternary) }
+          }, weight=comma_tokens::weight_medium)
+        })
+      }
+    })
+  })
+  v.show(fn() { comma_app_state::skills_listed(m.more.skill_catalog.get(), chosen.get(), m.plugin_query.get()).length() == 0 }, fn(e : view::View) -> Unit {
+    let _ = e.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_3xl, comma_tokens::space_md, comma_tokens::space_3xl)))
+    let _ = words_node(e, fn() { msg("plugins_skills_no_results") }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary })
+  })
+}
+
+// (SkillCatalogItem: a PluginListItem `gap-lg rounded-xl p-md` that opens the skill, the md artwork with `<CubeIcon
+// className="text-fg-tertiary" />`, the name over the description; styles.css `.comma-plugin-row:hover`
+// plugin-row-bg-hover)
+fn skill_list_row(parent : view::View, s : comma_app_state::SkillCatalogRow, open : (String) -> Unit) -> Unit {
+  let id = s.id
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let hand = comma_ui::eased_by(row, fn() { ui::pointing() == ui::Pointing::Mouse && (row.pointed() || row.pointed_in()) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = row.radius(view::Live::Is(comma_tokens::radius_xl)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().plugin_row_bg_hover, hand.shown(row)) }))
+    let _ = plain_button(row, fn() { msg("plugins_skills_view_details", args=[("name", s.name)]) }, fn() { open(id) }, fn(b : view::View) {
+      let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_xl))
+      skill_artwork(b)
+      summary_words(b, s.name, s.description)
+    })
+  })
+}
+
+// (PluginArtwork md: `size-11 rounded-md border border-primary bg-primary`, the cube `size-6 text-fg-tertiary`)
+fn skill_artwork(parent : view::View) -> Unit {
+  let _ = parent.box(fn(a : view::View) -> Unit {
+    let _ = a.width(view::Live::Is(Some(comma_ui::tw(11.0)))).height(view::Live::Is(Some(comma_ui::tw(11.0)))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    comma_ui::face(a, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
+    let _ = comma_ui::icon_node(a, ic("CubeIcon"), comma_tokens::space_3xl, fn() { comma_ui::colors().fg_tertiary })
+  })
+}
+
+// (SkillDetailPage.tsx:122 `isMarkdownFile`)
+fn skill_file_is_markdown(path : String) -> Bool {
+  let p = lower_ascii(path)
+  p.ends_with(".md") || p.ends_with(".markdown")
+}
+
+///|
+/// A skill's page in `parent` (SkillDetailPage.tsx over PluginDetail): `back` back to the skills.
+pub fn skill_detail(parent : view::View, m : comma_app_state::AppModel, s : comma_app_state::SkillCatalogRow, layer : comma_ui::Layer, back : () -> Unit) -> Unit {
+  let id = s.id
+  let feed = fn() {
+    match m.more.skill_page.get() {
+      Some(p) if p.skill == id => Some(p)
+      _ => None
+    }
+  }
+  let ready = fn() { match feed() { Some(p) => p.status == comma_app_state::SkillsStatus::SkillsReady; None => false } }
+  // (the file view: Rendered or Source, kept from file to file; the folders folded)
+  let source = signals::signal(false)
+  let folded : signals::Signal[Array[String]] = signals::signal([])
+  catalog_column(parent, comma_tokens::space_2xl, msg("plugins_skills"), fn(col : view::View) {
+    back_row(col, back, label=msg("plugins_skills_back"))
+    // (PluginDetailHeader: `gap-lg rounded-xl p-md`: the artwork, the name `truncate text-sm font-medium text-primary`
+    // over the summary `truncate text-quaternary`; then `⋯` (tertiary-gray sm `size-7 p-0`, waiting for the skill's
+    // words) and Try in Chat (primary sm `h-7 px-lg py-xs`), `gap-md`)
+    let _ = col.box(fn(h : view::View) -> Unit {
+      let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
+      skill_artwork(h)
+      let _ = h.box(fn(w : view::View) -> Unit {
+        let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+        let _ = words_node(w, fn() { s.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+        let _ = words_node(w, fn() { skill_family_words(s.source) }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+      })
+      let _ = h.box(fn(acts : view::View) -> Unit {
+        let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
+        let open = signals::signal(false)
+        let more = comma_ui::icon_button_node(acts, ic("MoreHorizontalIcon"), fn() { msg("plugins_skills_actions") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm, disabled=fn() { !ready() })
+        let _ = more.width(view::Live::Is(Some(comma_ui::tw(7.0)))).height(view::Live::Is(Some(comma_ui::tw(7.0))))
+        comma_ui::menu_node(layer, more, open, fn() { skill_menu_items(m, s) }, label=msg("plugins_skills_actions"), width=comma_ui::tw(44.0), along=view::Along::End, ground_first=true)
+        // (the skill's mention, as the composer's `/` menu writes it, attaches it: PluginsRoute.tsx:407)
+        let _ = plugin_row_button(acts, msg("plugins_try_in_chat"), comma_ui::Hierarchy::Primary, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TryPluginInChat("/" + id + " "))) })
+      })
+    })
+    if s.description != "" {
+      detail_section(col, msg("plugins_description"), fn(sec : view::View) {
+        let _ = sec.box(fn(d : view::View) -> Unit {
+          let _ = d.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
+          let _ = words_node(d, fn() { s.description }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+        })
+      })
+    }
+    detail_section(col, msg("plugins_skills_content"), fn(sec : view::View) {
+      sec.switch_by(fn() { match feed() { Some(p) => p.status; None => comma_app_state::SkillsStatus::SkillsLoading } }, fn(v : view::View, st : comma_app_state::SkillsStatus) -> Unit {
+        match st {
+          comma_app_state::SkillsStatus::SkillsLoading => skill_page_loading(v, (comma_tokens::space_md, comma_tokens::space_3xl, comma_tokens::space_md, comma_tokens::space_3xl))
+          comma_app_state::SkillsStatus::SkillsFailed => skill_output(v, msg("plugins_skills_content_failed"), comma_tokens::space_md)
+          comma_app_state::SkillsStatus::SkillsReady => skill_file_browser(v, m, feed, source, folded)
+        }
+      })
+    })
+  })
+}
+
+// (the `⋯` menu, `w-44`: the desktop app's Open and Show in Finder (a browser can open or show no file of its own), then
+// Copy Markdown; each `h-8`)
+fn skill_menu_items(m : comma_app_state::AppModel, s : comma_app_state::SkillCatalogRow) -> Array[comma_ui::MenuRow] {
+  let words = fn() {
+    match signals::untracked(fn() { m.more.skill_page.get() }) {
+      Some(p) if p.skill == s.id && p.status == comma_app_state::SkillsStatus::SkillsReady => Some(p.content)
+      _ => None
+    }
+  }
+  let rows : Array[comma_ui::MenuRow] = []
+  if m.can(comma_app_state::app_menu) {
+    let show = fn(reveal : Bool) {
+      match words() {
+        Some(t) => skills_do(m, comma_app_state::MoreCmd::SaveSkillMarkdown(s.id + ".md", t, reveal))
+        None => ()
+      }
+    }
+    rows.push(comma_ui::menu_item(msg("plugins_skills_open"), fn() { show(false) }))
+    // (fileDownloads.ts `revealLabel`: Finder's words on macOS, the folder's elsewhere)
+    rows.push(comma_ui::menu_item(if m.platform == comma_app_state::Platform::MacOS { msg("file_download_reveal_in_finder") } else { msg("file_download_show_in_folder") }, fn() { show(true) }))
+  }
+  rows.push(comma_ui::menu_item(msg("plugins_skills_copy_markdown"), fn() {
+    match words() {
+      Some(t) => {
+        ui::clipboard_set(comma_app_state::portable_skill_markdown(s.name, t))
+        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("plugins_skills_markdown_copied"), "", comma_app_state::NoticeTone::NoticeDone)))
+      }
+      None => ()
+    }
+  }))
+  rows
+}
+
+// (SkillFileBrowser: `flex w-full overflow-hidden rounded-xl border border-primary`: the files `w-[200px] shrink-0
+// border-r border-primary p-sm`, then `flex-1 flex-col gap-lg p-xl`: the path `font-mono text-sm text-tertiary` and, for
+// a Markdown file, Rendered / Source (`min-h-7 justify-between gap-md`), over the file's words `text-sm`)
+fn skill_file_browser(parent : view::View, m : comma_app_state::AppModel, feed : () -> Option[comma_app_state::SkillPageFeed], source : signals::Signal[Bool], folded : signals::Signal[Array[String]]) -> Unit {
+  let path = fn() { match feed() { Some(p) => p.path; None => "SKILL.md" } }
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b.row(view::Live::Is(true)).clips(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+    comma_ui::face(b, fn() { comma_tokens::radius_xl }, fn() { 0L }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
+    let _ = b.box(fn(nav : view::View) -> Unit {
+      // (`w-[200px]`)
+      let _ = nav.width(view::Live::Is(Some(200.0))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm))).says(view::Live::Is(Some(view::said(view::Role::Navigation, label=msg("plugins_skills_files")))))
+      let _ = nav.box(fn(rule : view::View) -> Unit {
+        let _ = rule.over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0))).width(view::Live::Is(Some(comma_tokens::border_width_default))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+      })
+      // (made again for the file shown: a few rows)
+      nav.switch_by(fn() { match feed() { Some(p) => (p.files, p.path); None => ([], "") } }, fn(list : view::View, k : (Array[String], String)) -> Unit {
+        let _ = list.gap(view::Live::Is(comma_tokens::space_xxs))
+        for r in comma_app_state::skill_file_tree(k.0) {
+          skill_tree_row(list, m, r, k.1, folded)
+        }
+      })
+    })
+    let _ = b.box(fn(main : view::View) -> Unit {
+      let _ = main.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+      let _ = main.box(fn(top : view::View) -> Unit {
+        let _ = top.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).min_height(view::Live::Is(Some(comma_ui::tw(7.0))))
+        let _ = top.box(fn(w : view::View) -> Unit {
+          let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = w.words_runs(view::Live::By(fn() { [text::Run::{ ..text::plain("/" + path()), mono: true }] }), look=comma_ui::words_in(comma_tokens::type_small, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+        })
+        top.show(fn() { skill_file_is_markdown(path()) }, fn(t : view::View) -> Unit { skill_view_toggle(t, source) })
+      })
+      main.switch_by(fn() { match feed() { Some(p) => (p.path, p.file, source.get()); None => ("", comma_app_state::SkillFileState::SkillFileLoading, false) } }, fn(v : view::View, k : (String, comma_app_state::SkillFileState, Bool)) -> Unit {
+        let (at, file, src) = k
+        let _ = v.min_width(view::Live::Is(Some(0.0)))
+        match file {
+          comma_app_state::SkillFileState::SkillFileLoading => skill_page_loading(v, (0.0, comma_tokens::space_3xl, 0.0, comma_tokens::space_3xl))
+          comma_app_state::SkillFileState::SkillFileFailed => skill_output(v, msg("plugins_skills_file_failed"), 0.0)
+          comma_app_state::SkillFileState::SkillFileShown(words) =>
+            if skill_file_is_markdown(at) && !src {
+              let doc = markdown::parse_document(comma_app_state::skill_markdown_body(words), comma_ui::markdown_options())
+              let _ = v.box(fn(md : view::View) -> Unit {
+                let _ = md.min_width(view::Live::Is(Some(0.0)))
+                let _ = ui::words_picked(md)
+                md_blocks(md, doc.blocks, model=m)
+              })
+            } else {
+              skill_source(v, at, words)
+            }
+        }
+      })
+    })
+  })
+}
+
+// (a row of the tree: `flex w-full items-center gap-sm rounded-md py-xs pr-md text-sm`, its start `md × (depth × 2 + 1)`
+// in; a file `text-tertiary hover:text-primary`, the one shown `bg-secondary font-medium text-primary`; a folder its
+// `FolderIcon size-4 text-fg-tertiary`, its name and the chevron `size-4`, turned while folded, what it holds under it
+// unless folded)
+fn skill_tree_row(list : view::View, m : comma_app_state::AppModel, r : comma_app_state::SkillTreeRow, shown : String, folded : signals::Signal[Array[String]]) -> Unit {
+  let under = fn() {
+    for f in folded.get() {
+      if r.path.starts_with(f + "/") {
+        return true
+      }
+    }
+    false
+  }
+  list.show(fn() { !under() }, fn(slot : view::View) -> Unit {
+    let at = r.path
+    let chosen = fn() { !r.folder && shown == at }
+    let label = r.name
+    let _ = plain_button(slot, fn() { label }, fn() {
+      if r.folder {
+        let now = signals::untracked(fn() { folded.get() })
+        let next : Array[String] = []
+        let mut had = false
+        for f in now {
+          if f == at { had = true } else { next.push(f) }
+        }
+        if !had {
+          next.push(at)
+        }
+        comma_ui::cause(fn() { folded.set(next) })
+      } else {
+        skills_do(m, comma_app_state::MoreCmd::OpenSkillFile(at))
+      }
+    }, fn(b : view::View) {
+      let hand = comma_ui::eased_by(b, fn() { ui::pointing() == ui::Pointing::Mouse && comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+      let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_md * (r.depth.to_double() * 2.0 + 1.0), comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { if chosen() { comma_ui::colors().bg_secondary } else { 0L } }))
+      let ink = fn() { let c = comma_ui::colors(); if chosen() { c.text_primary } else { comma_ui::mix(c.text_primary, hand.shown(b), c.text_tertiary) } }
+      if r.folder {
+        let _ = comma_ui::icon_node(b, ic("FolderIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_tertiary })
+      }
+      let _ = b.box(fn(w : view::View) -> Unit {
+        let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        if r.folder {
+          let _ = w.grow(view::Live::Is(1.0))
+        }
+        let _ = w.words(view::Live::Is(label), look=comma_ui::words_in(comma_tokens::type_small, weight=if !r.folder && signals::untracked(chosen) { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, max_lines=1)).ink(view::Live::By(ink))
+      })
+      if r.folder {
+        let _ = b.box(fn(c : view::View) -> Unit {
+          let _ = c.shrink(view::Live::Is(0.0)).turn(view::Live::By(fn() { if folded.get().contains(at) { -3.141592653589793 / 2.0 } else { 0.0 } }))
+          let _ = comma_ui::icon_node(c, ic("ChevronDownSmallIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_tertiary })
+        })
+      }
+    })
+  })
+}
+
+// (Rendered / Source: `rounded-md bg-secondary p-xxs gap-xxs`, each `size-6 rounded-sm` with its `size-4` glyph, the one
+// chosen `bg-primary text-primary shadow-xs`, the other `text-fg-tertiary hover:text-primary`)
+fn skill_view_toggle(parent : view::View, source : signals::Signal[Bool]) -> Unit {
+  let _ = parent.box(fn(g : view::View) -> Unit {
+    let _ = g.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs))).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary })).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("plugins_skills_view")))))
+    for o in [(false, "EyeIcon", "plugins_skills_view_rendered"), (true, "CodeIcon", "plugins_skills_view_source")] {
+      let (is_source, glyph, said) = o
+      let on = fn() { source.get() == is_source }
+      let _ = plain_button(g, fn() { msg(said) }, fn() { comma_ui::cause(fn() { source.set(is_source) }) }, fn(b : view::View) {
+        let hand = comma_ui::eased_by(b, fn() { ui::pointing() == ui::Pointing::Mouse && comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+        let _ = b.width(view::Live::Is(Some(comma_ui::tw(6.0)))).height(view::Live::Is(Some(comma_ui::tw(6.0)))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        comma_ui::face(b, fn() { comma_tokens::radius_sm }, fn() { if on() { comma_ui::colors().bg_primary } else { 0L } }, shadow=fn() { if on() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) } else { [] } })
+        let _ = comma_ui::icon_node(b, ic(glyph), comma_ui::tw(4.0), fn() { let c = comma_ui::colors(); if on() { c.text_primary } else { comma_ui::mix(c.text_primary, hand.shown(b), c.fg_tertiary) } })
+      })
+    }
+  })
+}
+
+// (SkillFileBrowser.tsx `maxHighlightChars`, `maxHighlightLineLength`: past either the lines read as plain text)
+let skill_highlight_chars : Int = 131072
+
+let skill_highlight_line : Int = 2000
+
+// (SkillFileSource: numbered lines, `grid-cols-[auto_minmax(0,1fr)] gap-x-lg font-mono text-sm text-secondary`, the
+// number `text-right tabular-nums text-quaternary` drawn (never picked), the line `whitespace-pre-wrap` wrapping under
+// it; coloured as the chat's code blocks are where the highlighter knows the file's language)
+fn skill_source(parent : view::View, path : String, words : String) -> Unit {
+  let lines : Array[String] = []
+  for l in words.split("\n") {
+    lines.push(l.to_string())
+  }
+  let base = {
+    let slash = path.split("/")
+    let mut last = ""
+    for x in slash {
+      last = x.to_string()
+    }
+    lower_ascii(last)
+  }
+  let dot = {
+    let mut i = base.length() - 1
+    while i > 0 && base.code_unit_at(i) != 0x2E {
+      i -= 1
+    }
+    i
+  }
+  let ext = if dot > 0 && dot < base.length() - 1 { base.slice(dot + 1, base.length()) } else { base }
+  let mut long = words.length() > skill_highlight_chars
+  for l in lines {
+    if l.length() > skill_highlight_line {
+      long = true
+    }
+  }
+  let lang = if long { Lang::Text } else { lang_of(ext) }
+  let colored = if lang == Lang::Text { [] } else { highlight(words, lang) }
+  let digits = lines.length().to_string().length()
+  let role = comma_tokens::type_small
+  let _ = parent.box(fn(col : view::View) -> Unit {
+    let _ = col.min_width(view::Live::Is(Some(0.0)))
+    for i, line in lines {
+      let toks : Array[(String, Tok)] = if i < colored.length() { colored[i] } else { [(line, Tok::Plain)] }
+      let runs : Array[text::Run] = []
+      let kinds : Array[Tok] = []
+      for t in toks {
+        runs.push(text::Run::{ ..text::plain(t.0), mono: true })
+        kinds.push(t.1)
+      }
+      if runs.length() == 0 || line == "" {
+        runs.clear()
+        kinds.clear()
+        runs.push(text::Run::{ ..text::plain(" "), mono: true })
+        kinds.push(Tok::Plain)
+      }
+      let n = i + 1
+      let _ = col.box(fn(r : view::View) -> Unit {
+        let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg)).min_width(view::Live::Is(Some(0.0)))
+        let _ = r.box(fn(num : view::View) -> Unit {
+          let mut pad = ""
+          for _ in 0..<(digits - n.to_string().length()) {
+            pad = pad + " "
+          }
+          let _ = num.shrink(view::Live::Is(0.0)).points(view::Live::Is(false)).words_runs(view::Live::Is([text::Run::{ ..text::plain(pad + n.to_string()), mono: true }]), look=comma_ui::words_in(role)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
+        })
+        let _ = r.box(fn(w : view::View) -> Unit {
+          let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = w.words_runs(view::Live::By(fn() {
+            if lang == Lang::Text {
+              return runs
+            }
+            let theme = if comma_ui::is_dark() { code_theme_dark } else { code_theme_light }
+            let out : Array[text::Run] = []
+            for j, x in runs {
+              out.push(text::Run::{ ..x, color: tok_color(kinds[j], theme) })
+            }
+            out
+          }), look=comma_ui::words_in(role, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_secondary }))
+        })
+      })
+    }
+  })
+}

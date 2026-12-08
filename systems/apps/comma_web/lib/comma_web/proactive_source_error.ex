@@ -68,6 +68,30 @@ defmodule CommaWeb.ProactiveSourceError do
     keepalive_requires_metered_billing
   )
 
+  @provider_cancel_tokens ~w(
+    permanent_provider_error
+    provider_unavailable
+    transport_error
+    retryable_provider_error
+    http_401
+    http_402
+    http_403
+    http_404
+    provider_quota_exhausted
+    subscription_authentication_required
+    quota_exhausted
+  )
+
+  @source_cancel_tokens [
+                          "member_identity_required",
+                          "member_identity_unavailable",
+                          "member_identity_or_source_unavailable",
+                          "member_source_identity_mismatch",
+                          "member_source_unsupported",
+                          "missing_oauth",
+                          "reauthorization_required"
+                        ] ++ @reconnect_codes ++ @reconnect_credential_errors
+
   @doc "Classifies a source collection error into `\"identity\"`, `\"reconnect\"`, or `\"read\"`."
   @spec failure_class(term()) :: String.t()
   def failure_class(reason) when reason in @identity_reasons, do: "identity"
@@ -120,20 +144,33 @@ defmodule CommaWeb.ProactiveSourceError do
 
   @doc "Whether an Oban job's recorded `errors` list reflects a billing-denied cancel."
   @spec billing_cancel_errors?(term()) :: boolean()
-  def billing_cancel_errors?(errors) when is_list(errors) do
+  def billing_cancel_errors?(errors), do: error_list_matches?(errors, @billing_cancel_tokens)
+
+  @doc "Whether an Oban job's recorded `errors` list reflects a non-billing provider failure."
+  @spec provider_cancel_errors?(term()) :: boolean()
+  def provider_cancel_errors?(errors),
+    do:
+      not billing_cancel_errors?(errors) and error_list_matches?(errors, @provider_cancel_tokens)
+
+  @doc "Whether an Oban job's recorded `errors` list reflects a permanent source or OAuth error."
+  @spec source_cancel_errors?(term()) :: boolean()
+  def source_cancel_errors?(errors),
+    do: not billing_cancel_errors?(errors) and error_list_matches?(errors, @source_cancel_tokens)
+
+  defp error_list_matches?(errors, tokens) when is_list(errors) do
     Enum.any?(errors, fn
       %{"error" => message} when is_binary(message) ->
-        Enum.any?(@billing_cancel_tokens, &String.contains?(message, &1))
+        Enum.any?(tokens, &String.contains?(message, &1))
 
       %{error: message} when is_binary(message) ->
-        Enum.any?(@billing_cancel_tokens, &String.contains?(message, &1))
+        Enum.any?(tokens, &String.contains?(message, &1))
 
       _ ->
         false
     end)
   end
 
-  def billing_cancel_errors?(_errors), do: false
+  defp error_list_matches?(_errors, _tokens), do: false
 
   @doc "Whether an account/model provider error is permanent and should cancel without burning retries."
   @spec permanent_provider_error?(term()) :: boolean()

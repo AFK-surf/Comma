@@ -12,6 +12,13 @@ defmodule SalixStore.StationReadiness do
     current protocol: `station_outdated`. Its user updates the desktop app, or
     a standalone station with `comma-station update` or its Updates page.
 
+  A station whose computer's Device Access is below Full (`access` "read" or
+  "off") reports no `tasks`, whatever station it runs (`metadataMessage` in
+  systems/station/src/connector/connector.ts). `check/1` says
+  `device_needs_station` of it, and Comma's device rows keep that value.
+  `check_with_access/1` says `device_needs_access`: its user sets Access to
+  Full and installs nothing.
+
   The reason is structured (`refusal/1`) so pages can say it in their own
   language; `instructions/1` is the English text for agents and APIs.
   """
@@ -46,15 +53,18 @@ defmodule SalixStore.StationReadiness do
 
   A station whose computer is below Full access reports no `tasks`, so this
   says "device_needs_station" of it. A caller that shows the reason reads the
-  device's `access` capability first.
+  device's `access` capability first, or uses `tasks_readiness_with_access/1`.
   """
   @spec tasks_readiness(map() | nil) :: String.t()
-  def tasks_readiness(capabilities) do
-    case check(capabilities) do
-      :ready -> "ready"
-      {reason, _info} -> Atom.to_string(reason)
-    end
-  end
+  def tasks_readiness(capabilities), do: readiness_name(check(capabilities))
+
+  @doc """
+  `check_with_access/1` as a `tasks_readiness` value: as `tasks_readiness/1`,
+  but "device_needs_access" for a station below Full access.
+  """
+  @spec tasks_readiness_with_access(map() | nil) :: String.t()
+  def tasks_readiness_with_access(capabilities),
+    do: readiness_name(check_with_access(capabilities))
 
   @doc "Whether a device's capabilities map declares `multi_session_tasks: true`."
   @spec multi_session_ready?(map() | nil) :: boolean()
@@ -84,6 +94,26 @@ defmodule SalixStore.StationReadiness do
     end
   end
 
+  @doc """
+  `check/1`, but `{:device_needs_access, info}` for a computer that reports no
+  `tasks` because its Device Access is below Full. For callers that tell the
+  user what to do.
+  """
+  @spec check_with_access(map() | nil) ::
+          :ready
+          | {:device_needs_access, refusal()}
+          | {:device_needs_station, refusal()}
+          | {:station_outdated, refusal()}
+  def check_with_access(capabilities) do
+    case {check(capabilities), access(capabilities)} do
+      {{:device_needs_station, _info}, access} when access in ["read", "off"] ->
+        {:device_needs_access, %{"reason" => "device_needs_access", "access" => access}}
+
+      {readiness, _access} ->
+        readiness
+    end
+  end
+
   @doc "The structured reason a device cannot take Tasks, or nil when it can."
   @spec refusal(map() | nil) :: refusal() | nil
   def refusal(capabilities) do
@@ -94,7 +124,17 @@ defmodule SalixStore.StationReadiness do
   end
 
   @doc "What the user does, in English, for a reason from `check/1`."
-  @spec instructions(:device_needs_station | :station_outdated | String.t()) :: String.t()
+  @spec instructions(
+          :device_needs_access
+          | :device_needs_station
+          | :station_outdated
+          | String.t()
+        ) :: String.t()
+  def instructions(reason) when reason in [:device_needs_access, "device_needs_access"],
+    do:
+      "This computer's Device Access is below Full, so it cannot take Tasks. " <>
+        "Set Access to Full in Comma Settings > Devices; it needs no other install."
+
   def instructions(reason) when reason in [:device_needs_station, "device_needs_station"],
     do:
       "This device has no station, so it cannot take Tasks. " <>
@@ -107,10 +147,17 @@ defmodule SalixStore.StationReadiness do
         "Update the Comma desktop app, or on a standalone station " <>
         "run `comma-station update` or use its Updates page."
 
+  defp readiness_name(:ready), do: "ready"
+  defp readiness_name({reason, _info}), do: Atom.to_string(reason)
+
   defp info(reason, tasks),
     do: %{"reason" => reason, "tasks" => tasks, "required_tasks" => @tasks}
 
   defp tasks(%{"tasks" => tasks}), do: tasks
   defp tasks(%{tasks: tasks}), do: tasks
   defp tasks(_capabilities), do: nil
+
+  defp access(%{"access" => access}), do: access
+  defp access(%{access: access}), do: access
+  defp access(_capabilities), do: nil
 end

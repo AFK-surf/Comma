@@ -33,12 +33,15 @@ defmodule Salix.Control.TenantErasure do
        and drains `SalixStore.ConversationSearch.delete_group_batch/2`.
     4. Phase 3: records every personal `agent_id` in `SalixStore.TenantPurgeQueue`
        before deleting `salix_agents`, stops live agent runtimes, drains
-       `SalixAgent.SessionHistory.Hot.delete_agent_batch/2`, optionally removes
-       manifest `blobs/{uuid}` (gated by `:purge_manifest_blobs_on_tenant_erasure`),
-       deletes agent S3 prefixes (propagating delete errors), deletes session PG
-       rows using indexed predicates + short `statement_timeout`, and deletes
-       `salix_agents`. On delayed `second_pass`, re-sweeps `agents/{id}/` S3
-       prefixes using the recorded `agent_ids` in `TenantPurgeQueue`.
+       `SalixAgent.SessionHistory.Hot.delete_agent_batch/2`, removes manifest
+       `blobs/{uuid}` (requiring the historical cross-tenant forwarded-blob
+       backfill cutover marker `forwarded_blob_isolation_v1` to be cleanly
+       complete before erasure starts), deletes agent S3 prefixes (propagating
+       delete errors), deletes session PG rows using indexed predicates + short
+       `statement_timeout`, and deletes `salix_agents`. On delayed `second_pass`,
+       re-sweeps `agents/{id}/` S3 prefixes (and any late manifest blobs) using
+       the recorded `agent_ids` in `TenantPurgeQueue`, and promotes the purge
+       queue row to `pass = 1` only after `second_pass` completes.
     5. Phase 4: deletes Cloud VM durable archives in R2 and S3, then deletes
        compute/VMM/service PG tables in leaf-to-root indexed FK order.
     6. Phase 5: deletes non-group-owned S3 prefixes BEFORE calling
@@ -71,6 +74,7 @@ defmodule Salix.Control.TenantErasure do
     Composio,
     ConversationSearch,
     Crypto,
+    CutoverMarkers,
     Ids,
     Keys,
     Repo,
@@ -90,24 +94,41 @@ defmodule Salix.Control.TenantErasure do
   @pg_statement_timeout_ms 5_000
   @pg_lock_timeout_ms 500
 
-  @type step_result :: {:ok, map()} | {:more, map()} | {:error, term()}
+  @blob_backfill_marker CutoverMarkers.forwarded_blob_isolation_marker()
+
+  @type step_result ::
+          {:ok, map()} | {:more, map()} | {:defer, :blob_backfill_incomplete} | {:error, term()}
+
+  @doc "Name of the cutover marker gating personal tenant erasure."
+  @spec blob_backfill_marker() :: String.t()
+  def blob_backfill_marker, do: @blob_backfill_marker
+
+  @doc """
+  True when historical cross-tenant forwarded blobs have been cleanly isolated
+  (`phase == "complete"` and `failed == 0` on `#{@blob_backfill_marker}`).
+  """
+  @spec blob_backfill_complete?() :: boolean()
+  def blob_backfill_complete?, do: CutoverMarkers.completed_cleanly?(@blob_backfill_marker)
 
   @doc """
   Executes one bounded erasure step for `tenant_id`.
 
+  Returns `{:defer, :blob_backfill_incomplete}` before mutating or deleting any
+  manifest when `#{@blob_backfill_marker}` has not completed with zero failures,
+  so manifest `blobs/{uuid}` are never permanently orphaned.
+
   Options:
     * `:group_ids` — optional list of known `group_id`s belonging to `tenant_id`.
     * `:binding_version` — optional binding version passed to CodingSandboxes.
-    * `:purge_manifest_blobs` — override for whether manifest `blobs/{uuid}` are
-      physically deleted (defaults to `:salix_web` config
-      `:purge_manifest_blobs_on_tenant_erasure`, default `false`).
-    * `:second_pass` — boolean indicating delayed second-pass sweep.
+    * `:second_pass` — boolean indicating delayed second-pass sweep. Only when
+      `second_pass: true` completes does `TenantPurgeQueue` advance to `pass = 1`.
   """
   @spec erase_step(String.t(), keyword()) :: step_result()
   def erase_step(tenant_id, opts \\ [])
 
   def erase_step(tenant_id, opts) when is_binary(tenant_id) and is_list(opts) do
-    with {:ok, group_records} <- verify_erasable_personal_tenant(tenant_id) do
+    with {:ok, group_records} <- verify_erasable_personal_tenant(tenant_id),
+         :ok <- verify_blob_backfill_ready() do
       group_ids = merge_group_ids(tenant_id, group_records, opts)
       do_erase_step(tenant_id, group_ids, opts)
     end
@@ -118,22 +139,34 @@ defmodule Salix.Control.TenantErasure do
   @doc """
   Collects canonical `blobs/{uuid}` S3 keys referenced by `agent_id`'s workspace
   manifest (`Keys.agent_workspace_state(agent_id)`). Never reads conversation
-  message metadata.
+  message metadata. Only treats `:not_found` as empty; storage or decode errors
+  propagate so callers retry instead of deleting the manifest and orphaning blobs.
   """
-  @spec collect_agent_manifest_blobs(String.t()) :: [String.t()]
+  @spec collect_agent_manifest_blobs(String.t()) :: {:ok, [String.t()]} | {:error, term()}
   def collect_agent_manifest_blobs(agent_id) when is_binary(agent_id) and agent_id != "" do
     case S3.get(Keys.agent_workspace_state(agent_id)) do
       {:ok, %{body: body}} ->
-        extract_manifest_blob_keys(Codec.decode_snapshot(body))
+        {:ok, extract_manifest_blob_keys(Codec.decode_snapshot(body))}
 
-      _ ->
-        []
+      {:error, :not_found} ->
+        {:ok, []}
+
+      {:error, reason} ->
+        {:error, {:manifest_read_failed, reason}}
     end
   rescue
-    _exception -> []
+    exception -> {:error, {:manifest_decode_failed, exception.__struct__}}
   end
 
-  def collect_agent_manifest_blobs(_agent_id), do: []
+  def collect_agent_manifest_blobs(_agent_id), do: {:ok, []}
+
+  defp verify_blob_backfill_ready do
+    if blob_backfill_complete?() do
+      :ok
+    else
+      {:defer, :blob_backfill_incomplete}
+    end
+  end
 
   # ── Fail-closed safety gate & group discovery ───────────────────────────
 
@@ -228,7 +261,7 @@ defmodule Salix.Control.TenantErasure do
          :ok <- maybe_resweep_recorded_agents_s3(tenant_id, opts, second_pass?),
          :ok <- erase_compute_and_archives_step(tenant_id, group_ids, opts),
          :ok <- erase_groups_and_tenant_remainder_step(tenant_id, group_ids, opts) do
-      with :ok <- TenantPurgeQueue.enqueue(tenant_id, []) do
+      with :ok <- TenantPurgeQueue.enqueue(tenant_id, [], ready: second_pass?) do
         {:ok, %{tenant_id: tenant_id, group_ids: group_ids, second_pass: second_pass?}}
       end
     end
@@ -815,7 +848,6 @@ defmodule Salix.Control.TenantErasure do
     agent_batch = Keyword.get(opts, :agent_batch, @default_agent_batch)
     s3_budget = Keyword.get(opts, :s3_delete_budget, @default_s3_delete_budget)
     search_batch = Keyword.get(opts, :search_batch, @default_search_batch)
-    purge_blobs? = purge_manifest_blobs?(opts)
 
     agent_ids =
       Repo.query!(
@@ -834,10 +866,11 @@ defmodule Salix.Control.TenantErasure do
       :ok
     else
       # Persist agent_ids BEFORE deleting `salix_agents` so ClickHouse purge
-      # and delayed second-pass S3 sweeps retain the full agent cursor.
-      with :ok <- TenantPurgeQueue.enqueue(tenant_id, agent_ids) do
+      # and delayed second-pass S3 sweeps retain the full agent cursor. Keep
+      # `ready: false` (`pass = 0`) until all Salix PG/S3 erasure phases finish.
+      with :ok <- TenantPurgeQueue.enqueue(tenant_id, agent_ids, ready: false) do
         Enum.reduce_while(agent_ids, {:ok, 0}, fn agent_id, {:ok, done_count} ->
-          case erase_one_agent(tenant_id, agent_id, purge_blobs?, search_batch, s3_budget) do
+          case erase_one_agent(tenant_id, agent_id, search_batch, s3_budget) do
             :ok ->
               {:cont, {:ok, done_count + 1}}
 
@@ -874,7 +907,7 @@ defmodule Salix.Control.TenantErasure do
     end
   end
 
-  defp erase_one_agent(tenant_id, agent_id, purge_blobs?, history_batch, s3_budget) do
+  defp erase_one_agent(tenant_id, agent_id, history_batch, s3_budget) do
     _ = safe_stop_agent_runtime(agent_id, tenant_id)
 
     case SessionHistoryHot.delete_agent_batch(agent_id, limit: history_batch) do
@@ -882,16 +915,8 @@ defmodule Salix.Control.TenantErasure do
         {:more, %{stage: :session_history, agent_id: agent_id, deleted: deleted}}
 
       {:ok, %{remaining?: false}} ->
-        blob_res =
-          if purge_blobs? do
-            agent_id
-            |> collect_agent_manifest_blobs()
-            |> delete_s3_singles_checked()
-          else
-            :ok
-          end
-
-        with :ok <- blob_res,
+        with {:ok, blob_keys} <- collect_agent_manifest_blobs(agent_id),
+             :ok <- delete_s3_singles_checked(blob_keys),
              :ok <- delete_agent_s3(agent_id, s3_budget) do
           delete_agent_pg_rows!(tenant_id, agent_id)
         end
@@ -903,7 +928,7 @@ defmodule Salix.Control.TenantErasure do
 
   # On delayed second pass, `salix_agents` rows are already gone; use the
   # persisted `agent_ids` in `TenantPurgeQueue` to catch late S3 writes under
-  # `agents/{agent_id}/`.
+  # `agents/{agent_id}/` (including any late manifest blobs).
   defp maybe_resweep_recorded_agents_s3(_tenant_id, _opts, false), do: :ok
 
   defp maybe_resweep_recorded_agents_s3(tenant_id, opts, true) do
@@ -916,10 +941,11 @@ defmodule Salix.Control.TenantErasure do
       end
 
     Enum.reduce_while(agent_ids, {:ok, s3_budget}, fn agent_id, {:ok, remaining} ->
-      case delete_agent_s3_with_budget(agent_id, remaining) do
-        {:ok, next_rem} ->
-          {:cont, {:ok, next_rem}}
-
+      with {:ok, blob_keys} <- collect_agent_manifest_blobs(agent_id),
+           :ok <- delete_s3_singles_checked(blob_keys),
+           {:ok, next_rem} <- delete_agent_s3_with_budget(agent_id, remaining) do
+        {:cont, {:ok, next_rem}}
+      else
         {:more, progress} ->
           prior_deleted = s3_budget - remaining
           updated = Map.update(progress, :deleted, prior_deleted, &(&1 + prior_deleted))
@@ -1357,6 +1383,7 @@ defmodule Salix.Control.TenantErasure do
       "ctl/im_lark_threads/#{group_id}/",
       "ctl/im_lark_thread_bindings/#{group_id}/",
       "ctl/im_whitelist_requests/#{group_id}/",
+      "ctl/im_inbound_blocks/#{group_id}/",
       Keys.ctl_privacy_cft_bindings_prefix(group_id),
       Keys.ctl_agent_worker_tool_idempotency_prefix(group_id),
       Keys.ctl_calendars_prefix(group_id),
@@ -1576,16 +1603,6 @@ defmodule Salix.Control.TenantErasure do
         []
     end)
     |> Enum.uniq()
-  end
-
-  defp purge_manifest_blobs?(opts) do
-    case Keyword.fetch(opts, :purge_manifest_blobs) do
-      {:ok, flag} when is_boolean(flag) ->
-        flag
-
-      :error ->
-        SystemsRuntime.get_env(:salix_web, :purge_manifest_blobs_on_tenant_erasure, false) == true
-    end
   end
 
   defp ignore_not_found({:error, :not_found}), do: :ok

@@ -4,6 +4,7 @@ import "comma_app_state"
 import "comma_bridge"
 import "comma_host"
 import "comma_app"
+import "comma_i18n"
 import "comma_protocol"
 import "json"
 import "signals"
@@ -185,7 +186,7 @@ test "keep awake: held while any reason is, let go when none is and on reset (li
   g.hold("tasks", true)
   g.release()
   debug_assert(said == [true, false, true, false], "released at once")
-  let p = DeskPrefs::{ awake_while_working: true }
+  let p = DeskPrefs::{ awake_while_working: true, in_menu_bar: false }
   debug_assert(desk_prefs_of(p.to_json()) == p && desk_prefs_of("not json") == default_desk_prefs(), "the preference kept and read back")
 }
 
@@ -267,7 +268,7 @@ test "audio: 48 kHz stereo kept as mono 16 kHz PCM without attenuation, another 
   debug_assert(half > 0.49999 && half < 0.50001, "0.5's RMS")
 }
 
-test "audio: one recording at a time, pause and resume only in their phases, a dictation's file attached once kept" {
+test "audio: one recording at a time, pause and resume only in their phases, a dictation's recording never a file on the message" {
   let b = signed_in_bridge()
   let (w, _ctx) : (ui::Worker[AudioCmd, AudioEv], ui::WorkerCtx[AudioCmd, AudioEv]) = ui::Worker::pair()
   let a = AudioHost::new(b, w, "/tmp/comma-audio-test", scripted=4800)
@@ -294,7 +295,9 @@ test "audio: one recording at a time, pause and resume only in their phases, a d
   for x in signals::untracked(fn() { m.attachments_for(m.thread_now()) }) {
     names.push(x.name)
   }
-  debug_assert(signals::untracked(fn() { a.phase.get() }) == RecPhase::RecIdle && names == ["Recording 1.wav"], "the dictation's file on the message: " + names.join(","))
+  // (old behavior: attached as "Recording 1.wav"; now its words are transcribed into the composer: comma_bridge
+  // dictation_bridge_test.pion)
+  debug_assert(signals::untracked(fn() { a.phase.get() }) == RecPhase::RecIdle && names.length() == 0, "no file on the message: " + names.join(","))
   debug_assert(a.start(), "another may start")
   a.heard(AudioEv::NoAudio)
   debug_assert(a.last_said == "no audio" && a.last_path == "", "a recording with no sound keeps no file")
@@ -310,13 +313,64 @@ test "helpers: found in the package, on PATH or where installed, else unavailabl
   debug_assert(helper_candidates(Helper::Blender, os, "/x/blender", "", "", "").contains("/x/blender") && helper_candidates(Helper::Blender, os, "", "", "", "").contains("/usr/bin/blender"), "its variable and its installer's place")
   let there = ["/home/lin/bin/synch"]
   debug_assert(probe_helper(Helper::Synch, os, c, fn(p : String) { there.contains(p) }) == HelperState::Found("/home/lin/bin/synch"), "found where it is")
-  match probe_helper(Helper::Blender, os, ["/nope"], fn(_p : String) { false }) {
-    HelperState::Missing(_, guide) => debug_assert(guide.contains("blender.org"), "missing: how to get it")
-    _ => abort("found a helper that is not there")
+  debug_assert(probe_helper(Helper::Blender, os, ["/nope"], fn(_p : String) { false }) == HelperState::Missing(HelperIssue::NotInstalled), "missing: not installed")
+  debug_assert(Helper::Blender.guide().contains("blender.org"), "how to get it")
+  debug_assert(probe_helper(Helper::NotchHost, os, ["/x"], fn(_p : String) { true }) == HelperState::Missing(HelperIssue::NotForThisSystem), "a Mac-only helper is not looked for elsewhere")
+  let j = helper_json(Helper::Blender, HelperState::Missing(HelperIssue::NotInstalled))
+  debug_assert(j.get_str("status") == Some("unavailable") && j.get_str("reason") == Some("not-installed"), "said structured, never as success")
+}
+
+// The desk worker's probe is on a thread of its own: it reads none of the render thread's signals (the locale among
+// them: the launch crash of `signals::has_live_active_sub` racing the window), and says codes the render thread words.
+test "helpers: the probe says codes whatever the locale; the render thread words them in the locale now" {
+  let os = DesktopOs::Linux
+  let probe = fn() -> String {
+    let states : Array[json::Json] = []
+    for h in all_helpers() {
+      states.push(helper_json(h, probe_helper(h, os, helper_candidates(h, os, "", "", "", "/usr/bin"), fn(_p : String) { false })))
+    }
+    comma_protocol::encode(json::Json::Array(states))
   }
-  debug_assert(probe_helper(Helper::NotchHost, os, ["/x"], fn(_p : String) { true }) is HelperState::Missing(_, _), "a Mac-only helper is not looked for elsewhere")
-  let j = helper_json(Helper::Blender, HelperState::Missing("Not installed", "get it"))
-  debug_assert(j.get_str("status") == Some("unavailable") && j.get_str("guide") == Some("get it"), "said structured, never as success")
+  comma_app::set_locale(comma_i18n::Locale::En)
+  // (run where a reactive node is current, as a frame's binding would be: a signal read there would be tracked)
+  let runs = signals::ref_new(0)
+  let probed = signals::computed_ref(fn(_was : Option[String]) -> String {
+    runs.v = runs.v + 1
+    probe()
+  })
+  let said_en = probed.get()
+  comma_app::set_locale(comma_i18n::Locale::ZhCn)
+  let said_zh = probed.get()
+  debug_assert(runs.v == 1, "the probe read no signal: the locale changed and it was not run again (\{runs.v} runs)")
+  debug_assert(said_en == said_zh && said_zh == probe(), "the same codes in either locale: \{said_zh}")
+  debug_assert(said_zh.contains("\"reason\":\"not-installed\"") && said_zh.contains("\"reason\":\"not-for-this-system\"") && !said_zh.contains("未安装") && !said_zh.contains("Not installed"), "codes, no words: \{said_zh}")
+  let rows_zh = helper_rows(said_zh)
+  debug_assert(rows_zh.length() == all_helpers().length() && rows_zh[0].name == "synch" && rows_zh[0].reason == "未安装" && rows_zh[2].reason == "不适用于此系统", "worded in Chinese on the render thread")
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let rows_en = helper_rows(said_zh)
+  debug_assert(rows_en[0].reason == "Not installed" && rows_en[2].reason == "Not made for this system", "and in English")
+  debug_assert(helper_named("blender") == Some(Helper::Blender) && helper_named("nope") == None, "a helper by its name")
+}
+
+test "audio: no microphone said as a code, worded on the render thread in the locale now" {
+  let b = signed_in_bridge()
+  let (w, _ctx) : (ui::Worker[AudioCmd, AudioEv], ui::WorkerCtx[AudioCmd, AudioEv]) = ui::Worker::pair()
+  let a = AudioHost::new(b, w, "/tmp/comma-audio-test", scripted=4800)
+  // (the button stands down and the notice says why)
+  let voice = fn() -> String {
+    match signals::untracked(fn() { b.model.ui.notice.get() }) {
+      Some(n) => n.detail
+      None => ""
+    }
+  }
+  comma_app::set_locale(comma_i18n::Locale::ZhCn)
+  debug_assert(a.start(), "a dictation starts")
+  a.heard(AudioEv::Unavailable)
+  debug_assert(a.last_said == "unavailable" && voice() == "这台电脑上无法打开麦克风", "said in Chinese: \{voice()}")
+  comma_app::set_locale(comma_i18n::Locale::En)
+  debug_assert(a.start(), "another")
+  a.heard(AudioEv::Unavailable)
+  debug_assert(voice() == "No microphone can be opened on this computer", "and in English: \{voice()}")
 }
 
 test "helpers: MCP's JSON-RPC lines out, the call's answer read back (mac-apps engine)" {
@@ -354,11 +408,6 @@ test "synchronicity: the daemon's status read from its CLI's answer" {
   debug_assert(synch_status_of(true, "daemon running pid 42\n") == SynchStatus::SynchRunning("daemon running pid 42"), "running")
   debug_assert(synch_status_of(false, "exit 1: synch: no daemon is running for /x") is SynchStatus::SynchStopped(_), "not running")
   debug_assert(synch_status_of(false, "spawn failed") is SynchStatus::SynchUnavailable(_), "could not be asked")
-}
-
-test "browser: the frame may use what the person allowed its origin, nothing else" {
-  debug_assert(framed_page("https://meet.google.com/x", allow="microphone").contains("allow=\"microphone\" sandbox="), "allowed kinds in the frame's allow")
-  debug_assert(!framed_page("https://example.com/").contains("allow="), "none by default")
 }
 
 test "shortcuts: the one listener of the host's shortcuts brings the window forward or opens Quick Chat by its chord" {
@@ -448,4 +497,18 @@ test "paste: ⌘V alone where a message is written reads the clipboard; elsewher
   clip.pump()
   debug_assert(clip.attached == 1, "⌘V at Home attaches what the clipboard holds")
   debug_assert(composes_at(comma_app_state::Route::Chat("c"), false) && !composes_at(comma_app_state::Route::Home, true) && !composes_at(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), false), "where a message is written")
+}
+
+test "P2-157b: a request about an area of a PDF goes on the chat open now, the area told to the agent" {
+  let b = signed_in_bridge()
+  let m = b.model
+  let a = comma_app::PdfAsk::{ prompt: "Make this bold", page: 2, page_count: 9, page_size: (612.0, 792.0), region: (10.25, 20.0, 100.0, 50.5) }
+  let words = comma_app::pdf_ask_message("plan.pdf", a)
+  debug_assert(words.starts_with("Make this bold\n\n<user-reminder>\n<pdf_region_context>\nFile: plan.pdf\nPage: 2 of 9\nPage size: 612 x 792 pt\n") && words.contains("x=10.3, y=20, width=100, height=50.5"), words)
+  let before = signals::untracked(fn() { m.chat.get() }).length()
+  ask_about_pdf(b, "synch:comma-drive:release-plan.pdf", a)
+  b.sync()
+  let now = signals::untracked(fn() { m.chat.get() })
+  debug_assert(now.length() > before, "sent on Home's chat")
+  debug_assert(comma_protocol::decode_user_message(words).body == "Make this bold", "the thread shows the person's words alone")
 }

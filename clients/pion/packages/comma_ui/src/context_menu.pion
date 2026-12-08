@@ -84,7 +84,7 @@ pub fn context_menu_on(anchor : view::View, cm : ContextMenu) -> view::View {
 }
 
 // (a row of a context menu, as the menu's: its gutter `px-sm`, the row's look)
-fn context_rows(m : view::View, menu : headless::Menu, layer : Layer, entries : Array[ContextEntry], close : () -> Unit, first~ : signals::Ref[Option[view::View]] = signals::ref_new(None), subs~ : Array[signals::Signal[Bool]] = []) -> Unit {
+fn context_rows(m : view::View, menu : headless::Menu, layer : Layer, entries : Array[ContextEntry], close : () -> Unit, first~ : signals::Ref[Option[view::View]] = signals::ref_new(None), subs~ : Array[signals::Signal[Bool]] = [], words~ : () -> Double = fn() { 1.0 }) -> Unit {
   for e in entries {
     match e {
       ContextEntry::Row(item) => {
@@ -92,7 +92,7 @@ fn context_rows(m : view::View, menu : headless::Menu, layer : Layer, entries : 
           let _ = divider_node(m, inset=comma_tokens::space_xs)
         }
         let _ = m.box(fn(g : view::View) -> Unit {
-          let _ = g.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
+          let _ = g.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0))).alpha(view::Live::By(words))
           let row = menu.item(g, fn() { item.label }, fn(_v : view::View) {
             if !item.disabled {
               (item.press)()
@@ -112,9 +112,9 @@ fn context_rows(m : view::View, menu : headless::Menu, layer : Layer, entries : 
         subs.push(sub_open)
         let sub = headless::Submenu::new(fn() { sub_open.get() }, fn(v : Bool) { cause(fn() { sub_open.set(v) }) }, open_delay_ms=comma_tokens::ms_submenu_open_delay, close_delay_ms=comma_tokens::ms_submenu_close_delay)
         let _ = m.box(fn(g : view::View) -> Unit {
-          let _ = g.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
+          let _ = g.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0))).alpha(view::Live::By(words))
           let trigger = menu.sub_trigger(g, sub, fn() { label }, fn(r : view::View, it : headless::MenuItem) -> Unit {
-            menu_row_look(r, it, MenuRow::{ label, press: fn() { () }, danger: false, checked: false, divided: false, disabled: false, icon: glyph, leading: None, face: None }, chevron=true)
+            menu_row_look(r, it, MenuRow::{ label, press: fn() { () }, danger: false, checked: false, divided: false, disabled: false, icon: glyph, leading: None, face: None, shortcut: "" }, chevron=true)
           })
           let h = layer.holder(trigger)
           h.show(fn() { sub_open.get() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
@@ -144,8 +144,9 @@ fn context_rows(m : view::View, menu : headless::Menu, layer : Layer, entries : 
 /// flipped to its left and moved up to stay in the window where it has not the room; entering over menu-enter from
 /// `--motion-scale-menu-enter`, leaving over menu-exit to `--motion-scale-menu-exit`. Its first row takes the keys
 /// (`autoFocus="first"`); the arrows move between rows skipping disabled ones, → opens a submenu, Escape or a press
-/// outside closes it. Read out a menu named `label`; `min_width` a compact menu's least width (`min-w-44` by default).
-pub fn context_menu_node(layer : Layer, anchor : view::View, cm : ContextMenu, entries : () -> Array[ContextEntry], label~ : String = "Context menu", compact~ : Bool = true, min_width~ : Double = tw(44.0)) -> Unit {
+/// outside closes it. Read out a menu named `label`; `min_width` a compact menu's least width (`min-w-44` by default);
+/// `ground_first`: its ground whole before its rows show (menu_node's), for one that opens over words.
+pub fn context_menu_node(layer : Layer, anchor : view::View, cm : ContextMenu, entries : () -> Array[ContextEntry], label~ : String = "Context menu", compact~ : Bool = true, min_width~ : Double = tw(44.0), ground_first~ : Bool = false) -> Unit {
   let close = fn() { cm.close() }
   let h = layer.holder(anchor)
   // (its submenus close with it, however it closes)
@@ -158,7 +159,7 @@ pub fn context_menu_node(layer : Layer, anchor : view::View, cm : ContextMenu, e
     }
   }, at_start=false)
   escape_closes(h, fn() { cm.open.get() }, close)
-  h.show(fn() { cm.open.get() }, fn(c : view::View) { closes_outside(c, close, "Close " + label) })
+  h.show(fn() { cm.open.get() }, fn(c : view::View) { closes_outside(c, close, close_label(label)) })
   h.show(fn() { cm.open.get() }, leave=comma_tokens::ms_menu_exit, fn(m : view::View) -> Unit {
     let e = opening(m, fn() { cm.open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
     let _ = m.beside(anchor.id(), side=view::Side::Right, along=view::Along::Start, offset=comma_tokens::space_xs, piece=fn(_aw : Double, _ah : Double) {
@@ -172,10 +173,14 @@ pub fn context_menu_node(layer : Layer, anchor : view::View, cm : ContextMenu, e
     }
     let _ = m.padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
     panel_look(m, e, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, from=comma_tokens::motion_scale_menu_enter, exit_from=comma_tokens::motion_scale_menu_exit, open=fn() { cm.open.get() })
+    if ground_first {
+      let _ = m.alpha(view::Live::By(fn() { ground_share(e.shown(m)) }))
+    }
+    let words = fn() { if ground_first { words_share(e.shown(m)) } else { 1.0 } }
     let first : signals::Ref[Option[view::View]] = signals::ref_new(None)
     subs.clear()
     let _ = headless::menu(m, in_node=true, label=fn() { label }, on_close=close, fn(_n : view::View, menu : headless::Menu) -> Unit {
-      context_rows(m, menu, layer, signals::untracked(entries), close, first~, subs~)
+      context_rows(m, menu, layer, signals::untracked(entries), close, first~, subs~, words~)
     })
     // (`autoFocus="first"`: the first row that can act has the keys as it opens)
     match first.v {

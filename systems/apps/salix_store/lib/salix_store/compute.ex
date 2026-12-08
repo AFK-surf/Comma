@@ -2216,7 +2216,7 @@ defmodule SalixStore.Compute do
       end
 
       case group_workload_rows(group, true) do
-        {:ok, _environment, workload, allocation, _binding} ->
+        {:ok, environment, workload, allocation, _binding} ->
           workload
           |> Ecto.Changeset.change(
             spec: Map.put(workload.spec, "group_default", false),
@@ -2236,15 +2236,34 @@ defmodule SalixStore.Compute do
           )
           |> Repo.update!()
 
-          :ok
+          removed =
+            case get_in(workload.spec, ["device", "station_id"]) do
+              station_id when is_binary(station_id) ->
+                if SalixStore.Stations.remove_cloud_station(
+                     environment.tenant_id,
+                     group,
+                     station_id
+                   ) == :removed,
+                   do: [{group, station_id}],
+                   else: []
+
+              _ ->
+                []
+            end
+
+          {:ok, removed}
 
         {:error, :not_found} ->
-          :ok
+          {:ok, []}
       end
     end)
     |> case do
-      {:ok, :ok} -> :ok
-      error -> error
+      {:ok, {:ok, removed}} ->
+        notify_removed_cloud_stations(removed)
+        :ok
+
+      error ->
+        error
     end
   end
 
@@ -3243,7 +3262,7 @@ defmodule SalixStore.Compute do
 
       if unchanged_authoritative_facts? do
         sync_exact_release_obligation_revision!(locked_allocation, now)
-        {:ok, locked_allocation}
+        {:ok, locked_allocation, []}
       else
         case Repo.update_all(
                from(a in Allocation,
@@ -3271,7 +3290,12 @@ defmodule SalixStore.Compute do
 
             update_binding_observation(allocation.provider_binding_id, generation, observation)
 
-            {:ok, allocation}
+            removed =
+              if status == "released",
+                do: remove_allocation_cloud_stations(allocation),
+                else: []
+
+            {:ok, allocation, removed}
 
           {0, _} ->
             {:error, :stale_generation}
@@ -3279,9 +3303,15 @@ defmodule SalixStore.Compute do
       end
     end)
     |> case do
-      {:ok, {:ok, allocation}} -> {:ok, allocation}
-      {:ok, {:error, reason}} -> {:error, reason}
-      {:error, reason} -> {:error, reason}
+      {:ok, {:ok, allocation, removed}} ->
+        notify_removed_cloud_stations(removed)
+        {:ok, allocation}
+
+      {:ok, {:error, reason}} ->
+        {:error, reason}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   rescue
     _ -> {:error, :unavailable}
@@ -3381,12 +3411,18 @@ defmodule SalixStore.Compute do
             )
 
           update_binding_observation(allocation.provider_binding_id, generation, observation)
-          {:ok, Repo.get!(Allocation, allocation.id)}
+          released = Repo.get!(Allocation, allocation.id)
+          removed = remove_allocation_cloud_stations(released)
+          {:ok, released, removed}
       end
     end)
     |> case do
-      {:ok, {:ok, allocation}} -> {:ok, allocation}
-      {:error, reason} -> {:error, reason}
+      {:ok, {:ok, allocation, removed}} ->
+        notify_removed_cloud_stations(removed)
+        {:ok, allocation}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   rescue
     Ecto.NoResultsError -> {:error, :not_found}
@@ -4200,10 +4236,104 @@ defmodule SalixStore.Compute do
                ]
              )
 
-           {:error, :provider_binding_revoked}
+           removed = remove_allocation_cloud_stations(allocation)
+           {{:error, :provider_binding_revoked}, removed}
          end) do
-      {:ok, result} -> result
-      {:error, _reason} -> {:error, :unavailable}
+      {:ok, {result, removed}} ->
+        notify_removed_cloud_stations(removed)
+        result
+
+      {:error, _reason} ->
+        {:error, :unavailable}
+    end
+  end
+
+  @doc false
+  def with_cloud_station_notifications(fun) when is_function(fun, 0) do
+    prev = Process.get(:salix_deferred_removed_cloud_stations)
+    Process.put(:salix_deferred_removed_cloud_stations, [])
+
+    try do
+      result = fun.()
+      deferred = Process.get(:salix_deferred_removed_cloud_stations, [])
+
+      if match?({:ok, _}, result) do
+        emit_removed_cloud_stations(Enum.reverse(deferred), prev)
+      end
+
+      result
+    after
+      if is_nil(prev),
+        do: Process.delete(:salix_deferred_removed_cloud_stations),
+        else: Process.put(:salix_deferred_removed_cloud_stations, prev)
+    end
+  end
+
+  defp emit_removed_cloud_stations([], _prev), do: :ok
+
+  defp emit_removed_cloud_stations(removed, prev) when is_list(prev) do
+    Process.put(:salix_deferred_removed_cloud_stations, Enum.reverse(removed) ++ prev)
+    :ok
+  end
+
+  defp emit_removed_cloud_stations(removed, nil) do
+    Enum.each(removed, fn {group_id, station_id} ->
+      SalixStore.Stations.Events.station_removed(station_id)
+      SalixStore.Stations.Events.roster_changed(group_id)
+    end)
+  end
+
+  @doc false
+  def remove_allocation_cloud_stations(%Allocation{} = allocation) do
+    case Repo.get(Environment, allocation.environment_id) do
+      %Environment{tenant_id: tenant_id} = environment ->
+        Repo.all(from(w in Workload, where: w.allocation_id == ^allocation.id))
+        |> Enum.flat_map(fn workload ->
+          station_id = get_in(workload.spec || %{}, ["device", "station_id"])
+          group_id = workload_group_id(workload, environment)
+
+          if is_binary(station_id) and is_binary(group_id) and
+               SalixStore.Stations.remove_cloud_station(tenant_id, group_id, station_id) ==
+                 :removed do
+            [{group_id, station_id}]
+          else
+            []
+          end
+        end)
+
+      _ ->
+        []
+    end
+  end
+
+  defp workload_group_id(%Workload{owner_ref: %{"kind" => "group", "id" => group_id}}, _env)
+       when is_binary(group_id),
+       do: group_id
+
+  defp workload_group_id(_workload, %Environment{owner_type: "group", owner_id: group_id})
+       when is_binary(group_id),
+       do: group_id
+
+  defp workload_group_id(%Workload{spec: %{"group_id" => group_id}}, _env)
+       when is_binary(group_id),
+       do: group_id
+
+  defp workload_group_id(_workload, _env), do: nil
+
+  @doc false
+  def notify_removed_cloud_stations([]), do: :ok
+
+  def notify_removed_cloud_stations(removed) when is_list(removed) do
+    case Process.get(:salix_deferred_removed_cloud_stations) do
+      list when is_list(list) ->
+        Process.put(:salix_deferred_removed_cloud_stations, Enum.reverse(removed) ++ list)
+        :ok
+
+      nil ->
+        Enum.each(removed, fn {group_id, station_id} ->
+          SalixStore.Stations.Events.station_removed(station_id)
+          SalixStore.Stations.Events.roster_changed(group_id)
+        end)
     end
   end
 

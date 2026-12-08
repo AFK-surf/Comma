@@ -3,7 +3,8 @@ defmodule SalixAgent.Tools.ScheduleReceipt do
   The confirmation a person gets after a Router creates a schedule for them.
 
   The platform, not the model, writes it from the stored schedule: its title,
-  its next fire time in the schedule's timezone, and whether it repeats. So a
+  its next fire time in the asker's time where known (`text/4`), and whether
+  it repeats. So a
   person can tell a reminder that exists from one the Router only described:
   no confirmation, no schedule. In production a Router told people their
   reminders were set or changed when no schedule backed them.
@@ -39,7 +40,7 @@ defmodule SalixAgent.Tools.ScheduleReceipt do
 
     with false <- SalixAgent.Tools.TaskCard.own_work?(params),
          false <- SalixAgent.Tools.TaskCard.person_superseded?(ctx),
-         %{} = call <- call(origin, ctx, text(schedule, origin, fire_times)) do
+         %{} = call <- call(origin, ctx, text(schedule, origin, fire_times, params)) do
       send_with_budget(call, ctx)
     else
       _ -> %{"status" => "not_sent"}
@@ -57,13 +58,21 @@ defmodule SalixAgent.Tools.ScheduleReceipt do
   The confirmation text. `fire_times` are the next fire time and, for a
   recurring schedule, the one after it, in Unix ms: two dated times with
   their weekdays show the cadence without reading cron.
+
+  The times are in the schedule's timezone, else the asker's device
+  timezone, else the UTC offset of the `run_at` the Router wrote in `args`
+  (`2026-12-09T10:00:00+08:00` shows as 10:00 UTC+8), else UTC. A stored
+  one-shot schedule keeps only the instant, and a Feishu, Lark or Slack
+  asker has no device timezone, so without that offset a reminder the
+  Router set for 10:00 their time reads 02:00 UTC.
   """
-  def text(schedule, origin, fire_times) do
+  def text(schedule, origin, fire_times, args \\ %{}) do
     title = title(schedule["name"])
     zh? = chinese?(title) or chinese?(origin_text(origin))
-    tz = timezone(schedule, origin)
+    zone = zone(schedule, origin, args)
+    tz = zone_label(zone)
     lang = if zh?, do: :zh, else: :en
-    times = fire_times |> Enum.filter(&is_integer/1) |> Enum.map(&local_time(&1, tz, lang))
+    times = fire_times |> Enum.filter(&is_integer/1) |> Enum.map(&local_time(&1, zone, lang))
 
     case lang do
       :zh ->
@@ -96,20 +105,41 @@ defmodule SalixAgent.Tools.ScheduleReceipt do
   defp when_en(_schedule, [next]), do: "Next: #{next}, then repeats on the same cadence"
   defp when_en(_schedule, []), do: "At: ?"
 
-  defp timezone(schedule, origin) do
+  # An IANA zone name, or the UTC offset in seconds of the Router's `run_at`.
+  defp zone(schedule, origin, args) do
     Enum.find(
       [schedule["timezone"], is_map(origin) && origin["source_timezone"]],
-      "UTC",
       &(is_binary(&1) and &1 != "" and match?({:ok, _}, DateTime.now(&1)))
-    )
+    ) || run_at_offset(schedule, args) || "UTC"
+  end
+
+  defp run_at_offset(%{"run_at" => run_at}, %{} = args) when is_integer(run_at) do
+    with value when is_binary(value) <- args["run_at"] || args[:run_at],
+         {:ok, _at, offset} when offset != 0 <- DateTime.from_iso8601(String.trim(value)) do
+      offset
+    else
+      _ -> nil
+    end
+  end
+
+  defp run_at_offset(_schedule, _args), do: nil
+
+  defp zone_label(zone) when is_binary(zone), do: zone
+
+  defp zone_label(offset) when is_integer(offset) do
+    sign = if offset < 0, do: "-", else: "+"
+    hours = div(abs(offset), 3_600)
+    minutes = div(rem(abs(offset), 3_600), 60)
+    minutes = if minutes == 0, do: "", else: ":" <> String.pad_leading("#{minutes}", 2, "0")
+    "UTC#{sign}#{hours}#{minutes}"
   end
 
   @weekdays_zh ~w(周一 周二 周三 周四 周五 周六 周日)
   @weekdays_en ~w(Mon Tue Wed Thu Fri Sat Sun)
 
-  defp local_time(ms, tz, lang) do
+  defp local_time(ms, zone, lang) do
     with {:ok, utc} <- DateTime.from_unix(ms, :millisecond),
-         {:ok, local} <- DateTime.shift_zone(utc, tz) do
+         {:ok, local} <- shift(utc, zone) do
       names = if lang == :zh, do: @weekdays_zh, else: @weekdays_en
       day = Enum.at(names, Date.day_of_week(local) - 1)
       Calendar.strftime(local, "%Y-%m-%d ") <> day <> Calendar.strftime(local, " %H:%M")
@@ -117,6 +147,11 @@ defmodule SalixAgent.Tools.ScheduleReceipt do
       _ -> "?"
     end
   end
+
+  defp shift(utc, zone) when is_binary(zone), do: DateTime.shift_zone(utc, zone)
+
+  defp shift(utc, offset) when is_integer(offset),
+    do: {:ok, utc |> DateTime.to_naive() |> NaiveDateTime.add(offset, :second)}
 
   defp chinese?(text) when is_binary(text), do: Regex.match?(~r/\p{Han}/u, text)
   defp chinese?(_text), do: false

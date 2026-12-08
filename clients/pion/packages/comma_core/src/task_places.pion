@@ -1,14 +1,16 @@
 // Where a new Task runs and Tasks' next page and facets (the New task window, tasks.ts `#more`, TasksRoute.tsx):
 //
 // - `StartTaskAt`: a Task in Comma's cloud (`chat.startTask`), on a still.fail device's station (`runs_on {kind:
-//   station, device_id, station?}`, #6533), or in a coding sandbox with a repository checked out (`coding.start`).
-//   Made once under its key, as `StartTask` (start.pion); `StartTask(key, text)` is `StartTaskAt(key, "", text,
+//   station, device_id, station?}`, #6533), or in a coding sandbox with a repository checked out (`coding.start`,
+//   with what runs it: `SandboxPlace`'s `model {provider, model?}` and `account_id`). Made once under its key, as `StartTask` (start.pion); `StartTask(key, text)` is `StartTaskAt(key, "", text,
 //   CloudPlace)`.
 // - `ListTaskDevices(plugin)`: the still.fail devices a plugin connected with their workspaces' stations
 //   (`/stillfail-stations`), read when the New task window opens.
 // - `ReadTaskModels`: the models a Task in Comma's cloud can run on (the catalog, the first page of profiles and the
 //   Agents, read together as models.ts `#load` reads them; comma_protocol `cloud_task_models`), read when the New task
-//   window opens; a read under way is not asked again.
+//   window opens; a read under way is not asked again. What runs a coding session follows from the same reads
+//   (`sandbox_task_runs`).
+// - The coding session's repositories and branches and the account's machines: new_task_reads.pion.
 // - `SendTaskRequest`: the New task window's Request (`taskRequests.send`, task-requests.ts:859: `POST
 //   /v1/comma/task-request-targets/:grant/requests {content, client_request_id, sender_workspace_id}`), made once
 //   under its key as a Task is (`Core::started_task`: `Started("", request)` once sent).
@@ -36,6 +38,34 @@ struct DevicesState {
   mut models_out : Int
   mut models : Array[comma_protocol::CloudTaskModel]
   mut models_failed : Bool
+  // What runs a coding session, made with the cloud models from the same reads (the runtimes the workspace lends
+  // its sandboxes from the Agents' read), and whether the catalog was read for it (new_task_reads.pion).
+  mut sandbox_lent : Option[Array[String]]
+  mut sandbox_runs : Array[comma_protocol::SandboxRun]
+  mut sandbox_known : Bool
+  // The coding session's repositories (new_task_reads.pion): their workspace, the pages read (None until the first
+  // answered), the last page read, whether a next one may follow, the first page and a next one on their way, a next
+  // page that failed, the first page's refusal (its code and words), and the read's number (an answer to an older
+  // one is dropped).
+  mut repos_ws : String
+  mut repos : Option[Array[comma_protocol::CodingRepo]]
+  mut repos_page : Int
+  mut repos_more : Bool
+  mut repos_loading : Bool
+  mut repos_more_loading : Bool
+  mut repos_more_failed : Bool
+  mut repos_error : Option[(String, String)]
+  mut repos_epoch : Int
+  // A repository's branches: whose (`owner/name`), the first page (None while read), and its read's number.
+  mut branches_for : String
+  mut branches : Option[Array[String]]
+  mut branches_epoch : Int
+  // The account's machines in the workspace: its workspace, the enrolled stations and the Devices list (each None
+  // until answered; a refused read answers empty), and how many of the two reads are out.
+  mut machines_ws : String
+  mut enrolled : Option[Array[comma_protocol::EnrolledStation]]
+  mut computers : Option[Array[comma_protocol::WorkspaceComputer]]
+  mut machines_out : Int
 }
 
 fn new_devices_state() -> DevicesState {
@@ -52,6 +82,25 @@ fn new_devices_state() -> DevicesState {
     models_out: 0,
     models: [],
     models_failed: false,
+    sandbox_lent: None,
+    sandbox_runs: comma_protocol::sandbox_task_runs(None, [], None),
+    sandbox_known: false,
+    repos_ws: "",
+    repos: None,
+    repos_page: 0,
+    repos_more: false,
+    repos_loading: false,
+    repos_more_loading: false,
+    repos_more_failed: false,
+    repos_error: None,
+    repos_epoch: 0,
+    branches_for: "",
+    branches: None,
+    branches_epoch: 0,
+    machines_ws: "",
+    enrolled: None,
+    computers: None,
+    machines_out: 0,
   }
 }
 
@@ -109,6 +158,10 @@ fn Core::forget_task_devices(self : Core) -> Unit {
   let ver = self.devices.ver
   self.devices = new_devices_state()
   self.devices.ver = ver + 1
+  // (and what the Tasks' details knew: the lease that read it closed)
+  let edits = self.task_edits.ver
+  self.task_edits = new_task_edits()
+  self.task_edits.ver = edits + 1
 }
 
 // --- The cloud Task models -------------------------------------------------------------------------------------------
@@ -164,7 +217,10 @@ fn Core::on_task_models(self : Core, gen : Int, ws : String, which : String, r :
       }
     } else {
       match comma_protocol::decode_task_agents(v, "$") {
-        Ok(a) => self.devices.agents = Some(a)
+        Ok(a) => {
+          self.devices.agents = Some(a)
+          self.devices.sandbox_lent = comma_protocol::decode_sandbox_runtimes(v)
+        }
         Err(_) => ()
       }
     }
@@ -173,7 +229,12 @@ fn Core::on_task_models(self : Core, gen : Int, ws : String, which : String, r :
   if self.devices.models_out > 0 {
     return
   }
-  // (all three answered: the catalog and the Agents make the list; without either it could not be read)
+  // (all three answered: what runs a coding session follows from the catalog and the subscriptions, as the model
+  // chip's sandbox list does; the catalog and the Agents make the cloud list; without either it could not be read)
+  if self.devices.catalog is Some(_) {
+    self.devices.sandbox_runs = comma_protocol::sandbox_task_runs(self.devices.catalog, self.devices.profiles, self.devices.sandbox_lent)
+    self.devices.sandbox_known = true
+  }
   match (self.devices.catalog, self.devices.agents) {
     (Some(c), Some(a)) => {
       self.devices.models = comma_protocol::cloud_task_models(c, self.devices.profiles, a)
@@ -337,6 +398,8 @@ fn Core::start_task_at(self : Core, key : String, workspace : String, text : Str
   let (path, body) = match place {
     comma_protocol::TaskPlace::RepoPlace(owner, name, base) =>
     (comma_protocol::coding_sessions_path(ws), comma_protocol::coding_start_body(crid, text, owner, name, base))
+    comma_protocol::TaskPlace::SandboxPlace(owner, name, base, provider, model, account) =>
+    (comma_protocol::coding_sessions_path(ws), comma_protocol::coding_start_body_run(crid, text, owner, name, base, provider, model, account))
     _ => (comma_protocol::workspace_tasks_path(ws), comma_protocol::start_task_body_at(crid, text, place))
   }
   let sent = self.live_request("POST", path, Some(body), LiveReq::StartTask(key))
@@ -548,7 +611,7 @@ pub fn task_review_result_text(messages : Array[comma_protocol::SalixMessage]) -
 }
 
 fn Core::load_task_preview(self : Core, group : String, conv : String) -> Unit {
-  if group == "" || conv == "" {
+  if group == "" || conv == "" || comma_protocol::is_station_hosted_task_id(conv) {
     return
   }
   match self.live.task_previews.get(conv) {
@@ -710,4 +773,340 @@ fn Core::on_task_order_write(self : Core, gen : Int, group : String, _bucket : S
       Err(_) => ()
     }
   }, fn(_e : comma_protocol::ApiError) { () })
+}
+
+// --- A Task's details: its status ended by hand, its labels, its run switched, what it runs on, its milestones -------
+//
+// - `SetTaskStatus(conv, status)`: a Task in progress or in review ended by hand, `completed` or `cancelled`
+//   (TaskDetailsPanel.tsx `onSetStatus`, chat/http.ts `setTaskStatus`), at the version the list read; one at a time
+//   per Task. The answer's Task replaces the listed one; a refusal is said (`status` `failed`) until the next try.
+// - `SetTaskLabels(conv, labels)`: the Task's labels replaced (`taskLabels.set`, labels.ts:160). The list shows them at
+//   once; a refusal puts back what it had and is said (`labels_failed`).
+// - `SetTaskRun(conv, choice)`: the Task run on another model or place (`setTaskRun`, chat/http.ts:377); a refusal's
+//   reason is kept to be said (TaskRunDialog.tsx `taskRunRefusal`), a switch taken counted (`switched`).
+// - What a Task runs on and its Worker sessions come with the Tasks stream (`task_participant_statuses` `run`,
+//   `worker_sessions`) or with a Task's own answer (`run`).
+
+struct TaskEditsState {
+  by : Map[String, TaskEdit]
+  mut ver : Int
+  // Labels changes sent, counted: an answer to one a later change superseded is not applied.
+  mut label_writes : Int
+}
+
+fn new_task_edits() -> TaskEditsState {
+  TaskEditsState::{ by: Map::new(), ver: 0, label_writes: 0 }
+}
+
+///|
+/// What a Task's details show beyond its listed self: its status's change by hand (`""` none, `pending`, `failed`);
+/// a labels change under way and whether the last was refused; what it runs on and its model (none not said); its Worker
+/// sessions (more than one: a Task several work on); a run switch under way, the last refusal's reason and the server's
+/// words for it (`""` none; `failed` where it gave none), and how many switches were taken.
+#derive(Eq, Debug)
+pub struct TaskEdit {
+  pub status : String
+  pub labels_busy : Bool
+  pub labels_failed : Bool
+  pub run : Option[comma_protocol::TaskRunInfo]
+  pub workers : Array[comma_protocol::WorkerSessionInfo]
+  pub switching : Bool
+  pub refusal : String
+  pub refusal_words : String
+  pub switched : Int
+  // Its files as its details list them, and how their read went: "" not read, `ready`, `indexing` (the server still
+  // lists older messages' files) or `error` (a failed read keeps the files already read).
+  pub files : Array[comma_protocol::TaskFile]
+  pub files_status : String
+}
+
+///|
+/// Nothing known beyond the list.
+pub let task_edit_none : TaskEdit = TaskEdit::{ status: "", labels_busy: false, labels_failed: false, run: None, workers: [], switching: false, refusal: "", refusal_words: "", switched: 0, files: [], files_status: "" }
+
+///|
+/// What `conv`'s details show (`task_edit_none` while nothing is known).
+pub fn Core::task_edit(self : Core, conv : String) -> TaskEdit {
+  self.task_edits.by.get(conv).unwrap_or(task_edit_none)
+}
+
+///|
+/// Changes each time a Task's details change.
+pub fn Core::version_task_edits(self : Core) -> Int {
+  self.task_edits.ver
+}
+
+fn Core::edit_task(self : Core, conv : String, f : (TaskEdit) -> TaskEdit) -> Unit {
+  let before = self.task_edit(conv)
+  let next = f(before)
+  if next != before {
+    self.task_edits.by.set(conv, next)
+    self.task_edits.ver = self.task_edits.ver + 1
+  }
+}
+
+// (the listed Task `conv`, where the list has it)
+fn Core::listed_task(self : Core, conv : String) -> Option[comma_protocol::TaskConversation] {
+  for t in self.tasks.items {
+    if t.id == conv {
+      return Some(t)
+    }
+  }
+  for t in self.tasks.station_items {
+    if t.id == conv {
+      return Some(t)
+    }
+  }
+  None
+}
+
+// (the list with `t` in place of its listed self)
+fn Core::put_listed_task(self : Core, t : comma_protocol::TaskConversation) -> Unit {
+  for i, x in self.tasks.items {
+    if x.id == t.id {
+      self.tasks.items[i] = t
+      self.ver_tasks = self.ver_tasks + 1
+      return
+    }
+  }
+}
+
+// (a Task's answer read back into the list and its run)
+fn Core::took_task_answer(self : Core, conv : String, v : json::Json) -> Unit {
+  match comma_protocol::decode_task(v, "$") {
+    Ok(t) => if t.id == conv { self.put_listed_task(t) }
+    Err(_) => ()
+  }
+  match comma_protocol::conversation_run(v) {
+    Some(run) => self.edit_task(conv, fn(e) { TaskEdit::{ ..e, run: Some(run) } })
+    None => ()
+  }
+}
+
+///|
+/// The run and Worker sessions a Tasks stream event says of its Task (data.pion feeds each one here).
+pub fn Core::took_task_run_event(self : Core, v : json::Json) -> Unit {
+  match comma_protocol::read_task_run_event(v) {
+    Some((conv, run, workers)) =>
+      self.edit_task(conv, fn(e) { TaskEdit::{ ..e, run: if run is Some(_) { run } else { e.run }, workers } })
+    None => ()
+  }
+}
+
+fn Core::set_task_status(self : Core, conv : String, status : String) -> Unit {
+  if comma_protocol::is_station_hosted_task_id(conv) {
+    return
+  }
+  if status != "completed" && status != "cancelled" || self.task_edit(conv).status == "pending" {
+    return
+  }
+  let t = match self.listed_task(conv) { Some(t) => t; None => return }
+  let version = match t.updated_at { Some(at) => at.to_int64(); None => 0L }
+  if version <= 0L {
+    self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "failed" } })
+    return
+  }
+  if self.live_request("POST", comma_protocol::task_status_path(t.group_id, conv), Some(comma_protocol::task_status_body(status, version)), LiveReq::TaskStatusSet(conv)) {
+    self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "pending" } })
+  }
+}
+
+fn Core::on_task_status_set(self : Core, gen : Int, conv : String, r : HttpResult, timed_out : Bool) -> Unit {
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    self.took_task_answer(conv, v)
+    self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "" } })
+  }, fn(_e : comma_protocol::ApiError) { self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "failed" } }) })
+}
+
+fn Core::set_task_labels(self : Core, conv : String, labels : Array[String]) -> Unit {
+  if comma_protocol::is_station_hosted_task_id(conv) {
+    return
+  }
+  let t = match self.listed_task(conv) { Some(t) => t; None => return }
+  let ids : Array[String] = []
+  for l in labels {
+    if l != "" && !ids.contains(l) {
+      ids.push(l)
+    }
+  }
+  if ids == t.labels {
+    return
+  }
+  // (shown at once; what it had kept to put back should the server refuse)
+  let before = t.labels
+  self.put_listed_task(comma_protocol::TaskConversation::{ ..t, labels: ids })
+  self.task_edits.label_writes = self.task_edits.label_writes + 1
+  let serial = self.task_edits.label_writes
+  if self.live_request("PATCH", comma_protocol::task_labels_path(t.group_id, conv), Some(comma_protocol::task_labels_body(ids)), LiveReq::TaskLabelsSet(conv, serial, before)) {
+    self.edit_task(conv, fn(e) { TaskEdit::{ ..e, labels_busy: true, labels_failed: false } })
+  } else {
+    self.put_listed_task(t)
+  }
+}
+
+fn Core::on_task_labels_set(self : Core, gen : Int, conv : String, serial : Int, before : Array[String], r : HttpResult, timed_out : Bool) -> Unit {
+  // (a later change of the same Task's labels stands: this answer only clears its own)
+  let latest = serial == self.task_edits.label_writes
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    if latest {
+      self.took_task_answer(conv, v)
+      self.edit_task(conv, fn(e) { TaskEdit::{ ..e, labels_busy: false } })
+    }
+  }, fn(_e : comma_protocol::ApiError) {
+    if latest {
+      match self.listed_task(conv) {
+        Some(t) => self.put_listed_task(comma_protocol::TaskConversation::{ ..t, labels: before })
+        None => ()
+      }
+      self.edit_task(conv, fn(e) { TaskEdit::{ ..e, labels_busy: false, labels_failed: true } })
+    }
+  })
+}
+
+fn Core::set_task_run(self : Core, conv : String, choice : comma_protocol::TaskRunChoice) -> Unit {
+  if self.task_edit(conv).switching {
+    return
+  }
+  let t = match self.listed_task(conv) { Some(t) => t; None => return }
+  if self.live_request("PUT", comma_protocol::task_run_path(t.group_id, conv), Some(comma_protocol::task_run_body(choice)), LiveReq::TaskRunSet(conv)) {
+    self.edit_task(conv, fn(e) { TaskEdit::{ ..e, switching: true, refusal: "", refusal_words: "" } })
+  }
+}
+
+fn Core::on_task_run_set(self : Core, gen : Int, conv : String, r : HttpResult, timed_out : Bool) -> Unit {
+  // (a refusal's reason, from its body: the product answer keeps only its code)
+  let refused = match r {
+    HttpResult::Answered(status, _, body) => if status == 422 { comma_protocol::task_run_refusal(comma_protocol::parse_body(body)) } else { None }
+    HttpResult::Failed(_) => None
+  }
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    self.took_task_answer(conv, v)
+    self.edit_task(conv, fn(e) { TaskEdit::{ ..e, switching: false, switched: e.switched + 1 } })
+  }, fn(_e : comma_protocol::ApiError) {
+    let (reason, words) = match refused { Some(x) => x; None => ("failed", "") }
+    self.edit_task(conv, fn(e) { TaskEdit::{ ..e, switching: false, refusal: if reason == "" { "failed" } else { reason }, refusal_words: words } })
+  })
+}
+
+fn Core::load_task_files(self : Core, conv : String) -> Unit {
+  let t = match self.listed_task(conv) { Some(t) => t; None => return }
+  let _ = self.live_request("GET", comma_protocol::task_files_of_path(t.group_id, conv), None, LiveReq::TaskFilesOf(conv))
+}
+
+fn Core::task_files_failed(self : Core, conv : String, how : String) -> Unit {
+  self.edit_task(conv, fn(e) { if how == "error" && e.files_status == "ready" { e } else { TaskEdit::{ ..e, files_status: how } } })
+}
+
+fn Core::on_task_files_of(self : Core, gen : Int, conv : String, r : HttpResult, timed_out : Bool) -> Unit {
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    match comma_protocol::decode_task_files_page(v, "$") {
+      Ok(page) => {
+        let files : Array[comma_protocol::TaskFile] = []
+        for f in page.files {
+          if f.conversation_id == conv {
+            files.push(f)
+          }
+        }
+        self.edit_task(conv, fn(e) { TaskEdit::{ ..e, files, files_status: "ready" } })
+      }
+      Err(_) => self.task_files_failed(conv, "error")
+    }
+  }, fn(e : comma_protocol::ApiError) { self.task_files_failed(conv, if e.status == Some(503) && e.code == "task_files_indexing" { "indexing" } else { "error" }) })
+}
+
+///|
+/// The `task_run_blocked` message that stands in Task `conv`'s conversation (conversationChannel.ts `taskRunBlockedOf`):
+/// its id and why its model cannot start (its station's words, else the message's own), the last such message with no
+/// switch to another model (`task_run_switched`) and no word of its Worker after it. None for any other.
+pub fn Core::task_run_blocked(self : Core, conv : String) -> Option[(String, String)] {
+  let c = match self.chats.get(conv) { Some(c) => c; None => return None }
+  let mut i = c.messages.length() - 1
+  while i >= 0 {
+    let m = c.messages[i]
+    match comma_protocol::message_type(m) {
+      Some("task_run_switched") => return None
+      Some("task_run_blocked") => {
+        let why = comma_protocol::run_blocked_error(m)
+        return Some((m.message_id, if why != "" { why } else { m.text().trim(" ").to_string() }))
+      }
+      _ => ()
+    }
+    if m.role_label == Some("worker") && m.text().trim(" ").to_string() != "" {
+      return None
+    }
+    i = i - 1
+  }
+  None
+}
+
+///|
+/// A group of a Task's Activity (taskActivity.ts ChatTaskActivityGroup): what it followed (`brief` the Task's brief,
+/// `follow_up` a later word of a person or a request the Router handed in, with its first line; `""` none), when, and
+/// its milestones' titles with when each was reached.
+#derive(Eq, Debug)
+pub struct TaskActivityGroup {
+  pub request : String
+  pub request_text : String
+  pub at_ms : Int64
+  pub entries : Array[(String, Int64)]
+}
+
+// (the first line of `text` with words on it)
+fn first_line(text : String) -> String {
+  for line in text.split("\n") {
+    let l = line.to_string().trim(" ").to_string()
+    if l != "" {
+      return l
+    }
+  }
+  ""
+}
+
+fn at_ms_of(at : Option[Double]) -> Int64 {
+  match at {
+    Some(x) => (if x < 100000000000.0 { x * 1000.0 } else { x }).to_int64()
+    None => 0L
+  }
+}
+
+///|
+/// Task `conv`'s Activity (taskActivity.ts `readActivity`, without the Loop's runs): its milestones in order, grouped
+/// under what each followed; a group with no milestone left out, but the brief's. Empty while the Task has none.
+pub fn Core::task_activity(self : Core, conv : String) -> Array[TaskActivityGroup] {
+  let c = match self.chats.get(conv) { Some(c) => c; None => return [] }
+  let groups : Array[TaskActivityGroup] = []
+  let mut any = false
+  for m in c.messages {
+    let mt = comma_protocol::message_type(m)
+    // (conversationChannel.ts isBrief: a Task's command or a meeting's recording, or the message that delegated it)
+    let brief = mt == Some("task_command") || mt == Some("meeting_recording") || m.client_request_id == Some("delegate-task-" + conv)
+    // (routerRequest: a request the Router handed in; else a person's word, every person's message read from the server)
+    let router_request = m.role_label == Some("router") && (match m.raw.get("metadata") { Some(md) => match md.get("task_request") { Some(json::Json::Bool(true)) => true; _ => false }; None => false })
+    let from_person = m.actor_type == "user"
+    if brief || router_request || from_person {
+      let first = first_line(m.text())
+      groups.push(TaskActivityGroup::{ request: if brief { "brief" } else { "follow_up" }, request_text: if brief { "" } else { first }, at_ms: at_ms_of(m.created_at), entries: [] })
+    }
+    let (titles, _) = comma_protocol::message_milestones(m)
+    if titles.length() == 0 {
+      continue
+    }
+    if groups.length() == 0 {
+      groups.push(TaskActivityGroup::{ request: "", request_text: "", at_ms: 0L, entries: [] })
+    }
+    for t in titles {
+      groups[groups.length() - 1].entries.push((t, at_ms_of(m.created_at)))
+      any = true
+    }
+  }
+  if !any {
+    return []
+  }
+  let kept : Array[TaskActivityGroup] = []
+  for g in groups {
+    if g.entries.length() > 0 || g.request == "brief" {
+      kept.push(g)
+    }
+  }
+  kept
 }

@@ -1,0 +1,383 @@
+// What the Tasks filter narrows the list to (app/src/components/tasks/TasksRoute.tsx `visibleTasks`, its sections and
+// their counts; useTaskDateFilter.tsx; core task-loop-filter.ts; TaskWorkspace's statuses), over what each Task says
+// of itself (`TaskItem`, `TaskMeta`). No IO: the page shows what these give.
+//
+// A section narrows by the choices it lets through; a Task passes it when one of its keys there is let through. A
+// section every choice of which is let through narrows nothing (TasksRoute.tsx `narrowingOnly`), so it is not kept.
+
+///|
+/// The sections of the Tasks filter (TasksRoute.tsx `filterSections` ids, TaskWorkspace's Status).
+pub let task_by_status : String = "status"
+
+///|
+pub let task_by_schedule : String = "schedule"
+
+///|
+pub let task_by_loop_rule : String = "loopRule"
+
+///|
+pub let task_by_label : String = "label"
+
+///|
+pub let task_by_request : String = "request"
+
+///|
+pub let task_by_platform : String = "platform"
+
+///|
+pub let task_by_client_platform : String = "clientPlatform"
+
+///|
+/// The Label filter's choice for a Task carrying no label the catalog knows (TasksRoute.tsx NO_LABEL_OPTION), and the
+/// Request filter's for a Task no request made (NOT_REQUEST).
+pub let task_no_label : String = "comma:no-label"
+
+///|
+pub let task_not_request : String = "not_request"
+
+///|
+/// The dates the Dates filter narrows by (TASK_DATE_FIELDS) and its windows (TASK_DATE_WINDOWS), in their order.
+pub let task_date_fields : Array[String] = ["created", "updated"]
+
+///|
+pub let task_date_windows : Array[String] = ["1d", "3d", "1w", "1m", "3m", "6m", "1y"]
+
+///|
+/// The client platforms a Task may be asked from (tasksSearch.ts CLIENT_PLATFORMS).
+pub let task_client_platforms : Array[String] = ["macos", "windows", "linux", "ios", "android", "web", "unknown"]
+
+///|
+/// The choices `section` lets through (None: every one).
+pub fn TaskFacetChoice::chosen(self : TaskFacetChoice, section : String) -> Option[Array[String]] {
+  for x in self.narrowed {
+    if x.0 == section {
+      return Some(x.1)
+    }
+  }
+  None
+}
+
+///|
+/// `self` with `section` letting `chosen` through (None: every one).
+pub fn TaskFacetChoice::put(self : TaskFacetChoice, section : String, chosen : Option[Array[String]]) -> TaskFacetChoice {
+  let narrowed : Array[(String, Array[String])] = []
+  for x in self.narrowed {
+    if x.0 != section {
+      narrowed.push(x)
+    }
+  }
+  match chosen {
+    Some(c) => narrowed.push((section, c))
+    None => ()
+  }
+  TaskFacetChoice::{ ..self, narrowed }
+}
+
+///|
+/// The window `field` must lie in ("" none).
+pub fn TaskFacetChoice::date(self : TaskFacetChoice, field : String) -> String {
+  for x in self.dates {
+    if x.0 == field {
+      return x.1
+    }
+  }
+  ""
+}
+
+///|
+/// `self` with `field` in `window` ("" not narrowed by it).
+pub fn TaskFacetChoice::put_date(self : TaskFacetChoice, field : String, window : String) -> TaskFacetChoice {
+  let dates : Array[(String, String)] = []
+  for x in self.dates {
+    if x.0 != field {
+      dates.push(x)
+    }
+  }
+  if window != "" {
+    dates.push((field, window))
+  }
+  TaskFacetChoice::{ ..self, dates }
+}
+
+///|
+/// Whether anything narrows the list (TasksRoute.tsx `narrowing`, TaskStatusFilter's `isFiltered`).
+pub fn TaskFacetChoice::narrows(self : TaskFacetChoice) -> Bool {
+  self.narrowed.length() > 0 || self.dates.length() > 0
+}
+
+///|
+/// The Tasks narrowed to `section`'s one choice `key` alone, nothing else narrowing: what a chip on a card or in a
+/// Task's details opens (taskChips.tsx `useOpenTasksFilter`, tasksSearch.ts).
+pub fn task_facets_only(section : String, key : String) -> TaskFacetChoice {
+  task_facets_none.put(section, Some([key]))
+}
+
+///|
+/// `chosen` with `key` taken out of it or put in, where `all` are a section's choices: every one let through again
+/// is no narrowing (TasksRoute.tsx `narrowingOnly`).
+pub fn task_choice_toggled(chosen : Option[Array[String]], all : Array[String], key : String) -> Option[Array[String]] {
+  let now = match chosen { Some(c) => c; None => all }
+  let next : Array[String] = []
+  for x in now {
+    if x != key {
+      next.push(x)
+    }
+  }
+  if next.length() == now.length() {
+    next.push(key)
+  }
+  for a in all {
+    if !next.contains(a) {
+      return Some(next)
+    }
+  }
+  None
+}
+
+// (days since 1970-01-01 of a civil date: Howard Hinnant's days_from_civil)
+fn days_from_civil(y : Int64, m : Int, d : Int) -> Int64 {
+  let yy = if m <= 2 { y - 1L } else { y }
+  let era = (if yy >= 0L { yy } else { yy - 399L }) / 400L
+  let yoe = yy - era * 400L
+  let mp = ((m + 9) % 12).to_int64()
+  let doy = (153L * mp + 2L) / 5L + d.to_int64() - 1L
+  let doe = yoe * 365L + yoe / 4L - yoe / 100L + doy
+  era * 146097L + doe - 719468L
+}
+
+// (a month's last day)
+fn month_days(y : Int64, m : Int) -> Int {
+  match m {
+    2 => if (y % 4L == 0L && y % 100L != 0L) || y % 400L == 0L { 29 } else { 28 }
+    4 | 6 | 9 | 11 => 30
+    _ => 31
+  }
+}
+
+///|
+/// The first moment of `window` before `now_ms` on this machine's calendar (taskDateWindowStart): so many days back
+/// at the same wall time, or so many months back, a day the earlier month lacks (31 March) landing on its last day
+/// (28 February). A window not known is no bound (the epoch).
+pub fn task_date_window_start(window : String, now_ms : Int64) -> Int64 {
+  let (days, months) = match window {
+    "1d" => (1, 0)
+    "3d" => (3, 0)
+    "1w" => (7, 0)
+    "1m" => (0, 1)
+    "3m" => (0, 3)
+    "6m" => (0, 6)
+    "1y" => (0, 12)
+    _ => return 0L
+  }
+  let local = local_ms(now_ms)
+  let today = day_of(local)
+  let clock = local - today * 86400000L
+  let day = if months == 0 {
+    today - days.to_int64()
+  } else {
+    let (y, m, d) = civil(today)
+    let back = y * 12L + (m - 1).to_int64() - months.to_int64()
+    let ty = if back >= 0L { back / 12L } else { (back - 11L) / 12L }
+    let tm = (back - ty * 12L).to_int() + 1
+    let last = month_days(ty, tm)
+    days_from_civil(ty, tm, if d < last { d } else { last })
+  }
+  let at = day * 86400000L + clock
+  // (back to UTC by the offset that holds then, as a local wall time is)
+  at - local_offset_min(at - local_offset_min(now_ms).to_int64() * 60000L).to_int64() * 60000L
+}
+
+///|
+/// A Loop's trigger rule as one key, the same for two spellings of one rule (task-loop-filter.ts taskLoopRuleKey):
+/// none for a Loop that ended, a cron without its zone, or a cadence not said.
+pub fn task_loop_rule_key(l : TaskLoop) -> String {
+  if l.state == "ended" {
+    return ""
+  }
+  match l.cadence {
+    LoopCadence::Events(e) => "events:" + e
+    LoopCadence::EveryMinutes(n) => "interval:\{n}"
+    LoopCadence::Cron(cron, zone) => {
+      if zone == "" {
+        return ""
+      }
+      let b = StringBuilder::new()
+      for f in cron_fields(cron) {
+        if b.to_string() != "" {
+          b.write_string(" ")
+        }
+        b.write_string(f)
+      }
+      "cron:" + b.to_string() + "@" + zone
+    }
+    LoopCadence::NoCadence => ""
+  }
+}
+
+///|
+/// The Request filter's key of a request's sender (requestPersonKey("from", …)): their User id, else their name.
+pub fn task_request_key(meta : TaskMeta) -> String {
+  if meta.origin != "task_request" {
+    task_not_request
+  } else if meta.requested_by_id != "" {
+    "from:" + meta.requested_by_id
+  } else {
+    "from:name:" + meta.requested_by
+  }
+}
+
+///|
+/// The choices of `section` a Task is under (None: it says nothing of it): its status bucket; its Loop's trigger type
+/// (taskLoopFilterKey); its Loop's rule; the labels it carries that `known` (the catalog's ids) still has, or
+/// `task_no_label`; who sent its request, or `task_not_request`; where it was asked for and the Monoid station it runs
+/// on (taskPlatformKeys); the client it was asked from.
+pub fn task_keys(section : String, t : TaskItem, meta : Option[TaskMeta], known : Array[String]) -> Option[Array[String]] {
+  if section == task_by_status {
+    return Some([t.state.id()])
+  }
+  let x = meta?
+  if section == task_by_schedule {
+    Some([match x.repeats { Some(l) => loop_trigger(l.cadence); None => "not_scheduled" }])
+  } else if section == task_by_loop_rule {
+    match x.repeats {
+      Some(l) => { let k = task_loop_rule_key(l); Some(if k == "" { [] } else { [k] }) }
+      None => Some([])
+    }
+  } else if section == task_by_label {
+    let out : Array[String] = []
+    for l in x.labels {
+      if known.contains(l) && !out.contains(l) {
+        out.push(l)
+      }
+    }
+    Some(if out.length() == 0 { [task_no_label] } else { out })
+  } else if section == task_by_request {
+    Some([task_request_key(x)])
+  } else if section == task_by_platform {
+    let origin = if task_origin_keys.contains(x.origin) { x.origin } else { "" }
+    Some(
+      if x.runs_on is Some(_) {
+        if origin != "" && origin != "comma" && origin != "monoid" && origin != "task_request" { [origin, "monoid"] } else { ["monoid"] }
+      } else if origin == "" {
+        []
+      } else {
+        [origin]
+      },
+    )
+  } else if section == task_by_client_platform {
+    Some(if x.client_platform == "" { [] } else { [x.client_platform] })
+  } else {
+    None
+  }
+}
+
+///|
+/// When a Task's `field` date was ("created" or "updated"; 0 not said).
+pub fn task_date_of(field : String, t : TaskItem, meta : Option[TaskMeta]) -> Int64 {
+  if field == "created" {
+    match meta { Some(x) => x.created_ms; None => 0L }
+  } else {
+    t.updated_ms
+  }
+}
+
+///|
+/// The Tasks of `tasks` the filter lets through (TasksRoute.tsx `visibleTasks`, TaskWorkspace's statuses), in their
+/// order: each narrowing section passed by one of the Task's keys (a Task saying nothing of a section passes none of
+/// it), each narrowing date within its window of `now_ms` (a Task without that date is outside). `status` is the
+/// statuses a link narrows to where the filter does not say its own (None: all).
+pub fn tasks_let_through(tasks : Array[TaskItem], metas : Array[TaskMeta], known : Array[String], choice : TaskFacetChoice, now_ms : Int64, status~ : Option[Array[String]] = None) -> Array[TaskItem] {
+  let c = match (status, choice.chosen(task_by_status)) {
+    (Some(s), None) => choice.put(task_by_status, Some(s))
+    _ => choice
+  }
+  if !c.narrows() {
+    return tasks
+  }
+  let by_id : Map[String, TaskMeta] = Map::new()
+  for x in metas {
+    by_id.set(x.id, x)
+  }
+  let starts : Array[(String, Int64)] = []
+  for d in c.dates {
+    starts.push((d.0, task_date_window_start(d.1, now_ms)))
+  }
+  let out : Array[TaskItem] = []
+  for t in tasks {
+    let meta = by_id.get(t.id)
+    let mut passes = true
+    for x in c.narrowed {
+      let keys = task_keys(x.0, t, meta, known).unwrap_or([])
+      let mut any = false
+      for k in keys {
+        if x.1.contains(k) {
+          any = true
+        }
+      }
+      if !any {
+        passes = false
+        break
+      }
+    }
+    for s in starts {
+      let at = task_date_of(s.0, t, meta)
+      if at == 0L || at < s.1 {
+        passes = false
+      }
+    }
+    if passes {
+      out.push(t)
+    }
+  }
+  out
+}
+
+///|
+/// How many of `tasks` are under each choice of `section` (TasksRoute.tsx's option counts), in the order the choices
+/// are first met.
+pub fn task_section_counts(tasks : Array[TaskItem], metas : Array[TaskMeta], known : Array[String], section : String) -> Array[(String, Int)] {
+  let by_id : Map[String, TaskMeta] = Map::new()
+  for x in metas {
+    by_id.set(x.id, x)
+  }
+  let out : Array[(String, Int)] = []
+  for t in tasks {
+    for k in task_keys(section, t, by_id.get(t.id), known).unwrap_or([]) {
+      let mut at = -1
+      for i, x in out {
+        if x.0 == k {
+          at = i
+        }
+      }
+      if at < 0 {
+        out.push((k, 1))
+      } else {
+        out[at] = (k, out[at].1 + 1)
+      }
+    }
+  }
+  out
+}
+
+///|
+/// How many of `tasks` have their `field` date within each window of `now_ms` (useTaskDateFilter.tsx windowOptions),
+/// in `task_date_windows`' order.
+pub fn task_date_counts(tasks : Array[TaskItem], metas : Array[TaskMeta], field : String, now_ms : Int64) -> Array[(String, Int)] {
+  let by_id : Map[String, TaskMeta] = Map::new()
+  for x in metas {
+    by_id.set(x.id, x)
+  }
+  let out : Array[(String, Int)] = []
+  for w in task_date_windows {
+    let start = task_date_window_start(w, now_ms)
+    let mut n = 0
+    for t in tasks {
+      let at = task_date_of(field, t, by_id.get(t.id))
+      if at != 0L && at >= start {
+        n += 1
+      }
+    }
+    out.push((w, n))
+  }
+  out
+}

@@ -821,8 +821,22 @@ defmodule CommaWeb.AccountDeletionTest do
     SystemsRuntime.put_env(:comma_core, :salix_client, CommaWeb.SalixClient)
     SalixAgent.TestSupport.configure_platform_models!()
 
+    marker_name = SalixStore.CutoverMarkers.forwarded_blob_isolation_marker()
+    prev_marker = SalixStore.CutoverMarkers.get(marker_name)
+
+    SalixStore.CutoverMarkers.record(
+      marker_name,
+      %{"phase" => "complete", "processed" => 0, "failed" => 0}
+    )
+
     on_exit(fn ->
       SalixAgent.TestSupport.stop_all_agents()
+
+      if is_nil(prev_marker) do
+        SalixStore.Repo.query!("DELETE FROM salix_cutover_markers WHERE name = $1", [marker_name])
+      else
+        SalixStore.CutoverMarkers.record(marker_name, prev_marker)
+      end
 
       if is_nil(prev_s3),
         do: SystemsRuntime.delete_env(:salix_store, :s3_backend),
@@ -1391,7 +1405,7 @@ defmodule CommaWeb.AccountDeletionTest do
                  meta: %{"last_progress" => "stage=group_s3,prefix=ctl/a/", "stalled_steps" => 19}
              })
 
-    refreshed = Repo.get!(Oban.Job, job.id)
+    %Oban.Job{} = refreshed = Repo.get!(Oban.Job, job.id)
     assert refreshed.meta["stalled_steps"] == 0
     assert refreshed.meta["error_count"] == 0
 
@@ -1408,14 +1422,14 @@ defmodule CommaWeb.AccountDeletionTest do
              })
 
     Enum.each(1..19, fn _ ->
-      current = Repo.get!(Oban.Job, job.id)
+      %Oban.Job{} = current = Repo.get!(Oban.Job, job.id)
 
       assert {:snooze, 3} =
                SalixTenantErasure.perform(%Oban.Job{current | attempt: 2, max_attempts: 25})
     end)
 
     # 20th consecutive zero-progress snapshot triggers stall error; simulate final attempt.
-    current = Repo.get!(Oban.Job, job.id)
+    %Oban.Job{} = current = Repo.get!(Oban.Job, job.id)
 
     assert {:error, "salix_tenant_erasure:stalled:" <> _} =
              SalixTenantErasure.perform(%Oban.Job{current | attempt: 25, max_attempts: 25})
@@ -1423,6 +1437,494 @@ defmodule CommaWeb.AccountDeletionTest do
     entry = TenantPurgeQueue.get(ws.salix_tenant_id)
     assert entry.status == "failed"
     assert entry.last_error =~ "salix_tenant_erasure:stalled:"
+  end
+
+  test "SalixTenantErasure snoozes on {:defer, :blob_backfill_incomplete} without incrementing stall or error counts",
+       ctx do
+    alias Comma.Workers.SalixTenantErasure
+
+    {:ok, user} = Accounts.create_user(%{"email" => "defer-backfill-#{ctx.prefix}@example.com"})
+    ws = insert_workspace!(user["id"])
+
+    Repo.update_all(from(w in Workspace, where: w.id == ^ws.id), set: [status: "deleted"])
+
+    {:ok, job} = SalixTenantErasure.enqueue_for_workspace(Repo.get!(Workspace, ws.id))
+
+    prev_client = SystemsRuntime.get_env(:comma_core, :salix_client)
+
+    on_exit(fn ->
+      if is_nil(prev_client),
+        do: SystemsRuntime.delete_env(:comma_core, :salix_client),
+        else: SystemsRuntime.put_env(:comma_core, :salix_client, prev_client)
+    end)
+
+    defmodule DeferredBackfillClient do
+      def erase_tenant_step(_payload), do: {:defer, :blob_backfill_incomplete}
+    end
+
+    SystemsRuntime.put_env(:comma_core, :salix_client, DeferredBackfillClient)
+
+    assert {:snooze, 300} = SalixTenantErasure.perform(job)
+
+    refreshed = Repo.get!(Oban.Job, job.id)
+    assert (refreshed.meta["stalled_steps"] || 0) == 0
+    assert (refreshed.meta["error_count"] || 0) == 0
+  end
+
+  test "GET /v1/comma/admin/users/:id/deletion reports preflight, durable PostHog/Stripe manual gates, 4-stage progression, and sanitized summary drafts",
+       ctx do
+    alias SalixStore.TenantPurgeQueue
+
+    {:ok, admin} = Accounts.create_user(%{"email" => "admin-erasure-#{ctx.prefix}@comma.surf"})
+    {:ok, admin_session} = Accounts.create_session(admin["id"])
+    admin_origin = SystemsRuntime.fetch_env!(:comma_web, :admin_cookie_origin)
+
+    admin_get = fn path ->
+      Plug.Test.conn(:get, path)
+      |> Plug.Conn.put_req_header("origin", admin_origin)
+      |> Plug.Conn.put_req_header("x-comma-session-transport", "cookie")
+      |> Plug.Conn.put_req_header("x-comma-session-lifecycle-version", "1")
+      |> Plug.Conn.put_req_header("x-comma-expected-auth-session-id", admin_session["id"])
+      |> Plug.Conn.put_req_header("cookie", "comma_session=" <> admin_session["token"])
+      |> CommaWeb.Router.call(CommaWeb.Router.init([]))
+    end
+
+    admin_post = fn path, payload ->
+      Plug.Test.conn(:post, path, Jason.encode!(payload))
+      |> Plug.Conn.put_req_header("content-type", "application/json")
+      |> Plug.Conn.put_req_header("origin", admin_origin)
+      |> Plug.Conn.put_req_header("x-comma-session-transport", "cookie")
+      |> Plug.Conn.put_req_header("x-comma-session-lifecycle-version", "1")
+      |> Plug.Conn.put_req_header("x-comma-expected-auth-session-id", admin_session["id"])
+      |> Plug.Conn.put_req_header("cookie", "comma_session=" <> admin_session["token"])
+      |> CommaWeb.Router.call(CommaWeb.Router.init([]))
+    end
+
+    {:ok, user} = Accounts.create_user(%{"email" => "gdpr-status-#{ctx.prefix}@example.com"})
+    user_id = user["id"]
+    ws = insert_workspace!(user_id)
+
+    marker_name = SalixStore.CutoverMarkers.forwarded_blob_isolation_marker()
+    prev_marker = SalixStore.CutoverMarkers.get(marker_name)
+
+    SalixStore.Repo.query!("DELETE FROM salix_cutover_markers WHERE name = $1", [marker_name])
+
+    on_exit(fn ->
+      if is_nil(prev_marker) do
+        SalixStore.Repo.query!("DELETE FROM salix_cutover_markers WHERE name = $1", [marker_name])
+      else
+        SalixStore.CutoverMarkers.record(marker_name, prev_marker)
+      end
+    end)
+
+    # 1. Pre-deletion active user with renewing subscription + Stripe customer.
+    sub_id = subscribe!(ws)
+
+    Ecto.Adapters.SQL.query!(
+      BillingCore.Repo,
+      """
+      INSERT INTO billing_provider_customers
+        (id, billing_account_id, surface, product_owner_type, product_owner_id, provider, provider_customer_id, source_type, billing_email_snapshot, display_name_snapshot, inserted_at, updated_at)
+      VALUES ($1, $2, 'comma', 'workspace', $3, 'stripe', $4, 'manual', $5, 'User', now(), now())
+      """,
+      [
+        "bpc_#{SystemsRuntime.Proc.unique_integer([:positive])}",
+        ws.billing_owner_id,
+        ws.id,
+        "cus_test_#{SystemsRuntime.Proc.unique_integer([:positive])}",
+        "gdpr-status-#{ctx.prefix}@example.com"
+      ]
+    )
+
+    conn = admin_get.("/v1/comma/admin/users/#{user_id}/deletion")
+    assert conn.status == 200
+    body = json(conn)
+
+    assert body["user_status"] == "active"
+    assert body["eligible_for_immediate_deletion"] == false
+    assert Enum.any?(body["blockers"], &(&1["code"] == "subscription_active"))
+    assert body["has_paid_billing"] == true
+    assert body["has_stripe_customer"] == true
+    assert body["overall_status"] == "not_deleted"
+    assert body["ready_for_completion_reply"] == false
+    assert "blob_backfill_incomplete" in body["manual_checks_required"]
+    assert "stripe_customer" in body["manual_checks_required"]
+    assert is_map(body["reply_drafts"]["acknowledgement"])
+    assert body["reply_drafts"]["completion"] == nil
+
+    # Cancel subscription renewal -> eligible for immediate deletion.
+    Ecto.Adapters.SQL.query!(
+      BillingCore.Repo,
+      "UPDATE billing_subscriptions SET source_metadata = '{\"cancel_at_period_end\":\"true\"}'::jsonb WHERE id = $1",
+      [sub_id]
+    )
+
+    conn = admin_get.("/v1/comma/admin/users/#{user_id}/deletion")
+    assert conn.status == 200
+    assert json(conn)["eligible_for_immediate_deletion"] == true
+
+    # 2. Execute immediate deletion WITHOUT PostHog personal_api_key configured.
+    prev_analytics = SystemsRuntime.get_env(:comma_core, :analytics)
+    SystemsRuntime.put_env(:comma_core, :analytics, [])
+
+    on_exit(fn ->
+      if is_nil(prev_analytics),
+        do: SystemsRuntime.delete_env(:comma_core, :analytics),
+        else: SystemsRuntime.put_env(:comma_core, :analytics, prev_analytics)
+    end)
+
+    del_conn =
+      admin_post.("/v1/comma/admin/users/#{user_id}/delete", %{
+        "confirmation" => "delete-user:#{user_id}",
+        "reason" => "Verified erasure request",
+        "idempotency_key" => "admin-del-status-#{ctx.prefix}"
+      })
+
+    assert del_conn.status == 200
+    op_id = json(del_conn)["operation_id"]
+
+    # Run AccountDeletion worker -> succeeds with durable posthog_person_deleted: false.
+    assert {:ok, op} = Comma.Workers.AccountDeletion.run(op_id)
+    assert op.status == "succeeded"
+    assert get_in(op.metadata, ["terminal_evidence", "posthog_person_deleted"]) == false
+
+    # Mark blob backfill complete and configure PostHog key AFTER deletion.
+    # Durable evidence must STILL require manual posthog_console_delete!
+    SalixStore.CutoverMarkers.record(
+      SalixStore.CutoverMarkers.forwarded_blob_isolation_marker(),
+      %{"phase" => "complete", "processed" => 0, "failed" => 0}
+    )
+
+    SystemsRuntime.put_env(:comma_core, :analytics,
+      personal_api_key: "phx_later_key",
+      project_id: "99",
+      host: "https://us.posthog.com"
+    )
+
+    # Progress TenantPurgeQueue: pass 0 -> pass 1 -> completed.
+    :ok = TenantPurgeQueue.enqueue(ws.salix_tenant_id, ["agt_1"], ready: false)
+    st0 = admin_get.("/v1/comma/admin/users/#{user_id}/deletion") |> json()
+    assert st0["overall_status"] == "in_progress"
+    assert st0["stages"]["salix_tenant_erasure"]["status"] == "in_progress"
+    assert st0["stages"]["clickhouse_purge"]["status"] == "waiting_for_salix"
+    assert st0["stages"]["account_deletion_operation"]["posthog_person_deleted"] == false
+    assert "posthog_console_delete" in st0["manual_checks_required"]
+    assert st0["reply_drafts"]["completion"] == nil
+
+    :ok = TenantPurgeQueue.enqueue(ws.salix_tenant_id, [], ready: true)
+    st1 = admin_get.("/v1/comma/admin/users/#{user_id}/deletion") |> json()
+    assert st1["overall_status"] == "in_progress"
+    assert st1["stages"]["salix_tenant_erasure"]["status"] == "completed"
+    assert st1["stages"]["clickhouse_purge"]["status"] == "in_progress"
+
+    # Advance ClickHouse purge to completed.
+    SalixStore.Repo.query!(
+      "UPDATE salix_tenant_purge_queue SET status = 'completed', pass = 2, completed_at = now() WHERE tenant_id = $1",
+      [ws.salix_tenant_id]
+    )
+
+    st_done = admin_get.("/v1/comma/admin/users/#{user_id}/deletion") |> json()
+    assert st_done["overall_status"] == "completed"
+
+    # Manual checks remain, so `ready_for_completion_reply` is false, while the
+    # sanitized completion draft is still populated for operator review once
+    # manual checks are done.
+    assert st_done["ready_for_completion_reply"] == false
+    assert "posthog_console_delete" in st_done["manual_checks_required"]
+    assert "stripe_customer" in st_done["manual_checks_required"]
+    assert is_map(st_done["reply_drafts"]["completion"])
+    assert st_done["reply_drafts"]["completion"]["body"] =~ "statutory billing and tax records"
+
+    # 3. Clean fully-automated user (posthog_person_deleted: true, no Stripe customer) unlocks ready_for_completion_reply.
+    Ecto.Adapters.SQL.query!(
+      BillingCore.Repo,
+      "DELETE FROM billing_provider_customers WHERE billing_account_id = $1",
+      [ws.billing_owner_id]
+    )
+
+    Repo.update_all(
+      from(o in Comma.Data.ExternalOperation, where: o.operation_id == ^op_id),
+      set: [
+        metadata: put_in(op.metadata, ["terminal_evidence", "posthog_person_deleted"], true)
+      ]
+    )
+
+    st_ready = admin_get.("/v1/comma/admin/users/#{user_id}/deletion") |> json()
+    assert st_ready["overall_status"] == "completed"
+    assert st_ready["manual_checks_required"] == []
+    assert st_ready["ready_for_completion_reply"] == true
+    completion = st_ready["reply_drafts"]["completion"]
+    assert is_map(completion)
+    assert completion["body"] =~ "statutory billing and tax records for up to 7 years"
+    refute completion["body"] =~ user_id
+    refute completion["body"] =~ ws.id
+    refute completion["body"] =~ ws.salix_tenant_id
+
+    # 4. Failed purge queue marks overall_status = "failed" and withholds completion draft.
+    :ok = TenantPurgeQueue.mark_failed(ws.salix_tenant_id, "clickhouse_timeout")
+    st_fail = admin_get.("/v1/comma/admin/users/#{user_id}/deletion") |> json()
+    assert st_fail["overall_status"] == "failed"
+    assert st_fail["ready_for_completion_reply"] == false
+    assert st_fail["reply_drafts"]["completion"] == nil
+  end
+
+  test "Comma.Release.backfill_forwarded_blobs/1 resolves team and personal groups from Comma tables and runs dry-run",
+       ctx do
+    prev_s3 = SystemsRuntime.get_env(:salix_store, :s3_backend)
+    SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
+
+    if SystemsRuntime.Proc.whereis(SalixStore.S3.Fake),
+      do: SalixStore.S3.Fake.reset(),
+      else: start_supervised!(SalixStore.S3.Fake)
+
+    on_exit(fn ->
+      if is_nil(prev_s3),
+        do: SystemsRuntime.delete_env(:salix_store, :s3_backend),
+        else: SystemsRuntime.put_env(:salix_store, :s3_backend, prev_s3)
+    end)
+
+    {:ok, user} = Accounts.create_user(%{"email" => "release-backfill-#{ctx.prefix}@example.com"})
+    personal_ws = insert_workspace!(user["id"])
+
+    {:ok, team_t} = Salix.Control.Tenants.create(%{"name" => "Release Team"})
+
+    {:ok, team_g} =
+      Salix.Control.Groups.create(%{"name" => "Release Team G"}, team_t["tenant_id"])
+
+    {:ok, personal_t} = Salix.Control.Tenants.create(%{"name" => "Release Personal"})
+
+    {:ok, personal_g} =
+      Salix.Control.Groups.create(%{"name" => "Release Personal G"}, personal_t["tenant_id"])
+
+    Repo.update_all(from(w in Workspace, where: w.id == ^personal_ws.id),
+      set: [
+        salix_tenant_id: personal_t["tenant_id"],
+        salix_group_id: personal_g["group_id"]
+      ]
+    )
+
+    team_ws_id = "wsp_team_bf_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    Repo.insert!(
+      Workspace.changeset(%Workspace{}, %{
+        id: team_ws_id,
+        owner_user_id: user["id"],
+        kind: "team",
+        org_id: "org_#{team_ws_id}",
+        org_name: "Org",
+        org_salix_tenant_id: team_t["tenant_id"],
+        bft_user_id: "bft_#{team_ws_id}",
+        salix_tenant_id: team_t["tenant_id"],
+        salix_group_id: team_g["group_id"],
+        group_generation: "generation",
+        salix_router_agent_id: "router_#{team_ws_id}",
+        salix_worker_agent_id: "worker_#{team_ws_id}",
+        billing_owner_id: "comma-ba-#{team_ws_id}",
+        name: "Team",
+        status: "active"
+      })
+    )
+
+    {:ok, p_agent} =
+      SalixAgent.Control.create(
+        %{"group_id" => personal_g["group_id"], "name" => "P", "role" => "worker"},
+        personal_t["tenant_id"]
+      )
+
+    {:ok, t_agent} =
+      SalixAgent.Control.create(
+        %{"group_id" => team_g["group_id"], "name" => "T", "role" => "worker"},
+        team_t["tenant_id"]
+      )
+
+    {:ok, shared_ref} = SalixStore.Blob.put(p_agent["agent_id"], "release-shared-bytes")
+
+    str_ref = %{
+      "kind" => shared_ref.kind,
+      "uuid" => shared_ref.uuid,
+      "size" => shared_ref.size,
+      "hash" => shared_ref.hash
+    }
+
+    :ok =
+      SalixAgent.AgentWorkspace.prepare_seed(p_agent["agent_id"], %{
+        "/p.txt" => %{"ref" => str_ref, "size" => shared_ref.size, "hash" => shared_ref.hash}
+      })
+
+    :ok =
+      SalixAgent.AgentWorkspace.prepare_seed(t_agent["agent_id"], %{
+        "/moved.txt" => %{"ref" => str_ref, "size" => shared_ref.size, "hash" => shared_ref.hash}
+      })
+
+    assert {:ok, report} = Comma.Release.backfill_forwarded_blobs(dry_run: true)
+    assert report.dry_run == true
+    assert report.shared_blob_uuids >= 1
+    assert report.shared_entries_outside_forward_path >= 1
+  end
+
+  test "ClickHouseTenantPurge worker delegates to Comma.Salix.Client and AccountDeletion falls back to anonymized PostHog identify on final Delete Person failure",
+       ctx do
+    # 1. ClickHouseTenantPurge worker wiring: succeeds when ClickHouse is disabled.
+    prev_ch = SystemsRuntime.get_env(:salix_analytics, :clickhouse)
+    SystemsRuntime.delete_env(:salix_analytics, :clickhouse)
+
+    on_exit(fn ->
+      if prev_ch,
+        do: SystemsRuntime.put_env(:salix_analytics, :clickhouse, prev_ch),
+        else: SystemsRuntime.delete_env(:salix_analytics, :clickhouse)
+    end)
+
+    assert :ok = Comma.Workers.ClickHouseTenantPurge.perform(%Oban.Job{})
+
+    # 2. AccountDeletion worker falls back to anonymized $identify on final attempt
+    #    if PostHog Delete Person fails, so real email PII does not remain in PostHog.
+    test_pid = self()
+
+    defmodule FailingPostHogDeletePlug do
+      import Plug.Conn
+
+      def init(opts), do: opts
+
+      def call(conn, test_pid: pid) do
+        {:ok, body, conn} = read_body(conn)
+        send(pid, {:posthog_http, conn.method, conn.request_path, body})
+
+        cond do
+          conn.method == "GET" ->
+            send_resp(conn, 200, ~s({"results":[{"id":99}]}))
+
+          conn.method == "DELETE" ->
+            send_resp(conn, 503, ~s({"detail":"temporarily unavailable"}))
+
+          true ->
+            send_resp(conn, 200, ~s({"status":1}))
+        end
+      end
+    end
+
+    bandit =
+      start_supervised!(
+        {Bandit,
+         plug: {FailingPostHogDeletePlug, test_pid: test_pid},
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false},
+        id: {__MODULE__, :posthog_fallback_bandit}
+      )
+
+    {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
+    prev_analytics = SystemsRuntime.get_env(:comma_core, :analytics)
+    prev_client = SystemsRuntime.get_env(:comma_core, :salix_client)
+
+    on_exit(fn ->
+      if is_nil(prev_analytics),
+        do: SystemsRuntime.delete_env(:comma_core, :analytics),
+        else: SystemsRuntime.put_env(:comma_core, :analytics, prev_analytics)
+
+      if is_nil(prev_client),
+        do: SystemsRuntime.delete_env(:comma_core, :salix_client),
+        else: SystemsRuntime.put_env(:comma_core, :salix_client, prev_client)
+    end)
+
+    defmodule NoopSalixClient do
+      def retire_workspace_scope(_), do: :ok
+      def retire_collaboration_group(_), do: :ok
+      def retire_linear_connections(_), do: :ok
+    end
+
+    SystemsRuntime.put_env(:comma_core, :salix_client, NoopSalixClient)
+
+    SystemsRuntime.put_env(:comma_core, :analytics,
+      enabled: true,
+      api_key: "phc_test_key",
+      host: "http://127.0.0.1:#{port}",
+      personal_api_key: "phx_test_personal_key",
+      project_id: "12345",
+      api_host: "http://127.0.0.1:#{port}"
+    )
+
+    {:ok, %{operation_id: op_id}} = Comma.AccountDeletion.delete_now(ctx.user["id"])
+
+    # Ensure the analytics ETS worker is started and observe only entries for this user.
+    unless SystemsRuntime.Proc.whereis(Comma.Analytics.Worker) do
+      start_supervised!(Comma.Analytics.Worker)
+    end
+
+    queued_for_user = fn uid ->
+      :ets.tab2list(Comma.Analytics.Worker)
+      |> Enum.flat_map(fn
+        {_slot, _seq, %{user_id: ^uid} = entry} -> [entry]
+        _ -> []
+      end)
+    end
+
+    # Non-final attempt: Delete Person fails, retries without enqueuing $identify fallback yet.
+    assert {:error, "account_deletion:" <> _} =
+             Comma.Workers.AccountDeletion.perform(%Oban.Job{
+               args: %{"operation_id" => op_id},
+               attempt: 1,
+               max_attempts: 12
+             })
+
+    assert queued_for_user.(ctx.user["id"]) == []
+
+    # Make operation immediately due for final attempt.
+    Repo.update_all(
+      from(o in ExternalOperation, where: o.operation_id == ^op_id),
+      set: [next_attempt_at: DateTime.add(SystemsClock.utc_now(), -10, :second)]
+    )
+
+    # Final attempt: Delete Person fails, triggers anonymized $identify fallback AND marks terminal_failed.
+    assert {:error, "account_deletion:" <> _} =
+             Comma.Workers.AccountDeletion.perform(%Oban.Job{
+               args: %{"operation_id" => op_id},
+               attempt: 12,
+               max_attempts: 12
+             })
+
+    op = Repo.get_by!(ExternalOperation, operation_id: op_id)
+    assert op.status == "terminal_failed"
+
+    # SalixTenantErasure must still have been enqueued even though PostHog Delete Person failed.
+    assert Repo.exists?(
+             from(j in Oban.Job,
+               where:
+                 j.worker == "Comma.Workers.SalixTenantErasure" and
+                   fragment("?->>'workspace_id'", j.args) == ^ctx.workspace.id
+             )
+           )
+
+    entries = queued_for_user.(ctx.user["id"])
+    assert [%{user_id: uid, event: :deleted_anonymize} = entry] = entries
+    assert uid == ctx.user["id"]
+
+    # Export the queued entry synchronously and verify anonymized email reaches PostHog.
+    assert :ok = Comma.Analytics.Export.entries([entry])
+
+    received =
+      Stream.repeatedly(fn ->
+        receive do
+          {:posthog_http, method, path, body} -> {method, path, body}
+        after
+          0 -> :done
+        end
+      end)
+      |> Enum.take_while(&(&1 != :done))
+
+    assert Enum.any?(received, fn {method, path, _} ->
+             method == "DELETE" and String.contains?(path, "/api/projects/12345/persons/")
+           end)
+
+    assert Enum.any?(received, fn {method, path, body} ->
+             decoded =
+               case body do
+                 <<31, 139, _::binary>> -> :zlib.gunzip(body)
+                 other -> other
+               end
+
+             method == "POST" and String.contains?(path, "/batch") and
+               String.contains?(decoded, "@deleted.comma.invalid")
+           end)
   end
 
   defp ensure_billing_account(workspace) do

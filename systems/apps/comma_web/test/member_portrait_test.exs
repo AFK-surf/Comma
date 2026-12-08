@@ -53,11 +53,14 @@ defmodule CommaWeb.MemberPortraitTest do
     assert subjects == ["Weekly marketing newsletter", "Office snack survey"]
   end
 
-  test "targets and web_radar_terms exclude preference watch targets while keeping duty/ongoing targets" do
+  test "targets exclude preference watch targets while keeping duty/ongoing and life decision targets" do
     statements = [
       %{
         "text" =>
           "关于你 · 职责: 负责核心网关维护 · 2026-12-01 · watch: #eng-ops, repo:acme/gateway, term:FalconGW"
+      },
+      %{
+        "text" => "关于你 · 进行中: 比较杭州河昱雅颂府和同华玥府配售房 · 2026-12-01 · watch: term:河昱雅颂府, term:同华玥府"
       },
       %{
         "text" =>
@@ -74,18 +77,13 @@ defmodule CommaWeb.MemberPortraitTest do
     targets = MemberPortrait.targets(statements)
     assert targets["channels"] == ["eng-ops"]
     assert targets["repos"] == ["acme/gateway"]
-    assert targets["work_terms"] == ["FalconGW"]
-    assert targets["terms"] == ["FalconGW", "Silksong"]
+    assert targets["work_terms"] == ["FalconGW", "河昱雅颂府", "同华玥府"]
+    assert targets["terms"] == ["FalconGW", "河昱雅颂府", "同华玥府", "Silksong"]
 
     refute "random-deals" in targets["channels"]
     refute "acme/promo" in targets["repos"]
     refute "FlashDeal" in targets["work_terms"]
     refute "FlashDeal" in targets["terms"]
-
-    radar = MemberPortrait.web_radar_terms(statements)
-    assert radar == ["FalconGW"]
-    refute "FlashDeal" in radar
-    refute "Silksong" in radar
   end
 
   test "build downcases mixed-case Slack channel watch targets against the lowercased corpus" do
@@ -161,5 +159,42 @@ defmodule CommaWeb.MemberPortraitTest do
     assert "payroll at day 90" in texts
     assert "concise updates at day 90" in texts
     assert "indie puzzle games at day 90" in texts
+  end
+
+  test "build preserves a concrete personal ongoing decision grounded in recent tasks without work context" do
+    today = ~D[2026-12-08]
+
+    input =
+      MemberPortrait.input(
+        [],
+        [],
+        [],
+        "catsjuice",
+        [],
+        %{
+          "tasks" => [
+            %{
+              "source" => "agent_task",
+              "title" => "杭州河昱雅颂府和同华玥府，选哪个",
+              "note" => "比较两个配售型保障房项目的地段、摇号周期和补件要求"
+            }
+          ]
+        }
+      )
+
+    answer = %{
+      "entries" => [
+        %{
+          "kind" => "ongoing",
+          "text" => "比较杭州河昱雅颂府和同华玥府配售型保障房",
+          "evidence" => ["tasks"],
+          "watch" => ["term:河昱雅颂府", "term:同华玥府"]
+        }
+      ]
+    }
+
+    assert {:ok, [entry]} = MemberPortrait.build(answer, input, today)
+    assert entry["kind"] == "ongoing"
+    assert entry["watch"] == ["term:河昱雅颂府", "term:同华玥府"]
   end
 end

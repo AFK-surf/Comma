@@ -1,0 +1,56 @@
+// A file located by a link (P2-315, useDriveFileReveal): its row is brought to the middle of the list and shown chosen; a
+// row pressed in sight stays where it is.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+// (where the row named `name` is drawn, and how tall: None out of sight)
+fn dlr_row(t : ui::Tester, name : String) -> Option[(Double, Double)] {
+  match t.query(view::Role::Button, label=name) {
+    Some(n) => Some((n.rect.1, n.rect.3))
+    None => None
+  }
+}
+
+test "P2-315b: a located file's row comes to the middle of Drive's list and is chosen; one pressed in sight stays" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let m = comma_app_state::AppModel::new()
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let space = m.drive.get().space
+  let base = m.files.get()[0]
+  let files : Array[comma_app_state::DriveFile] = []
+  for i in 0..<120 {
+    files.push(comma_app_state::DriveFile::{ ..base, id: "f-\{i}", name: "file-\{1000 + i}.bin", folder: false, space, path: ["logs"], kind: comma_app_state::FileKind::KindOther, body: "" })
+  }
+  m.act(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), files))
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(400.0)
+  // (as the web app's router answers the link)
+  m.act(comma_app_state::AppAction::OpenDriveSpace(space))
+  m.act(comma_app_state::AppAction::OpenDrivePath(["logs"]))
+  m.act(comma_app_state::AppAction::PreviewFile(Some("f-80")))
+  t.run_shown(600.0)
+  let area = t.get(view::Role::ScrollArea, label=msg("drive_files")).rect
+  let middle = area.1 + area.3 / 2.0
+  match dlr_row(t, "file-1080.bin") {
+    Some((y, h)) => debug_assert((y + h / 2.0 - middle).abs() < 2.0, "in the middle: \{y + h / 2.0} of \{middle}")
+    None => debug_assert(false, "its row drawn")
+  }
+  let chosen = comma_ui::colors().sidebar_bg_item
+  let mut lit = false
+  for d in t.drawn() {
+    lit = lit || d.ground == chosen && d.y <= middle && d.y + d.h >= middle && d.w > 300.0
+  }
+  debug_assert(lit, "shown chosen")
+  // (another in sight pressed: the list stays)
+  let before = dlr_row(t, "file-1082.bin")
+  t.click(view::Role::Button, label="file-1082.bin")
+  t.run_shown(400.0)
+  debug_assert(dlr_row(t, "file-1082.bin") == before, "a press moves nothing")
+  t.dispose()
+}

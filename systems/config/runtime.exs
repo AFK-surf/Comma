@@ -2372,7 +2372,9 @@ if :comma_product in enabled do
   end
 end
 
-# The daily brief's extraction model runs in Salix on the Swarm Router's model.
+# The daily brief's extraction model runs in Salix on the Swarm Router's model,
+# and the What's new model on the platform's.
 if :salix in enabled and :bridge_for_teams in enabled do
   config :bridge_for_teams_core, daily_brief_model: Salix.Bindings.DailyBriefModel
+  config :bridge_for_teams_core, whats_new_model: Salix.Bindings.WhatsNewModel
 end

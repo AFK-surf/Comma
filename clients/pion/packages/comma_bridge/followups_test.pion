@@ -49,7 +49,7 @@ test "follow-ups: a reply target goes with the next send of its thread" {
   let r = fu_run()
   r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke"))))
   r.b.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ message_id: "m-t2", thread: "t-smoke", from: "Worker", excerpt: "简报已完成" }))
-  r.b.act(comma_app_state::AppAction::Send("Thanks"))
+  r.b.act(comma_app_state::AppAction::SendTo("t-smoke", "Thanks"))
   debug_assert(fu_body(r, "POST", "/v1/comma/groups/g_demo/conversations/t-smoke/messages").contains("\"reply_to_message_id\":\"m-t2\""), "sent as a reply")
   debug_assert(r.b.model.reply_target.get() == None, "used")
 }
@@ -95,16 +95,6 @@ test "follow-ups: an OAuth handle is scrubbed from the URL and resumed only on t
   for u in r.opened {
     debug_assert(!u.contains("evil.example"), "never the URL's host")
   }
-}
-
-test "follow-ups: Tasks' facets reach the core; the ids they let through come back" {
-  let r = fu_run()
-  let m = r.b.model
-  r.b.act(comma_app_state::AppAction::SetTaskFacets(comma_app_state::TaskFacetChoice::{ labels: ["nothing-has-this"], origins: [], client_platforms: [] }))
-  debug_assert(m.task_facet_hits.get() == Some([]), "nothing matches")
-  r.b.act(comma_app_state::AppAction::SetTaskFacets(comma_app_state::task_facets_none))
-  debug_assert(m.task_facet_hits.get() == None, "no facet: no narrowing")
-  debug_assert(!m.task_paging.get().has_more, "the demo has one page")
 }
 
 // The demo signed in with one more Task whose history the demo never answers (`t-cold`).
@@ -171,6 +161,7 @@ test "follow-ups: no suggestions under an unanswered question or a request the R
     history_known: true,
     reply_to: None,
     participant_status: None,
+    activity: None,
   }
   let cards = comma_core::ChatCards::{
     questions: [],
@@ -181,23 +172,24 @@ test "follow-ups: no suggestions under an unanswered question or a request the R
     requests_live: false,
     requests_busy: [],
     request_error: None,
+    request_failures: [],
   }
   debug_assert(settled_reply(view, cards) == None, "a Router's task request is no reply")
 }
 
 test "follow-ups: Channels and a channel's return read the bindings into the model, Plugins never visited; Revisit reaches the core" {
   let r = fu_run()
-  debug_assert(r.b.model.plugins.get().length() == 0, "Plugins never visited: nothing yet")
+  debug_assert(r.b.model.channel("wechat").is_none(), "Channels never shown: nothing yet")
   let before = asked(r, "GET", "/v1/comma/workspaces/ws_demo/integrations/wechat")
   r.b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkChannelReturn("telegram")))
   debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_demo/integrations/wechat") == before + 1, "bindings read once on opening Channels")
-  debug_assert(r.b.model.plugins.get().length() > 0, "the answer reaches the model")
+  debug_assert(r.b.model.channel("wechat").is_some(), "the answer reaches the model")
   r.b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkChannelReturn("telegram")))
   debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_demo/integrations/wechat") == before + 2, "already on Channels: read again")
-  debug_assert(r.b.model.plugins.get().length() > 0, "still in the model")
+  debug_assert(r.b.model.channel("wechat").is_some(), "still in the model")
   let r2 = fu_run()
   r2.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Channels))
-  debug_assert(r2.b.model.plugins.get().length() > 0, "Settings › Channels opened directly: the bindings in the model")
+  debug_assert(r2.b.model.channel("wechat").is_some() && r2.b.model.channel("telegram").is_some(), "Settings › Channels opened directly: the bindings in the model")
   let others = sent(r, "other")
   r.b.act(comma_app_state::AppAction::RevisitRecommendations)
   debug_assert(sent(r, "other") == others + 1, "revisit sent to the core")
@@ -205,7 +197,7 @@ test "follow-ups: Channels and a channel's return read the bindings into the mod
 
 // The demo signed in with one more Task carrying a label, an origin and a client platform.
 fn fu_labeled_run() -> Run {
-  let labeled = "{\"group_id\":\"g_demo\",\"id\":\"t-lab\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Labeled\",\"updated_at\":1719999990,\"labels\":[\"Bug\"],\"origin\":\"slack\",\"client_platform\":\"macos\"}"
+  let labeled = "{\"group_id\":\"g_demo\",\"id\":\"t-lab\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Labeled\",\"updated_at\":1719999990,\"created_at\":1719990000,\"labels\":[\"Bug\"],\"origin\":\"slack\",\"client_platform\":\"macos\"}"
   let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () }, more_tasks=[labeled])
   let cmds : Array[String] = []
   let opened : Array[String] = []
@@ -229,25 +221,27 @@ fn fu_labeled_run() -> Run {
   Run::{ app, b, cmds, opened }
 }
 
-test "follow-ups: what the Tasks filter offers comes from the core's Tasks, and the window's Tasks page offers it" {
+test "follow-ups: a Task's meta says where and when it was asked for; the Tasks filter narrows by the client it came from" {
   let r = fu_labeled_run()
   let m = r.b.model
-  let o = m.task_facet_options.get()
-  debug_assert(o.labels == ["Bug"] && o.origins == ["slack"] && o.client_platforms == ["macos"], "offered: \{o.labels.length()} \{o.origins.length()} \{o.client_platforms.length()}")
+  let meta = comma_app_state::task_meta(m.more.task_meta.get(), "t-lab")
+  debug_assert(match meta { Some(x) => x.client_platform == "macos" && x.created_ms == 1719990000000L && x.origin == "slack"; None => false }, "the meta read from the core's Task")
   let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None)))
   t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label="Labeled") is Some(_), "listed")
   t.click(view::Role::Button, label=comma_app::msg("tasks_filter_by_status"))
   t.run_shown(300.0)
-  t.click(view::Role::MenuItem, label=comma_app::msg("tasks_filter_label"))
+  t.click(view::Role::MenuItem, label=comma_app::msg("tasks_filter_client_platform"))
   t.run_shown(300.0)
-  t.click(view::Role::MenuItem, label="Bug")
+  t.click(view::Role::MenuItemCheckbox, label=comma_app::msg("task_panel_platform_macos"))
   t.run_shown(300.0)
-  debug_assert(m.task_facet_hits.get() == Some(["t-lab"]), "narrowed by the core")
+  debug_assert(m.task_facets.get().chosen(comma_app_state::task_by_client_platform) == Some([]), "macOS let go")
+  debug_assert(t.query(view::Role::Button, label="Labeled") is None, "the Task asked from a Mac no longer listed")
   t.dispose()
   // (another account: nothing of these kept)
   m.act(comma_app_state::AppAction::SignedOut)
-  debug_assert(m.task_facet_options.get() == comma_app_state::task_facet_options_none, "signed out: nothing offered")
+  debug_assert(m.task_facets.get() == comma_app_state::task_facets_none, "signed out: nothing narrows")
 }
 
 test "follow-ups: Plugins opened lists the workspace's MCP servers in the model" {

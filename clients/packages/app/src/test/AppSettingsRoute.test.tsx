@@ -231,11 +231,36 @@ describe("AppSettingsRoute", () => {
     const trigger = () => setting("app.default-home-view").getByRole("button");
     expect(trigger()).toHaveTextContent("Home (default)");
     await user.click(trigger());
+    // Notifications opens as a popover beside the rail: no page to start on.
+    expect(dropdownOptions().queryByRole("option", { name: "Inbox" })).toBeNull();
     await user.click(dropdownOptions().getByRole("option", { name: "Tasks" }));
     expect(readStoredClientSettings().defaultHomeView).toBe("tasks");
     view.unmount();
     renderSettings();
     expect(trigger()).toHaveTextContent("Tasks");
+  });
+
+  it("gates the floating Router & split workspace layout in Debug settings (on by default)", async () => {
+    renderSettings();
+    await user.click(screen.getByRole("button", { name: "Debug" }));
+    expect(
+      document.querySelector('[data-setting-id="debug.home-desk.enabled"]')
+    ).toBeNull();
+    const toggle = setting("debug.floating-layout.enabled").getByRole("switch");
+    expect(toggle).toBeChecked();
+
+    await user.click(toggle);
+    expect(toggle).not.toBeChecked();
+
+    // With the floating layout flag off, Inbox returns as a selectable Default Home View.
+    await user.click(screen.getByRole("button", { name: "General" }));
+    await user.click(setting("app.default-home-view").getByRole("button"));
+    expect(dropdownOptions().getByRole("option", { name: "Inbox" })).toBeVisible();
+    await user.keyboard("{Escape}");
+
+    await user.click(screen.getByRole("button", { name: "Debug" }));
+    await user.click(setting("debug.floating-layout.enabled").getByRole("switch"));
+    expect(setting("debug.floating-layout.enabled").getByRole("switch")).toBeChecked();
   });
 
   it("persists Meeting controls with Reminder, visible recorder and Smart summary defaults", async () => {
@@ -1666,7 +1691,9 @@ describe("AppSettingsRoute", () => {
       screen.getByRole("heading", { level: 2, name: "Navigation" })
     ).toBeInTheDocument();
     const inbox = setting("keyboard.go-inbox");
-    const inboxShortcut = inbox.getByRole("button", { name: "Go to Inbox: G then I" });
+    const inboxShortcut = inbox.getByRole("button", {
+      name: "Open Notifications: G then I",
+    });
     await flush();
     expect(inboxShortcut).toBeEnabled();
     await user.click(inboxShortcut);
@@ -1675,7 +1702,7 @@ describe("AppSettingsRoute", () => {
     await advance(APP_KEYBINDING_SEQUENCE_TIMEOUT_MS);
 
     expect(
-      inbox.getByRole("button", { name: "Go to Inbox: G then X" })
+      inbox.getByRole("button", { name: "Open Notifications: G then X" })
     ).toBeInTheDocument();
     expect(readStoredClientSettings().appShortcutOverrides).toEqual({
       "go-inbox": { kind: "sequence", codes: ["KeyG", "KeyX"] },
@@ -1688,7 +1715,7 @@ describe("AppSettingsRoute", () => {
     // (commaAppShortcuts.test.tsx).
     expect(readStoredClientSettings().appShortcutOverrides).toEqual({});
     expect(
-      inbox.getByRole("button", { name: "Go to Inbox: G then I" })
+      inbox.getByRole("button", { name: "Open Notifications: G then I" })
     ).toBeInTheDocument();
     expect(reset).toBeDisabled();
   });
@@ -1735,14 +1762,16 @@ describe("AppSettingsRoute", () => {
 
     await user.click(screen.getByRole("button", { name: "Keyboard shortcuts" }));
     const inbox = setting("keyboard.go-inbox");
-    const inboxShortcut = inbox.getByRole("button", { name: "Go to Inbox: G then I" });
+    const inboxShortcut = inbox.getByRole("button", {
+      name: "Open Notifications: G then I",
+    });
     await flush();
     expect(inboxShortcut).toBeEnabled();
     await user.click(inboxShortcut);
     await user.keyboard("gx");
     await advance(APP_KEYBINDING_SEQUENCE_TIMEOUT_MS);
     const customizedInbox = inbox.getByRole("button", {
-      name: "Go to Inbox: G then X",
+      name: "Open Notifications: G then X",
     });
     expect(readStoredClientSettings().appShortcutOverrides).toEqual({
       "go-inbox": { kind: "sequence", codes: ["KeyG", "KeyX"] },

@@ -78,6 +78,12 @@ export interface StationChatMessage {
   thread: number;
   kind: "person" | "agent" | "system";
   author: string;
+  /** Raw station author id (`entry.author`, e.g. email for a person or session key for an agent). */
+  authorId?: string;
+  /** Whether a person's message was written by the signed-in viewer. */
+  mine?: boolean;
+  /** A request made elsewhere that Salix's Router handed the Task (`task.say`). */
+  request?: true;
   text: string;
   /** An agent's post as the core parsed it (`@comma/core/markdown`'s tree), as a Salix message's: no client parses it. */
   markdown?: MarkdownTree;
@@ -204,8 +210,10 @@ export type ChatAt = { workspace: string; station: string; thread: number };
 const outboxDoc = (station: string, thread: number) =>
   `stations.outbox.${station}.${thread}`;
 const keyOf = (station: string, thread: number) => `${station}\t${thread}`;
-const sameEmail = (a: string, b: string) =>
-  a.trim().toLowerCase() === b.trim().toLowerCase();
+const sameEmail = (a: string, b: string) => {
+  const left = a.trim().toLowerCase();
+  return left !== "" && left === b.trim().toLowerCase();
+};
 const params = {
   text(raw: unknown, name: string, max = 256): string {
     const v = (raw as Record<string, unknown> | null)?.[name];
@@ -690,11 +698,15 @@ export class StationChats {
       const root = replyTo === undefined ? entry.n : (roots.get(replyTo) ?? replyTo);
       roots.set(entry.n, root);
       if (kind === "person" || entry.request) given = entry.n;
+      const author = entry.authorName?.trim() || entry.author;
       const message: StationChatMessage = {
         seq: entry.n,
         thread: open.thread,
         kind,
-        author: entry.authorName ?? entry.author,
+        author,
+        ...(entry.author ? { authorId: entry.author } : {}),
+        ...(kind === "person" ? { mine } : {}),
+        ...(entry.request ? { request: true as const } : {}),
         text: entry.text ?? "",
         ...(kind === "agent" ? { markdown: this.#markdown(entry) } : {}),
         ...(sentAs !== undefined ? { sentAs } : {}),

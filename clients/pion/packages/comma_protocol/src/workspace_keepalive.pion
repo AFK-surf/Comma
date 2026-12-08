@@ -1,0 +1,42 @@
+// Workspace-level Always-On sandbox keepalive (`clients/packages/core/src/coding.ts:130-179,864-874`):
+// - `GET /v1/comma/workspaces/:ws/coding/sandbox/keepalive`
+// - `POST /v1/comma/workspaces/:ws/coding/sandbox/keepalive/release`
+
+import "json"
+
+pub fn sandbox_keepalive_release_path(workspace : String) -> String {
+  sandbox_keepalive_path(workspace) + "/release"
+}
+
+pub struct WorkspaceKeepalive {
+  pub active : Bool
+  pub until : Option[String]
+  pub task_count : Int
+  pub task_ids : Array[String]
+  pub eligible : Bool
+  pub quota : Option[KeepaliveQuota]
+  pub member_cap_credits : Option[Int64]
+  pub member_remaining_credits : Option[Int64]
+}
+
+pub fn decode_workspace_keepalive(v : json::Json, path : String) -> Result[WorkspaceKeepalive, DecodeError] {
+  let _ = obj_of(v, path)?
+  let task_count = match v.get("task_count") {
+    Some(_) => count_of(v, "task_count", path)?.to_int()
+    None => 0
+  }
+  let eligible = match v.get("eligible") {
+    Some(json::Json::Bool(b)) => b
+    _ => false
+  }
+  Ok(WorkspaceKeepalive::{
+    active: req_bool(v, "active", path)?,
+    until: nullish_str(v, "until", path)?,
+    task_count,
+    task_ids: opt_str_array(v, "task_ids", path)?.unwrap_or([]),
+    eligible,
+    quota: decode_quota(v, path)?,
+    member_cap_credits: nullish_int(v, "member_cap_credits", path)?,
+    member_remaining_credits: nullish_int(v, "member_remaining_credits", path)?,
+  })
+}

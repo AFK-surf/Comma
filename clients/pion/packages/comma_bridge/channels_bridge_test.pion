@@ -1,0 +1,92 @@
+// Settings › Channels from the window to the server and back (`FakeHost`): each channel read as its page opens and no
+// longer as it leaves, the workspace changing under it, and what the core read as the page's rows.
+
+import "comma_app_state"
+import "comma_core"
+
+let CB_WS : String = "/v1/comma/workspaces/ws_1"
+
+fn cb_open(r : PcbRun, t : comma_app_state::SettingsTab) -> Unit {
+  r.b.act(comma_app_state::AppAction::OpenSettings(t))
+  (r.settle)()
+}
+
+fn cb_row(r : PcbRun, id : String) -> comma_app_state::ChannelRow {
+  match r.b.model.channel(id) {
+    Some(x) => x
+    None => {
+      debug_assert(false, "no row of " + id)
+      comma_app_state::channel_row_new(id)
+    }
+  }
+}
+
+let CB_TG : String = "{\"bot_url\":\"https://t.me/comma_bot\",\"bot_username\":\"comma_bot\",\"configured\":true,\"link\":{\"telegram_user_id\":\"42\",\"telegram_username\":\"lin\",\"connected_at\":1,\"updated_at\":1},\"connection_active\":true,\"official_login_available\":true,\"workspace_id\":\"ws_1\",\"workspace_name\":\"W\"}"
+let CB_LINE : String = "{\"configured\":true,\"basic_id\":\"@comma\",\"connection_active\":false,\"pending_claim\":{\"code\":\"Z9\",\"expires_at\":1900000000,\"message_url\":\"https://line.example.com/m\"},\"link\":null}"
+
+test "channels P1-256, P1-258: opened, all are read; a code waiting is read again till linked; the page left, nothing is" {
+  let r = pcb_run()
+  cb_open(r, comma_app_state::SettingsTab::Channels)
+  for ch in ["telegram", "linear", "imessage", "line", "wechat", "signal"] {
+    debug_assert(r.asks("GET", CB_WS + "/integrations/" + ch) == 1, "read once: " + ch)
+  }
+  debug_assert(r.b.model.channel("telegram").is_none(), "nothing said before its answer")
+  r.answer("GET", CB_WS + "/integrations/telegram", 200, CB_TG)
+  let tg = cb_row(r, "telegram")
+  debug_assert(tg.state == comma_app_state::ChannelState::ChannelLinked && tg.who == "@lin" && tg.url == "https://t.me/comma_bot", "linked, its account, its bot")
+  r.answer("GET", CB_WS + "/integrations/line", 200, CB_LINE)
+  // (Linear's path begins with LINE's: answered, so the next of LINE's is LINE's)
+  r.answer("GET", CB_WS + "/integrations/linear", 200, "{\"configured\":true,\"installation\":null,\"member\":null,\"completion_state_policies\":[],\"workspace_id\":\"ws_1\",\"workspace_name\":\"W\"}")
+  r.wait(3000L)
+  r.answer("GET", CB_WS + "/integrations/line", 200, "{\"configured\":true,\"connection_active\":true,\"pending_claim\":null,\"link\":{\"line_user_id\":\"U1\",\"line_display_name\":\"Lin\",\"connection_id\":\"c\",\"connected_at\":1}}")
+  debug_assert(cb_row(r, "line").state == comma_app_state::ChannelState::ChannelLinked && cb_row(r, "line").who == "Lin", "linked by the next read")
+  // (a code waiting as the page leaves)
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RefreshChannel("line"))))
+  r.answer("GET", CB_WS + "/integrations/line", 200, CB_LINE)
+  cb_open(r, comma_app_state::SettingsTab::General)
+  let n = r.asks("GET", CB_WS + "/integrations/line")
+  r.wait(30000L)
+  debug_assert(r.asks("GET", CB_WS + "/integrations/line") == n, "a page not shown is not polled")
+  cb_open(r, comma_app_state::SettingsTab::Channels)
+  debug_assert(r.asks("GET", CB_WS + "/integrations/line") == n + 1, "shown again, read")
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_2")))
+  (r.settle)()
+  debug_assert(r.asks("GET", "/v1/comma/workspaces/ws_2/integrations/line") == 1 && r.b.model.channel("line").is_none(), "another workspace's, from nothing")
+}
+
+test "channels P1-256: Inbound API and Tailscale are read as their pages open" {
+  let r = pcb_run()
+  cb_open(r, comma_app_state::SettingsTab::InboundApi)
+  debug_assert(r.asks("GET", CB_WS + "/router-api-keys") == 1 && !r.b.model.more.channels.get().keys_failed, "asked, no failure")
+  r.answer("GET", CB_WS + "/router-api-keys", 500, "{}")
+  debug_assert(r.b.model.more.channels.get().keys_failed, "a failure said")
+  cb_open(r, comma_app_state::SettingsTab::Tailscale)
+  debug_assert(r.asks("GET", CB_WS + "/integrations/tailnet") == 1, "Tailscale's")
+}
+
+test "channels P1-257, P1-259, P2-349, P2-351: what the server says, as the rows" {
+  let r = pcb_run()
+  cb_open(r, comma_app_state::SettingsTab::Channels)
+  r.answer("GET", CB_WS + "/integrations/telegram", 500, "{}")
+  let tg = cb_row(r, "telegram")
+  debug_assert(tg.state == comma_app_state::ChannelState::ChannelAttention && tg.issue == "unread" && !tg.usable, "unread")
+  r.answer("GET", CB_WS + "/integrations/imessage", 200, "{\"photon_configured\":false,\"connection_active\":false,\"pending_claim\":null,\"link\":null}")
+  debug_assert(r.b.model.channel("imessage").is_none(), "not set up: no card")
+  let inst = "{\"id\":\"i\",\"organization_id\":\"o\",\"organization_name\":\"Acme\",\"installer\":true,\"revoked\":false}"
+  let linear = fn(install : String, member : String) { "{\"configured\":true,\"installation\":" + install + ",\"member\":" + member + ",\"completion_state_policies\":[],\"workspace_id\":\"ws_1\",\"workspace_name\":\"W\"}" }
+  r.answer("GET", CB_WS + "/integrations/linear", 200, linear(inst, "{\"id\":\"m\",\"linear_user_id\":\"u\",\"linear_user_name\":\"Lin\",\"completion_state_policy\":\"done\",\"updated_at\":\"1\"}"))
+  let on = cb_row(r, "linear")
+  debug_assert(on.state == comma_app_state::ChannelState::ChannelLinked && on.who == "Lin" && on.org == "Acme" && on.detail == "done" && on.installer, "its account and its organization")
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DisconnectLinear(false))))
+  r.answer("DELETE", CB_WS + "/integrations/linear", 200, "{\"disconnected\":true}")
+  r.answer("GET", CB_WS + "/integrations/linear", 200, linear(inst, "null"))
+  let gone = cb_row(r, "linear")
+  debug_assert(gone.state == comma_app_state::ChannelState::ChannelOff && !gone.linked && gone.who == "" && gone.org == "Acme", "unlinked, though installed")
+  r.answer("GET", CB_WS + "/integrations/line", 200, "{\"configured\":true,\"connection_active\":false,\"pending_claim\":null,\"link\":{\"line_user_id\":\"U1\",\"connection_id\":\"c\",\"connected_at\":1}}")
+  debug_assert(cb_row(r, "line").issue == "repair" && cb_row(r, "line").linked, "a link that no longer works")
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DisconnectLine)))
+  r.answer("DELETE", CB_WS + "/integrations/line", 500, "{}")
+  r.answer("GET", CB_WS + "/integrations/line", 200, "{\"configured\":true,\"connection_active\":true,\"pending_claim\":null,\"link\":{\"line_user_id\":\"U1\",\"connection_id\":\"c\",\"connected_at\":1}}")
+  debug_assert(cb_row(r, "line").issue == "failed", "a disconnect refused is said, past the read after it")
+  debug_assert(!r.b.model.more_busy("channel:line"), "and waits on nothing")
+}

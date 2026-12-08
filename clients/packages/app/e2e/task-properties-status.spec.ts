@@ -49,6 +49,8 @@ test("task details show where the Task runs and its model, not its Worker", asyn
     });
     await page.goto("/");
     await page.getByRole("link", { name: "Tasks", exact: true }).click();
+    await page.locator('[data-slot="task-view-action"]').click();
+    await page.getByRole("menuitemradio", { name: "Board", exact: true }).click();
     await page
       .getByRole("region", { name: "Tasks", exact: true })
       .locator('[data-slot="task-card"]')
@@ -105,7 +107,7 @@ test("an Agent-only task mounts recent messages and expands upward without movin
     await page.getByRole("link", { name: "Tasks", exact: true }).click();
     await page
       .getByRole("region", { name: "Tasks", exact: true })
-      .locator('[data-slot="task-card"]')
+      .getByTestId("tasks-inbox-row")
       .filter({ hasText: chatSmokeTaskConversation.title })
       .click();
     const viewport = page.getByRole("log", {
@@ -170,16 +172,16 @@ test("a failed preparation leaves known properties usable while history loads", 
     });
     await page.goto("/");
     await page.getByRole("link", { name: "Tasks", exact: true }).click();
-    const card = page
+    const row = page
       .getByRole("region", { name: "Tasks", exact: true })
-      .locator('[data-slot="task-card"]')
+      .getByTestId("tasks-inbox-row")
       .filter({
         hasText: chatSmokeTaskConversation.title,
       });
-    await expect(card).toBeVisible();
+    await expect(row).toBeVisible();
     expect(stub.taskDetailRequestCount).toBe(0);
     stub.holdNextTaskDetail();
-    await card.click();
+    await row.click();
     await stub.waitForDelayedTaskDetail();
 
     await expect(
@@ -230,8 +232,7 @@ test("Properties keeps the Inbox status when a stale task detail arrives later",
       email: "task-properties@comma.local",
       token: "comma_sess_task_properties",
     });
-    await page.goto("/");
-    await page.getByRole("link", { name: "Inbox" }).click();
+    await page.goto("/#/inbox");
     const row = page
       .getByTestId("inbox-item")
       .filter({ hasText: chatSmokeTaskConversation.title });
@@ -285,11 +286,21 @@ test("the Inbox row draws the same status glyph as Properties", async ({ page })
       token: "comma_sess_task_status_glyph",
     });
     await page.goto("/");
-    await page.getByRole("link", { name: "Inbox" }).click();
-    const row = page
+    // The rail's bell pins the Notifications popover; its row opens the Task's
+    // own page and the pinned popover stays beside it.
+    await page.getByRole("link", { name: "Notifications" }).click();
+    const popover = page.getByTestId("notifications-popover");
+    await expect(popover).toHaveAttribute("data-mode", "pinned");
+    const row = popover
       .getByTestId("inbox-item")
       .filter({ hasText: chatSmokeTaskConversation.title });
     await row.click();
+    await expect(page).toHaveURL(
+      new RegExp(
+        `#/tasks/${chatSmokeWorkspace.id}/${chatSmokeWorkspace.group_id}/${chatSmokeTaskConversation.id}$`
+      )
+    );
+    await expect(popover).toHaveAttribute("data-mode", "pinned");
     const status = page
       .getByTestId("task-panel-properties")
       .getByTestId("task-conversation-status");
@@ -326,8 +337,7 @@ test("Done from the status menu uses the ended task while the next detail read i
       email: "task-done@comma.local",
       token: "comma_sess_task_done",
     });
-    await page.goto("/");
-    await page.getByRole("link", { name: "Inbox" }).click();
+    await page.goto("/#/inbox");
     await page
       .getByTestId("inbox-item")
       .filter({ hasText: chatSmokeTaskConversation.title })
@@ -361,8 +371,7 @@ test("a Loop Task's Properties state its schedule, and Done ends the Loop with i
       email: "task-loop@comma.local",
       token: "comma_sess_task_loop",
     });
-    await page.goto("/");
-    await page.getByRole("link", { name: "Inbox" }).click();
+    await page.goto("/#/inbox");
     await page
       .getByTestId("inbox-item")
       .filter({ hasText: chatSmokeTaskConversation.title })
@@ -449,8 +458,7 @@ test("revisiting a released task paints its history before the fresh detail arri
       email: "task-revisit@comma.local",
       token: "comma_sess_task_revisit",
     });
-    await page.goto("/");
-    await page.getByRole("link", { name: "Inbox" }).click();
+    await page.goto("/#/inbox");
     const row = page
       .getByTestId("inbox-item")
       .filter({ hasText: chatSmokeTaskConversation.title });
@@ -461,7 +469,10 @@ test("revisiting a released task paints its history before the fresh detail arri
     await page.getByRole("link", { name: "Home", exact: true }).click();
     await page.clock.fastForward(31_000);
     await clock.advance(31_000);
-    await page.getByRole("link", { name: "Inbox" }).click();
+    // Back to the Inbox page in the same document, as the rail once did.
+    await page.evaluate(() => {
+      window.location.hash = "#/inbox";
+    });
     stub.holdNextTaskDetail();
     await row.click();
     await stub.waitForDelayedTaskDetail();
@@ -490,9 +501,9 @@ test("a prepared task shows recent content immediately while the runtime detail 
     });
     await page.goto("/");
     await page.getByRole("link", { name: "Tasks", exact: true }).click();
-    const card = page
+    const row = page
       .getByRole("region", { name: "Tasks", exact: true })
-      .locator('[data-slot="task-card"]')
+      .getByTestId("tasks-inbox-row")
       .filter({ hasText: chatSmokeTaskConversation.title });
     await expect.poll(() => stub.taskPreparationRequestCount).toBe(1);
     // Let the preparation response cross the existing session cache boundary.
@@ -501,13 +512,13 @@ test("a prepared task shows recent content immediately while the runtime detail 
     await expect(
       page
         .getByRole("complementary", { name: "App sidebar" })
-        .getByRole("link", { name: "Inbox" })
+        .getByRole("link", { name: "Notifications" })
         .locator('[data-slot="left-rail-item-badge"]')
     ).toBeVisible();
     expect(stub.taskDetailRequestCount).toBe(0);
     stub.holdNextTaskDetail();
     const clickedAt = Date.now();
-    await card.click();
+    await row.click();
     await stub.waitForDelayedTaskDetail();
     const latestTurn = page.getByTestId("chat-latest-turn");
     await expect(
@@ -570,6 +581,8 @@ test("leaving a task during edge transitions releases its detached transcript", 
     );
     await page.goto("/");
     await page.getByRole("link", { name: "Tasks", exact: true }).click();
+    await page.locator('[data-slot="task-view-action"]').click();
+    await page.getByRole("menuitemradio", { name: "Board", exact: true }).click();
     await page.evaluate(() => {
       Object.assign(window, { taskMemoryProbes: [] });
     });

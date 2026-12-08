@@ -170,6 +170,61 @@ pub fn account_deletion_body(challenge : String, code : String) -> json::Json {
   jobj([("challenge_id", jstr(challenge)), ("code", jstr(code))])
 }
 
+///|
+/// The organizations a `sole_owner_must_transfer` refusal names (account-deletion.ts:23 `soleOwnerOrgs`): `orgs`, else
+/// `org_names`, each a name or `{name}`, at most 20, each cut to 200 characters; blank ones left out.
+pub fn deletion_orgs(body : Option[json::Json]) -> Array[String] {
+  let out : Array[String] = []
+  let b = match body {
+    Some(b) => b
+    None => return out
+  }
+  let list = match b.get("orgs") {
+    Some(json::Json::Array(xs)) => xs
+    _ =>
+      match b.get("org_names") {
+        Some(json::Json::Array(xs)) => xs
+        _ => return out
+      }
+  }
+  for x in list {
+    if out.length() >= 20 {
+      break
+    }
+    let name = match x {
+      json::Json::Str(n) => n
+      _ => x.get_str("name").unwrap_or("")
+    }
+    let t = scalars_cut(name.trim(" ").to_string(), 200)
+    if t != "" && !out.contains(t) {
+      out.push(t)
+    }
+  }
+  out
+}
+
+// (`s` cut to its first `n` characters, never inside one's UTF-8 bytes)
+fn scalars_cut(s : String, n : Int) -> String {
+  let mut seen = 0
+  for i in 0..<s.length() {
+    // (a byte that starts a character: not a continuation byte 10xxxxxx)
+    if (s.code_unit_at(i) & 0xC0) != 0x80 {
+      if seen == n {
+        return s.slice(0, i)
+      }
+      seen += 1
+    }
+  }
+  s
+}
+
+// --- Avatar (profile.ts:98 `profile.uploadAvatar`: PUT /me/avatar, one multipart part named `avatar`) -----------------
+
+pub let AVATAR_PATH : String = "/v1/comma/me/avatar"
+
+// The largest picture sent (bytes): profile.ts:18.
+pub let AVATAR_UPLOAD_MAX : Int = 10485760
+
 // Six digits (`/^\d{6}$/`, account-deletion.ts:89).
 pub fn six_digits(code : String) -> Bool {
   if code.length() != 6 {
@@ -254,6 +309,9 @@ pub fn billing_redeem_body(code : String, request_id : String) -> json::Json {
 #derive(Eq, Debug)
 pub struct BillingPlan {
   pub plan_key : String
+  // The package it grants (`package_code`, `package_version`): what the active subscription and a grant name it by.
+  pub package_code : String
+  pub package_version : String
   pub name : String
   pub mode : String
   pub currency : String
@@ -266,6 +324,8 @@ pub fn decode_billing_plan(v : json::Json, path : String) -> Result[BillingPlan,
   let _ = obj_of(v, path)?
   Ok(BillingPlan::{
     plan_key: req_str(v, "plan_key", path)?,
+    package_code: opt_str(v, "package_code", path)?.unwrap_or(""),
+    package_version: opt_str(v, "package_version", path)?.unwrap_or(""),
     name: req_str(v, "name", path)?,
     mode: req_enum(v, "mode", path, ["payment", "subscription"])?,
     currency: req_str(v, "currency", path)?,
@@ -324,26 +384,51 @@ fn credits(v : json::Json, key : String, path : String) -> Result[Option[Int64],
 #derive(Eq, Debug)
 pub struct BillingSubscription {
   pub package_code : String
+  pub package_version : String
   pub status : String
   pub plan : Option[BillingPlan]
   pub cancel_at_period_end : Bool
   pub current_period_end : Option[Double]
+  // A downgrade the next renewal makes (`source_metadata.scheduled_plan`): (package_code, package_version, effective_at
+  // in seconds).
+  pub scheduled : Option[(String, String, Double)]
 }
 
-// `billingSummarySchema` (the fields Settings › Usage & billing shows).
+///|
+/// One of the summary's `active_grants` (the fields the page reads): its package (None: no plan's), the credits it
+/// started with and has left, when it ends (ISO, "" never) and where it came from (`subscription_cycle`,
+/// `redeem_subscription_cycle`, `stripe_checkout`, …).
+#derive(Eq, Debug)
+pub struct BillingGrant {
+  pub id : String
+  pub package_code : Option[String]
+  pub package_version : Option[String]
+  pub remaining_credits : Int64
+  pub expires_at : String
+  pub source_type : String
+}
+
+// `billingSummarySchema` (the fields Settings › Usage & billing and credit warnings show).
 #derive(Eq, Debug)
 pub struct BillingSummary {
+  pub billing_account_id : String
   pub current_credits : Int64
   pub non_llm_credits : Int64
+  // When the non-model credits end (ISO, "" not said).
+  pub non_llm_expires_at : String
   pub workspace_kind : Option[String]
   pub org_name : Option[String]
   pub managed_by_org : Bool
+  pub team_pool_status : String
+  pub team_pool_remaining : Option[Int64]
+  pub team_member_remaining : Option[Int64]
   pub subscription : Option[BillingSubscription]
+  pub grants : Array[BillingGrant]
 }
 
 pub fn decode_billing_summary(v : json::Json, path : String) -> Result[BillingSummary, DecodeError] {
   let _ = obj_of(v, path)?
-  let _ = req_str(v, "billing_account_id", path)?
+  let billing_account_id = req_str(v, "billing_account_id", path)?
   let current = match credits(v, "current_credits", path)? {
     Some(c) => c
     None => return Err(DecodeError::new(path + ".current_credits", "required"))
@@ -360,6 +445,7 @@ pub fn decode_billing_summary(v : json::Json, path : String) -> Result[BillingSu
       let meta = s.get("source_metadata")
       Some(BillingSubscription::{
         package_code: req_str(s, "package_code", p)?,
+        package_version: opt_str(s, "package_version", p)?.unwrap_or(""),
         status: req_enum(s, "status", p, ["active", "trialing", "past_due", "unpaid", "paused"])?,
         plan,
         cancel_at_period_end: match meta { Some(m) => m.get_bool("cancel_at_period_end").unwrap_or(false); None => false },
@@ -372,18 +458,236 @@ pub fn decode_billing_summary(v : json::Json, path : String) -> Result[BillingSu
             }
           None => None
         },
+        scheduled: match meta {
+          Some(m) =>
+            match m.get("scheduled_plan") {
+              Some(sp) =>
+                match (sp.get_str("package_code"), sp.get_str("package_version"), sp.get("effective_at")) {
+                  (Some(c), Some(ver), Some(json::Json::Int(at))) => Some((c, ver, at.to_double()))
+                  (Some(c), Some(ver), Some(json::Json::Float(at))) => Some((c, ver, at))
+                  _ => None
+                }
+              _ => None
+            }
+          None => None
+        },
       })
     }
   }
+  let grants : Array[BillingGrant] = []
+  match v.get("active_grants") {
+    Some(json::Json::Array(rows)) => {
+      for i, g in rows {
+        let p = path + ".active_grants[" + i.to_string() + "]"
+        let _ = obj_of(g, p)?
+        grants.push(BillingGrant::{
+          id: opt_str(g, "id", p)?.unwrap_or(""),
+          package_code: nullish_str(g, "package_code", p)?,
+          package_version: nullish_str(g, "package_version", p)?,
+          remaining_credits: credits(g, "remaining_credits", p)?.unwrap_or(0L),
+          expires_at: nullish_str(g, "expires_at", p)?.unwrap_or(""),
+          source_type: opt_str(g, "source_type", p)?.unwrap_or(""),
+        })
+      }
+    }
+    _ => ()
+  }
+  let (team_pool_status, team_pool_remaining, team_member_remaining) = match v.get("team_pool") {
+    Some(tp) =>
+      match tp {
+        json::Json::Object(_) => {
+          let tp_path = path + ".team_pool"
+          (
+            opt_str(tp, "status", tp_path)?.unwrap_or(""),
+            credits(tp, "pool_remaining_credits", tp_path)?,
+            credits(tp, "member_remaining_credits", tp_path)?,
+          )
+        }
+        _ => ("", None, None)
+      }
+    None => ("", None, None)
+  }
   Ok(BillingSummary::{
+    billing_account_id,
     current_credits: current,
     non_llm_credits: credits(v, "non_llm_credits", path)?.unwrap_or(0L),
+    non_llm_expires_at: nullish_str(v, "non_llm_credits_expires_at", path)?.unwrap_or(""),
     // (`.catch(undefined)`: a kind it does not know is none)
     workspace_kind: match v.get_str("workspace_kind") { Some("standard") => Some("standard"); Some("guest") => Some("guest"); Some("team") => Some("team"); _ => None },
     org_name: nullish_str(v, "org_name", path)?,
     managed_by_org: opt_bool(v, "managed_by_org", path)?.unwrap_or(false),
+    team_pool_status,
+    team_pool_remaining,
+    team_member_remaining,
     subscription,
+    grants,
   })
+}
+
+///|
+/// The credits the active grants started with and how much of them is left, in whole percent (billing.ts:90
+/// `creditAllowance`): each grant's plan found by its package among the active plan and the catalog; None when a
+/// grant's plan is unknown or they add to nothing.
+pub fn credit_allowance(s : BillingSummary, plans : Array[BillingPlan]) -> Option[(Int, Int64)] {
+  let mut total = 0L
+  for g in s.grants {
+    let mut found : Option[BillingPlan] = None
+    let candidates : Array[BillingPlan] = []
+    match s.subscription {
+      Some(sub) => match sub.plan { Some(p) => candidates.push(p); None => () }
+      None => ()
+    }
+    for p in plans {
+      candidates.push(p)
+    }
+    for p in candidates {
+      if found is None && Some(p.package_code) == g.package_code && Some(p.package_version) == g.package_version {
+        found = Some(p)
+      }
+    }
+    match found {
+      Some(p) => total = total + p.grant_credits
+      None => return None
+    }
+  }
+  if total <= 0L {
+    return None
+  }
+  let ratio = s.current_credits.to_double() / total.to_double()
+  let clamped = if ratio < 0.0 { 0.0 } else if ratio > 1.0 { 1.0 } else { ratio }
+  Some(((clamped * 100.0).round().to_int(), total))
+}
+
+///|
+/// A workspace's credit warning (`billing.ts` `CreditWarning`): `threshold` in `{50, 10, 5, 0}` (`0` = exhausted),
+/// `percent` remaining (0..100), and `exhaustion_scope` (`""` personal, `"team_member_cap"`, or `"team_pool_exhausted"`).
+#derive(Eq, Debug)
+pub struct CreditWarning {
+  pub threshold : Int
+  pub percent : Int
+  pub exhaustion_scope : String
+}
+
+///|
+/// Stable grant scope key for credit-warning dismissal (`billing.ts` `grantScope`).
+pub fn credit_warning_grant_scope(s : BillingSummary) -> String {
+  let ids : Array[String] = []
+  for g in s.grants {
+    ids.push(g.id)
+  }
+  ids.sort()
+  ids.join(",")
+}
+
+///|
+/// Computes the credit warning for `s` and `plans` before dismissal (`billing.ts` `creditWarning`).
+pub fn credit_warning_of(s : BillingSummary, plans : Array[BillingPlan]) -> Option[CreditWarning] {
+  if s.managed_by_org {
+    if s.team_pool_status == "suspended" {
+      return None
+    }
+    match s.team_pool_remaining {
+      Some(rem) if rem <= 0L => return Some(CreditWarning::{ threshold: 0, percent: 0, exhaustion_scope: "team_pool_exhausted" })
+      _ => ()
+    }
+    match s.team_member_remaining {
+      Some(rem) if rem <= 0L => return Some(CreditWarning::{ threshold: 0, percent: 0, exhaustion_scope: "team_member_cap" })
+      _ => ()
+    }
+    return None
+  }
+  let allowance = credit_allowance(s, plans)
+  let exhausted = s.current_credits <= 0L && (allowance.is_some() || s.grants.length() == 0)
+  if allowance.is_none() && !exhausted {
+    return None
+  }
+  let ratio = match allowance {
+    Some((_, total)) if total > 0L => (s.current_credits.to_double() / total.to_double()) * 100.0
+    _ => 0.0
+  }
+  let level = if exhausted {
+    0
+  } else if ratio <= 5.0 {
+    5
+  } else if ratio <= 10.0 {
+    10
+  } else if ratio <= 50.0 {
+    50
+  } else {
+    return None
+  }
+  let pct = match allowance {
+    Some((p, _)) => p
+    None => 0
+  }
+  Some(CreditWarning::{ threshold: level, percent: pct, exhaustion_scope: "" })
+}
+
+// --- Subscription changes (billing.ts:398-447, subscription_changes.ex) ---------------------------------------------
+
+pub fn billing_preview_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/billing/subscription/preview"
+}
+
+pub fn billing_change_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/billing/subscription/change"
+}
+
+pub fn billing_cancel_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/billing/subscription/cancel"
+}
+
+///|
+/// `billingChangePreviewSchema`: what a plan change would cost now, the quote the change is then made under, and its
+/// effect (upgrade, downgrade or keep_current).
+#derive(Eq, Debug)
+pub struct BillingPreview {
+  pub amount_minor : Int64
+  pub currency : String
+  pub proration_date : Int64
+  pub current_price_id : String
+  pub period_end : Int64
+  pub effect : String
+}
+
+pub fn billing_preview_body(plan : String, request_id : String) -> json::Json {
+  jobj([("plan_key", jstr(plan)), ("client_request_id", jstr(request_id))])
+}
+
+pub fn decode_billing_preview(v : json::Json, path : String) -> Result[BillingPreview, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(BillingPreview::{
+    amount_minor: req_int(v, "amount_minor", path)?,
+    currency: req_str(v, "currency", path)?,
+    proration_date: req_int(v, "proration_date", path)?,
+    current_price_id: req_str(v, "current_price_id", path)?,
+    period_end: req_int(v, "period_end", path)?,
+    effect: req_enum(v, "effect", path, ["upgrade", "downgrade", "keep_current"])?,
+  })
+}
+
+// The change made under the preview's quote, with the same request id (billing.ts:410 `billing.change`).
+pub fn billing_change_body(plan : String, p : BillingPreview, success : String, request_id : String) -> json::Json {
+  jobj([
+    ("plan_key", jstr(plan)),
+    ("current_price_id", jstr(p.current_price_id)),
+    ("proration_date", jint(p.proration_date)),
+    ("period_end", jint(p.period_end)),
+    ("success_url", jstr(success)),
+    ("client_request_id", jstr(request_id)),
+  ])
+}
+
+pub fn billing_cancel_body(request_id : String) -> json::Json {
+  jobj([("client_request_id", jstr(request_id))])
+}
+
+///|
+/// `billingChangeSchema`: the change's effect and, for an upgrade, the page that takes the payment ("" none).
+pub fn decode_billing_change(v : json::Json, path : String) -> Result[(String, String), DecodeError] {
+  let _ = obj_of(v, path)?
+  let effect = req_enum(v, "effect", path, ["upgraded", "upgrade_failed", "payment_required", "downgrade_scheduled", "kept_current", "cancellation_scheduled"])?
+  Ok((effect, nullish_str(v, "url", path)?.unwrap_or("")))
 }
 
 // `billingSessionSchema`: the Stripe page to open.
@@ -435,6 +739,78 @@ pub struct LabelCatalog {
   // Proposals waiting for the person.
   pub pending : Int
   pub updated_at : Option[Double]
+  // The proposals that ask for a decision or attention (LabelProposalList.tsx): pending ones, and approved creations
+  // not yet applied to their Task.
+  pub proposals : Array[LabelProposal]
+}
+
+///|
+/// An Agent's label proposal (`TaskLabelProposal`, contract.ts): what it would change (`op`: create | update | delete |
+/// apply), the labels it names (a batch, or the older single label's `name`, `color` and `description`), the label it
+/// targets (`label_id`), its Task (`conversation_id`, `conversation_title`), the Agent's summary, and where it stands.
+#derive(Eq, Debug)
+pub struct LabelProposal {
+  pub id : String
+  pub op : String
+  // (name, description) of each label it names
+  pub labels : Array[(String, String)]
+  pub label_id : String
+  pub description : String
+  pub conversation_id : String
+  pub conversation_title : String
+  pub summary : String
+  pub status : String
+  pub application_status : String
+  pub application_error : String
+}
+
+fn decode_label_proposal(v : json::Json, path : String) -> Result[LabelProposal, DecodeError] {
+  let _ = obj_of(v, path)?
+  let payload = match v.get("payload") {
+    Some(o) =>
+      match o {
+        json::Json::Object(_) => o
+        _ => jobj([])
+      }
+    None => jobj([])
+  }
+  let pp = path + ".payload"
+  let labels : Array[(String, String)] = []
+  match opt_array(payload, "labels", pp)? {
+    Some(xs) => {
+      for i, l in xs {
+        let lp = pp + ".labels[" + i.to_string() + "]"
+        let _ = obj_of(l, lp)?
+        labels.push((req_str(l, "name", lp)?, nullish_str(l, "description", lp)?.unwrap_or("")))
+      }
+    }
+    // (taskLabelProposal.ts: a proposal saved before batches names one label in the payload itself)
+    None => labels.push((payload.get_str("name").unwrap_or(""), payload.get_str("description").unwrap_or("")))
+  }
+  Ok(LabelProposal::{
+    id: req_str(v, "id", path)?,
+    op: req_enum(v, "op", path, ["create", "update", "delete", "apply"])?,
+    labels,
+    label_id: payload.get_str("label_id").unwrap_or(""),
+    description: payload.get_str("description").unwrap_or(""),
+    conversation_id: payload.get_str("conversation_id").unwrap_or(""),
+    conversation_title: payload.get_str("conversation_title").unwrap_or(""),
+    summary: nullish_str(v, "summary", path)?.unwrap_or(""),
+    status: req_enum(v, "status", path, ["pending", "approved", "rejected"])?,
+    application_status: nullish_str(v, "application_status", path)?.unwrap_or(""),
+    application_error: nullish_str(v, "application_error", path)?.unwrap_or(""),
+  })
+}
+
+///|
+/// A proposal decided (`taskLabels.resolve`: POST …/task-labels/proposals/:id/resolve `{decision}`): its answer is the
+/// catalog as it now stands.
+pub fn label_proposal_resolve_path(group : String, proposal : String) -> String {
+  labels_path(group) + "/proposals/" + enc(proposal) + "/resolve"
+}
+
+pub fn label_proposal_resolve_body(approve : Bool) -> json::Json {
+  jobj([("decision", jstr(if approve { "approve" } else { "reject" }))])
 }
 
 pub fn decode_label_catalog(v : json::Json, path : String) -> Result[LabelCatalog, DecodeError] {
@@ -456,9 +832,19 @@ pub fn decode_label_catalog(v : json::Json, path : String) -> Result[LabelCatalo
     })
   }
   let mut pending = 0
-  for x in opt_array(v, "proposals", path)?.unwrap_or([]) {
+  let proposals : Array[LabelProposal] = []
+  for i, x in opt_array(v, "proposals", path)?.unwrap_or([]) {
     if x.get_str("status") == Some("pending") {
       pending += 1
+    }
+    // (useTaskLabelsCategory.tsx `pendingProposals`: pending ones, and approved ones still waiting on their Task; one
+    // the client cannot read is only counted)
+    match decode_label_proposal(x, path + ".proposals[" + i.to_string() + "]") {
+      Ok(pr) =>
+        if pr.status == "pending" || (pr.status == "approved" && (pr.application_status == "pending" || pr.application_status == "conflict")) {
+          proposals.push(pr)
+        }
+      Err(_) => ()
     }
   }
   Ok(LabelCatalog::{
@@ -467,6 +853,7 @@ pub fn decode_label_catalog(v : json::Json, path : String) -> Result[LabelCatalo
     colors: opt_str_array(v, "colors", path)?.unwrap_or([]),
     pending,
     updated_at: opt_num(v, "updated_at", path)?,
+    proposals,
   })
 }
 
@@ -990,6 +1377,8 @@ pub fn decline_task_request_body(reason : String) -> json::Json {
 #derive(Eq, Debug)
 pub struct IncomingTaskRequest {
   pub id : String
+  // The sender's User id ("" not said): People's person's Tasks match it (PersonTasks.tsx:251).
+  pub sender_id : String
   pub sender_name : String
   pub sender_email : String
   pub title : String
@@ -998,14 +1387,64 @@ pub struct IncomingTaskRequest {
   pub task_id : Option[String]
   pub task_group_id : Option[String]
   pub created_at : Option[Double]
+  // Why the owner declined it (`decline_reason`).
+  pub decline_reason : Option[String]
+  // Where a Comma for Teams request came from and its reply held for review (`cft`); None for a person's request.
+  pub cft : Option[CftSource]
+}
+
+// `cftSourceSchema` (task-requests.ts:82): the organization and Swarm a Comma for Teams request came from, the chat its
+// reply goes back to (provider, chat, thread), and the reply's draft while it waits for the owner.
+#derive(Eq, Debug)
+pub struct CftSource {
+  pub kind : String
+  pub org_name : Option[String]
+  pub swarm_name : Option[String]
+  pub destination : Option[(String, Option[String], Option[String])]
+  pub reply : Option[CftReply]
+}
+
+// A reply's status is pending_review | publishing | published | published_confirmed | suppressed | publish_uncertain;
+// `published_at` Unix seconds.
+#derive(Eq, Debug)
+pub struct CftReply {
+  pub status : String
+  pub draft : Option[String]
+  pub published_content : Option[String]
+  pub published_at : Option[Double]
+}
+
+fn decode_cft_source(v : json::Json, path : String) -> Result[CftSource, DecodeError] {
+  let _ = obj_of(v, path)?
+  let destination = match v.get("destination") {
+    Some(json::Json::Null) | None => None
+    Some(d) => {
+      let _ = obj_of(d, path + ".destination")?
+      Some((req_str(d, "provider", path + ".destination")?, nullish_str(d, "chat_id", path + ".destination")?, nullish_str(d, "thread_id", path + ".destination")?))
+    }
+  }
+  let reply = match v.get("reply") {
+    Some(json::Json::Null) | None => None
+    Some(r) => {
+      let at = path + ".reply"
+      let _ = obj_of(r, at)?
+      Some(CftReply::{
+        status: req_enum(r, "status", at, ["pending_review", "publishing", "published", "published_confirmed", "suppressed", "publish_uncertain"])?,
+        draft: nullish_str(r, "draft", at)?,
+        published_content: nullish_str(r, "published_content", at)?,
+        published_at: nullish_num(r, "published_at", at)?,
+      })
+    }
+  }
+  Ok(CftSource::{ kind: req_str(v, "kind", path)?, org_name: nullish_str(v, "org_name", path)?, swarm_name: nullish_str(v, "swarm_name", path)?, destination, reply })
 }
 
 pub fn decode_incoming_task_request(v : json::Json, path : String) -> Result[IncomingTaskRequest, DecodeError] {
   let _ = obj_of(v, path)?
   let sender = opt_person(v, "sender", path)?
-  let (sender_name, sender_email) = match sender {
-    Some(p) => (p.name.unwrap_or(""), p.email.unwrap_or(""))
-    None => ("", "")
+  let (sender_id, sender_name, sender_email) = match sender {
+    Some(p) => (p.id, p.name.unwrap_or(""), p.email.unwrap_or(""))
+    None => ("", "", "")
   }
   let (task_id, task_group_id) = match v.get("task") {
     Some(t) =>
@@ -1020,6 +1459,7 @@ pub fn decode_incoming_task_request(v : json::Json, path : String) -> Result[Inc
   }
   Ok(IncomingTaskRequest::{
     id: req_str(v, "id", path)?,
+    sender_id,
     sender_name,
     sender_email,
     title: req_str(v, "title", path)?,
@@ -1028,6 +1468,11 @@ pub fn decode_incoming_task_request(v : json::Json, path : String) -> Result[Inc
     task_id,
     task_group_id,
     created_at: nullish_num(v, "created_at", path)?,
+    decline_reason: nullish_str(v, "decline_reason", path)?,
+    cft: match v.get("cft") {
+      Some(json::Json::Null) | None => None
+      Some(c) => Some(decode_cft_source(c, path + ".cft")?)
+    },
   })
 }
 
@@ -1039,6 +1484,155 @@ pub fn decode_incoming_task_requests(v : json::Json, path : String) -> Result[Ar
     out.push(decode_incoming_task_request(r, path + ".data[" + i.to_string() + "]")?)
   }
   Ok(out)
+}
+
+// `incomingPageSchema` (task-requests.ts:126): a page of the workspace's requests and the cursor of the next ("": none).
+pub fn decode_incoming_task_page(v : json::Json, path : String) -> Result[(Array[IncomingTaskRequest], String), DecodeError] {
+  let rows = decode_incoming_task_requests(v, path)?
+  Ok((rows, nullish_str(v, "next_cursor", path)?.unwrap_or("")))
+}
+
+pub fn incoming_task_request_path(workspace : String, request : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/task-requests/" + enc(request)
+}
+
+// `taskRequests.cftReply` (task-requests.ts:731): `publish` (also the retry and the confirmation) or `suppress`.
+pub fn cft_reply_path(workspace : String, request : String, endpoint : String) -> String {
+  incoming_task_request_path(workspace, request) + "/cft-reply/" + endpoint
+}
+
+// What a held reply is answered with (CftReplyReview.tsx `perform`).
+#derive(Eq, Debug)
+pub enum CftReplyAction {
+  // Published: with the draft as the owner edited it (None: as it stands).
+  Publish(Option[String])
+  // Kept back.
+  Suppress
+  // A publish whose arrival is not known said to have arrived.
+  Confirm
+}
+
+pub fn cft_reply_endpoint(a : CftReplyAction) -> String {
+  match a {
+    CftReplyAction::Suppress => "suppress"
+    _ => "publish"
+  }
+}
+
+pub fn cft_reply_body(a : CftReplyAction) -> json::Json {
+  match a {
+    CftReplyAction::Publish(Some(content)) => jobj([("content", jstr(content))])
+    CftReplyAction::Confirm => jobj([("confirm_posted", json::Json::Bool(true))])
+    _ => jobj([])
+  }
+}
+
+// Where an accepted request's Task runs (task-requests.ts:292 `placement`): where the workspace's default puts it, or
+// in Comma's cloud on a model (a catalog model's id; "" Comma's built-in one). `allow_paid` goes with a catalog model
+// where the workspace bills the person.
+#derive(Eq, Debug)
+pub enum AcceptPlace {
+  PlaceDefault
+  PlaceCloud(String)
+}
+
+// `taskRequests.accept`'s body (task-requests.ts:716): `to: "task"` and the placement.
+pub fn accept_task_request_body_on(place : AcceptPlace, personal_billing : Bool) -> json::Json {
+  let pairs = [("to", jstr("task"))]
+  match place {
+    AcceptPlace::PlaceDefault => ()
+    AcceptPlace::PlaceCloud(model) =>
+    if model == "" {
+      pairs.push(("model", jobj([("kind", jstr("platform")), ("tier", jstr("worker"))])))
+    } else {
+      let m = [("kind", jstr("catalog")), ("model", jstr(model))]
+      if personal_billing {
+        m.push(("allow_paid", json::Json::Bool(true)))
+      }
+      pairs.push(("model", jobj(m)))
+    }
+  }
+  jobj(pairs)
+}
+
+// The requests the person sent (`sentSchema`, task-requests.ts:156): the workspace each went to and its owner, what
+// came of it, its Task's status and reply as the Task last reported them. Times are Unix seconds.
+#derive(Eq, Debug)
+pub struct SentTaskRequest {
+  pub id : String
+  pub workspace_name : String
+  // The recipient workspace owner's User id ("" not said): People's person's Tasks match it (PersonTasks.tsx:304).
+  pub owner_id : String
+  pub owner_name : String
+  pub owner_email : String
+  pub title : String
+  pub content : String
+  pub status : String
+  pub decline_reason : Option[String]
+  pub task_status : Option[String]
+  pub reply : Option[String]
+  pub created_at : Option[Double]
+  pub decided_at : Option[Double]
+  pub task_updated_at : Option[Double]
+}
+
+pub fn decode_sent_task_request(v : json::Json, path : String) -> Result[SentTaskRequest, DecodeError] {
+  let _ = obj_of(v, path)?
+  let (workspace_name, owner_id, owner_name, owner_email) = match v.get("workspace") {
+    Some(json::Json::Null) | None => ("", "", "", "")
+    Some(w) => {
+      let _ = obj_of(w, path + ".workspace")?
+      let owner = opt_person(w, "owner", path + ".workspace")?
+      let (i, n, e) = match owner {
+        Some(p) => (p.id, p.name.unwrap_or(""), p.email.unwrap_or(""))
+        None => ("", "", "")
+      }
+      (nullish_str(w, "name", path + ".workspace")?.unwrap_or(""), i, n, e)
+    }
+  }
+  Ok(SentTaskRequest::{
+    id: req_str(v, "id", path)?,
+    workspace_name,
+    owner_id,
+    owner_name,
+    owner_email,
+    title: req_str(v, "title", path)?,
+    content: req_str(v, "content", path)?,
+    status: req_enum(v, "status", path, ["pending", "accepted", "declined", "withdrawn", "expired"])?,
+    decline_reason: nullish_str(v, "decline_reason", path)?,
+    task_status: nullish_str(v, "task_status", path)?,
+    reply: nullish_str(v, "reply", path)?,
+    created_at: nullish_num(v, "created_at", path)?,
+    decided_at: nullish_num(v, "decided_at", path)?,
+    task_updated_at: nullish_num(v, "task_updated_at", path)?,
+  })
+}
+
+pub fn decode_sent_task_requests(v : json::Json, path : String) -> Result[Array[SentTaskRequest], DecodeError] {
+  let _ = obj_of(v, path)?
+  let rows = req_array(v, "data", path)?
+  let out : Array[SentTaskRequest] = []
+  for i, r in rows {
+    out.push(decode_sent_task_request(r, path + ".data[" + i.to_string() + "]")?)
+  }
+  Ok(out)
+}
+
+fn sent_scope(workspace : String) -> String {
+  if workspace == "" { "" } else { "?workspace_id=" + enc(workspace) }
+}
+
+pub fn sent_task_requests_path(workspace : String) -> String {
+  "/v1/comma/sent-task-requests" + sent_scope(workspace)
+}
+
+// `taskRequests.withdraw` (task-requests.ts:1035) and `taskRequests.hide` (:1046).
+pub fn sent_task_request_withdraw_path(request : String, workspace : String) -> String {
+  "/v1/comma/sent-task-requests/" + enc(request) + "/withdraw" + sent_scope(workspace)
+}
+
+pub fn sent_task_request_path(request : String, workspace : String) -> String {
+  "/v1/comma/sent-task-requests/" + enc(request) + sent_scope(workspace)
 }
 
 pub fn request_mode_body(auto : Bool) -> json::Json {
@@ -1062,11 +1656,17 @@ pub struct RequestPerson {
   pub id : String
   pub name : Option[String]
   pub email : Option[String]
+  pub avatar_id : Option[String]
 }
 
 fn decode_person(v : json::Json, path : String) -> Result[RequestPerson, DecodeError] {
   let _ = obj_of(v, path)?
-  Ok(RequestPerson::{ id: req_str(v, "id", path)?, name: nullish_str(v, "name", path)?, email: nullish_str(v, "email", path)? })
+  Ok(RequestPerson::{
+    id: req_str(v, "id", path)?,
+    name: nullish_str(v, "name", path)?,
+    email: nullish_str(v, "email", path)?,
+    avatar_id: nullish_str(v, "avatar_id", path)?,
+  })
 }
 
 fn opt_person(v : json::Json, key : String, path : String) -> Result[Option[RequestPerson], DecodeError] {
@@ -1081,6 +1681,8 @@ pub struct RequestGrant {
   pub id : String
   pub active : Bool
   pub auto : Bool
+  pub from_invite : Bool
+  pub accepted_at : Option[Double]
   pub grantee : Option[RequestPerson]
 }
 
@@ -1098,6 +1700,8 @@ pub fn decode_request_grants(v : json::Json, path : String) -> Result[Array[Requ
       id: req_str(r, "id", p)?,
       active: req_enum(r, "status", p, ["invited", "active", "revoked"])? == "active",
       auto: req_enum(r, "mode", p, ["review", "auto_accept"])? == "auto_accept",
+      from_invite: opt_bool(r, "from_invite", p)?.unwrap_or(false),
+      accepted_at: nullish_num(r, "accepted_at", p)?,
       grantee: opt_person(r, "grantee", p)?,
     })
   }
@@ -1109,6 +1713,26 @@ pub struct RequestTarget {
   pub grant_id : String
   pub workspace_name : Option[String]
   pub owner : Option[RequestPerson]
+  // `targetSchema` (task-requests.ts:141; task_requests.ex:2412 `target_view`): the grant's limits and what was sent
+  // through it today and still waits.
+  pub daily_limit : Int
+  pub pending_limit : Int
+  pub sent_today : Int
+  pub pending : Int
+}
+
+///|
+/// The target takes no request now: its daily or waiting limit is reached (`targetFull`, task-requests.ts:358).
+pub fn target_full(t : RequestTarget) -> Bool {
+  t.sent_today >= t.daily_limit || t.pending >= t.pending_limit
+}
+
+// (a count the server always sends; one missing reads as no limit reached)
+fn count_or(v : json::Json, key : String, path : String, absent : Int) -> Result[Int, DecodeError] {
+  match nullish_num(v, key, path)? {
+    Some(n) => Ok(n.to_int())
+    None => Ok(absent)
+  }
 }
 
 // `page(targetSchema)`.
@@ -1127,6 +1751,10 @@ pub fn decode_request_targets(v : json::Json, path : String) -> Result[Array[Req
       grant_id: req_str(r, "grant_id", p)?,
       workspace_name: nullish_str(ws, "name", p + ".workspace")?,
       owner: opt_person(ws, "owner", p + ".workspace")?,
+      daily_limit: count_or(r, "daily_limit", p, 2147483647)?,
+      pending_limit: count_or(r, "pending_limit", p, 2147483647)?,
+      sent_today: count_or(r, "sent_today", p, 0)?,
+      pending: count_or(r, "pending", p, 0)?,
     })
   }
   Ok(out)
@@ -1150,6 +1778,7 @@ pub struct Contact {
   pub name : String
   pub email : String
   pub sends : Option[(String, Bool)]
+  // The grant a request goes through: the first of theirs that takes one now, else their first (PeopleRoute.tsx:477).
   pub receives : Option[String]
   pub blocked : Bool
 }
@@ -1183,6 +1812,29 @@ pub fn contacts_of(grants : Array[RequestGrant], targets : Array[RequestTarget],
       None => ()
     }
   }
+  // (a full first target gives way to one of theirs that takes a request now)
+  for t in targets {
+    match t.owner {
+      Some(o) =>
+        if !target_full(t) {
+          for i, c in out {
+            if c.id == o.id {
+              let now = c.receives.unwrap_or("")
+              let mut now_full = false
+              for u in targets {
+                if u.grant_id == now && target_full(u) {
+                  now_full = true
+                }
+              }
+              if now_full {
+                out[i] = Contact::{ ..c, receives: Some(t.grant_id) }
+              }
+            }
+          }
+        }
+      None => ()
+    }
+  }
   for g in grants {
     match (g.active, g.grantee) {
       (true, Some(p)) => {
@@ -1197,6 +1849,71 @@ pub fn contacts_of(grants : Array[RequestGrant], targets : Array[RequestTarget],
     out[i] = Contact::{ ..out[i], blocked: true }
   }
   out
+}
+
+// --- A person's Tasks together (PersonTasks.tsx) -----------------------------------------------------------------
+
+///|
+/// A Task together another person hosts that the account was invited to or is in (`GET /v1/comma/collaborations
+/// ?workspace_id=`, collaborations.ex:876): its row, its status (invited | active), title, Task, host, its people's
+/// User ids and statuses, and when it was offered (seconds).
+#derive(Eq, Debug)
+pub struct PersonCollab {
+  pub id : String
+  pub status : String
+  pub title : String
+  pub task_id : String
+  pub group_id : String
+  pub workspace_id : String
+  pub host : Option[RequestPerson]
+  pub members : Array[(RequestPerson, String)]
+  pub invited_at : Option[Double]
+}
+
+///|
+/// At most 100 rows (collaborations.ts bound): the list as the server answers it.
+pub fn decode_person_collabs(v : json::Json, path : String) -> Result[Array[PersonCollab], DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[PersonCollab] = []
+  for i, r in req_array(v, "data", path)? {
+    if out.length() >= 100 {
+      break
+    }
+    let p = path + ".data[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    let task = match r.get("task") {
+      Some(t) => t
+      None => return Err(DecodeError::new(p + ".task", "expected object"))
+    }
+    let tp = p + ".task"
+    let _ = obj_of(task, tp)?
+    let members : Array[(RequestPerson, String)] = []
+    match r.get("members") {
+      Some(json::Json::Array(ms)) => {
+        for j, mm in ms {
+          let mp = p + ".members[" + j.to_string() + "]"
+          let _ = obj_of(mm, mp)?
+          match opt_person(mm, "person", mp)? {
+            Some(who) => members.push((who, req_str(mm, "status", mp)?))
+            None => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    out.push(PersonCollab::{
+      id: req_str(r, "id", p)?,
+      status: req_str(r, "status", p)?,
+      title: nullish_str(r, "title", p)?.unwrap_or(""),
+      task_id: req_str(task, "id", tp)?,
+      group_id: req_str(task, "group_id", tp)?,
+      workspace_id: nullish_str(task, "workspace_id", tp)?.unwrap_or(""),
+      host: opt_person(r, "host", p)?,
+      members,
+      invited_at: nullish_num(r, "invited_at", p)?,
+    })
+  }
+  Ok(out)
 }
 
 // --- Model & API (`models.ts`, `comma/schemas.ts:1809` selections, `:1898` agent models, `:1910` profiles) ------------
@@ -1611,4 +2328,351 @@ pub fn decode_station_enrollment(v : json::Json, path : String) -> Result[Statio
     command: req_str_bounded(v, "command", path, 1, 8192)?,
     expires_at: req_int(v, "expires_at", path)?,
   })
+}
+
+// --- Settings › Task requests: invites, chat account links, own requests, Comma for Teams links (task-requests.ts) ----
+
+///|
+/// An invite of the workspace's not yet used (`grantSchema` with status `invited`): its id, its link, and when it ends
+/// (seconds, None never said).
+#derive(Eq, Debug)
+pub struct RequestInvite {
+  pub id : String
+  pub url : String
+  pub expires_at : Option[Double]
+}
+
+// The grants' list read for its open invites (a bare array, as `decode_request_grants` reads it).
+pub fn decode_request_invites(v : json::Json, path : String) -> Result[Array[RequestInvite], DecodeError] {
+  let rows = match v {
+    json::Json::Array(xs) => xs
+    _ => return Err(DecodeError::new(path, "expected array"))
+  }
+  let out : Array[RequestInvite] = []
+  for i, r in rows {
+    let p = path + "[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    if req_enum(r, "status", p, ["invited", "active", "revoked"])? == "invited" {
+      out.push(RequestInvite::{ id: req_str(r, "id", p)?, url: opt_str(r, "invite_url", p)?.unwrap_or(""), expires_at: nullish_num(r, "invite_expires_at", p)? })
+    }
+  }
+  Ok(out)
+}
+
+///|
+/// An invite created (`taskRequests.createInvite`: POST …/task-request-grants `{mode: "review"}`), as the grant answered.
+pub fn create_invite_body() -> json::Json {
+  jobj([("mode", jstr("review"))])
+}
+
+pub fn decode_created_invite(v : json::Json, path : String) -> Result[RequestInvite, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(RequestInvite::{ id: req_str(v, "id", path)?, url: opt_str(v, "invite_url", path)?.unwrap_or(""), expires_at: nullish_num(v, "invite_expires_at", path)? })
+}
+
+// (a token of 43 URL-safe base64 characters after `key=` (or the whole input), ended by `&`, `#` or the end:
+// task-requests.ts `taskRequestInviteToken` and `providerLinkToken`)
+fn token_after(input : String, key : String) -> Option[String] {
+  let s = input.trim(" ").to_string()
+  let ok = fn(c : Int) { (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x2D || c == 0x5F }
+  let ends = fn(at : Int) { at == s.length() || s.code_unit_at(at) == 0x26 || s.code_unit_at(at) == 0x23 }
+  let take = fn(from : Int) -> Option[String] {
+    if from + 43 > s.length() {
+      return None
+    }
+    for i in from..<(from + 43) {
+      if !ok(s.code_unit_at(i)) {
+        return None
+      }
+    }
+    if ends(from + 43) { Some(s.slice(from, from + 43)) } else { None }
+  }
+  match take(0) {
+    Some(t) => return Some(t)
+    None => ()
+  }
+  let mark = key + "="
+  let mut i = 0
+  while i + mark.length() <= s.length() {
+    if s.slice(i, i + mark.length()) == mark && i > 0 && (s.code_unit_at(i - 1) == 0x3F || s.code_unit_at(i - 1) == 0x26) {
+      match take(i + mark.length()) {
+        Some(t) => return Some(t)
+        None => ()
+      }
+    }
+    i += 1
+  }
+  None
+}
+
+///|
+/// The token of an invite link (`…?invite=<token>`) or a bare token.
+pub fn task_request_invite_token(input : String) -> Option[String] {
+  token_after(input, "invite")
+}
+
+///|
+/// The token of a chat account link (`…&link=<token>`) or a bare token.
+pub fn provider_link_token(input : String) -> Option[String] {
+  token_after(input, "link")
+}
+
+pub fn task_request_invite_path(token : String, workspace : String) -> String {
+  "/v1/comma/task-request-invites/" + enc(token) + sent_scope(workspace)
+}
+
+pub fn task_request_invite_accept_path(token : String) -> String {
+  "/v1/comma/task-request-invites/" + enc(token) + "/accept"
+}
+
+pub fn invite_accept_body(workspace : String) -> json::Json {
+  if workspace == "" { jobj([]) } else { jobj([("workspace_id", jstr(workspace))]) }
+}
+
+///|
+/// Whose invite a link is (`taskRequests.invitePreview`): the inviter's workspace and its owner, whether it is the
+/// person's own, the workspace the inviter may send back to and how its requests run there (id, name, auto), and when
+/// it ends.
+#derive(Eq, Debug)
+pub struct InvitePreview {
+  pub workspace_name : String
+  pub owner_name : String
+  pub own : Bool
+  pub back : Option[(String, String, Bool)]
+  pub expires_at : Option[Double]
+}
+
+pub fn decode_invite_preview(v : json::Json, path : String) -> Result[InvitePreview, DecodeError] {
+  let _ = obj_of(v, path)?
+  let ws = match v.get("workspace") {
+    Some(w) => obj_of(w, path + ".workspace")?
+    None => return Err(DecodeError::new(path + ".workspace", "required"))
+  }
+  let owner = opt_person(ws, "owner", path + ".workspace")?
+  let back = match v.get("back") {
+    None | Some(json::Json::Null) => None
+    Some(b) => {
+      let bp = path + ".back"
+      let _ = obj_of(b, bp)?
+      let bw = match b.get("workspace") {
+        Some(w) => obj_of(w, bp + ".workspace")?
+        None => return Err(DecodeError::new(bp + ".workspace", "required"))
+      }
+      Some((req_str(bw, "id", bp + ".workspace")?, nullish_str(bw, "name", bp + ".workspace")?.unwrap_or(""), req_enum(b, "mode", bp, ["review", "auto_accept"])? == "auto_accept"))
+    }
+  }
+  Ok(InvitePreview::{
+    workspace_name: nullish_str(ws, "name", path + ".workspace")?.unwrap_or(""),
+    owner_name: match owner { Some(p) => p.name.unwrap_or(""); None => "" },
+    own: req_bool(v, "own", path)?,
+    back,
+    expires_at: nullish_num(v, "expires_at", path)?,
+  })
+}
+
+///|
+/// An invite accepted: whether the inviter may now send back (`reciprocal`).
+pub fn decode_invite_accepted(v : json::Json, path : String) -> Result[Bool, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(opt_bool(v, "reciprocal", path)?.unwrap_or(false))
+}
+
+///|
+/// A chat account linked to the person (`linkSchema`): its id, the chat app, the account's name, email, organization
+/// and bot (each "" unknown).
+#derive(Eq, Debug)
+pub struct ProviderLink {
+  pub id : String
+  pub provider : String
+  pub name : String
+  pub email : String
+  pub workspace : String
+  pub bot : String
+}
+
+pub let PROVIDER_LINKS_PATH : String = "/v1/comma/provider-links"
+
+pub fn provider_link_path(id : String) -> String {
+  PROVIDER_LINKS_PATH + "/" + enc(id)
+}
+
+pub fn decode_provider_links(v : json::Json, path : String) -> Result[Array[ProviderLink], DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[ProviderLink] = []
+  for i, r in req_array(v, "data", path)? {
+    let p = path + ".data[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    out.push(ProviderLink::{
+      id: req_str(r, "id", p)?,
+      provider: req_str(r, "provider", p)?,
+      name: nullish_str(r, "name", p)?.unwrap_or(""),
+      email: nullish_str(r, "email", p)?.unwrap_or(""),
+      workspace: nullish_str(r, "workspace", p)?.unwrap_or(""),
+      bot: nullish_str(r, "bot", p)?.unwrap_or(""),
+    })
+  }
+  Ok(out)
+}
+
+pub fn provider_link_request_path(token : String) -> String {
+  "/v1/comma/provider-link-requests/" + enc(token)
+}
+
+pub fn provider_link_accept_path(token : String) -> String {
+  provider_link_request_path(token) + "/accept"
+}
+
+///|
+/// Whose chat account a link links (`taskRequests.linkPreview`): (provider, the account's name, "" none).
+pub fn decode_link_preview(v : json::Json, path : String) -> Result[(String, String), DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok((req_str(v, "provider", path)?, nullish_str(v, "name", path)?.unwrap_or("")))
+}
+
+///|
+/// How the workspace takes the person's own requests from a linked chat account (`ownSchema`: GET and PATCH
+/// …/task-request-own `{mode}`): true when they become Tasks at once (`auto_accept`).
+pub fn task_request_own_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/task-request-own"
+}
+
+pub fn decode_own_mode(v : json::Json, path : String) -> Result[Bool, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(req_enum(v, "mode", path, ["review", "auto_accept"])? == "auto_accept")
+}
+
+///|
+/// An organization linked to the person's own Comma (`personalLinkSchema`): its id and name.
+#derive(Eq, Debug)
+pub struct CftPersonalLink {
+  pub org_id : String
+  pub org_name : String
+}
+
+pub let CFT_PERSONAL_LINKS_PATH : String = "/v1/comma/me/cft-personal-links"
+
+pub fn cft_personal_link_path(org : String) -> String {
+  CFT_PERSONAL_LINKS_PATH + "/" + enc(org)
+}
+
+fn decode_cft_link(v : json::Json, path : String) -> Result[CftPersonalLink, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(CftPersonalLink::{ org_id: req_str(v, "org_id", path)?, org_name: req_str(v, "org_name", path)? })
+}
+
+pub fn decode_cft_personal_links(v : json::Json, path : String) -> Result[Array[CftPersonalLink], DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[CftPersonalLink] = []
+  for i, r in req_array(v, "links", path)? {
+    out.push(decode_cft_link(r, path + ".links[" + i.to_string() + "]")?)
+  }
+  Ok(out)
+}
+
+///|
+/// A link started (`taskRequests.startCftLink`: POST …/cft-personal-links/requests `{code_challenge}`): the request's id.
+pub fn cft_link_start_body(challenge : String) -> json::Json {
+  jobj([("code_challenge", jstr(challenge))])
+}
+
+pub fn decode_cft_link_request(v : json::Json, path : String) -> Result[String, DecodeError] {
+  let _ = obj_of(v, path)?
+  req_str(v, "request", path)
+}
+
+///|
+/// A link completed on the way back (`taskRequests.completeCftLink`: POST …/cft-personal-links `{grant,
+/// code_verifier}`): the organization linked.
+pub fn cft_link_complete_body(grant : String, verifier : String) -> json::Json {
+  jobj([("grant", jstr(grant)), ("code_verifier", jstr(verifier))])
+}
+
+pub fn decode_cft_link_completed(v : json::Json, path : String) -> Result[CftPersonalLink, DecodeError] {
+  let _ = obj_of(v, path)?
+  match v.get("link") {
+    Some(l) => decode_cft_link(l, path + ".link")
+    None => Err(DecodeError::new(path + ".link", "required"))
+  }
+}
+
+///|
+/// Where the person finishes a link (cftPersonalLink.ts `startCftLink`): Comma for Teams' `/personal-link` with the
+/// request and the state the return is checked by.
+pub fn cft_link_destination(teams_origin : String, request : String, state : String) -> String {
+  teams_origin + "/personal-link?request=" + enc(request) + "&state=" + enc(state)
+}
+
+// --- Subscription sign-in (Settings › Model & API, models.ts `models.signIn.*`) -------------------------------------
+
+pub fn model_profiles_oauth_path(workspace : String) -> String {
+  model_profiles_path(workspace) + "/oauth"
+}
+
+pub fn model_profiles_oauth_attempt_path(workspace : String, attempt : String) -> String {
+  model_profiles_oauth_path(workspace) + "/" + enc(attempt)
+}
+
+#derive(Eq, Debug)
+pub struct SubscriptionSignIn {
+  pub id : String
+  pub url : String
+  pub expires_at : String
+  pub mode : String
+  pub user_code : String
+  pub interval : Int
+}
+
+///|
+/// Plans that sign in with a device code (`DEVICE_SIGN_IN`, model-view.ts:91).
+pub fn is_device_sign_in(provider : String) -> Bool {
+  match provider {
+    "codex" | "grok" | "kimi-code" | "github-copilot" | "opencode-go" => true
+    _ => false
+  }
+}
+
+pub fn subscription_sign_in_begin_body(provider : String, mode : String, account_id : String, version : String) -> json::Json {
+  let pairs : Array[(String, json::Json)] = [("provider", jstr(provider))]
+  let m = if mode != "" { mode } else if is_device_sign_in(provider) { "device" } else { "" }
+  if m != "" {
+    pairs.push(("mode", jstr(m)))
+  }
+  if account_id != "" && version != "" {
+    pairs.push(("account_id", jstr(account_id)))
+    pairs.push(("version", jstr(version)))
+  }
+  jobj(pairs)
+}
+
+pub fn subscription_sign_in_complete_body(code : String) -> json::Json {
+  jobj([("code", jstr(code))])
+}
+
+#derive(Eq, Debug)
+pub enum SubscriptionSignInPoll {
+  PollPending(Int)
+  PollDone(ModelProfile)
+}
+
+pub fn decode_subscription_sign_in(v : json::Json, path : String) -> Result[SubscriptionSignIn, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(SubscriptionSignIn::{
+    id: req_str(v, "id", path)?,
+    url: req_str(v, "url", path)?,
+    expires_at: req_str(v, "expires_at", path)?,
+    mode: opt_enum(v, "mode", path, ["device", "callback"])?.unwrap_or("callback"),
+    user_code: opt_str(v, "user_code", path)?.unwrap_or(""),
+    interval: opt_int(v, "interval", path)?.unwrap_or(5L).to_int(),
+  })
+}
+
+pub fn decode_subscription_sign_in_poll(v : json::Json, path : String) -> Result[SubscriptionSignInPoll, DecodeError] {
+  let _ = obj_of(v, path)?
+  match v.get("id") {
+    Some(json::Json::Str(_)) => Ok(SubscriptionSignInPoll::PollDone(decode_model_profile(v, path)?))
+    _ => {
+      let interval = opt_int(v, "interval", path)?.unwrap_or(5L).to_int()
+      Ok(SubscriptionSignInPoll::PollPending(if interval > 0 { interval } else { 5 }))
+    }
+  }
 }

@@ -507,6 +507,13 @@ export const iconRegistry = [
     figmaSource: "Video picture-in-picture / full window / Central Icons catalog",
   },
   {
+    exportName: "Minimize45Icon",
+    centralName: "IconMinimize45",
+    variant: outlined,
+    source: "central",
+    figmaSource: "Video picture-in-picture / full window / Central Icons catalog",
+  },
+  {
     exportName: "SquareArrowBottomLeftCornerIcon",
     centralName: "IconSquareArrowBottomLeftCorner",
     variant: outlined,
@@ -1018,6 +1025,13 @@ export const iconRegistry = [
     variant: filled,
     source: "central",
     figmaSource: "Left rail / active Home / user-requested filled variant (home-roof)",
+  },
+  {
+    exportName: "BellFilledIcon",
+    centralName: "IconBell",
+    variant: filled,
+    source: "central",
+    figmaSource: "Left rail / active Notifications / filled variant (bell)",
   },
   {
     exportName: "InboxFilledIcon",

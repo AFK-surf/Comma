@@ -21,7 +21,7 @@ fn plugins_at(tab : String) -> (comma_app_state::AppModel, Array[comma_app_state
 }
 
 fn channel_row(id : String, st : comma_app_state::ChannelState, who~ : String = "", code~ : String = "", url~ : String = "", detail~ : String = "") -> comma_app_state::ChannelRow {
-  comma_app_state::ChannelRow::{ id, state: st, who, code, url, detail }
+  comma_app_state::ChannelRow::{ ..comma_app_state::channel_row_new(id), state: st, who, code, url, detail }
 }
 
 test "plugins: an MCP server added, reconnected and disconnected" {
@@ -35,6 +35,7 @@ test "plugins: an MCP server added, reconnected and disconnected" {
   t.run_shown(300.0)
   debug_assert(asked_more(fx, comma_app_state::MoreCmd::AddMcp("https://mcp.example.com/docs", "")), "added by its address")
   debug_assert(m.more_busy("mcp:add"), "waits for the core")
+  more_fed(m, comma_app_state::MoreFeed::McpAdded(""))
   m.act(comma_app_state::AppAction::McpServersLoaded([comma_app_state::McpServerItem::{ id: "s2", name: "Ticket desk", url: "", status: "failed", tools: 0 }]))
   t.run_shown(300.0)
   t.click(view::Role::Button, label=msg("plugins_mcp_reconnect"))
@@ -48,10 +49,10 @@ test "plugins: three tabs (no Channels); Skills lists the workspace's skills, se
   let (m, fx, t) = plugins_at("plugins_skills")
   debug_assert(t.query(view::Role::Tab, label=msg("settings_channels")) is None, "no Channels tab")
   debug_assert(asked_more(fx, comma_app_state::MoreCmd::OpenSkills), "the skills read as the tab shows")
-  more_fed(m, comma_app_state::MoreFeed::Skills([
-    comma_app_state::SkillRow::{ id: "s-weekly", name: "周会总结", description: "整理会议要点和后续事项" },
-    comma_app_state::SkillRow::{ id: "s-review", name: "代码审查", description: "检查实现风险和测试缺口" },
-  ], false))
+  more_fed(m, comma_app_state::MoreFeed::SkillCatalog([
+    comma_app_state::SkillCatalogRow::{ id: "s-weekly", name: "周会总结", description: "整理会议要点和后续事项", source: "custom" },
+    comma_app_state::SkillCatalogRow::{ id: "s-review", name: "代码审查", description: "检查实现风险和测试缺口", source: "custom" },
+  ], comma_app_state::SkillsStatus::SkillsReady))
   t.run_shown(300.0)
   debug_assert(shows(t, "周会总结") && shows(t, "检查实现风险和测试缺口"), "the skills: \{joined(drawn_words(t))}")
   t.act(view::Role::TextField, view::Action::SetText("代码"), label=msg("plugins_skills_search"))
@@ -82,12 +83,13 @@ test "task: its public link created and stopped, its Always-On sandbox above the
   t.click(view::Role::MenuItem, label=msg("task_share_stop"))
   t.run_shown(100.0)
   debug_assert(asked_more(fx, comma_app_state::MoreCmd::RevokeShare("t-smoke", "")), "stopped")
-  t.click(view::Role::Button, label=msg("common_close"))
+  // (Escape closes the share dialog while the "Link copied" toast's own Close button is still shown above modals)
+  t.key(ui::key_escape)
   t.run_shown(300.0)
   // (the Always-On sandbox: no switch in the Task's header; the Tasks list's notice, Renew asking for how long, Stop)
   debug_assert(t.query(view::Role::Switch, label=msg("sandbox_keepalive_toggle_label")) is None, "no keepalive in the header")
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
-  more_fed(m, comma_app_state::MoreFeed::KeepaliveRead(Some(comma_app_state::Keepalive::{ task: "t-smoke", active: true, until: "2030-01-08", eligible: true, limit: 2, occupied: 1, busy: false })))
+  more_fed(m, comma_app_state::MoreFeed::KeepaliveRead(Some(comma_app_state::Keepalive::{ task: "t-smoke", task_ids: ["t-smoke"], active: true, until: "2030-01-08", eligible: true, quota: Some((2, 1)), cap_credits: None, remaining_credits: None, busy: false, renew_seq: 0 })))
   t.run_shown(300.0)
   debug_assert(shows(t, msg("sandbox_keepalive_active", args=[("date", "Jan 8")])), "the notice above the Tasks: \{joined(drawn_words(t))}")
   t.click(view::Role::Button, label=msg("sandbox_keepalive_renew"))
@@ -95,43 +97,26 @@ test "task: its public link created and stopped, its Always-On sandbox above the
   t.click(view::Role::Button, label=msg("sandbox_keepalive_confirm_renew"))
   t.run_shown(300.0)
   debug_assert(asked_more(fx, comma_app_state::MoreCmd::SetKeepalive("t-smoke", 7)), "renewed for the days chosen (7 by default)")
-  more_fed(m, comma_app_state::MoreFeed::KeepaliveRead(Some(comma_app_state::Keepalive::{ task: "t-smoke", active: true, until: "2030-01-15", eligible: true, limit: 2, occupied: 1, busy: false })))
+  more_fed(m, comma_app_state::MoreFeed::KeepaliveRead(Some(comma_app_state::Keepalive::{ task: "t-smoke", task_ids: ["t-smoke"], active: true, until: "2030-01-15", eligible: true, quota: Some((2, 1)), cap_credits: None, remaining_credits: None, busy: false, renew_seq: 1 })))
   t.run_shown(300.0)
   t.click(view::Role::Button, label=msg("sandbox_keepalive_stop"))
   t.run_shown(100.0)
-  debug_assert(asked_more(fx, comma_app_state::MoreCmd::EndKeepalive("t-smoke")), "stopped")
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::ReleaseWorkspaceKeepalive), "stopped")
   m.act(comma_app_state::AppAction::SelectTask(Some("t-smoke")))
   t.run_shown(300.0)
-  // (the board's next and previous Task)
+  // (the board's previous and next Task in its reading order: 冒烟任务 is the last, Needs review after In progress)
   let before = m.route.get()
   let press = fn(code : String, meta : Bool) { comma_app_state::KeyPress::{ code, meta, control: false, alt: false, shift: false } }
-  m.act(comma_app_state::AppAction::Key(press("KeyM", false), 0.0, false))
-  t.run_shown(200.0)
-  debug_assert(m.route.get() != before, "M moves to the next Task")
   m.act(comma_app_state::AppAction::Key(press("KeyK", false), 0.0, false))
   t.run_shown(200.0)
-  debug_assert(m.route.get() == before, "K back")
+  debug_assert(m.route.get() != before, "K moves to the previous Task")
+  m.act(comma_app_state::AppAction::Key(press("KeyM", false), 0.0, false))
+  t.run_shown(200.0)
+  debug_assert(m.route.get() == before, "M back")
   m.act(comma_app_state::AppAction::Key(press("KeyF", true), 0.0, false))
   debug_assert(m.more.search_for.get() == "t-smoke", "Cmd+F opens the find bar")
   m.act(comma_app_state::AppAction::Key(press("KeyM", false), 0.0, true))
   debug_assert(m.route.get() == before, "not while typing")
-  t.dispose()
-}
-
-test "new task: the repositories chosen before, searched and narrowed to an organization, each with its owner's face" {
-  remember_repo("acme", "site")
-  remember_repo("acme", "api")
-  remember_repo("globex", "infra")
-  debug_assert(repos_matching([("acme", "site"), ("globex", "infra")], "inf", "") == [("globex", "infra")] && repos_matching([("acme", "site"), ("globex", "infra")], "", "acme") == [("acme", "site")], "search and organization")
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
-  let t = page(m)
-  m.act(comma_app_state::AppAction::OpenNewTask)
-  m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetRepo("", "", "")))
-  t.run_shown(400.0)
-  debug_assert(shows(t, "globex/infra") && shows(t, "acme/site"), "the repositories: \{joined(drawn_words(t))}")
-  t.tap_text("globex/infra")
-  t.run_shown(200.0)
-  debug_assert(match m.new_task.get() { Some(d) => d.target == comma_app_state::NewTaskTarget::TargetRepo("globex", "infra", ""); None => false }, "chosen")
   t.dispose()
 }
 
@@ -142,6 +127,9 @@ test "people: none chosen says to pick one; a person shows their Tasks by status
     team: true,
     people: Some([comma_app_state::PersonRow::{ id: "p-kai", name: "Kai Chen", email: "kai@example.com", sends: None, receives: "g-kai", blocked: false }]),
   })))
+  // (a person's Tasks are the Tasks together and the requests shared with them (PersonTasks.tsx): the Q4 report
+  // started together with Kai)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([comma_app_state::TaskMeta::{ id: "t-q4", activity: "running", labels: [], origin: "", pull: None, repeats: None, together: ["p-kai"], together_count: 1, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" }]))))
   let t = page(m)
   t.run_shown(300.0)
   debug_assert(shows(t, msg("people_pick")) && !shows(t, msg("team_settings_members")), "nothing chosen: \{joined(drawn_words(t))}")

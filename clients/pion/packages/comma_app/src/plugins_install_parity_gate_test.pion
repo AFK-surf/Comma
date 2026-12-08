@@ -1,0 +1,217 @@
+// Plugins' install dialogs and catalog held to the React app (PluginCredentialsDialog.tsx, PluginScanDialog.tsx,
+// PluginsRoute.tsx, Plugins.tsx): an install's API key, connect line, Google code and scan code shown over the catalog
+// wherever the install was started, each sending what it asks for through the core; the catalog's rows and header with no
+// state badge, Back on the content's edge, a quiet search a press leaves alone, Integrations in the reader's words, a
+// search through descriptions and category names that never says "no match" over a match, and a query per tab.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "qrcode"
+import "ui"
+import "view"
+
+fn pip_feed(kind : String, name~ : String = "X", label~ : String = "", value~ : String = "", attempt~ : String = "", pending~ : Bool = false, refused~ : String = "", said~ : String = "", url~ : String = "", step~ : String = "") -> comma_app_state::PluginInstallFeed {
+  comma_app_state::PluginInstallFeed::{ plugin_id: "p1", name, installed: false, kind, label, help_url: "https://help.example/key", value, attempt, pending, refused, said, url, step }
+}
+
+fn pip_install(m : comma_app_state::AppModel, f : Option[comma_app_state::PluginInstallFeed]) -> Unit {
+  more_fed(m, comma_app_state::MoreFeed::PluginInstall(f))
+}
+
+fn pip_page() -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  pcg_page(pcg_catalog())
+}
+
+fn pip_dialog(t : ui::Tester, title : String) -> Bool {
+  t.query(view::Role::Dialog, label=title) is Some(_)
+}
+
+test "plugins install: an API key asked over the catalog, Connect waiting for a key with no space, its refusal said in the form" {
+  let (m, fx, t) = pip_page()
+  pip_install(m, Some(pip_feed("credentials", label="API key")))
+  t.run_shown(400.0)
+  let title = msg("plugins_credentials_title", args=[("name", "X")])
+  debug_assert(pip_dialog(t, title), "asked over the catalog: \{joined(drawn_words(t))}")
+  let connect = msg("plugins_credentials_connect")
+  debug_assert(t.get(view::Role::Button, label=connect).disabled, "nothing typed: Connect waits")
+  t.click(view::Role::TextField, label="API key")
+  t.type_text("a b")
+  t.run_shown(100.0)
+  debug_assert(t.get(view::Role::Button, label=connect).disabled, "a space: still waits")
+  t.act(view::Role::TextField, view::Action::SetText("abc"), label="API key")
+  t.run_shown(100.0)
+  t.click(view::Role::Button, label=connect)
+  t.run_shown(100.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::SubmitPluginCredentials("p1", "abc")), "sent")
+  pip_install(m, Some(pip_feed("credentials", label="API key", refused="credential_rejected")))
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::Alert, label=msg("plugins_credentials_rejected")) is Some(_) && pip_dialog(t, title), "refused in the form")
+  pip_install(m, None)
+  t.run_shown(400.0)
+  debug_assert(!pip_dialog(t, title), "done: closed")
+  t.dispose()
+}
+
+test "plugins install: still.fail's connect line read-only beside Copy; Copy puts it on the clipboard and says Copied; Done closes" {
+  let (m, fx, t) = pip_page()
+  ui::clipboard_set("")
+  pip_install(m, Some(pip_feed("show", name="still.fail", label="Connect command", value="stillfail connect xyz")))
+  t.run_shown(400.0)
+  let title = msg("plugins_show_title", args=[("name", "still.fail")])
+  debug_assert(pip_dialog(t, title) && shows(t, "stillfail connect xyz") && shows(t, msg("plugins_show_once", args=[("name", "still.fail")])), "the line: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("common_copy"))
+  t.run_shown(100.0)
+  debug_assert(t.clipboard() == "stillfail connect xyz", "copied: " + t.clipboard())
+  debug_assert(t.query(view::Role::Button, label=msg("common_copied")) is Some(_), "Copied")
+  t.click(view::Role::Button, label=msg("plugins_show_done"))
+  t.run_shown(200.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::ClosePluginCredentials), "Done lets it go (the core reads its stations)")
+  t.dispose()
+}
+
+test "plugins install: Colab's two steps, Sign in with Google opens its page, the code pasted is sent, a new attempt empties it" {
+  let (m, fx, t) = pip_page()
+  pip_install(m, Some(pip_feed("oauth_code", name="Google Colab", label="Authorization code", attempt="a1")))
+  t.run_shown(400.0)
+  let title = msg("plugins_oauth_code_title", args=[("name", "Google Colab")])
+  debug_assert(pip_dialog(t, title) && shows(t, msg("plugins_oauth_code_step_1")) && shows(t, msg("plugins_oauth_code_step_2")), "two steps: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("plugins_oauth_code_sign_in_google"))
+  t.run_shown(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl("https://help.example/key"))), "its page opened")
+  t.act(view::Role::TextField, view::Action::SetText("4/xyz"), label="Authorization code")
+  t.run_shown(100.0)
+  t.click(view::Role::Button, label=msg("plugins_credentials_connect"))
+  t.run_shown(100.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::SubmitPluginCredentials("p1", "4/xyz")), "sent")
+  pip_install(m, Some(pip_feed("oauth_code", name="Google Colab", label="Authorization code", attempt="a2", said="That code did not work")))
+  t.run_shown(300.0)
+  debug_assert(t.get(view::Role::TextField, label="Authorization code").value == "", "the field emptied for the new attempt")
+  debug_assert(t.query(view::Role::Alert, label="That code did not work") is Some(_), "and why, in the dialog")
+  t.dispose()
+}
+
+test "plugins install: a scan's code 320 px on white, Open and Copy link; the member's step its own; Cancel ends it" {
+  let (m, fx, t) = pip_page()
+  ui::clipboard_set("")
+  let url = "https://open.feishu.example/scan/1"
+  pip_install(m, Some(pip_feed("scan", name="Feishu", url~)))
+  t.run_shown(400.0)
+  debug_assert(pip_dialog(t, msg("plugins_scan_title", args=[("name", "Feishu")])), "the scan: \{joined(drawn_words(t))}")
+  let code = t.get(view::Role::Image, label=msg("plugins_scan_code", args=[("name", "Feishu")]))
+  debug_assert(code.rect.2 == scan_code_side && code.rect.3 == scan_code_side, "320 px")
+  // (its modules those of its link's code, on a white tile)
+  let want = qr_rects(url, scan_code_side, 2, qrcode::EcLevel::L).unwrap_or([])
+  let mut drawn = false
+  let mut white = false
+  for d in t.drawn() {
+    if d.rects.length() > 0 && d.rects.length() == want.length() {
+      drawn = true
+    }
+    if d.ground == 0xFFFFFFFFL && d.w >= scan_code_side && d.w < scan_code_side + 1.0 {
+      white = true
+    }
+  }
+  debug_assert(want.length() > 0 && drawn && white, "the link's code, on white")
+  debug_assert(shows(t, msg("plugins_scan_waiting", args=[("name", "Feishu")])), "it waits")
+  t.click(view::Role::Button, label=msg("chat_copy_link"))
+  t.run_shown(100.0)
+  debug_assert(t.clipboard() == url, "the link copied")
+  t.click(view::Role::Button, label=msg("plugins_scan_open", args=[("name", "Feishu")]))
+  t.run_shown(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl(url))), "opened")
+  pip_install(m, Some(pip_feed("scan", name="Feishu", url="https://open.feishu.example/member/1", step="member")))
+  t.run_shown(400.0)
+  debug_assert(pip_dialog(t, msg("plugins_scan_member_title", args=[("name", "Feishu")])), "the member's own sign-in")
+  t.click(view::Role::Button, label=msg("plugins_scan_member_later"))
+  t.run_shown(300.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::CancelPluginInstall("p1")), "Later ends the scan")
+  t.dispose()
+}
+
+fn pip_named(id : String, category : String, description : String, status : comma_app_state::PluginStatus) -> comma_app_state::Plugin {
+  comma_app_state::Plugin::{ ..pcg_plugin(id, category, status), description }
+}
+
+test "plugins catalog: no state badge in a row or the header; Back's arrow on the header's edge" {
+  let ps = [pip_named("lin", "Dev", "", comma_app_state::PluginStatus::Connected), pip_named("gh", "Dev", "", comma_app_state::PluginStatus::Available)]
+  let (m, _fx, t) = pcg_page(ps)
+  t.click(view::Role::Button, label=msg("plugins_view_all_installed"))
+  t.run_shown(400.0)
+  debug_assert(shows(t, "Name lin") && !shows(t, msg("plugins_station_connected")), "a row without a badge: \{joined(drawn_words(t))}")
+  m.act(comma_app_state::AppAction::OpenPlugin(Some("lin")))
+  t.run_shown(400.0)
+  debug_assert(!shows(t, msg("plugins_station_connected")), "the header its name alone")
+  let back = t.get(view::Role::Button, label=msg("plugins_back")).rect
+  let mut name_x = -1.0
+  for d in t.drawn() {
+    if d.words == "Name lin" && name_x < 0.0 {
+      name_x = d.x
+    }
+  }
+  // (the arrow at Back's own padding; the artwork the name's gap and the artwork's side before the name)
+  let arrow = back.0 + comma_ui::Size::Sm.pad()
+  let artwork = name_x - comma_tokens::space_lg - comma_ui::tw(11.0)
+  debug_assert((arrow - artwork).abs() <= 0.5, "on the edge: \{arrow} vs \{artwork}")
+  t.dispose()
+}
+
+test "plugins catalog: a press leaves the search quiet, the keyboard's focus rings it" {
+  let (_m, _fx, t) = pip_page()
+  let rings = fn() {
+    let mut n = 0
+    for d in t.drawn() {
+      if d.ring.0 >= comma_ui::focus_ring_width() - 0.01 {
+        n += 1
+      }
+    }
+    n
+  }
+  t.click(view::Role::TextField, label=msg("plugins_search"))
+  t.run_shown(300.0)
+  debug_assert(rings() == 0, "pressed: no ring")
+  // (from the tabs, the next stop by the keyboard is the search)
+  t.click(view::Role::Tab, label=msg("plugins_title"))
+  t.run_shown(100.0)
+  t.key(ui::key_tab)
+  t.run_shown(300.0)
+  debug_assert(rings() > 0, "by the keyboard: its ring")
+  t.dispose()
+}
+
+test "plugins catalog: Integrations in the reader's words; a search by description or category; no 'no match' over a match; a query per tab" {
+  let ps = [
+    pip_named("lin", "Dev", "", comma_app_state::PluginStatus::Connected),
+    pip_named("tri", "Integrations", "Ticket triage for your team", comma_app_state::PluginStatus::Available),
+    pip_named("fig", "Design", "", comma_app_state::PluginStatus::Available),
+    pip_named("pen", "Design", "", comma_app_state::PluginStatus::Available),
+    pip_named("blank", "", "", comma_app_state::PluginStatus::Available),
+  ]
+  let (m, _fx, t) = pcg_page(ps)
+  debug_assert(shows(t, msg("plugins_category_integrations")), "Integrations, said: \{joined(drawn_words(t))}")
+  let mut named = 0
+  for w in drawn_words(t) {
+    if w == msg("plugins_category_integrations") {
+      named += 1
+    }
+  }
+  debug_assert(named == 1, "one category for no name and Integrations: \{named}")
+  m.act(comma_app_state::AppAction::PluginsQuery("triage"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Name tri") && !shows(t, "Name fig"), "by its description")
+  m.act(comma_app_state::AppAction::PluginsQuery("Design"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Name fig") && shows(t, "Name pen") && !shows(t, "Name tri"), "a category by its name")
+  m.act(comma_app_state::AppAction::PluginsQuery("Name lin"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Name lin") && !shows(t, msg("plugins_no_results")), "an installed match: no 'no match'")
+  m.act(comma_app_state::AppAction::PluginsQuery("zzzz"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("plugins_no_results")), "none: said")
+  m.act(comma_app_state::AppAction::PluginsQuery("github"))
+  t.run_shown(100.0)
+  t.click(view::Role::Tab, label=msg("plugins_skills"))
+  t.run_shown(300.0)
+  debug_assert(m.plugin_query.get() == "" && t.get(view::Role::TextField, label=msg("plugins_skills_search")).value == "", "the Skills tab's own, empty search")
+  t.dispose()
+}

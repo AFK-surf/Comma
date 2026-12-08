@@ -77,7 +77,7 @@ test "P1-049 list: a Markdown file's text arriving leaves the list scrolled wher
   for i in 0..<200 {
     files.push(dpg_file("md-\{i}", "x-" + dpg_three(i) + ".md", kind=comma_app_state::FileKind::KindMarkdown, size=120L))
   }
-  m.act(comma_app_state::AppAction::DriveLoaded([comma_app_state::DriveSpace::{ id: "s-smoke", name: "Smoke Workspace", remote: true, synced: true }], files))
+  m.act(comma_app_state::AppAction::DriveLoaded([comma_app_state::DriveSpace::{ id: "s-smoke", name: "Smoke Workspace", remote: true, synced: true, writable: true }], files))
   let t = page(m, w=1440.0, h=900.0)
   t.run_shown(400.0)
   let first = t.get(view::Role::Button, label="x-000.md").rect
@@ -183,7 +183,7 @@ test "P1-102 preview: text, a table, YAML, a web page, an SVG, audio (played) an
   debug_assert(player >= 0, "Play asks the host's player to play")
   t.set_player(player, duration=10000.0, position=3000.0, playing=true)
   t.run_shown(200.0)
-  debug_assert(shows(t, "0:03") && t.query(view::Role::Button, label="Pause") is Some(_), "playing, its time gone on")
+  debug_assert(shows(t, "00:03") && t.query(view::Role::Button, label="Pause") is Some(_), "playing, its time gone on")
   open("k-mp4")
   debug_assert(t.query(view::Role::Group, label="a.mp4") is Some(_) && !shows(t, unavailable), "the video in the player")
   set_file_reader(None)
@@ -202,7 +202,9 @@ test "P1-102 kinds: names map to their previews; a CSV's quotes, line breaks and
   for e in ["mp4", "webm", "mov", "m4v"] {
     debug_assert(comma_app_state::preview_as("a." + e) == comma_app_state::PreviewAs::AsVideo, "video: \{e}")
   }
-  debug_assert(comma_app_state::preview_as("a.zip") == comma_app_state::PreviewAs::AsNone && !comma_app_state::preview_reads_bytes("a.zip"), "no preview, nothing read")
+  // (old: a ZIP had no preview; it now lists what it holds (P1-180), so a kind with none is another)
+  debug_assert(comma_app_state::preview_as("a.zip") == comma_app_state::PreviewAs::AsArchive && comma_app_state::preview_as("a.ipynb") == comma_app_state::PreviewAs::AsNotebook, "an archive and a notebook")
+  debug_assert(comma_app_state::preview_as("a.bin") == comma_app_state::PreviewAs::AsNone && !comma_app_state::preview_reads_bytes("a.bin"), "no preview, nothing read")
   debug_assert(comma_app_state::preview_reads_bytes("a.wav") && !comma_app_state::preview_reads_bytes("a.md") && !comma_app_state::preview_reads_bytes("a.ts"), "bytes for the new kinds; Markdown and code by their text")
   let (rows, cut) = table_rows("a,\"b,c\"\r\n\"say \"\"hi\"\"\",\"two\nlines\"\nlast", 0x2C)
   debug_assert(!cut && rows == [["a", "b,c"], ["say \"hi\"", "two\nlines"], ["last"]], "quotes, CRLF, a line break in a field: \{rows.length()} rows")

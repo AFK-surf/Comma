@@ -1,0 +1,159 @@
+// Dictation end to end (Wave E-18D P1-197): the composer's microphone stopped, the recording goes to
+// `POST /v1/comma/me/recordings/transcribe?purpose=dictation` as an MP4 of its PCM, and the words the server's
+// `transcription` event says go into Home's composer at its caret; the recording never becomes a file on the message.
+// A failed transcription is said ("Try again") and leaves nothing; a cancelled dictation's recording is never sent.
+// Old behavior: the recording was attached to the message as `Recording 1.wav` and nothing was transcribed.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_i18n"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+let dictation_route : String = "/v1/comma/me/recordings/transcribe"
+
+// The demo app signed in, its transcriptions left for the test to answer, the voice the desktop's (a shell).
+fn dictation_run() -> Run {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let cmds : Array[String] = []
+  let opened : Array[String] = []
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      match c {
+        comma_core::CoreCmd::TranscribeDictation(_, _) => {
+          cmds.push("TranscribeDictation")
+          app.host.cmd(c)
+          let _ = app.signals.apply(app.host.core)
+        }
+        _ => {
+          cmds.push(cmd_name(c))
+          app.dispatch(c)
+        }
+      }
+    },
+    open_url: fn(u : String) { opened.push(u) },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  b.on_shell(fn(_e : comma_app_state::Effect) { () })
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  Run::{ app, b, cmds, opened }
+}
+
+// (a mono 16 kHz 16-bit WAV of `ms` of a quiet tone)
+fn dictation_wav(ms : Int) -> Bytes {
+  let frames = 16 * ms
+  let out = Bytes::new(44 + 2 * frames)
+  let put = fn(at : Int, v : Int, n : Int) {
+    for i in 0..<n {
+      out[at + i] = (v / (1 << (8 * i)) % 256).to_byte()
+    }
+  }
+  for i in 0..<4 {
+    out[i] = "RIFF".code_unit_at(i).to_byte()
+    out[8 + i] = "WAVE".code_unit_at(i).to_byte()
+    out[12 + i] = "fmt ".code_unit_at(i).to_byte()
+    out[36 + i] = "data".code_unit_at(i).to_byte()
+  }
+  put(4, 36 + 2 * frames, 4)
+  put(16, 16, 4)
+  put(20, 1, 2)
+  put(22, 1, 2)
+  put(24, 16000, 4)
+  put(28, 32000, 4)
+  put(32, 2, 2)
+  put(34, 16, 2)
+  put(40, 2 * frames, 4)
+  for i in 0..<frames {
+    put(44 + 2 * i, if i % 32 < 16 { 1200 } else { 64336 }, 2)
+  }
+  out
+}
+
+fn dictate(r : Run, e : comma_app_state::DictationEvent) -> Unit {
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(e)))
+  r.b.sync()
+}
+
+fn dictation_of(r : Run) -> comma_app_state::Dictation {
+  signals::untracked(fn() { r.b.model.more.dictation.get() })
+}
+
+fn files_on_message(r : Run) -> Int {
+  let m = r.b.model
+  signals::untracked(fn() { m.attachments_for("home").length() + m.pasted_for("home").items.length() })
+}
+
+test "dictation: a 3 s recording is transcribed and its words go in at the composer's caret; no file goes with the message" {
+  let r = dictation_run()
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(400.0)
+  let value = fn() { t.get(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder")).value }
+  dictate(r, comma_app_state::DictationEvent::Start)
+  debug_assert(dictation_of(r) is comma_app_state::Dictation::Listening(_, _), "listening on the desktop's voice")
+  dictate(r, comma_app_state::DictationEvent::Stop)
+  debug_assert(dictation_of(r) == comma_app_state::Dictation::Transcribing, "stopped with nothing heard live: transcribing")
+  debug_assert(r.b.transcribe_dictation(dictation_wav(3000)), "the recording goes while the words are waited on")
+  match r.app.host.find("POST", dictation_route) {
+    Some(q) => {
+      debug_assert(q.req.path == "/v1/comma/me/recordings/transcribe?purpose=dictation", "purpose dictation: \{q.req.path}")
+      let mut ct = ""
+      let mut accept = ""
+      for h in q.req.headers {
+        if h.0 == "content-type" {
+          ct = h.1
+        }
+        if h.0 == "accept" {
+          accept = h.1
+        }
+      }
+      debug_assert(ct == "audio/mp4" && accept == "text/event-stream", "the one type the server takes, an event stream back: \{ct} \{accept}")
+      match q.req.body {
+        Some(body) => debug_assert(body.contains("ftypM4A ") && body.contains("sowt") && body.contains("mdat") && body.length() > 96000, "an MP4 of the PCM as it is (\{body.length()} bytes)")
+        None => debug_assert(false, "a body")
+      }
+    }
+    None => debug_assert(false, "a transcription asked")
+  }
+  debug_assert(r.app.host.respond("POST", dictation_route, 200, ": transcribing\n\nevent: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"你好\",\"duration_seconds\":3,\"chunks\":[]}}\n\n"), "answered")
+  let _ = r.app.signals.apply(r.app.host.core)
+  r.b.sync()
+  t.run_shown(300.0)
+  debug_assert(dictation_of(r) == comma_app_state::Dictation::DictationIdle, "done")
+  debug_assert(value() == "你好", "the words at the caret: '\{value()}'")
+  debug_assert(files_on_message(r) == 0, "no recording on the message (old behavior: Recording 1.wav attached)")
+  t.dispose()
+}
+
+test "dictation: a failed transcription says try again and leaves nothing; a cancelled dictation's recording is never sent" {
+  let r = dictation_run()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  dictate(r, comma_app_state::DictationEvent::Start)
+  dictate(r, comma_app_state::DictationEvent::Stop)
+  debug_assert(r.b.transcribe_dictation(dictation_wav(500)), "sent")
+  debug_assert(r.app.host.respond("POST", dictation_route, 200, "event: transcription\ndata: {\"status\":\"error\",\"reason\":\"Transcription failed. The audio remains in Drive.\"}\n\n"), "answered")
+  let _ = r.app.signals.apply(r.app.host.core)
+  r.b.sync()
+  debug_assert(dictation_of(r) is comma_app_state::Dictation::DictationFailed(_), "failed")
+  debug_assert(files_on_message(r) == 0, "nothing attached")
+  // (the microphone again: a new dictation starts from the failure)
+  dictate(r, comma_app_state::DictationEvent::Start)
+  debug_assert(dictation_of(r) is comma_app_state::Dictation::Listening(_, _), "may be tried again")
+  dictate(r, comma_app_state::DictationEvent::Cancel)
+  debug_assert(dictation_of(r) == comma_app_state::Dictation::DictationIdle, "cancelled")
+  let before = r.app.host.sent.length()
+  debug_assert(!r.b.transcribe_dictation(dictation_wav(500)), "a cancelled dictation's recording is let go")
+  debug_assert(r.app.host.sent.length() == before && files_on_message(r) == 0, "nothing sent, nothing attached")
+}

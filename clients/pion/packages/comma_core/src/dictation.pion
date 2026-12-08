@@ -1,0 +1,101 @@
+// Dictation's recording turned into words (core recordings.ts `transcribeRecording` with purpose `dictation`):
+// the WAV the desktop recorded goes as an MP4 of its PCM (comma_protocol `m4a_of_wav`) to
+// `POST /v1/comma/me/recordings/transcribe?purpose=dictation`, and the event stream's first `transcription` event says the
+// words or why there are none. Nothing is queued or sent again by itself (recordings.ts: "no queue and no automatic
+// replay"); at most `DICTATIONS_IN_FLIGHT` at once (`busy` past it), a recording over the server's bound `too_large`
+// before it goes, none readable `unexpected`.
+//
+// Its timeout is recordings.ts's for dictation (10 s), plus a second for each 32 KiB of the body as an upload's
+// (drive_io.pion): this PCM is several times the size of the browser's AAC.
+
+import "comma_protocol"
+
+///|
+/// At most this many dictations transcribed at once (recordings.ts `MAX_DICTATIONS`).
+pub let DICTATIONS_IN_FLIGHT : Int = 3
+
+///|
+/// recordings.ts's timeout for a dictation (ms).
+pub let DICTATION_TIMEOUT_MS : Int64 = 10000L
+
+///|
+/// Where a dictation's transcription is: on its way, its words, or why there are none (`too_large`, `busy`, `timeout`,
+/// `unavailable`, `unexpected`, `interrupted`, `server`, `signed_out`; the server's reason after a `:` where it gave one).
+#derive(Eq, Debug)
+pub enum DictationTranscript {
+  Transcribing
+  Transcribed(String)
+  TranscribeFailed(String)
+}
+
+///|
+/// A dictation's transcription, by the host's key; None never asked.
+pub fn Core::dictation_transcript(self : Core, key : String) -> Option[DictationTranscript] {
+  self.live.dictations.get(key)
+}
+
+fn Core::transcribe_dictation(self : Core, key : String, wav : ImmArray[Byte]) -> Unit {
+  let ds = self.live.dictations
+  match ds.get(key) {
+    Some(DictationTranscript::Transcribing) => return
+    _ => ()
+  }
+  let fail = fn(why : String) {
+    ds.set(key, DictationTranscript::TranscribeFailed(why))
+    self.bump_drive()
+  }
+  let mut going = 0
+  for k in ds.keys() {
+    if ds.get(k) == Some(DictationTranscript::Transcribing) {
+      going = going + 1
+    }
+  }
+  if going >= DICTATIONS_IN_FLIGHT {
+    return fail("busy")
+  }
+  let body = match comma_protocol::m4a_of_wav(wav) {
+    Some(b) => b
+    None => return fail("unexpected")
+  }
+  if body.length() > comma_protocol::DICTATION_MAX_BYTES {
+    return fail("too_large")
+  }
+  let lease = match self.lease() {
+    Some(l) => l
+    None => return fail("signed_out")
+  }
+  let id = self.fresh_id()
+  let headers : Array[(String, String)] = [("accept", "text/event-stream")]
+  for x in comma_protocol::client_headers(Some(self.info.client)) {
+    headers.push(x)
+  }
+  self.push_web_cookie_headers(headers, lease.session_id)
+  headers.push(("content-type", "audio/mp4"))
+  let timeout = DICTATION_TIMEOUT_MS + (body.length() / 32768).to_int64() * 1000L
+  self.pending.set(id, Pending::Live(self.lease_gen(), LiveReq::Dictation(key)))
+  let t = self.set_timer(Timer::RequestTimeout(id), timeout)
+  self.timeouts.set(id, t)
+  // (the body's bytes as they are, as an upload's: the hosts write a body's bytes unchanged)
+  self.emit(Effect::Http(id, HttpRequest::{ method: "POST", path: comma_protocol::DICTATION_TRANSCRIBE_PATH, headers, body: Some(body.to_string()), lease: Some(lease), credential: None }, timeout))
+  ds.set(key, DictationTranscript::Transcribing)
+  self.bump_drive()
+}
+
+fn Core::on_dictation(self : Core, key : String, r : Result[Bytes, String]) -> Unit {
+  let ds = self.live.dictations
+  match ds.get(key) {
+    Some(DictationTranscript::Transcribing) => ()
+    _ => return
+  }
+  let next = match r {
+    Ok(body) =>
+      match comma_protocol::dictation_answer(body) {
+        comma_protocol::DictationAnswer::Transcript(t) => DictationTranscript::Transcribed(t)
+        comma_protocol::DictationAnswer::TranscriptFailed(kind, reason) => DictationTranscript::TranscribeFailed(if reason == "" { kind } else { kind + ":" + reason })
+      }
+    // (refused or never answered: `timeout` as it is, anything else the server unreachable or unwilling)
+    Err(code) => DictationTranscript::TranscribeFailed(if code == "timeout" { "timeout" } else { "unavailable" })
+  }
+  ds.set(key, next)
+  self.bump_drive()
+}

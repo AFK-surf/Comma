@@ -9,6 +9,7 @@
 import "comma_icons"
 import "comma_tokens"
 import "headless"
+import "motion"
 import "signals"
 import "view"
 
@@ -23,13 +24,32 @@ pub enum Intent {
 }
 
 ///|
-/// A toast shown.
+/// A toast shown: title, optional description, intent, optional leading person avatar name (`avatar`, 20px circle
+/// replacing the intent glyph), optional file transfer filename (`file_name`), and optional transfer progress fraction
+/// (`progress` in `0.0..1.0`).
 #derive(Eq, Debug)
 pub struct ToastSaid {
   id : Int
   title : String
   description : String
   intent : Intent
+  avatar : String
+  file_name : String
+  progress : Option[Double]
+}
+
+///|
+/// Construct a `ToastSaid` with defaults for optional rich slots.
+pub fn toast_said(
+  id : Int,
+  title : String,
+  description~ : String = "",
+  intent~ : Intent = Intent::Info,
+  avatar~ : String = "",
+  file_name~ : String = "",
+  progress? : Double,
+) -> ToastSaid {
+  ToastSaid::{ id, title, description, intent, avatar, file_name, progress }
 }
 
 ///|
@@ -51,27 +71,50 @@ pub fn Toaster::new() -> Toaster {
 }
 
 ///|
-/// How long a toast stays (Comma's Toaster: 4 s).
-pub let toast_stays : Double = 4000.0
+/// How long a toast stays (Comma's Toaster: 5 s, matching React toastApi.tsx `defaultDuration`).
+pub let toast_stays : Double = 5000.0
 
 ///|
 /// How long a toast that stays until another takes its place is held (`duration: Infinity`).
 pub let toast_stays_on : Double = 1.0e12
 
 ///|
-/// A toast saying `title` (and `description`) with `intent`, gone `stays` ms after it shows; its buttons `actions`
-/// (each pressed, the toast goes and it runs); shown under `key` ("" none), it takes the place of the one showing
-/// under it.
-pub fn Toaster::show(self : Toaster, title : String, description~ : String = "", intent~ : Intent = Intent::Info, stays~ : Double = toast_stays, actions~ : Array[(String, () -> Unit)] = [], key~ : String = "") -> Unit {
+/// A toast saying `title` (and `description`) with `intent`, gone `stays` ms after it shows (by default 5000 ms, or
+/// indefinite when it carries `actions` or `progress`); its buttons `actions` (each pressed, the toast goes and it
+/// runs); `avatar` draws a 20px person avatar in place of the intent glyph; `file_name` and `progress` (`0.0..1.0`)
+/// render the file-transfer preview row and progress bar; shown under `key` ("" none), it takes the place of the one
+/// showing under it, and with no words only takes that one away (`toast.dismiss(id)`).
+pub fn Toaster::show(
+  self : Toaster,
+  title : String,
+  description~ : String = "",
+  intent~ : Intent = Intent::Info,
+  stays? : Double,
+  actions~ : Array[(String, () -> Unit)] = [],
+  key~ : String = "",
+  avatar~ : String = "",
+  file_name~ : String = "",
+  progress? : Double,
+) -> Unit {
+  let stay_ms = match stays {
+    Some(s) => s
+    None => if actions.length() > 0 || progress is Some(_) { toast_stays_on } else { toast_stays }
+  }
+  if actions.length() == 0 && self.retold(key, title, description, intent, stay_ms, avatar, file_name, progress) {
+    return
+  }
   if key != "" {
     match self.keys.get(key) {
       Some(before) => self.dismiss(before)
       None => ()
     }
+    if title == "" && description == "" {
+      return
+    }
   }
   let id = self.next.v
   self.next.v = id + 1
-  self.stays.set(id, stays)
+  self.stays.set(id, stay_ms)
   if actions.length() > 0 {
     self.acts.set(id, actions)
   }
@@ -79,8 +122,29 @@ pub fn Toaster::show(self : Toaster, title : String, description~ : String = "",
     self.keys.set(key, id)
   }
   let now = signals::untracked(fn() { self.shown.get() }).copy()
-  now.push(ToastSaid::{ id, title, description, intent })
+  now.push(ToastSaid::{ id, title, description, intent, avatar, file_name, progress })
   self.shown.set(now)
+}
+
+// (a progress said again under its `key` (how far a download got: the same toast id, `duration: Infinity`): the toast
+// there says it now, neither gone nor come again. Whether it did)
+fn Toaster::retold(self : Toaster, key : String, title : String, description : String, intent : Intent, stays : Double, avatar : String, file_name : String, progress : Option[Double]) -> Bool {
+  if key == "" || title == "" || stays != toast_stays_on {
+    return false
+  }
+  let id = match self.keys.get(key) {
+    Some(id) => id
+    None => return false
+  }
+  if self.stays.get(id) != Some(stays) || self.acts.get(id) is Some(_) {
+    return false
+  }
+  let out : Array[ToastSaid] = []
+  for t in signals::untracked(fn() { self.shown.get() }) {
+    out.push(if t.id == id { ToastSaid::{ id, title, description, intent, avatar, file_name, progress } } else { t })
+  }
+  self.shown.set(out)
+  true
 }
 
 ///|
@@ -111,20 +175,32 @@ pub fn Toaster::dismiss(self : Toaster, id : Int) -> Unit {
 pub fn Toaster::dismiss_all(self : Toaster) -> Unit {
   for t in signals::untracked(fn() { self.shown.get() }) {
     let _ = self.stays.remove(t.id)
+    let _ = self.acts.remove(t.id)
   }
+  self.keys.clear()
   self.shown.set([])
 }
 
 ///|
-/// Where `toaster`'s toasts are drawn in `layer`. Read out a region "Notifications".
-pub fn toaster_node(layer : Layer, toaster : Toaster) -> Unit {
-  let _ = layer.node().box(fn(col : view::View) -> Unit {
+/// Where `toaster`'s toasts are drawn, living with `layer`: beside it, over all of the window, so what is modal in the
+/// layer (Settings, a dialog) keeps no press from a toast's buttons. Read out a region "Notifications".
+pub fn toaster_node(layer : Layer, toaster : Toaster, lives_with~ : Option[view::View] = None, right_offset~ : () -> Double = fn() { 0.0 }) -> Unit {
+  let l = layer.node()
+  let owner = lives_with.unwrap_or(l)
+  let _ = l.parent().unwrap_or(l).box(fn(col : view::View) -> Unit {
     let inset = comma_tokens::toast_viewport_inset
     let _ = col
     .over(view::Live::Is(true))
+    .over_all(view::Live::Is(true))
     .lies_along(view::Live::Is(view::Lies::End))
     .lines_up(view::Live::Is(Some(view::Along::End)))
-    .padding(view::Live::Is((inset, inset, inset, inset)))
+    .padding(view::Live::By(fn() { (inset, inset, inset + right_offset(), inset) }))
+    // (sonner's stack: as a toast comes or goes the others glide to their new places over `toast-enter` on
+    // `smooth-out` (styles.css `.comma-sonner-toast` `transform` transition), never a jump of a whole card;
+    // `moves_for` is mounted only while at least one toast is shown (and after `headless::toaster`) so its
+    // reaction runs after `each` lays out the new list and `tree.moves_causes` stays 0 when no toasts are up)
+    let glide_ref : signals::Ref[Option[motion::Moves]] = signals::ref_new(None)
+    let live_cards : signals::Ref[Array[(Int, view::View)]] = signals::ref_new([])
     let _ = headless::toaster(
       col,
       fn() { toaster.shown.get() },
@@ -132,7 +208,24 @@ pub fn toaster_node(layer : Layer, toaster : Toaster) -> Unit {
       fn(t : ToastSaid) -> (String, String) { (t.title, t.description) },
       fn(t : ToastSaid) -> Double { toaster.stays.get(t.id).unwrap_or(toast_stays) },
       fn(region : view::View) { let _ = region.lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(comma_tokens::toast_stack_gap)) },
-      fn(card : view::View, s : headless::ToastItem[ToastSaid]) { toast_card(card, s, toaster) },
+      fn(card : view::View, s : headless::ToastItem[ToastSaid]) {
+        let id = signals::untracked(fn() { s.toast() }).id
+        live_cards.v.push((id, card))
+        let _ = card.owns(fn() {
+          let next : Array[(Int, view::View)] = []
+          for entry in live_cards.v {
+            if entry.0 != id {
+              next.push(entry)
+            }
+          }
+          live_cards.v = next
+        })
+        match glide_ref.v {
+          Some(g) => g.moves_with(card)
+          None => ()
+        }
+        toast_card(card, s, toaster)
+      },
       fn(_id : String) { () },
       fn(id : String) {
         for t in signals::untracked(fn() { toaster.shown.get() }) {
@@ -145,7 +238,22 @@ pub fn toaster_node(layer : Layer, toaster : Toaster) -> Unit {
       label="Notifications",
       leave=comma_tokens::ms_toast_exit,
     )
-  })
+    col.show(fn() { toaster.shown.get().length() > 0 }, at_once=true, fn(holder : view::View) -> Unit {
+      let ids = fn() -> Array[Int] {
+        let out : Array[Int] = []
+        for t in toaster.shown.get() {
+          out.push(t.id)
+        }
+        out
+      }
+      let glide = motion::moves_for(holder, ids, spec=motion::tween_to(duration=comma_tokens::ms_toast_enter, ease=curve(comma_tokens::ease_smooth_out)))
+      for entry in live_cards.v {
+        glide.moves_with(entry.1)
+      }
+      glide_ref.v = Some(glide)
+      let _ = holder.owns(fn() { glide_ref.v = None })
+    })
+  }).lives_with(owner)
 }
 
 ///|
@@ -179,23 +287,51 @@ fn toast_card(card : view::View, s : headless::ToastItem[ToastSaid], toaster : T
 
 ///|
 /// A toast's card in `card`, saying what `said` says now; its close button calls `close` (and `holds` is told its node,
-/// the toaster's hold on time while it has the focus); its `actions` under its words (ToastActions.tsx: `toastActionsRow`,
-/// indented as far as its words, `gap-md`, each `toastSecondaryAction`), each pressed closing it first.
+/// the toaster's hold on time while it has the focus); its `actions` (ToastActions.tsx: `toastActionsRow`, indented as
+/// far as its words, `gap-md`, each `toastSecondaryAction`, or inline on the right for a single-line single-action
+/// toast), each pressed closing it first. Supports optional leading 20px `avatar`, `file_name` chip, and `progress`
+/// bar (`0.0..1.0`) matching `FileTransferToast.tsx`.
 pub fn toast_look(card : view::View, said : () -> ToastSaid, close : () -> Unit, holds : (view::View) -> Unit, actions~ : Array[(String, () -> Unit)] = []) -> Unit {
+  let clamp01 = fn(v : Double) -> Double {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+  }
+  let inline_action = fn() -> Bool {
+    let s = said()
+    actions.length() == 1 && s.description == "" && s.file_name == "" && s.progress is None
+  }
+  let rich_shell = fn() -> Bool {
+    let s = said()
+    actions.length() > 0 || s.file_name != "" || s.progress is Some(_)
+  }
   let _ = card.box(fn(shell : view::View) -> Unit {
     let _ = shell
-    .width(view::Live::Is(Some(comma_tokens::toast_width_single)))
+    .width(view::Live::By(fn() { Some(if rich_shell() { comma_tokens::toast_width_action } else { comma_tokens::toast_width_single }) }))
     .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg)))
-    face(shell, fn() { comma_tokens::radius_2xl }, fn() { colors().bg_popup_primary }, edge=fn() { (comma_tokens::border_width_0_5, colors().border_primary) }, shadow=fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
+    face(
+      shell,
+      fn() { if rich_shell() { comma_tokens::radius_xl } else { comma_tokens::radius_2xl } },
+      fn() { colors().bg_popup_primary },
+      edge=fn() { (comma_tokens::border_width_0_5, colors().border_primary) },
+      shadow=fn() { if rich_shell() { elevation(comma_tokens::shadow_md, comma_tokens::shadow_dark_md) } else { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) } },
+    )
     let _ = shell.box(fn(r : view::View) -> Unit {
       let _ = r
       .row(view::Live::Is(true))
       .lines_up(view::Live::By(fn() { Some(if said().description != "" { view::Along::Start } else { view::Along::Middle }) }))
       .gap(view::Live::Is(comma_tokens::space_md))
-      let _ = r.pick(fn() { said().intent }, fn(g : view::View, intent : Intent) -> Unit {
-        let _ = g.shrink(view::Live::Is(0.0))
-        let _ = icon_node(g, intent_glyph(intent), comma_tokens::space_2xl, fn() { intent_look(intent).1 })
-      }, along_row=true)
+      let _ = r.box(fn(lead : view::View) -> Unit {
+        let _ = lead.shrink(view::Live::Is(0.0))
+        lead.switch_by(fn() { said().avatar != "" }, fn(slot : view::View, has_avatar : Bool) -> Unit {
+          if has_avatar {
+            let _ = avatar_node(slot, fn() { said().avatar }, size=AvatarSize::AvatarCompact)
+          } else {
+            let _ = slot.pick(fn() { said().intent }, fn(g : view::View, intent : Intent) -> Unit {
+              let _ = g.shrink(view::Live::Is(0.0))
+              let _ = icon_node(g, intent_glyph(intent), comma_tokens::space_2xl, fn() { intent_look(intent).1 })
+            })
+          }
+        })
+      })
       let _ = r.box(fn(col : view::View) -> Unit {
         let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
         let _ = col.box(fn(w : view::View) -> Unit {
@@ -205,6 +341,17 @@ pub fn toast_look(card : view::View, said : () -> ToastSaid, close : () -> Unit,
           let _ = w.words(view::Live::By(fn() { said().description }), look=words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { colors().toast_text_secondary }))
         })
       })
+      if actions.length() == 1 {
+        let (words, press) = actions[0]
+        r.show(inline_action, at_once=true, fn(slot : view::View) -> Unit {
+          let _ = slot.shrink(view::Live::Is(0.0))
+          let btn = button_node(slot, fn() { words }, fn() {
+            close()
+            press()
+          }, hierarchy=Hierarchy::SecondaryGray, size=Size::Xs)
+          holds(btn)
+        })
+      }
       let _ = headless::button(r, fn() { "Close" }, fn(_v : view::View) { close() }, fn(x : view::View, _b : headless::Button) -> Unit {
         holds(x)
         let hand = eased_by(x, fn() { lit(x, fn() { true }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
@@ -220,19 +367,79 @@ pub fn toast_look(card : view::View, said : () -> ToastSaid, close : () -> Unit,
         ring_node(x, ink=focus_ink_gray())
       })
     })
+    let indent = comma_tokens::space_2xl + comma_tokens::space_md
+    shell.show(fn() { said().file_name != "" }, at_once=true, fn(fr : view::View) -> Unit {
+      let _ = fr
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(comma_tokens::space_md))
+      .padding(view::Live::Is((indent, comma_tokens::space_md, 0.0, 0.0)))
+      let _ = fr.box(fn(chip : view::View) -> Unit {
+        let _ = chip
+        .width(view::Live::Is(Some(comma_tokens::space_3xl)))
+        .height(view::Live::Is(Some(comma_tokens::space_3xl)))
+        .shrink(view::Live::Is(0.0))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::Middle))
+        .radius(view::Live::Is(comma_tokens::radius_xs))
+        .ground(view::Live::By(fn() { colors().panel_bg_file }))
+        let _ = icon_node(chip, comma_icons::outlined_file_text, comma_tokens::space_lg, fn() { colors().toast_icon_primary })
+      })
+      let _ = fr.box(fn(nm : view::View) -> Unit {
+        let _ = nm
+        .grow(view::Live::Is(1.0))
+        .shrink(view::Live::Is(1.0))
+        .min_width(view::Live::Is(Some(0.0)))
+        .words(view::Live::By(fn() { said().file_name }), look=words_in(comma_tokens::type_small, max_lines=1))
+        .allow_ellipsis(view::Live::Is(true))
+        .ink(view::Live::By(fn() { colors().toast_text_primary }))
+      })
+    })
+    shell.show(fn() { said().progress is Some(_) }, at_once=true, fn(pr : view::View) -> Unit {
+      let _ = pr
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(comma_tokens::space_md))
+      .padding(view::Live::Is((indent, comma_tokens::space_md, 0.0, 0.0)))
+      let frac = fn() { clamp01(said().progress.unwrap_or(0.0)) }
+      let _ = pr.box(fn(track : view::View) -> Unit {
+        let _ = track
+        .grow(view::Live::Is(1.0))
+        .shrink(view::Live::Is(1.0))
+        .min_width(view::Live::Is(Some(0.0)))
+        .height(view::Live::Is(Some(comma_tokens::space_sm)))
+        .radius(view::Live::Is(comma_tokens::radius_full))
+        .clips(view::Live::Is(true))
+        .ground(view::Live::By(fn() { colors().bg_tertiary }))
+        let _ = track.box(fn(fill : view::View) -> Unit {
+          let _ = fill
+          .width_share(view::Live::By(frac))
+          .height(view::Live::Is(Some(comma_tokens::space_sm)))
+          .radius(view::Live::Is(comma_tokens::radius_full))
+          .ground(view::Live::By(fn() { colors().bg_brand_solid }))
+        })
+      })
+      let _ = pr.box(fn(pct : view::View) -> Unit {
+        let _ = pct
+        .shrink(view::Live::Is(0.0))
+        .words(view::Live::By(fn() { "\{(frac() * 100.0).round().to_int()}%" }), look=words_in(comma_tokens::type_mini))
+        .ink(view::Live::By(fn() { colors().toast_text_secondary }))
+      })
+    })
     if actions.length() > 0 {
-      let _ = shell.box(fn(row : view::View) -> Unit {
+      shell.show(fn() { !inline_action() }, at_once=true, fn(row : view::View) -> Unit {
         let _ = row
         .row(view::Live::Is(true))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
         .gap(view::Live::Is(comma_tokens::space_md))
-        .padding(view::Live::Is((comma_tokens::space_2xl + comma_tokens::space_md, comma_tokens::space_md, 0.0, 0.0)))
+        .padding(view::Live::Is((indent, comma_tokens::space_md, 0.0, 0.0)))
         for a in actions {
           let (words, press) = a
-          let _ = button_node(row, fn() { words }, fn() {
+          let btn = button_node(row, fn() { words }, fn() {
             close()
             press()
           }, hierarchy=Hierarchy::SecondaryGray, size=Size::Xs)
+          holds(btn)
         }
       })
     }

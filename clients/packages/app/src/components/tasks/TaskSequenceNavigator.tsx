@@ -13,9 +13,9 @@ import { typeSelectPopoverSelector } from "../shortcuts/typeSelectPopover";
 import { useTaskSequence, type TaskSequenceEntry } from "./taskSequence";
 
 // K and M belong to the page only while focus is on it: a menu or list box
-// takes typed letters to pick an option, and a dialog (settings, a preview)
-// covers the page they would step.
-const layeredSurfaceSelector = `${typeSelectPopoverSelector}, dialog, [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]`;
+// takes typed letters to pick an option, and a dialog (settings, a preview) or
+// the floating Router window covers the page they would step.
+const layeredSurfaceSelector = `${typeSelectPopoverSelector}, [data-testid="floating-router-window"], dialog, [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]`;
 
 /**
  * "3 / 16" with down and up buttons in a Task page's header: steps to the

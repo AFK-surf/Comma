@@ -1,0 +1,178 @@
+// Unit tests for Session History O(1) Map dedup (P2-393) and live SSE stream lifecycle (P2-346).
+
+fn make_test_history_record(id : String, kind : String, summary : String) -> comma_protocol::HistoryRecord {
+  comma_protocol::HistoryRecord::{
+    id,
+    kind,
+    event_kind: if kind == "user" { "input" } else { "model" },
+    summary,
+    summary_code: "",
+    input_text: None,
+    input_source: None,
+    timestamp_ms: 1720000000000L,
+    lane: None,
+    duration_ms: None,
+    live: false,
+    execution: None,
+    tool_calls: [],
+    call_id: "",
+    is_tool_event: false,
+    tool_name: "",
+    operation: "",
+    action: "",
+    dest_id: "",
+    dest_name: "",
+    metrics: None,
+    raw_json: "{}",
+  }
+}
+
+test "session_history: merge_history_records deduplicates 1000 records via O(1) Map in numeric order" {
+  let existing : Array[comma_protocol::HistoryRecord] = []
+  let incoming : Array[comma_protocol::HistoryRecord] = []
+  for i in 401..=1000 {
+    existing.push(make_test_history_record(i.to_string(), "assistant", "old-" + i.to_string()))
+  }
+  for i in 1..=600 {
+    incoming.push(make_test_history_record(i.to_string(), "assistant", "new-" + i.to_string()))
+  }
+  let merged = merge_history_records(existing, incoming)
+  debug_assert(merged.length() == 1000, "1000 unique records")
+  debug_assert(merged[0].id == "1", "first is 1")
+  debug_assert(merged[9].id == "10", "numeric sort 10")
+  debug_assert(merged[99].id == "100", "numeric sort 100")
+  debug_assert(merged[400].id == "401" && merged[400].summary == "new-401", "overlap replaced by incoming")
+  debug_assert(merged[600].id == "601" && merged[600].summary == "old-601", "existing preserved")
+  debug_assert(merged[999].id == "1000", "last is 1000")
+}
+
+test "session_history: decode_history_record extracts tool_calls, metrics, destination and raw_json" {
+  let raw = "{\"id\":\"12\",\"kind\":\"assistant\",\"timestamp_ms\":1720000001000,\"content\":{\"model\":\"claude-sonnet-4\",\"input_tokens\":12000,\"output_tokens\":450,\"cache_read_input_tokens\":9000,\"tool_calls\":[{\"id\":\"call_1\",\"name\":\"fs.read_file\",\"args\":{\"path\":\"src/app.pion\"}}]},\"execution\":{\"id\":\"ex1\",\"lane\":\"model\",\"started_at_ms\":1720000001000,\"first_token_at_ms\":1720000001420,\"observed_at_ms\":1720000002500,\"completed_at_ms\":1720000002500,\"duration_ms\":1500,\"live\":false}}"
+  let parsed = match json::parse(raw) {
+    Ok(v) => v
+    Err(_) => { debug_assert(false, "parse failed"); json::Json::Null }
+  }
+  let rec = match comma_protocol::decode_history_record(parsed, "$") {
+    Ok(r) => r
+    Err(e) => { debug_assert(false, e.message); make_test_history_record("0", "", "") }
+  }
+  debug_assert(rec.event_kind == "model", "event_kind model")
+  debug_assert(rec.tool_calls.length() == 1 && rec.tool_calls[0].id == "call_1", "tool_call extracted")
+  debug_assert(rec.tool_calls[0].name == "fs.read_file" && rec.tool_calls[0].operation == "src/app.pion", "tool_call op")
+  match rec.metrics {
+    Some(mt) => {
+      debug_assert(mt.model == "claude-sonnet-4", "model")
+      debug_assert(mt.input_tokens == Some(12000L) && mt.output_tokens == Some(450L), "tokens")
+      debug_assert(mt.cache_read_tokens == Some(9000L) && mt.ttft_ms == Some(420L), "cache & ttft")
+    }
+    None => debug_assert(false, "expected metrics")
+  }
+  debug_assert(rec.raw_json.contains("claude-sonnet-4"), "raw_json pretty printed")
+}
+
+test "session_history: live SSE stream updates records and closes on ClearSessionHistory" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_1", "s1", "u1", "lin@example.com")
+  h.start()
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadSessionHistory("g1", "c1", "p1", None)))
+  let stream_path = "/v1/comma/groups/g1/conversations/c1/participants/p1/history/events"
+  debug_assert(h.stream_open(stream_path), "opened live history SSE stream")
+  debug_assert(h.stream_accept(stream_path, 200, ""), "accepted live history SSE stream")
+  let frame_json = "{\"conversation_id\":\"c1\",\"participant_id\":\"p1\",\"records\":[{\"id\":\"20\",\"kind\":\"user\",\"input_text\":\"ping\",\"timestamp_ms\":1720000005000,\"content\":\"ping\"}],\"live_records\":[{\"id\":\"live_1\",\"kind\":\"assistant\",\"timestamp_ms\":1720000006000,\"content\":{\"model\":\"claude-sonnet-4\"},\"execution\":{\"id\":\"ex_live\",\"lane\":\"model\",\"started_at_ms\":1720000006000,\"observed_at_ms\":1720000007000,\"completed_at_ms\":null,\"duration_ms\":1000,\"live\":true}}],\"server_time_ms\":1720000007000,\"phase\":\"update\",\"checkpoint\":null}"
+  debug_assert(h.stream_push(stream_path, "event: history\ndata: " + frame_json + "\n\n"), "pushed history SSE frame")
+  match h.core.session_history() {
+    Some(view) => {
+      debug_assert(view.stream_status == "live", "stream live")
+      debug_assert(view.records.length() == 1 && view.records[0].id == "20", "record merged from SSE")
+      debug_assert(view.live_records.length() == 1 && view.live_records[0].live, "live_record applied")
+    }
+    None => debug_assert(false, "expected session history view")
+  }
+  let closed_before = h.closed_streams.length()
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::ClearSessionHistory))
+  debug_assert(h.closed_streams.length() > closed_before, "CloseStream emitted on ClearSessionHistory")
+  debug_assert(!h.stream_open(stream_path), "stream no longer open")
+  debug_assert(h.core.session_history().is_none(), "history cleared")
+}
+
+test "session_history P1-1: first HTTP page preserves earlier SSE update and buffered recent records" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_1", "s1", "u1", "lin@example.com")
+  h.start()
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadSessionHistory("g1", "c1", "p1", None)))
+  let stream_path = "/v1/comma/groups/g1/conversations/c1/participants/p1/history/events"
+  let page_path = "/v1/comma/groups/g1/conversations/c1/participants/p1/history?limit=50"
+  debug_assert(h.stream_accept(stream_path, 200, ""), "accepted stream")
+  // SSE update(51) + recent(52) + checkpoint(52) arrive BEFORE first HTTP page (1..50).
+  let upd = "{\"conversation_id\":\"c1\",\"participant_id\":\"p1\",\"records\":[{\"id\":\"51\",\"kind\":\"user\",\"input_text\":\"sse-51\",\"timestamp_ms\":1720000051000,\"content\":\"sse-51\"}],\"live_records\":[],\"server_time_ms\":1720000051000,\"phase\":\"update\",\"checkpoint\":null}"
+  let rec_ev = "{\"conversation_id\":\"c1\",\"participant_id\":\"p1\",\"records\":[{\"id\":\"52\",\"kind\":\"user\",\"input_text\":\"recent-52\",\"timestamp_ms\":1720000052000,\"content\":\"recent-52\"}],\"live_records\":[],\"server_time_ms\":1720000052000,\"phase\":\"recent\",\"checkpoint\":null}"
+  let chk = "{\"conversation_id\":\"c1\",\"participant_id\":\"p1\",\"records\":[],\"live_records\":[],\"server_time_ms\":1720000052000,\"phase\":\"checkpoint\",\"checkpoint\":\"52\"}"
+  debug_assert(h.stream_push(stream_path, "event: history\ndata: " + upd + "\n\nevent: history\ndata: " + rec_ev + "\n\nevent: history\ndata: " + chk + "\n\n"), "pushed early SSE frames")
+  // Now first HTTP page (49..50) arrives: must keep 51 and drain buffered recent 52.
+  let page_body = "{\"conversation_id\":\"c1\",\"participant_id\":\"p1\",\"records\":[{\"id\":\"49\",\"kind\":\"user\",\"input_text\":\"p49\",\"timestamp_ms\":1720000049000,\"content\":\"p49\"},{\"id\":\"50\",\"kind\":\"user\",\"input_text\":\"p50\",\"timestamp_ms\":1720000050000,\"content\":\"p50\"}],\"has_more\":true,\"next_before\":\"49\"}"
+  debug_assert(h.respond("GET", page_path, 200, page_body), "replied first HTTP page")
+  match h.core.session_history() {
+    Some(v) => {
+      debug_assert(v.records.length() == 4, "all 4 records (49,50,51,52) kept: " + v.records.length().to_string())
+      debug_assert(v.records[0].id == "49" && v.records[1].id == "50" && v.records[2].id == "51" && v.records[3].id == "52", "ordered 49..52")
+      debug_assert(v.has_more && v.next_before == Some("49"), "cursor preserved")
+    }
+    None => debug_assert(false, "expected history view")
+  }
+}
+
+test "session_history P1-2 & P1-4: paging during reconnect backoff keeps reconnect timer and preserves cursor on error" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_1", "s1", "u1", "lin@example.com")
+  h.start()
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadSessionHistory("g1", "c1", "p1", None)))
+  let stream_path = "/v1/comma/groups/g1/conversations/c1/participants/p1/history/events"
+  let page1_path = "/v1/comma/groups/g1/conversations/c1/participants/p1/history?limit=50"
+  let page1_body = "{\"conversation_id\":\"c1\",\"participant_id\":\"p1\",\"records\":[{\"id\":\"50\",\"kind\":\"user\",\"input_text\":\"p50\",\"timestamp_ms\":1720000050000,\"content\":\"p50\"}],\"has_more\":true,\"next_before\":\"50\"}"
+  debug_assert(h.respond("GET", page1_path, 200, page1_body), "page 1")
+  // Stream fails -> enters reconnect backoff timer (1000ms).
+  debug_assert(h.stream_accept(stream_path, 503, "{}"), "stream 503 triggers backoff")
+  match h.core.session_history() {
+    Some(v) => debug_assert(v.stream_status == "reconnecting", "reconnecting after 503")
+    None => debug_assert(false, "expected view")
+  }
+  // Load older page while in reconnect backoff, and have it fail with 500 -> cursor must be preserved!
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadSessionHistory("g1", "c1", "p1", Some("50"))))
+  let page2_path = "/v1/comma/groups/g1/conversations/c1/participants/p1/history?limit=50&before=50"
+  debug_assert(h.respond("GET", page2_path, 500, "{}"), "older page 500")
+  match h.core.session_history() {
+    Some(v) => {
+      debug_assert(v.has_more && v.next_before == Some("50"), "failed older page preserves next_before=50")
+      debug_assert(v.records.length() == 1 && v.records[0].id == "50", "existing records preserved")
+    }
+    None => debug_assert(false, "expected view")
+  }
+  // Advance clock by 1000ms: the single reconnect timer must NOT have been invalidated by paging!
+  h.advance(1000L)
+  debug_assert(h.stream_open(stream_path), "reconnect timer fired and reopened SSE stream")
+}
+
+test "session_history P2: long call_id preserved, ISO created_at parsed, and >16KB raw_json untruncated" {
+  let sb_id = StringBuilder::new()
+  sb_id.write_string("call_")
+  for _ in 0..<340 {
+    sb_id.write_string("a")
+  }
+  let long_id = sb_id.to_string() + "_tail99"
+  let sb_big = StringBuilder::new()
+  for _ in 0..<18000 {
+    sb_big.write_string("x")
+  }
+  let raw = "{\"id\":\"9\",\"kind\":\"tool\",\"created_at\":\"2026-07-04T01:02:03.456Z\",\"content\":{\"tool_call_id\":\"" + long_id + "\",\"tool_name\":\"fs.read_file\",\"blob\":\"" + sb_big.to_string() + "\",\"tail_marker\":\"END_OF_PAYLOAD_OK\"}}"
+  let parsed = match json::parse(raw) {
+    Ok(v) => v
+    Err(_) => { debug_assert(false, "parse failed"); json::Json::Null }
+  }
+  let rec = match comma_protocol::decode_history_record(parsed, "$") {
+    Ok(r) => r
+    Err(e) => { debug_assert(false, e.message); make_test_history_record("0", "", "") }
+  }
+  debug_assert(rec.call_id == long_id, "call_id >320 chars preserved intact")
+  debug_assert(rec.timestamp_ms == 1783126923456L, "ISO created_at parsed to exact epoch ms: " + rec.timestamp_ms.to_string())
+  debug_assert(rec.raw_json.contains("END_OF_PAYLOAD_OK"), "raw_json >16KB preserves tail field")
+}

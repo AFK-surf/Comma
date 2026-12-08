@@ -103,8 +103,8 @@ test.describe("onboarding window", () => {
         await expect.poll(() => onboardingWindowCount(app)).toBe(1);
 
         // The product under it stands down: its Search shortcut stays shut, and
-        // Home holds its hero back so nothing shows through the onboarding.
-        const hero = mainWindow.getByTestId("chat-empty");
+        // Home holds its surface back so nothing shows through the onboarding.
+        const hero = mainWindow.getByTestId("home-first-principles");
         await expect(hero).toHaveCSS("opacity", "0");
         await pressSearchShortcut(mainWindow);
         await mainWindow.waitForTimeout(300);
@@ -189,7 +189,11 @@ test.describe("onboarding window", () => {
           .poll(() => readCompletedUserIds(userDataPath))
           .toContain(sessionStub.userId);
         await expect(hero).toHaveCSS("opacity", "1");
-        await expect(homeComposer(mainWindow)).not.toBeFocused();
+        await expect(mainWindow.getByTestId("floating-router-window")).toHaveAttribute(
+          "data-open",
+          "false"
+        );
+        await expect(homeComposer(mainWindow)).toHaveCount(0);
         await pressSearchShortcut(mainWindow);
         await expect(
           mainWindow.getByRole("dialog", { name: "Search Comma" })

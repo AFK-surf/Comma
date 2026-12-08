@@ -183,7 +183,6 @@ pub fn ClipboardHost::pump(self : ClipboardHost) -> Unit {
 /// What a read found, taken: its files admitted onto the composer's message (attachments.pion), the rest said in a
 /// notice.
 pub fn ClipboardHost::take(self : ClipboardHost, said : ClipSaid) -> Unit {
-  let m = self.bridge.model
   if said.picture_problem == "too_large" && said.files.length() == 0 {
     self.refused = self.refused + 1
     notify(self.bridge, comma_app::en_zh("The copied picture is larger than 10 MB", "复制的图片超过 10 MB"), comma_app_state::NoticeTone::NoticeFailed)
@@ -193,16 +192,15 @@ pub fn ClipboardHost::take(self : ClipboardHost, said : ClipSaid) -> Unit {
   if files.length() == 0 {
     return
   }
-  let already = m.attachments_for(m.thread_now()).length()
-  let a = admit_files(already, files)
-  if a.taken.length() > 0 {
-    self.attached = self.attached + 1
-    self.bridge.picked(comma_app_state::PickFor::PickAttach, a.taken)
-  }
-  if a.refused.length() > 0 {
-    self.refused = self.refused + 1
-    notify(self.bridge, refusal_words(a.refused), comma_app_state::NoticeTone::NoticeFailed)
-  }
+  take_files(self.bridge, files, fn(any : Bool, refused : Array[Refusal]) {
+    if any {
+      self.attached = self.attached + 1
+    }
+    if refused.length() > 0 {
+      self.refused = self.refused + 1
+      notify(self.bridge, refusal_words(refused), comma_app_state::NoticeTone::NoticeFailed)
+    }
+  })
 }
 
 ///|

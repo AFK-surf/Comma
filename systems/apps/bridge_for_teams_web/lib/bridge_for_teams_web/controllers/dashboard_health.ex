@@ -57,11 +57,11 @@ defmodule BridgeForTeamsWeb.DashboardHealth do
   One page of the org audit trail, newest first, as `user` with `org_role`
   reads it (`SwarmGovernance.audit_scope/3`).
   """
-  def audit_page(org, user, cursor, org_role) do
+  def audit_page(org, user, cursor, org_role, action_prefix \\ nil) do
     page =
       Observability.page_audit_logs(
         org.id,
-        [limit: @audit_page_limit, after: cursor] ++
+        [limit: @audit_page_limit, after: cursor, action_prefix: action_prefix] ++
           SwarmGovernance.audit_scope(org, user.id, org_role)
       )
 

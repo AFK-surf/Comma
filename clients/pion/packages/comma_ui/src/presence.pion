@@ -5,7 +5,10 @@
 // at its end at once.
 
 import "comma_tokens"
+import "motion"
+import "paint"
 import "signals"
+import "ui"
 import "view"
 
 ///|
@@ -17,17 +20,31 @@ pub fn cause(f : () -> Unit) -> Unit {
 }
 
 ///|
+/// RightSidebar.tsx RIGHT_SIDEBAR_DEFAULT_WIDTH: what a double press on the divider goes back to.
+pub let side_panel_default_width : Double = 440.0
+
+///|
+/// RightSidebar.tsx RIGHT_SIDEBAR_MIN_WIDTH: what Home on the divider goes to.
+pub let side_panel_min_width : Double = 320.0
+
+///|
+/// RightSidebar.tsx RIGHT_SIDEBAR_MAX_WIDTH: what End on the divider goes to.
+pub let side_panel_max_width : Double = 720.0
+
+///|
 /// A panel at the trailing end of `row` while `open` holds, `width()` wide (RightSidebar.tsx's aside and its surface):
 /// its room in the row taken in one step, the panel itself (what `body` makes in it, its own ground) sliding in from
 /// the row's trailing edge over `--motion-duration-panel-enter` on surface-smooth-out, and out the same way over what
 /// the row holds while its room is given back at once (RightSidebar.tsx:277-278, right-sidebar-tabs.css: the aside
-/// takes its width in one step, the surface moves by transform). The row clips it.
+/// takes its width in one step, the surface moves by transform). The row clips it. `resize`: its divider, told how wide
+/// it is wanted (`panel_divider`); `tip` what the divider says by the pointer, in which layer.
 pub fn side_panel_node(
   row : view::View,
   open : () -> Bool,
   width : () -> Double,
   body : (view::View) -> Unit,
   resize? : (Double) -> Unit,
+  tip? : (Layer, () -> String),
 ) -> Unit {
   let ms = comma_tokens::ms_panel_enter
   // (its room in the row: there while it is open, given back as it closes)
@@ -39,7 +56,7 @@ pub fn side_panel_node(
   let _ = row.box(fn(holder : view::View) -> Unit {
     let _ = holder.over(view::Live::Is(true))
     holder.show(open, leave=ms, fn(s : view::View) -> Unit {
-      let e = opening(s, open, ms, ms, in_ease=comma_tokens::ease_surface_smooth_out, out_ease=comma_tokens::ease_surface_smooth_out)
+      let e = turning(s, open, ms, comma_tokens::ease_surface_smooth_out)
       let _ = s
       .over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0)))
       .width(view::Live::By(fn() { Some(width()) }))
@@ -47,53 +64,136 @@ pub fn side_panel_node(
       .points(view::Live::By(open))
       body(s)
     })
-    // (resize splitter centered directly over the panel's leading border inside `holder` so its entire 16px hit target
-    // stays within positive coordinates inside `holder` instead of clipping past the panel's left edge)
     match resize {
-      Some(on_resize) => {
-        let start : signals::Signal[(Double, Double)] = signals::signal((0.0, 0.0))
-        holder.show(open, fn(wrap : view::View) -> Unit {
-          let _ = wrap
-          .over(view::Live::Is(true))
-          .row(view::Live::Is(true))
-          .lies_along(view::Live::Is(view::Lies::End))
-          .points(view::Live::Is(false))
-          let _ = wrap.box(fn(h : view::View) -> Unit {
-            let _ = h
-            .width(view::Live::Is(Some(comma_tokens::space_xl)))
-            .shrink(view::Live::Is(0.0))
-            .cursor(view::Live::Is(Some(view::Cursor::ResizeX)))
-            let _ = h.on_drag(fn(d : view::Drag) {
-              match d.kind {
-                view::DragIs::Down => start.set((signals::untracked(width), d.wx))
-                view::DragIs::Moved | view::DragIs::Up => {
-                  let (w0, x0) = signals::untracked(fn() { start.get() })
-                  let want = w0 + (x0 - d.wx)
-                  on_resize(want)
-                  let actual = signals::untracked(width)
-                  if (actual - want).abs() > 0.5 {
-                    start.set((actual, d.wx))
-                  }
-                }
-                view::DragIs::Off => ()
-              }
-            })
-          })
-          let _ = wrap.box(fn(sp : view::View) -> Unit {
-            let _ = sp
-            .width(view::Live::By(fn() {
-              let rem = width() - comma_tokens::space_xl * 0.5
-              Some(if rem > 0.0 { rem } else { 0.0 })
-            }))
-            .shrink(view::Live::Is(0.0))
-            .points(view::Live::Is(false))
-          })
-        })
-      }
+      Some(on_resize) => holder.show(open, fn(wrap : view::View) -> Unit { panel_divider(wrap, width, on_resize, tip?=tip) })
       None => ()
     }
   })
 }
+
+// (how far in the panel is (0 out, 1 there): over `ms` on `ease` from rest; turned back on its way, on from the speed it
+// has then, slowed and back on a critically damped spring that is there in about `ms`: set off the other way at full
+// speed, it would jerk)
+fn turning(n : view::View, open : () -> Bool, ms : Double, ease : comma_tokens::Bezier) -> motion::NodeWay {
+  let e = motion::NodeWay::new(if signals::untracked(fn() { open() && ui::reduced_motion() }) { 1.0 } else { 0.0 })
+  n.reacts(open, fn(now : Bool) -> Unit {
+    let to = if now { 1.0 } else { 0.0 }
+    if ui::reduced_motion() {
+      e.go(n, to, motion::tween_to(duration=1.0, ease=curve(ease)))
+    } else if signals::untracked(fn() { e.goes(n) }) {
+      // (within a thousandth of the way after 9.2 / ω)
+      let w = 9.2 / (ms / 1000.0)
+      e.go(n, to, motion::spring(ratio=1.0, stiffness=w * w, threshold=0.001), marks_turn=true)
+    } else {
+      e.go(n, to, motion::tween_to(duration=ms, ease=curve(ease)))
+    }
+  })
+  e
+}
+
+// (the divider over the panel's leading edge (RightSidebar.tsx RightSidebarResizeHandle: `w-4`, 12 of it outside the
+// panel), laid out in the panel's own row so all of it takes the pointer. Dragged, the width goes with the pointer; at a
+// bound what it goes from follows the pointer, so the way back answers at once; a press alone changes nothing. A double
+// press goes back to 440; with the keys on it ← and → step by 16, Home and End go to the bounds. Its 1px line on the
+// edge shows while the pointer or the keys are on it or it is dragged (`.comma-chat-sidebar-resize-handle::after`: clear
+// at 10% and 90% of its height, fg-quinary-hover at its middle, 140ms ease))
+fn panel_divider(wrap : view::View, width : () -> Double, on_resize : (Double) -> Unit, tip? : (Layer, () -> String)) -> Unit {
+  let _ = wrap.over(view::Live::Is(true)).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).points(view::Live::Is(false))
+  let words = fn() -> String { match tip { Some((_, w)) => w(); None => "Resize" } }
+  let inside = comma_tokens::space_xs
+  let _ = wrap.box(fn(h : view::View) -> Unit {
+    // (how wide it was and where the pointer was as the drag last went from; whether it moved)
+    let from : signals::Ref[(Double, Double)] = signals::ref_new((0.0, 0.0))
+    let moved : signals::Ref[Bool] = signals::ref_new(false)
+    let _ = h
+    .width(view::Live::Is(Some(comma_tokens::space_xl)))
+    .shrink(view::Live::Is(0.0))
+    .cursor(view::Live::Is(Some(view::Cursor::ResizeX)))
+    .focusable(view::Live::Is(true))
+    // (`:focus-visible`: 2px border-brand, 2 in)
+    .edge(view::Live::By(fn() { if h.focus_shown() { (2.0, colors().border_brand) } else { (0.0, 0L) } }))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Separator, label=words(), value="\{width().round().to_int()}", range=(side_panel_min_width, width(), side_panel_max_width))) }))
+    let _ = h.on_drag(fn(d : view::Drag) {
+      match d.kind {
+        view::DragIs::Down => {
+          from.v = (signals::untracked(width), d.wx)
+          moved.v = false
+        }
+        view::DragIs::Moved | view::DragIs::Up => {
+          let (w0, x0) = from.v
+          if d.wx != x0 || moved.v {
+            moved.v = true
+            let want = w0 + (x0 - d.wx)
+            on_resize(want)
+            let actual = signals::untracked(width)
+            if (actual - want).abs() > 0.5 {
+              from.v = (actual, d.wx)
+            }
+          }
+          if d.kind == view::DragIs::Up {
+            if moved.v {
+              h.twice_forgot()
+            } else if h.twice(d) {
+              on_resize(side_panel_default_width)
+            }
+          }
+        }
+        view::DragIs::Off => ()
+      }
+    })
+    let _ = h.on_focused_key(fn(k : view::Key) -> Bool {
+      if k.mods != 0 {
+        return false
+      }
+      let w = signals::untracked(width)
+      // (RightSidebar.tsx handleResizeKeyDown: 16 a step)
+      let want = if k.code == ui::key_code_left {
+        w + divider_key_step
+      } else if k.code == ui::key_code_right {
+        w - divider_key_step
+      } else if k.code == ui::key_code_home {
+        side_panel_min_width
+      } else if k.code == ui::key_code_end {
+        side_panel_max_width
+      } else {
+        return false
+      }
+      on_resize(want)
+      true
+    })
+    let seen = eased_by(h, fn() { h.pointed() || h.pressed() || h.focus_shown() }, 140.0, css_ease)
+    let _ = h.box(fn(line : view::View) -> Unit {
+      let _ = line
+      .over(view::Live::Is(true), edges=(Some(comma_tokens::space_xl - inside - 0.5), Some(comma_tokens::radius_xl), None, Some(comma_tokens::radius_xl)))
+      .width(view::Live::Is(Some(1.0)))
+      .points(view::Live::Is(false))
+      .alpha(view::Live::By(fn() { seen.shown(h) }))
+      let part = fn(share : Double, ink : () -> Option[paint::LinearGradient]) {
+        let _ = line.box(fn(p : view::View) -> Unit { let _ = p.grow(view::Live::Is(share)).basis(view::Live::Is(Some(0.0))).gradient(view::Live::By(ink)) })
+      }
+      part(0.1, fn() { None })
+      part(0.4, fn() { let c = colors().fg_quinary_hover; Some(paint::linear_gradient(from=alpha(c, 0.0), to=c)) })
+      part(0.4, fn() { let c = colors().fg_quinary_hover; Some(paint::linear_gradient(from=c, to=alpha(c, 0.0))) })
+      part(0.1, fn() { None })
+    })
+    match tip {
+      Some((layer, w)) => pointer_tip_node(layer, h, w)
+      None => ()
+    }
+  })
+  let _ = wrap.box(fn(sp : view::View) -> Unit {
+    let _ = sp
+    .width(view::Live::By(fn() { let rem = width() - inside; Some(if rem > 0.0 { rem } else { 0.0 }) }))
+    .shrink(view::Live::Is(0.0))
+    .points(view::Live::Is(false))
+  })
+}
+
+// (RightSidebar.tsx handleResizeKeyDown's step)
+let divider_key_step : Double = 16.0
+
+// (CSS's `ease`)
+let css_ease : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 }
 
 ///|
 /// What a fold shows in `v` while `open` holds (the collapse content's look, styles.css `.collapse-content`): coming in

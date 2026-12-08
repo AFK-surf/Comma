@@ -1,8 +1,7 @@
 defmodule CommaWeb.ProactivePeriodicRetry do
   @moduledoc """
   Shared Oban failure disposition and backoff policy for periodic proactive
-  background workers (`MemberPortrait`, `MemberGlossary`, `OpenThreads`,
-  `ProactiveWebRadar`).
+  background workers (`MemberPortrait`, `MemberGlossary`, `OpenThreads`).
   """
 
   alias CommaWeb.{ProactiveCheck, ProactiveSourceError}

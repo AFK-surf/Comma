@@ -53,14 +53,14 @@ summary may name a carried result. -/
 def selectedRefs (source : Term) (windowMsgs : List Term) (copy : Bool) (known : List Term) :
     KernelM (List Term) := do
   let messageRefs ← windowMsgs.foldlM (fun acc message =>
-    return acc ++ (← refsInMessage message)) []
+    return (← refsInMessage message).reverse ++ acc) []
   let summary ← field source "summary"
   let summaryRefs := if !copy then [] else
     match summary with
     | .binary bytes => known.filter (fun ref =>
       match ref with | .binary needle => containsBytes bytes needle | _ => false)
     | _ => []
-  return uniq (messageRefs ++ summaryRefs)
+  return uniq (messageRefs.reverse ++ summaryRefs)
 
 /-- `carried_live_results/5`: records at or below the watermark that the fork still references. -/
 def carriedResults (source attrs compacted : Term) (windowMsgs : List Term) (copy : Bool) :
@@ -81,9 +81,9 @@ def carriedResults (source attrs compacted : Term) (windowMsgs : List Term) (cop
   let selectedSeqs ← records.foldlM (fun acc pair => do
     if !toolResultRecord pair.2 then return acc
     let ref ← recordRef pair.2
-    return if selected.any (· == ref) then acc ++ [pair.1] else acc) []
+    return if selected.any (· == ref) then pair.1 :: acc else acc) []
   let runtimeSeqs ← windowMsgs.mapM (fun message => alias message (a "result_seq") (b "result_seq"))
-  let referenced := legacySeqs ++ selectedSeqs ++ runtimeSeqs
+  let referenced := legacySeqs ++ selectedSeqs.reverse ++ runtimeSeqs
   let filtered ← referenced.filterM (fun seq => do
     return seq.isInteger && (← atMost seq compacted))
   return ((uniq filtered).map bySeq.get).filter Term.isMap

@@ -1,4 +1,5 @@
 import { Button } from "@comma/ui/components/Button";
+import { ExclamationTriangleIcon } from "@comma/ui/components/icons";
 import { ScrollArea } from "@comma/ui/components/scroll-area";
 import { useState } from "react";
 import type { BftOrgSchedules, BftOrgSchedulesPage } from "./api";
@@ -65,18 +66,18 @@ export function OrgSchedulesPage({ org }: { org: string }) {
           {data.unavailable.length > 0 || data.loops_unavailable.length > 0 ? (
             <div className="bft-sched-banners">
               {data.unavailable.length > 0 ? (
-                <p className="bft-sched-banner">
+                <Banner>
                   {t.unavailable(
                     data.unavailable.map((swarm) => swarm.name).join(", ")
                   )}
-                </p>
+                </Banner>
               ) : null}
               {data.loops_unavailable.length > 0 ? (
-                <p className="bft-sched-banner">
+                <Banner>
                   {t.loopsUnavailable(
                     data.loops_unavailable.map((swarm) => swarm.name).join(", ")
                   )}
-                </p>
+                </Banner>
               ) : null}
             </div>
           ) : null}
@@ -137,5 +138,15 @@ export function OrgSchedulesPage({ org }: { org: string }) {
         </ScrollArea>
       )}
     </div>
+  );
+}
+
+/** A warning above the table: what could not be read and is left out. */
+function Banner({ children }: { children: React.ReactNode }) {
+  return (
+    <p className="bft-sched-banner">
+      <ExclamationTriangleIcon aria-hidden="true" className="bft-sched-banner-icon" />
+      <span>{children}</span>
+    </p>
   );
 }

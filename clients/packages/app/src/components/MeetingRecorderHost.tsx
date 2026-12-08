@@ -12,6 +12,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { PersonalMeetingBotBar } from "./meetings/PersonalMeetingBotBar";
 import { usePersonalMeetings } from "./meetings/usePersonalMeetings";
 import { openTaskTarget } from "./tasks/openTaskTarget";
+import { useActiveWorkspace } from "./activeWorkspace";
 import { useMeetingRecorder } from "./useMeetingRecorder";
 import { useRecordingFileActions } from "./useRecordingFileActions";
 
@@ -23,6 +24,11 @@ export function MeetingRecorderHost({
   containment,
 }: { containment?: HTMLElement | null | undefined } = {}) {
   const { state, action, startManual, error } = useMeetingRecorder();
+  const activeWorkspaceInfo = useActiveWorkspace();
+  const activeWorkspace = activeWorkspaceInfo?.lost
+    ? null
+    : (activeWorkspaceInfo?.workspace ?? null);
+  const activeUsable = activeWorkspace !== null && activeWorkspace.status === undefined;
   const personalMeetings = usePersonalMeetings();
   const { showSaved } = useRecordingFileActions();
   const messages = useCommaMessages();
@@ -33,7 +39,7 @@ export function MeetingRecorderHost({
   useEffect(() => {
     const receipt = state.saved;
     if (!visible || !receipt) return;
-    const key = `${receipt.receiptId}:${receipt.summary ?? "saved"}:${receipt.summaryError ?? ""}`;
+    const key = `${receipt.receiptId}:${receipt.summary ?? "saved"}:${receipt.summaryError ?? ""}:${receipt.archive ?? ""}`;
     if (key === shownReceipt.current) return;
     shownReceipt.current = key;
     showSaved(
@@ -118,16 +124,38 @@ export function MeetingRecorderHost({
         })
       );
   }, [messages]);
+  const localActive = state.phase === "recording" || state.phase === "paused";
+  const uploadingSync = state.pendingSyncs?.find((item) => item.status === "uploading");
+  const failedSync = state.pendingSyncs?.find(
+    (item) => item.status === "error" && item.archive === undefined
+  );
+  const failedWorkspaceMismatch = Boolean(
+    failedSync &&
+    activeUsable &&
+    failedSync.workspaceId &&
+    failedSync.workspaceId !== activeWorkspace.id
+  );
   const retrySync = useCallback(() => {
-    void call("meetingRecorder.retryTaskSync", {}).catch(() =>
+    void call(
+      "meetingRecorder.retryTaskSync",
+      failedSync ? { occurrenceId: failedSync.occurrenceId } : {}
+    ).catch(() =>
       toast.error(messages.recording_summary_failed(), {
         id: "meeting-recorder-retry-sync",
       })
     );
-  }, [call, messages]);
-  const localActive = state.phase === "recording" || state.phase === "paused";
-  const uploadingSync = state.pendingSyncs?.find((item) => item.status === "uploading");
-  const failedSync = state.pendingSyncs?.find((item) => item.status === "error");
+  }, [call, failedSync, messages]);
+  const rebindRetrySync = useCallback(() => {
+    if (!failedSync) return;
+    void call("meetingRecorder.retryTaskSync", {
+      occurrenceId: failedSync.occurrenceId,
+      rebindToActive: true,
+    }).catch(() =>
+      toast.error(messages.recording_summary_failed(), {
+        id: "meeting-recorder-retry-sync",
+      })
+    );
+  }, [call, failedSync, messages]);
   const failedSyncKey = failedSync
     ? `${failedSync.occurrenceId}:${failedSync.error ?? ""}`
     : undefined;
@@ -149,11 +177,21 @@ export function MeetingRecorderHost({
     : localSaving
       ? "saving"
       : "error";
+  const failedSyncWorkspaceLabel =
+    failedSync && failedWorkspaceMismatch
+      ? failedSync.workspaceKind === "standard"
+        ? messages.workspace_personal_label()
+        : failedSync.workspaceName
+      : undefined;
+  const failedSyncIssue =
+    failedSync?.error && failedSyncWorkspaceLabel
+      ? `[${failedSyncWorkspaceLabel}] ${failedSync.error}`
+      : failedSync?.error;
   const localIssue = localActive
     ? (state.capture.reason ?? state.error)
     : state.phase === "error"
       ? (state.error ?? state.capture.reason)
-      : failedSync?.error;
+      : failedSyncIssue;
   return (
     <DraggableRecorder
       label={messages.ui_meeting_recorder_label()}
@@ -179,7 +217,18 @@ export function MeetingRecorderHost({
               void getNativeBridge().audioCapture.openPermissionSettings()
             }
             onOpenRecordingsFolder={openRecordingsFolder}
-            {...(showFailedSync ? { onRetry: retrySync } : {})}
+            {...(showFailedSync
+              ? {
+                  onRetry: retrySync,
+                  ...(failedWorkspaceMismatch
+                    ? {
+                        onRebindRetry: rebindRetrySync,
+                        rebindRetryLabel:
+                          messages.ui_meeting_recorder_block_retry_in_workspace(),
+                      }
+                    : {}),
+                }
+              : {})}
             onDismiss={() => {
               if (state.phase === "error") action("dismiss");
               else if (failedSyncKey) setDismissedSyncKey(failedSyncKey);

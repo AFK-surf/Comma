@@ -20,10 +20,12 @@ fn pcg_plugin(id : String, category : String, status : comma_app_state::PluginSt
     category,
     status,
     tools: [],
+    mcp_ids: [],
     skills: [],
     stations: false,
     tool_groups: false,
     locked: false,
+    credential: "",
   }
 }
 
@@ -292,18 +294,18 @@ test "Plugins P1-249: Add waits on its row, disabled with the loader turning, th
   t.run_shown(300.0)
   t.click(view::Role::Button, label=msg("plugins_uninstall"))
   t.run_shown(100.0)
-  debug_assert(fx.contains(comma_app_state::Effect::SetPlugin("in1", false)) && shows(t, msg("plugins_station_connected")), "asked, and still connected")
+  debug_assert(fx.contains(comma_app_state::Effect::SetPlugin("in1", false)) && t.query(view::Role::Button, label=msg("plugins_try_in_chat")) is Some(_), "asked, and still installed")
   pcg_fed(m, pcg_catalog(added=["a1"]), acting=[("in1", comma_app_state::PluginActivity::PluginUninstalling)])
   t.run_shown(200.0)
   let un = t.get(view::Role::Button, label=msg("plugins_uninstall"))
-  debug_assert(un.disabled && pcg_turn(t, un.rect).is_some() && shows(t, msg("plugins_station_connected")), "it waits with the loader")
+  debug_assert(un.disabled && pcg_turn(t, un.rect).is_some() && t.query(view::Role::Button, label=msg("plugins_try_in_chat")) is Some(_), "it waits with the loader")
   pcg_fed(m, pcg_catalog(added=["a1"], gone=["in1"]))
   t.run_shown(300.0)
   debug_assert(t.query(view::Role::Button, label=msg("plugins_uninstall")) is None && t.query(view::Role::Button, label=msg("plugins_add_to_comma")) is Some(_), "then it can be added")
   t.dispose()
 }
 
-test "Plugins P1-246: an install waiting on the browser stays in its category, said so, its Add at hand; done, it moves once" {
+test "Plugins P1-246: an install waiting on the browser stays in its category, its Add at hand; done, it moves once" {
   let (m, fx, t) = pcg_page(pcg_catalog())
   let waits : Array[comma_app_state::Plugin] = []
   for p in pcg_catalog() {
@@ -311,7 +313,8 @@ test "Plugins P1-246: an install waiting on the browser stays in its category, s
   }
   pcg_fed(m, waits, acting=[("a1", comma_app_state::PluginActivity::PluginAuthorizing)])
   t.run_shown(300.0)
-  debug_assert(pcg_rect(t, "a1").2 > 200.0 && shows(t, msg("plugins_personal_source_needs_authorization")), "a row that says what it waits on")
+  // (a row as React's PluginListItem is, with no state badge: P2-047)
+  debug_assert(pcg_rect(t, "a1").2 > 200.0 && !shows(t, msg("plugins_personal_source_needs_authorization")), "a row, no badge")
   match pcg_add(t, "a1") {
     Some((r, off)) => {
       debug_assert(!off, "its page can be opened again")

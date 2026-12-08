@@ -1,0 +1,534 @@
+// The previews of a file's bytes beyond plain text and pictures (FilePreviewContent.tsx's kinds): a JSON document
+// laid out with its nesting indented and highlighted (`JSON.stringify(value, null, 2)`), a Jupyter notebook's cells
+// (`.ipynb`: Markdown drawn, code highlighted under its `In [n]`, its text outputs under it) and what a ZIP archive
+// holds (each entry's path and size, its folders marked). Each is read once from the bytes the preview has, bounded:
+// a JSON nesting past 64 levels is not laid out, a notebook shows its first `notebook_cells_max` cells and an
+// archive its first `archive_rows_max` entries, the rest counted.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "ooxml_zip"
+import "ui"
+import "view"
+
+///|
+/// A JSON value as read: its numbers kept as written.
+pub enum JsonValue {
+  JNull
+  JBool(Bool)
+  JNum(String)
+  JStr(String)
+  JArr(Array[JsonValue])
+  JObj(Array[(String, JsonValue)])
+}
+
+// (where a read of `text` is; JSON's own nesting bound: past it nothing is laid out)
+struct JsonReader {
+  text : String
+  mut at : Int
+}
+
+let json_depth_max : Int = 64
+
+fn JsonReader::peek(self : JsonReader) -> Int {
+  if self.at < self.text.length() { self.text.code_unit_at(self.at) } else { -1 }
+}
+
+fn JsonReader::space(self : JsonReader) -> Unit {
+  while self.at < self.text.length() {
+    let c = self.text.code_unit_at(self.at)
+    if c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D {
+      self.at = self.at + 1
+    } else {
+      break
+    }
+  }
+}
+
+fn JsonReader::word(self : JsonReader, w : String) -> Bool {
+  if self.at + w.length() <= self.text.length() && self.text.slice(self.at, self.at + w.length()) == w {
+    self.at = self.at + w.length()
+    true
+  } else {
+    false
+  }
+}
+
+// (a code point as UTF-8)
+fn put_code_point(sb : StringBuilder, cp : Int) -> Unit {
+  if cp < 0x80 {
+    sb.write_byte(cp.to_byte())
+  } else if cp < 0x800 {
+    sb.write_byte((0xC0 | (cp >> 6)).to_byte())
+    sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  } else if cp < 0x10000 {
+    sb.write_byte((0xE0 | (cp >> 12)).to_byte())
+    sb.write_byte((0x80 | ((cp >> 6) & 0x3F)).to_byte())
+    sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  } else {
+    sb.write_byte((0xF0 | (cp >> 18)).to_byte())
+    sb.write_byte((0x80 | ((cp >> 12) & 0x3F)).to_byte())
+    sb.write_byte((0x80 | ((cp >> 6) & 0x3F)).to_byte())
+    sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  }
+}
+
+fn JsonReader::hex4(self : JsonReader) -> Option[Int] {
+  if self.at + 4 > self.text.length() {
+    return None
+  }
+  let mut v = 0
+  for k in 0..<4 {
+    let c = self.text.code_unit_at(self.at + k)
+    let d = if c >= 0x30 && c <= 0x39 { c - 0x30 } else if c >= 0x61 && c <= 0x66 { c - 0x61 + 10 } else if c >= 0x41 && c <= 0x46 { c - 0x41 + 10 } else { return None }
+    v = v * 16 + d
+  }
+  self.at = self.at + 4
+  Some(v)
+}
+
+// (a string, its opening quote at `at`)
+fn JsonReader::string(self : JsonReader) -> Option[String] {
+  self.at = self.at + 1
+  let sb = StringBuilder::new()
+  let mut run = self.at
+  while self.at < self.text.length() {
+    let c = self.text.code_unit_at(self.at)
+    if c == 0x22 {
+      sb.write_string(self.text.slice(run, self.at))
+      self.at = self.at + 1
+      return Some(sb.to_string())
+    }
+    if c != 0x5C {
+      self.at = self.at + 1
+      continue
+    }
+    sb.write_string(self.text.slice(run, self.at))
+    self.at = self.at + 1
+    let e = self.peek()
+    self.at = self.at + 1
+    match e {
+      0x22 => sb.write_string("\"")
+      0x5C => sb.write_string("\\")
+      0x2F => sb.write_string("/")
+      0x62 => sb.write_byte((0x08).to_byte())
+      0x66 => sb.write_byte((0x0C).to_byte())
+      0x6E => sb.write_string("\n")
+      0x72 => sb.write_string("\r")
+      0x74 => sb.write_string("\t")
+      0x75 => {
+        let hi = match self.hex4() { Some(v) => v; None => return None }
+        let mut cp = hi
+        // (a surrogate pair: one code point)
+        if hi >= 0xD800 && hi < 0xDC00 && self.word("\\u") {
+          match self.hex4() {
+            Some(lo) if lo >= 0xDC00 && lo < 0xE000 => cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+            _ => return None
+          }
+        }
+        put_code_point(sb, if cp >= 0xD800 && cp < 0xE000 { 0xFFFD } else { cp })
+      }
+      _ => return None
+    }
+    run = self.at
+  }
+  None
+}
+
+fn JsonReader::value(self : JsonReader, depth : Int) -> Option[JsonValue] {
+  self.space()
+  if depth > json_depth_max {
+    return None
+  }
+  let c = self.peek()
+  if c == 0x7B {
+    self.at = self.at + 1
+    let out : Array[(String, JsonValue)] = []
+    self.space()
+    if self.peek() == 0x7D {
+      self.at = self.at + 1
+      return Some(JsonValue::JObj(out))
+    }
+    while true {
+      self.space()
+      if self.peek() != 0x22 {
+        return None
+      }
+      let k = match self.string() { Some(s) => s; None => return None }
+      self.space()
+      if self.peek() != 0x3A {
+        return None
+      }
+      self.at = self.at + 1
+      let v = match self.value(depth + 1) { Some(v) => v; None => return None }
+      out.push((k, v))
+      self.space()
+      let d = self.peek()
+      self.at = self.at + 1
+      if d == 0x7D {
+        return Some(JsonValue::JObj(out))
+      }
+      if d != 0x2C {
+        return None
+      }
+    }
+    None
+  } else if c == 0x5B {
+    self.at = self.at + 1
+    let out : Array[JsonValue] = []
+    self.space()
+    if self.peek() == 0x5D {
+      self.at = self.at + 1
+      return Some(JsonValue::JArr(out))
+    }
+    while true {
+      let v = match self.value(depth + 1) { Some(v) => v; None => return None }
+      out.push(v)
+      self.space()
+      let d = self.peek()
+      self.at = self.at + 1
+      if d == 0x5D {
+        return Some(JsonValue::JArr(out))
+      }
+      if d != 0x2C {
+        return None
+      }
+    }
+    None
+  } else if c == 0x22 {
+    match self.string() { Some(s) => Some(JsonValue::JStr(s)); None => None }
+  } else if self.word("true") {
+    Some(JsonValue::JBool(true))
+  } else if self.word("false") {
+    Some(JsonValue::JBool(false))
+  } else if self.word("null") {
+    Some(JsonValue::JNull)
+  } else if c == 0x2D || (c >= 0x30 && c <= 0x39) {
+    let from = self.at
+    while self.at < self.text.length() {
+      let d = self.text.code_unit_at(self.at)
+      if (d >= 0x30 && d <= 0x39) || d == 0x2D || d == 0x2B || d == 0x2E || d == 0x65 || d == 0x45 {
+        self.at = self.at + 1
+      } else {
+        break
+      }
+    }
+    Some(JsonValue::JNum(self.text.slice(from, self.at)))
+  } else {
+    None
+  }
+}
+
+///|
+/// `text` read as one JSON document (space around it only); None where it is not one.
+pub fn json_read(text : String) -> Option[JsonValue] {
+  let r = JsonReader::{ text, at: 0 }
+  match r.value(0) {
+    Some(v) => {
+      r.space()
+      if r.at == text.length() { Some(v) } else { None }
+    }
+    None => None
+  }
+}
+
+fn json_quote(sb : StringBuilder, s : String) -> Unit {
+  sb.write_string("\"")
+  let mut run = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 0x22 || c == 0x5C || c < 0x20 {
+      sb.write_string(s.slice(run, i))
+      sb.write_string(match c {
+        0x22 => "\\\""
+        0x5C => "\\\\"
+        0x0A => "\\n"
+        0x0D => "\\r"
+        0x09 => "\\t"
+        0x08 => "\\b"
+        0x0C => "\\f"
+        _ => {
+          let hex = "0123456789abcdef"
+          "\\u00" + hex.slice(c >> 4, (c >> 4) + 1) + hex.slice(c & 15, (c & 15) + 1)
+        }
+      })
+      run = i + 1
+    }
+  }
+  sb.write_string(s.slice(run, s.length()))
+  sb.write_string("\"")
+}
+
+fn json_write(sb : StringBuilder, v : JsonValue, indent : Int) -> Unit {
+  let pad = fn(n : Int) {
+    for _ in 0..<n {
+      sb.write_string("  ")
+    }
+  }
+  match v {
+    JsonValue::JNull => sb.write_string("null")
+    JsonValue::JBool(b) => sb.write_string(if b { "true" } else { "false" })
+    JsonValue::JNum(n) => sb.write_string(n)
+    JsonValue::JStr(s) => json_quote(sb, s)
+    JsonValue::JArr(xs) =>
+      if xs.length() == 0 {
+        sb.write_string("[]")
+      } else {
+        sb.write_string("[\n")
+        for i, x in xs {
+          pad(indent + 1)
+          json_write(sb, x, indent + 1)
+          sb.write_string(if i + 1 < xs.length() { ",\n" } else { "\n" })
+        }
+        pad(indent)
+        sb.write_string("]")
+      }
+    JsonValue::JObj(kv) =>
+      if kv.length() == 0 {
+        sb.write_string("{}")
+      } else {
+        sb.write_string("{\n")
+        for i, p in kv {
+          pad(indent + 1)
+          json_quote(sb, p.0)
+          sb.write_string(": ")
+          json_write(sb, p.1, indent + 1)
+          sb.write_string(if i + 1 < kv.length() { ",\n" } else { "\n" })
+        }
+        pad(indent)
+        sb.write_string("}")
+      }
+  }
+}
+
+///|
+/// A JSON document laid out as `JSON.stringify(value, null, 2)` lays it out; None where `text` is not one.
+pub fn json_pretty(text : String) -> Option[String] {
+  match json_read(text) {
+    Some(v) => {
+      let sb = StringBuilder::new()
+      json_write(sb, v, 0)
+      Some(sb.to_string())
+    }
+    None => None
+  }
+}
+
+fn json_field(v : JsonValue, key : String) -> Option[JsonValue] {
+  match v {
+    JsonValue::JObj(kv) => {
+      for p in kv {
+        if p.0 == key {
+          return Some(p.1)
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+// (a notebook's text field: a string, or the strings it is made of)
+fn json_text(v : Option[JsonValue]) -> String {
+  match v {
+    Some(JsonValue::JStr(s)) => s
+    Some(JsonValue::JArr(xs)) => {
+      let sb = StringBuilder::new()
+      for x in xs {
+        match x {
+          JsonValue::JStr(s) => sb.write_string(s)
+          _ => ()
+        }
+      }
+      sb.to_string()
+    }
+    _ => ""
+  }
+}
+
+///|
+/// A notebook's cell: its kind ("markdown", "code", "raw"), its source, its run's number ("" never run) and its text
+/// outputs (a stream's text, a result's `text/plain`, an error's name and value).
+#derive(Eq, Debug)
+pub struct NotebookCell {
+  kind : String
+  source : String
+  count : String
+  outputs : Array[String]
+}
+
+///|
+/// The most cells a notebook's preview draws.
+pub let notebook_cells_max : Int = 300
+
+///|
+/// A Jupyter notebook's cells (nbformat 4: `cells`, each `cell_type`, `source`, `execution_count`, `outputs`) and its
+/// language (`metadata.kernelspec.language`, else `metadata.language_info.name`, else Python), at most
+/// `notebook_cells_max` cells and how many there are; None where `text` is not a notebook.
+pub fn notebook_read(text : String) -> Option[(Array[NotebookCell], Int, String)] {
+  let doc = match json_read(text) { Some(d) => d; None => return None }
+  let cells = match json_field(doc, "cells") { Some(JsonValue::JArr(xs)) => xs; _ => return None }
+  let meta = json_field(doc, "metadata")
+  let lang_of = fn(o : Option[JsonValue], k : String) -> String {
+    match o {
+      Some(x) => match json_field(x, k) { Some(JsonValue::JStr(s)) => s; _ => "" }
+      None => ""
+    }
+  }
+  let mut lang = match meta { Some(mm) => lang_of(json_field(mm, "kernelspec"), "language"); None => "" }
+  if lang == "" {
+    lang = match meta { Some(mm) => lang_of(json_field(mm, "language_info"), "name"); None => "" }
+  }
+  let out : Array[NotebookCell] = []
+  for c in cells {
+    if out.length() >= notebook_cells_max {
+      break
+    }
+    let kind = match json_field(c, "cell_type") { Some(JsonValue::JStr(s)) => s; _ => "raw" }
+    let count = match json_field(c, "execution_count") { Some(JsonValue::JNum(n)) => n; _ => "" }
+    let outputs : Array[String] = []
+    match json_field(c, "outputs") {
+      Some(JsonValue::JArr(os)) => {
+        for o in os {
+          let t = match json_field(o, "output_type") {
+            Some(JsonValue::JStr("stream")) => json_text(json_field(o, "text"))
+            Some(JsonValue::JStr("error")) => json_text(json_field(o, "ename")) + ": " + json_text(json_field(o, "evalue"))
+            _ => match json_field(o, "data") { Some(d) => json_text(json_field(d, "text/plain")); None => "" }
+          }
+          if t != "" {
+            outputs.push(t)
+          }
+        }
+      }
+      _ => ()
+    }
+    out.push(NotebookCell::{ kind, source: json_text(json_field(c, "source")), count, outputs })
+  }
+  Some((out, cells.length(), if lang == "" { "python" } else { lang }))
+}
+
+///|
+/// An archive's entry: its path, its size once taken out, whether it is a folder.
+#derive(Eq, Debug)
+pub struct ArchiveEntry {
+  path : String
+  size : Int64
+  folder : Bool
+}
+
+///|
+/// The most entries an archive's preview lists.
+pub let archive_rows_max : Int = 500
+
+///|
+/// What a ZIP archive holds, in its order (its central directory: nothing is taken out); None where `data` is not
+/// one.
+pub fn archive_read(data : Bytes) -> Option[Array[ArchiveEntry]] {
+  match ooxml_zip::ZipReader::open(data) {
+    Ok(z) => {
+      let out : Array[ArchiveEntry] = []
+      for e in z.entries() {
+        out.push(ArchiveEntry::{ path: e.name, size: e.uncompressed_size, folder: e.name.ends_with("/") })
+      }
+      Some(out)
+    }
+    Err(_) => None
+  }
+}
+
+// (what could not be read as its kind: said, the file's glyph over it)
+fn kind_unread(parent : view::View, words : String) -> Unit {
+  office_node(parent, OfficeDoc::OfficeUnread(words))
+}
+
+///|
+/// A notebook's cells in `parent` (its `text` read with `notebook_read`): a Markdown cell drawn as the chat draws
+/// Markdown, a code cell highlighted in the notebook's language under `In [n]` with its outputs under it, a raw cell
+/// as it is; where it is not a notebook, that said.
+pub fn notebook_node(parent : view::View, name : String, text : String) -> Unit {
+  match notebook_read(text) {
+    None => kind_unread(parent, msg("file_preview_failed"))
+    Some((cells, total, lang)) => {
+      let _ = parent.box(fn(nb : view::View) -> Unit {
+        let _ = nb.gap(view::Live::Is(comma_tokens::space_lg)).says(view::Live::Is(Some(view::said(view::Role::Group, label="notebook:" + name))))
+        for c in cells {
+          let cell = c
+          nb.box(fn(cv : view::View) -> Unit {
+            let _ = cv.gap(view::Live::Is(comma_tokens::space_xs))
+            if cell.kind == "markdown" {
+              let _ = ui::words_picked(cv)
+              let _ = comma_ui::markdown_block_node(cv, cell.source, loc=locale())
+            } else if cell.kind == "code" {
+              let _ = words_node(cv, fn() { "In [" + (if cell.count == "" { " " } else { cell.count }) + "]" }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+              let _ = code_block_node(cv, lang, cell.source, corner=comma_tokens::radius_lg, collapsible=false)
+              for o in cell.outputs {
+                let words = o
+                let _ = ui::words_picked(cv)
+                let _ = words_node(cv, fn() { words }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true)
+              }
+            } else {
+              let _ = words_node(cv, fn() { cell.source }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+            }
+          })
+        }
+        if total > cells.length() {
+          let _ = words_node(nb, fn() { en_zh("\{total - cells.length()} more cells not shown", "还有 \{total - cells.length()} 个单元格未显示") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+        }
+      })
+    }
+  }
+}
+
+///|
+/// What a ZIP archive holds in `parent`: how many entries and their size, then a row each (its folder's or file's
+/// glyph, its path, its size), the first `archive_rows_max`; where it is not an archive, that said.
+pub fn archive_node(parent : view::View, name : String, data : Bytes) -> Unit {
+  match archive_read(data) {
+    None => kind_unread(parent, msg("file_preview_failed"))
+    Some(entries) => {
+      let _ = parent.box(fn(ar : view::View) -> Unit {
+        let _ = ar.gap(view::Live::Is(comma_tokens::space_xxs)).says(view::Live::Is(Some(view::said(view::Role::List, label="archive:" + name))))
+        let mut files = 0
+        let mut total = 0L
+        for e in entries {
+          if !e.folder {
+            files += 1
+            total = total + e.size
+          }
+        }
+        let head = en_zh("\{files} files · ", "\{files} 个文件 · ") + comma_app_state::drive_size_label(total)
+        let _ = ar.box(fn(h : view::View) -> Unit {
+          let _ = h.padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_sm)))
+          let _ = words_node(h, fn() { head }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+        })
+        let mut i = 0
+        for e in entries {
+          if i >= archive_rows_max {
+            break
+          }
+          i += 1
+          let entry = e
+          ar.box(fn(r : view::View) -> Unit {
+            let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_xs))).says(view::Live::Is(Some(view::said(view::Role::ListItem, label=entry.path))))
+            if entry.folder {
+              let _ = comma_ui::icon_node(r, ic("Folder1Icon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary })
+            } else {
+              let _ = file_type_icon_node(r, entry.path, size=comma_tokens::space_xl)
+            }
+            let _ = r.box(fn(w : view::View) -> Unit {
+              let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let _ = words_node(w, fn() { entry.path }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, max_lines=1)
+            })
+            if !entry.folder {
+              let _ = words_node(r, fn() { comma_app_state::drive_size_label(entry.size) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary })
+            }
+          })
+        }
+        if entries.length() > archive_rows_max {
+          let _ = words_node(ar, fn() { en_zh("\{entries.length() - archive_rows_max} more not shown", "还有 \{entries.length() - archive_rows_max} 项未显示") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+        }
+      })
+    }
+  }
+}

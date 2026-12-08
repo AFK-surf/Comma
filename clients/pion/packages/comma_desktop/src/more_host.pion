@@ -11,6 +11,7 @@ import "comma_app_state"
 import "comma_bridge"
 import "comma_core"
 import "comma_host"
+import "comma_protocol"
 import "hostapi"
 import "signals"
 import "ui"
@@ -22,6 +23,23 @@ pub let GRAB_FRAMES_MAX : Int = 120
 ///|
 /// How many frames a Drive file's save is waited for before showing it in its folder is given up (about 10 s).
 pub let REVEAL_FRAMES_MAX : Int = 600
+
+struct MeetingUpload {
+  id : String
+  key : String
+  sgen : Int
+  ws : String
+  ws_kind : String
+  local_path : String
+  bytes : ImmArray[Byte]
+  mut is_current : Bool
+}
+
+struct PendingSyncEntry {
+  item : comma_app_state::MeetingPendingSync
+  sgen : Int
+  bytes : ImmArray[Byte]
+}
 
 ///|
 /// The host's side of the pages' asks: what it waits on.
@@ -39,14 +57,15 @@ pub struct MoreHost {
   mut grabs : Int
   // A meeting recorded on the microphone (its end told by the audio host as it comes, never looked for each frame),
   // whether it was stopped and its local WAV is waited for, the session generation and workspace it started under,
-  // an in-flight cloud upload (key, session gen, workspace, local path, wav bytes), and a retained failed recording
-  // for offline retry (session gen, workspace, local path, wav bytes).
+  // independent in-flight Drive uploads, and retained pending/failed syncs for Settings › Meeting recovery (isolated by session).
   mut meeting : Bool
   mut stopping : Bool
   mut meeting_session : Int
   mut meeting_workspace : String
-  mut meeting_upload : Option[(String, Int, String, String, ImmArray[Byte])]
+  meeting_uploads : Array[MeetingUpload]
   mut failed_meeting : Option[(Int, String, String, ImmArray[Byte])]
+  mut pending_session : Int
+  pending_syncs : Array[PendingSyncEntry]
   mut meeting_upload_seq : Int
   mut hooked : Bool
   mut idle_hooked : Bool
@@ -56,7 +75,30 @@ pub struct MoreHost {
 /// The host's side for `bridge` (`grab` the browser's picture, `reveal` a path in the file manager, `open_window` a
 /// Drive file in a window of its own).
 pub fn MoreHost::new(bridge : comma_bridge::Bridge, desk? : DeskHost, audio? : AudioHost, open_window~ : (String) -> Bool = fn(_id : String) { false }, grab~ : () -> Option[Bytes] = grab_browser, reveal~ : (String) -> Bool = hostapi::reveal_file) -> MoreHost {
-  MoreHost::{ bridge, desk, audio, open_window, grab, reveal, reveals: [], grab_for: None, grabs: 0, meeting: false, stopping: false, meeting_session: -1, meeting_workspace: "", meeting_upload: None, failed_meeting: None, meeting_upload_seq: 0, hooked: false, idle_hooked: false }
+  MoreHost::{ bridge, desk, audio, open_window, grab, reveal, reveals: [], grab_for: None, grabs: 0, meeting: false, stopping: false, meeting_session: -1, meeting_workspace: "", meeting_uploads: [], failed_meeting: None, pending_session: -1, pending_syncs: [], meeting_upload_seq: 0, hooked: false, idle_hooked: false }
+}
+
+///|
+/// Starts a manual meeting recording directly (application menu / tray / settings entry).
+pub fn MoreHost::start_manual(self : MoreHost) -> Unit {
+  self.check_session_isolation()
+  let now = signals::untracked(fn() { self.bridge.model.clock.get() })
+  self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(now)))
+}
+
+///|
+/// Clears any retained pending/failed meeting syncs if the account session changed or signed out.
+pub fn MoreHost::check_session_isolation(self : MoreHost) -> Unit {
+  let cur = self.session_gen()
+  if self.pending_session >= 0 && (cur < 0 || cur != self.pending_session) {
+    self.pending_syncs.clear()
+    self.failed_meeting = None
+    self.meeting_uploads.clear()
+    self.pending_session = cur
+    self.sync_pending_feed()
+  } else if self.pending_session < 0 && cur >= 0 {
+    self.pending_session = cur
+  }
 }
 
 fn MoreHost::session_gen(self : MoreHost) -> Int {
@@ -94,6 +136,7 @@ fn MoreHost::last_transfer(self : MoreHost) -> Int {
 ///|
 /// A page's ask of the desktop host carried out.
 pub fn MoreHost::effect(self : MoreHost, c : comma_app_state::MoreCmd) -> Unit {
+  self.check_session_isolation()
   match c {
     comma_app_state::MoreCmd::OpenWindow(id) =>
       if !(self.open_window)(id) {
@@ -146,12 +189,15 @@ pub fn MoreHost::effect(self : MoreHost, c : comma_app_state::MoreCmd) -> Unit {
         self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("Comma was reset", "Comma 已重置"), "", comma_app_state::NoticeTone::NoticeDone)))
       }
     comma_app_state::MoreCmd::RecordMeeting => {
-      // Starting a new recording always discards any retained failure from a prior recording or session.
+      // Starting a new recording discards any retained card-level failure, while letting prior background uploads finish
+      // independently without hijacking the new recording's card.
       self.failed_meeting = None
-      self.meeting_upload = None
+      for up in self.meeting_uploads {
+        up.is_current = false
+      }
       match self.audio {
-        Some(a) =>
-          if a.start(dictation=false) {
+        Some(a) => {
+          if a.start(device=a.selected_mic, dictation=false) {
             self.meeting = true
             self.stopping = false
             self.meeting_session = self.session_gen()
@@ -163,6 +209,7 @@ pub fn MoreHost::effect(self : MoreHost, c : comma_app_state::MoreCmd) -> Unit {
           } else {
             self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("microphone")))
           }
+        }
         None => self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("microphone")))
       }
     }
@@ -209,15 +256,73 @@ pub fn MoreHost::effect(self : MoreHost, c : comma_app_state::MoreCmd) -> Unit {
       self.stopping = false
       self.meeting_session = -1
       self.meeting_workspace = ""
-      self.meeting_upload = None
+      for up in self.meeting_uploads {
+        up.is_current = false
+      }
       self.failed_meeting = None
     }
+    comma_app_state::MoreCmd::OpenRecordingsFolder =>
+      match self.audio {
+        Some(a) => {
+          self.act(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingFolderOpening(true)))
+          a.repair_recordings(notify=true)
+          if !(self.reveal)(a.dir) {
+            self.act(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingFolderOpening(false)))
+            self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("settings_meeting_recovery_folder_failed"), "", comma_app_state::NoticeTone::NoticeFailed)))
+          }
+        }
+        None => {
+          self.act(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingFolderOpening(false)))
+          self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("settings_meeting_recovery_folder_failed"), "", comma_app_state::NoticeTone::NoticeFailed)))
+        }
+      }
+    comma_app_state::MoreCmd::RetryPendingSync(id, rebind) => self.retry_pending_sync(id, rebind)
+    comma_app_state::MoreCmd::DiscardPendingSync(id) => self.discard_pending_sync(id)
+    comma_app_state::MoreCmd::ListMeetingMics =>
+      match self.audio {
+        Some(a) => a.list_devices()
+        None => ()
+      }
+    comma_app_state::MoreCmd::SelectMeetingMic(id) =>
+      match self.audio {
+        Some(a) => a.select_mic(id)
+        None => ()
+      }
     comma_app_state::MoreCmd::RevealPath(path) =>
       if !(self.reveal)(path) {
         self.say("The recording could not be shown in its folder", "无法在文件夹中显示该录音")
       }
+    // (a skill's Markdown saved to Downloads, then opened by the system or shown in its folder: fileDownloads.ts
+    // `saveFileAndShow`; one the system did not save says so)
+    comma_app_state::MoreCmd::SaveSkillMarkdown(name, text, reveal) =>
+      keep_download(name, text.to_bytes(), fn(r : Result[String, String]) {
+        match r {
+          Ok(path) => {
+            let shown = path != "" && (if reveal { (self.reveal)(path) } else { hostapi::open_url(file_url(path)) })
+            if !shown {
+              self.say("The file was saved to Downloads but could not be shown", "文件已保存到“下载”，但无法显示")
+            }
+          }
+          Err(why) => self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(why, "", comma_app_state::NoticeTone::NoticeFailed)))
+        }
+      })
     _ => ()
   }
+}
+
+///|
+/// A path on this device as a `file:` URL the system opens (each part percent-encoded; a Windows drive's `\` as `/`).
+pub fn file_url(path : String) -> String {
+  let parts : Array[String] = []
+  for seg in path.split("/") {
+    for p in seg.to_string().split("\\") {
+      let x = p.to_string()
+      // (a Windows drive, `C:`, stays as it is)
+      parts.push(if x.length() == 2 && x.code_unit_at(1) == 0x3A { x } else { comma_protocol::enc(x) })
+    }
+  }
+  let joined = parts.join("/")
+  if joined.starts_with("/") { "file://" + joined } else { "file:///" + joined }
 }
 
 // (checked before each frame while something waits)
@@ -236,12 +341,13 @@ fn MoreHost::follow(self : MoreHost) -> Unit {
 ///|
 /// Whether the host looks each frame (a picture, a reveal, a stopped meeting's file); a meeting under way does not count.
 pub fn MoreHost::waits(self : MoreHost) -> Bool {
-  self.grab_for != None || self.reveals.length() > 0 || self.stopping || self.meeting_upload != None
+  self.grab_for != None || self.reveals.length() > 0 || self.stopping || self.meeting_uploads.length() > 0
 }
 
 ///|
 /// One look at what the host waits on.
 pub fn MoreHost::tick(self : MoreHost) -> Unit {
+  self.check_session_isolation()
   self.tick_grab()
   self.tick_reveals()
   self.tick_meeting()
@@ -330,23 +436,133 @@ fn base_name(path : String) -> String {
   if name == "" { "meeting-recording.wav" } else { name }
 }
 
-fn MoreHost::start_meeting_upload(self : MoreHost, sgen : Int, ws : String, local_path : String, bytes : ImmArray[Byte]) -> Unit {
+fn MoreHost::sync_pending_feed(self : MoreHost) -> Unit {
+  let items : Array[comma_app_state::MeetingPendingSync] = []
+  for e in self.pending_syncs {
+    items.push(e.item)
+  }
+  self.act(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingPendingSyncs(items)))
+}
+
+fn MoreHost::upsert_pending(self : MoreHost, entry : PendingSyncEntry) -> Unit {
+  let mut replaced = false
+  for i in 0..<self.pending_syncs.length() {
+    if self.pending_syncs[i].item.id == entry.item.id {
+      self.pending_syncs[i] = entry
+      replaced = true
+      break
+    }
+  }
+  if !replaced {
+    self.pending_syncs.push(entry)
+  }
+  self.sync_pending_feed()
+}
+
+fn MoreHost::remove_pending(self : MoreHost, id : String) -> Unit {
+  let kept : Array[PendingSyncEntry] = []
+  for e in self.pending_syncs {
+    if e.item.id != id {
+      kept.push(e)
+    }
+  }
+  self.pending_syncs.clear()
+  for e in kept {
+    self.pending_syncs.push(e)
+  }
+  self.sync_pending_feed()
+}
+
+fn MoreHost::retry_pending_sync(self : MoreHost, id : String, rebind : Bool) -> Unit {
+  self.check_session_isolation()
+  let mut found : Option[PendingSyncEntry] = None
+  for e in self.pending_syncs {
+    if e.item.id == id {
+      found = Some(e)
+      break
+    }
+  }
+  match found {
+    Some(entry) => {
+      let cur = self.session_gen()
+      if entry.sgen < 0 || cur != entry.sgen || entry.bytes.length() == 0 {
+        return
+      }
+      let ws = if rebind { self.bridge.ports.core.current_workspace().unwrap_or(entry.item.workspace_id) } else { entry.item.workspace_id }
+      // Queue retries from Settings › Meeting run in the background and never hijack the active recorder card.
+      self.start_meeting_upload(entry.sgen, ws, entry.item.local_path, entry.bytes, existing_id=entry.item.id, is_current=false)
+    }
+    None => ()
+  }
+}
+
+fn MoreHost::discard_pending_sync(self : MoreHost, id : String) -> Unit {
+  self.remove_pending(id)
+}
+
+fn MoreHost::start_meeting_upload(self : MoreHost, sgen : Int, ws : String, local_path : String, bytes : ImmArray[Byte], existing_id~ : String = "", is_current~ : Bool = true) -> Unit {
+  self.check_session_isolation()
   if sgen < 0 || self.session_gen() != sgen {
-    self.meeting_upload = None
-    self.failed_meeting = None
+    if is_current {
+      self.failed_meeting = None
+    }
     return
   }
-  self.act(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingLocalPath(local_path)))
+  self.pending_session = sgen
+  if is_current {
+    self.act(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingLocalPath(local_path)))
+  }
   if bytes.length() == 0 {
     // (recording exceeded GROUP_UPLOAD_MAX or had no bytes; keep the local WAV on disk and do not offer retry)
-    self.failed_meeting = None
-    self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("too_large")))
+    if is_current {
+      self.failed_meeting = None
+      self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("too_large")))
+    }
     return
   }
   self.meeting_upload_seq = self.meeting_upload_seq + 1
   let key = "meeting-rec-" + self.meeting_upload_seq.to_string()
+  let id = if existing_id != "" { existing_id } else { key }
   let name = base_name(local_path)
-  self.meeting_upload = Some((key, sgen, ws, local_path, bytes))
+  let ws_kind = if ws == "" { "" } else if signals::untracked(fn() { self.bridge.model.workspace_team.get() }) { "team" } else { "personal" }
+  if is_current {
+    for up in self.meeting_uploads {
+      up.is_current = false
+    }
+  }
+  // Replace any prior in-flight entry for the same queue item id, keeping all other concurrent uploads intact.
+  let mut replaced = false
+  let entry = MeetingUpload::{ id, key, sgen, ws, ws_kind, local_path, bytes, is_current }
+  for i in 0..<self.meeting_uploads.length() {
+    if self.meeting_uploads[i].id == id {
+      self.meeting_uploads[i] = entry
+      replaced = true
+      break
+    }
+  }
+  if !replaced {
+    self.meeting_uploads.push(entry)
+  }
+  self.upsert_pending(PendingSyncEntry::{
+    item: comma_app_state::MeetingPendingSync::{
+      id,
+      title: name,
+      file_name: name,
+      local_path,
+      cloud_path: "",
+      workspace_id: ws,
+      workspace_name: ws,
+      workspace_kind: ws_kind,
+      status: "uploading",
+      archive: "",
+      error: "",
+      uploaded_parts: 0,
+      total_parts: 0,
+      task_id: "",
+    },
+    sgen,
+    bytes,
+  })
   if ws != "" {
     (self.bridge.ports.dispatch)(comma_core::CoreCmd::UploadGroupFileIn(key, ws, name, bytes))
   } else {
@@ -354,45 +570,78 @@ fn MoreHost::start_meeting_upload(self : MoreHost, sgen : Int, ws : String, loca
   }
   // (poll synchronously in case core refused immediately, e.g., signed_out / no_workspace / too_large)
   self.poll_meeting_upload()
-  if self.meeting_upload != None {
+  if self.meeting_uploads.length() > 0 {
     self.follow()
     hostapi::request_frame()
   }
 }
 
 fn MoreHost::poll_meeting_upload(self : MoreHost) -> Unit {
-  match self.meeting_upload {
-    None => ()
-    Some((key, sgen, ws, local_path, bytes)) => {
-      if sgen < 0 || self.session_gen() != sgen {
-        self.meeting_upload = None
+  if self.meeting_uploads.length() == 0 {
+    return
+  }
+  let cur_sgen = self.session_gen()
+  let remaining : Array[MeetingUpload] = []
+  let active = self.meeting_uploads.copy()
+  self.meeting_uploads.clear()
+  for up in active {
+    if up.sgen < 0 || cur_sgen != up.sgen {
+      if up.is_current {
         self.failed_meeting = None
-        return
       }
-      match self.bridge.ports.core.group_upload(key) {
-        Some(comma_core::GroupUpload::Uploaded(cloud_path)) => {
-          self.meeting_upload = None
+      continue
+    }
+    match self.bridge.ports.core.group_upload(up.key) {
+      Some(comma_core::GroupUpload::Uploaded(cloud_path)) => {
+        self.remove_pending(up.id)
+        if up.is_current {
           self.failed_meeting = None
           self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("Recording saved", "录音已保存"), "", comma_app_state::NoticeTone::NoticeDone)))
           self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Uploaded(cloud_path)))
         }
-        Some(comma_core::GroupUpload::UploadFailed(why)) => {
-          self.meeting_upload = None
-          if why != "too_large" && bytes.length() > 0 {
-            self.failed_meeting = Some((sgen, ws, local_path, bytes))
+      }
+      Some(comma_core::GroupUpload::UploadFailed(why)) => {
+        if up.is_current {
+          if why != "too_large" && up.bytes.length() > 0 {
+            self.failed_meeting = Some((up.sgen, up.ws, up.local_path, up.bytes))
           } else {
             self.failed_meeting = None
           }
+        }
+        let name = base_name(up.local_path)
+        self.upsert_pending(PendingSyncEntry::{
+          item: comma_app_state::MeetingPendingSync::{
+            id: up.id,
+            title: name,
+            file_name: name,
+            local_path: up.local_path,
+            cloud_path: "",
+            workspace_id: up.ws,
+            workspace_name: up.ws,
+            workspace_kind: up.ws_kind,
+            status: "error",
+            archive: "",
+            error: why,
+            uploaded_parts: 0,
+            total_parts: 0,
+            task_id: "",
+          },
+          sgen: up.sgen,
+          bytes: up.bytes,
+        })
+        if up.is_current {
           self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError(why)))
         }
-        Some(comma_core::GroupUpload::Uploading) => ()
-        // Upload table entry disappeared (e.g. sign-out or reset): terminate wait instead of looping forever.
-        None => {
-          self.meeting_upload = None
+      }
+      Some(comma_core::GroupUpload::Uploading) => remaining.push(up)
+      None =>
+        if up.is_current {
           self.failed_meeting = None
         }
-      }
     }
+  }
+  for up in remaining {
+    self.meeting_uploads.push(up)
   }
 }
 
@@ -411,7 +660,7 @@ fn MoreHost::tick_meeting(self : MoreHost) -> Unit {
       self.stopping = false
       self.meeting_session = -1
       self.meeting_workspace = ""
-      self.meeting_upload = None
+      self.meeting_uploads.clear()
       self.failed_meeting = None
       return
     }

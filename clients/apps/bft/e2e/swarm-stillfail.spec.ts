@@ -29,6 +29,10 @@ const byStation: Record<string, ReturnType<typeof usage>[]> = {
   dev_sf2: [usage("wu@example.com", 12, 1.25)],
 };
 
+// The usage section's workspace picker (the Tasks section has its own).
+const usagePicker = (page: Page) =>
+  page.getByRole("region", { name: /Usage by person/ }).getByRole("button");
+
 async function open(page: Page, role = "admin", initial = [hypershell, design]) {
   // The swarm's stations as the server holds them: a disconnect removes one.
   const stations = [...initial];
@@ -57,41 +61,40 @@ async function open(page: Page, role = "admin", initial = [hypershell, design]) 
   });
   await page.goto(base);
   await expect(
-    page.getByRole("cell", { name: "Hypershell · Tokyo", exact: true })
+    page.getByText("Hypershell · Tokyo", { exact: true }).first()
   ).toBeVisible();
   return requests;
 }
 
-test("an admin disconnects one still.fail workspace and keeps the others", async ({
+test("a swarm with two workspaces from before disconnects one and keeps the other", async ({
   page,
 }) => {
   const requests = await open(page);
   // Its usage is the one shown when it goes.
-  await page.getByRole("button", { name: "Workspace" }).click();
+  await usagePicker(page).click();
   await page.getByRole("option", { name: "Design · Office Mac" }).click();
   await expect(page.getByRole("table").nth(1)).not.toContainText("lin@example.com");
 
   await page.getByRole("button", { name: "Disconnect Design · Office Mac" }).click();
   const dialog = page.getByRole("dialog");
-  await expect(dialog).toContainText("The other stations stay connected.");
+  await expect(dialog).toContainText("Design · Office Mac stops taking");
   await dialog.getByRole("button", { name: "Disconnect" }).click();
+  await expect(dialog).toHaveCount(0);
 
-  await expect(
-    page.getByText("The still.fail station was disconnected.")
-  ).toBeVisible();
   const removed = requests.filter((request) => request.method === "DELETE");
   expect(removed.map((request) => [request.path, request.csrf])).toEqual([
     [`${api}/stations/dev_sf2`, csrf],
   ]);
 
-  // The page is read again: one workspace left, so no picker and no "Remove all",
-  // and the usage is that workspace's.
+  // The page is read again: one workspace left, so its card instead of the
+  // station list, no picker and no "Remove all", and the usage is its own.
+  await expect(page.getByRole("region", { name: "Stations" })).toHaveCount(0);
   await expect(
-    page.getByRole("cell", { name: "Design · Office Mac", exact: true })
-  ).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Workspace" })).toHaveCount(0);
+    page.getByRole("region", { name: "Monoid" }).getByText("Hypershell · Tokyo")
+  ).toBeVisible();
+  await expect(usagePicker(page)).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Remove all" })).toHaveCount(0);
-  const left = page.getByRole("table").nth(1);
+  const left = page.getByRole("table");
   await expect(left).toContainText("lin@example.com");
   await expect(left).not.toContainText("wu@example.com");
 });
@@ -102,7 +105,7 @@ test("usage shows every workspace, or the one picked", async ({ page }) => {
   await expect(table).toContainText("lin@example.com");
   await expect(table).toContainText("wu@example.com");
 
-  await page.getByRole("button", { name: "Workspace" }).click();
+  await usagePicker(page).click();
   await page.getByRole("option", { name: "Design · Office Mac" }).click();
 
   await expect(table).toContainText("wu@example.com");
@@ -112,10 +115,10 @@ test("usage shows every workspace, or the one picked", async ({ page }) => {
   );
 });
 
-test("a member sees the workspaces without disconnecting; one workspace needs no picker", async ({
+test("a member sees the workspace without disconnecting; one workspace needs no picker", async ({
   page,
 }) => {
   await open(page, "member", [hypershell]);
   await expect(page.getByRole("button", { name: /^Disconnect/ })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Workspace" })).toHaveCount(0);
+  await expect(usagePicker(page)).toHaveCount(0);
 });

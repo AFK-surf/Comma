@@ -387,7 +387,6 @@ defmodule SalixStore.ConfigJsonTest do
     assert {:salix_analytics, :clickhouse_url, "http://clickhouse:8123"} in env
     assert {:salix_meet, :runtime_base_url, "http://meeting-runtime:8080"} in env
     assert config_entry?(env, :calendar_autojoin)
-    assert {:comma_web, :proactive_web_radar_enabled, false} in env
 
     assert Map.has_key?(
              ConfigJson.get(json, ~w(bridge_for_teams dashboard)),
@@ -427,28 +426,6 @@ defmodule SalixStore.ConfigJsonTest do
     # Absent: nothing is set, and the watch keeps its defaults.
     refute Enum.any?(ConfigJson.app_env(%{}), fn {app, key, _value} ->
              app == :salix_im and key == :station_task_watch
-           end)
-  end
-
-  test "comma.proactive.web_radar_enabled maps explicitly and fails closed when malformed" do
-    assert {:comma_web, :proactive_web_radar_enabled, true} in ConfigJson.app_env(%{
-             "comma" => %{"proactive" => %{"web_radar_enabled" => true}}
-           })
-
-    assert {:comma_web, :proactive_web_radar_enabled, false} in ConfigJson.app_env(%{
-             "comma" => %{"proactive" => %{"web_radar_enabled" => false}}
-           })
-
-    assert {:comma_web, :proactive_web_radar_enabled, false} in ConfigJson.app_env(%{
-             "comma" => %{"proactive" => %{"web_radar_enabled" => "true"}}
-           })
-
-    assert {:comma_web, :proactive_web_radar_enabled, false} in ConfigJson.app_env(%{
-             "comma" => %{"proactive" => "invalid"}
-           })
-
-    refute Enum.any?(ConfigJson.app_env(%{}), fn {app, key, _value} ->
-             app == :comma_web and key == :proactive_web_radar_enabled
            end)
   end
 

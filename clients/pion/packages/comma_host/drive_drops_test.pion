@@ -1,0 +1,49 @@
+// Files let go on Drive (DriveRoute.tsx `useDriveDropZone`): over a space that takes files they go into the folder the
+// list shows, as files picked for it are (their rows in the Transfers panel), never onto a message; over a read-only
+// space they are let go unread and no message gains an attachment.
+
+import "comma_app_state"
+import "signals"
+import "ui"
+import "view"
+
+fn drives_uploads(b : comma_bridge::Bridge) -> Array[String] {
+  let out : Array[String] = []
+  for t in signals::untracked(fn() { b.model.ui.transfers.get() }) {
+    if t.way == comma_app_state::TransferWay::Upload {
+      out.push(t.name)
+    }
+  }
+  out
+}
+
+test "P1-046 drops on Drive: a writable space's folder takes them as uploads; a read-only space lets them go, no attachment" {
+  let b = signed_in()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  // (the spaces as a host with a writable one lists them: the fixture's)
+  b.act(comma_app_state::AppAction::DriveLoaded(comma_app_state::fixture_spaces(), comma_app_state::fixture_files()))
+  b.act(comma_app_state::AppAction::OpenDriveSpace("s-smoke"))
+  b.act(comma_app_state::AppAction::OpenDrivePath(["reports"]))
+  let hosts : Array[DropHost] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    hosts.push(install_drops(root, b))
+  })
+  t.frame(ms=16.0)
+  let before = attached(b).length()
+  t.drop_files(40.0, 40.0, [("notes.md", bytes_of(10)), ("album/", Bytes::new(0))])
+  for _i in 0..<4 {
+    t.frame(ms=40.0)
+  }
+  let uploads = drives_uploads(b)
+  let at = signals::untracked(fn() { b.model.drive.get() })
+  debug_assert(uploads == ["notes.md"], "the file into Drive, the folder's own entry left out: " + uploads.join(","))
+  debug_assert(at.path == ["reports"] && attached(b).length() == before, "into the folder shown, onto no message")
+  b.act(comma_app_state::AppAction::OpenDriveSpace("s-docs"))
+  t.drop_files(40.0, 40.0, [("other.md", bytes_of(10))])
+  for _i in 0..<4 {
+    t.frame(ms=40.0)
+  }
+  debug_assert(drives_uploads(b) == ["notes.md"] && attached(b).length() == before, "a read-only space: let go, nothing uploaded or attached")
+  t.dispose()
+}

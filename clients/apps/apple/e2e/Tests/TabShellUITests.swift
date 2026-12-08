@@ -938,4 +938,19 @@ import UIKit
         landscapeShot.lifetime = .keepAlways
         add(landscapeShot)
     }
+
+    func testStatusSwitchFromScrolledListReturnsToTop() throws {
+        let app = XCUIApplication.fixture(light: true, arguments: ["--hide-metrics"])
+        XCTAssertTrue(app.element("task-review0").waitForExistence(timeout: 10))
+        app.buttons["In progress"].tap()
+        XCTAssertTrue(app.element("task-task0").waitUntilHittable(timeout: 5))
+        app.swipeUp()
+        XCTAssertTrue(app.element("openRoutine").waitUntilOutOfView(timeout: 5),
+                      "Swiping up scrolls the Home header out of view")
+        app.buttons["Needs review"].tap()
+        XCTAssertTrue(app.element("openRoutine").waitUntilHittable(timeout: 5),
+                      "Switching status returns the scrolled list to the top")
+        XCTAssertTrue(app.element("task-review0").waitUntilHittable(timeout: 5),
+                      "The new status's first row lands in view below the section header")
+    }
 }

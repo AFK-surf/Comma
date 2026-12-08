@@ -35,57 +35,6 @@
   -webkit-app-region: no-drag;
 }
 
-/* A list rail's divider (railResize.tsx), drawn as the right sidebar's
-   (right-sidebar-tabs.css): a hairline on the rail's border while it is
-   hovered, focused or dragged, stopping short of the window's inner rounded
-   corners and fading out toward both ends. */
-.comma-rail-resize {
-  -webkit-app-region: no-drag;
-}
-
-.comma-rail-resize::after {
-  position: absolute;
-  top: var(--comma-window-inner-corner-radius, 0px);
-  bottom: var(--comma-window-inner-corner-radius, 0px);
-  left: 50%;
-  width: 1px;
-  border-radius: var(--radius-full);
-  background: linear-gradient(
-    to bottom,
-    transparent 10%,
-    var(--color-fg-quinary-hover) 50%,
-    transparent 90%
-  );
-  content: "";
-  opacity: 0;
-  transform: translateX(-50%);
-  transition: opacity 140ms ease;
-}
-
-/* Inside a rail that clips its content, the line is the rail's own border. */
-.comma-rail-resize[data-edge="inside"]::after {
-  left: auto;
-  right: 0;
-  transform: none;
-}
-
-.comma-rail-resize:hover::after,
-.comma-rail-resize:focus-visible::after,
-.comma-rail-resize[data-resizing="true"]::after {
-  opacity: 1;
-}
-
-.comma-rail-resize:focus-visible {
-  outline: 2px solid var(--color-border-brand);
-  outline-offset: -2px;
-}
-
-/* A dragged rail follows the pointer without its fold transition. */
-[data-rail-resizing="true"],
-[data-rail-resizing="true"] > * {
-  transition: none !important;
-}
-
 /* The collapse hint rides the pointer down the rail's border, so it is
    positioned from script and only animates its own entrance. */
 .comma-sidebar-edge-tooltip {

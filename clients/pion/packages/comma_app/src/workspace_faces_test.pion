@@ -1,0 +1,114 @@
+// The workspace switcher's faces (SidebarChrome.tsx `WorkspaceAvatar`, TeamWorkspaceAvatar.tsx): on the rail and in
+// each workspace row of the account menu, a person's own workspace shows their picture or initials on a circle, a team's
+// its org icon or its organization's initials in white on the colour its name takes, a guest's its initials on the
+// avatar ground. Made-up workspaces and pictures.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn wf_workspaces(m : comma_app_state::AppModel, now : String) -> Unit {
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws_own", name: "Default workspace", kind: "standard", org_name: "", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws_acme", name: "Acme", kind: "team", org_name: "Acme AI, Inc.", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws_design", name: "design-team", kind: "team", org_name: "", icon_hash: "ic1" },
+    comma_app_state::WorkspaceRef::{ id: "ws_guest", name: "Partner test", kind: "guest", org_name: "", icon_hash: "" },
+  ], now)))
+}
+
+fn wf_here(m : comma_app_state::AppModel, key : String) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(key, comma_app_state::MediaState::MediaHere(sample_png(), "image/png")))))
+}
+
+// (whether `d`, `side` across at most, lies inside `r`)
+fn wf_in(r : (Double, Double, Double, Double), x : Double, y : Double, w : Double, h : Double, side : Double) -> Bool {
+  w > 0.0 && w <= side + 0.5 && x >= r.0 - 0.5 && y >= r.1 - 0.5 && x + w <= r.0 + r.2 + 0.5 && y + h <= r.1 + r.3 + 0.5
+}
+
+// (a picture named by `key`, `side` across, drawn inside `r`)
+fn wf_picture(t : ui::Tester, r : (Double, Double, Double, Double), key : String, side : Double) -> Bool {
+  for d in t.drawn() {
+    if wf_in(r, d.x, d.y, d.w, d.h, side) {
+      match d.image {
+        Some((src, _, _)) => if src.contains(key) && (d.w - side).abs() <= 0.5 && (d.h - side).abs() <= 0.5 { return true }
+        None => ()
+      }
+    }
+  }
+  false
+}
+
+// (a tile of `ground`, `side` across, drawn inside `r`)
+fn wf_tile(t : ui::Tester, r : (Double, Double, Double, Double), ground : Int64, side : Double) -> Bool {
+  for d in t.drawn() {
+    if wf_in(r, d.x, d.y, d.w, d.h, side) && d.ground == ground && (d.w - side).abs() <= 0.5 && (d.h - side).abs() <= 0.5 {
+      return true
+    }
+  }
+  false
+}
+
+// (`words` in `ink` drawn inside `r`)
+fn wf_initials(t : ui::Tester, r : (Double, Double, Double, Double), words : String, ink : Int64) -> Bool {
+  for d in t.drawn() {
+    if wf_in(r, d.x, d.y, d.w, d.h, 32.0) && d.words == words && d.ink == ink {
+      return true
+    }
+  }
+  false
+}
+
+test "workspace faces: the rail and each account menu row show the person's picture, a team's icon or tinted initials, a guest's initials" {
+  let m = comma_app_state::AppModel::new(w=1440.0, h=900.0)
+  wf_workspaces(m, "ws_own")
+  let feed = m.settings_feed.get()
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, avatar_id: "av1" })))
+  wf_here(m, "team-avatar::av1")
+  wf_here(m, org_icon_key("ws_design", "ic1"))
+  let t = page(m)
+  t.run_shown(300.0)
+  let c = comma_ui::colors()
+  let rail = t.get(view::Role::Button, label="Default workspace")
+  debug_assert(wf_picture(t, rail.rect, "team-avatar::av1", 32.0), "the rail shows the person's own picture, 32 across, for their personal workspace")
+  t.click(view::Role::Button, label="Default workspace")
+  t.run_shown(400.0)
+  // (the row worked in is a checked one)
+  let row = fn(label : String) {
+    match t.query(view::Role::MenuItem, label~) {
+      Some(n) => n.rect
+      None => t.get(view::Role::MenuItemCheckbox, label~).rect
+    }
+  }
+  debug_assert(wf_picture(t, row("Default workspace"), "team-avatar::av1", 20.0), "the personal row's face is the person's picture, 20 across")
+  let acme = row("Acme")
+  debug_assert(wf_tile(t, acme, comma_ui::workspace_tint("Acme AI, Inc."), 20.0) && wf_initials(t, acme, "AA", comma_tokens::palette_base_white), "a team without an icon: its organization's initials in white on the colour its name takes")
+  debug_assert(wf_picture(t, row("design-team"), "org-icon:ws_design:ic1", 20.0), "a team with an icon shows its org icon")
+  let guest = row("Partner test")
+  debug_assert(wf_tile(t, guest, c.avatar_bg, 20.0) && wf_initials(t, guest, "PT", c.text_tertiary), "a guest workspace: its initials on the avatar ground")
+  t.dispose()
+}
+
+test "workspace faces: the rail follows the workspace worked in, the person's initials without a picture" {
+  let m = comma_app_state::AppModel::new(w=1440.0, h=900.0)
+  wf_workspaces(m, "ws_own")
+  let t = page(m)
+  t.run_shown(300.0)
+  let c = comma_ui::colors()
+  let own = t.get(view::Role::Button, label="Default workspace").rect
+  debug_assert(wf_tile(t, own, c.avatar_bg, 32.0) && wf_initials(t, own, comma_ui::initials(m.account.get().name), c.text_tertiary), "no picture: the person's initials")
+  wf_workspaces(m, "ws_acme")
+  t.run_shown(300.0)
+  let team = t.get(view::Role::Button, label="Acme").rect
+  debug_assert(wf_tile(t, team, comma_ui::workspace_tint("Acme AI, Inc."), 32.0) && wf_initials(t, team, "AA", comma_tokens::palette_base_white), "switched to a team: its tinted face on the rail")
+  t.dispose()
+}
+
+test "workspace tint: the same colour for the same name, as TeamWorkspaceAvatar.tsx hashes it" {
+  // (`hash = imul(hash, 31) + codePoint >>> 0`, as JavaScript works it: "Acme" 2035034 % 12 = 2, violet-500; "设计"
+  // 1144739 % 12 = 11, blue-light-600; "Acme AI, Inc." 2595063250 (past 2^31) % 12 = 10, cyan-600)
+  debug_assert(comma_ui::workspace_tint("Acme") == comma_tokens::palette_violet_500, "Acme")
+  debug_assert(comma_ui::workspace_tint("设计") == comma_tokens::palette_blue_light_600, "设计")
+  debug_assert(comma_ui::workspace_tint("Acme AI, Inc.") == comma_tokens::palette_cyan_600, "Acme AI, Inc.")
+}

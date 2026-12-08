@@ -1,0 +1,91 @@
+// An install started from the catalog through the window, the bridge and the core over `FakeHost` (P1-126, P1-128,
+// P1-244, P2-337): Add on a row opens the dialog the install asks with over the catalog, and what is typed there is
+// what the server is sent; a scan's code is shown, its Cancel ends its checks, its end is a toast; an MCP server's add
+// keeps its dialog and what was typed when refused, a reconnect or a removal refused is a toast naming the server.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn pib_open(catalog : String) -> (PcbRun, ui::Tester) {
+  let r = pcb_run()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  r.answer("GET", PCB_AT, 200, "{\"data\":[" + catalog + "]}")
+  pdt_frame(r, t)
+  (r, t)
+}
+
+test "plugins P1-126: Add on an API key plugin's row asks for its key over the catalog and installs with it" {
+  let (r, t) = pib_open(pcb_plugin("linear", true) + "," + pdt_plugin("x-twitter", "X", false))
+  pdt_click(r, t, view::Role::Button, comma_app::msg("plugins_add"))
+  debug_assert(r.asks("POST", PCB_AT + "/x-twitter/install") == 1, "installed")
+  let setup = "{\"key\":\"bearer_token\",\"label\":\"Bearer Token\",\"helpUrl\":\"https://developer.example/keys\"}"
+  pdt_answer(r, t, "POST", PCB_AT + "/x-twitter/install", 200, "{\"plugin\":" + pdt_plugin("x-twitter", "X", false) + ",\"authorization\":null,\"configuration\":" + setup + "}")
+  let title = comma_app::msg("plugins_credentials_title", args=[("name", "X")])
+  debug_assert(t.query(view::Role::Dialog, label=title) is Some(_), "asked for over the catalog")
+  t.click(view::Role::TextField, label="Bearer Token")
+  t.type_text("tok_1")
+  pdt_frame(r, t)
+  t.click(view::Role::Button, label=comma_app::msg("plugins_credentials_connect"))
+  pdt_frame(r, t)
+  debug_assert(pdt_body(r, "POST", PCB_AT + "/x-twitter/install") == "{\"contract\":\"unified_v1\",\"config_values\":{\"bearer_token\":\"tok_1\"}}", pdt_body(r, "POST", PCB_AT + "/x-twitter/install"))
+  pdt_answer(r, t, "POST", PCB_AT + "/x-twitter/install", 200, "{\"plugin\":" + pdt_plugin("x-twitter", "X", true) + ",\"authorization\":null}")
+  t.run_shown(500.0)
+  debug_assert(t.query(view::Role::Dialog, label=title) is None && r.status("x-twitter") == Some(comma_app_state::PluginStatus::Connected), "installed, closed")
+  t.dispose()
+}
+
+test "plugins P1-128: Add on Feishu shows its scan's code; Cancel ends its checks; a scan that ends is said" {
+  let (r, t) = pib_open(pcb_plugin("linear", true) + "," + pdt_plugin("feishu", "Feishu", false))
+  pdt_click(r, t, view::Role::Button, comma_app::msg("plugins_add"))
+  let waiting = "{\"plugin\":" + pdt_plugin("feishu", "Feishu", false) + ",\"authorization\":null,\"registration\":{\"state\":\"waiting\",\"url\":\"https://open.feishu.example/scan/1\",\"intervalS\":5,\"expiresInS\":600,\"token\":\"t1\"}}"
+  pdt_answer(r, t, "POST", PCB_AT + "/feishu/install", 200, waiting)
+  debug_assert(t.query(view::Role::Dialog, label=comma_app::msg("plugins_scan_title", args=[("name", "Feishu")])) is Some(_), "its code shown")
+  debug_assert(t.query(view::Role::Image, label=comma_app::msg("plugins_scan_code", args=[("name", "Feishu")])) is Some(_), "the code")
+  r.wait(5000L)
+  debug_assert(r.asks("POST", PCB_AT + "/feishu/install") == 2 && pdt_body(r, "POST", PCB_AT + "/feishu/install") == "{\"contract\":\"unified_v1\",\"registration\":\"t1\"}", "asked with its registration")
+  pdt_answer(r, t, "POST", PCB_AT + "/feishu/install", 200, waiting)
+  pdt_click(r, t, view::Role::Button, comma_app::msg("plugins_personal_source_cancel"))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=comma_app::msg("plugins_scan_title", args=[("name", "Feishu")])) is None, "closed")
+  r.wait(60000L)
+  debug_assert(r.asks("POST", PCB_AT + "/feishu/install") == 2, "no check after its Cancel")
+  // (denied by the member: its toast)
+  pdt_click(r, t, view::Role::Button, comma_app::msg("plugins_add"))
+  pdt_answer(r, t, "POST", PCB_AT + "/feishu/install", 200, waiting)
+  r.wait(5000L)
+  pdt_answer(r, t, "POST", PCB_AT + "/feishu/install", 200, "{\"plugin\":" + pdt_plugin("feishu", "Feishu", false) + ",\"authorization\":null,\"registration\":{\"state\":\"denied\"}}")
+  debug_assert(r.toast() == (comma_app::msg("plugins_scan_denied"), "", true), "said: " + r.toast().0)
+  t.dispose()
+}
+
+test "plugins P1-244 & P2-337: a refused MCP add keeps its dialog and its address; a refused removal is a toast naming it" {
+  let (r, t) = pib_open(pcb_plugin("linear", true))
+  pdt_click(r, t, view::Role::Tab, comma_app::msg("plugins_mcps"))
+  pdt_answer(r, t, "GET", "/v1/comma/workspaces/ws_1/mcp-servers", 200, "{\"servers\":[{\"id\":\"s1\",\"name\":\"Docs\",\"status\":\"connected\",\"tools\":3}]}")
+  pdt_click(r, t, view::Role::Button, comma_app::msg("plugins_mcp_add"))
+  t.click(view::Role::TextField, label=comma_app::msg("plugins_mcp_url"))
+  t.type_text("https://bad/mcp")
+  pdt_frame(r, t)
+  pdt_click(r, t, view::Role::Button, comma_app::msg("plugins_mcp_connect"))
+  debug_assert(r.asks("POST", "/v1/comma/workspaces/ws_1/mcp-servers") == 1, "asked")
+  debug_assert(t.get(view::Role::Button, label=comma_app::msg("plugins_mcp_connecting")).disabled, "waits, open")
+  pdt_answer(r, t, "POST", "/v1/comma/workspaces/ws_1/mcp-servers", 422, "{\"error\":\"mcp_server_unreachable\"}")
+  debug_assert(t.query(view::Role::Alert, label=comma_app::msg("plugins_mcp_error_unreachable")) is Some(_), "said in it")
+  debug_assert(t.get(view::Role::TextField, label=comma_app::msg("plugins_mcp_url")).value == "https://bad/mcp", "the address kept")
+  pdt_click(r, t, view::Role::Button, comma_app::msg("plugins_personal_source_cancel"))
+  // (the list read again after the refusal)
+  if r.asks("GET", "/v1/comma/workspaces/ws_1/mcp-servers") > 1 {
+    pdt_answer(r, t, "GET", "/v1/comma/workspaces/ws_1/mcp-servers", 200, "{\"servers\":[{\"id\":\"s1\",\"name\":\"Docs\",\"status\":\"connected\",\"tools\":3}]}")
+  }
+  pdt_click(r, t, view::Role::Button, comma_app::msg("team_settings_mcp_disconnect"))
+  pdt_answer(r, t, "DELETE", "/v1/comma/workspaces/ws_1/mcp-servers/s1", 500, "{\"error\":\"plugins_unavailable\"}")
+  debug_assert(r.toast() == (comma_app::msg("plugins_mcp_remove_failed", args=[("name", "Docs")]), "", true), "said: " + r.toast().0)
+  t.dispose()
+}

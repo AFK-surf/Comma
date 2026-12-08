@@ -1,9 +1,11 @@
+import "comma_i18n"
 import "comma_protocol"
 import "url"
 
 // The desktop's Google sign-in return: a listener on 127.0.0.1 at a port the system picks, open while the sign-in
 // is (`Loopback` / `LoopbackVisit` of host.ts:245-264). Only a GET of its path from `127.0.0.1:<port>` or
-// `localhost:<port>` is the browser coming back; anything else is answered not found and waited past.
+// `localhost:<port>` is the browser coming back; anything else is answered not found and waited past. Every page is
+// Comma's branded one in the pages' language.
 
 pub enum LoopbackPage {
   Received
@@ -71,18 +73,84 @@ pub fn query_param(target : String, name : String) -> Option[String] {
   None
 }
 
-pub fn page_response(page : LoopbackPage) -> String {
-  let (status, title) = match page {
-    LoopbackPage::Received => ("200 OK", "Signed in. You can return to Comma.")
-    LoopbackPage::Denied => ("400 Bad Request", "Sign-in was cancelled. You can close this window.")
-    LoopbackPage::Invalid => ("400 Bad Request", "This sign-in link is not valid.")
+// The return page (oauth-callback-page.ts `renderOAuthCallbackPage`, the Salix authorization callback page's look:
+// Figma `P0HbtMUd3lTy0FcGn0ojxT` node `1618:14595`) in the pages' language (`locale`, a BCP 47 tag): Comma's tile, the
+// arrow (signed in) or the failure mark, and Google's tile, over the title and what to do (google-desktop-auth.ts's
+// texts); a path not the return's gets the plain page (Comma's tile alone, "Not found.").
+pub fn page_response(page : LoopbackPage, locale : String) -> String {
+  let loc = comma_i18n::locale_of(locale)
+  let say = fn(k : comma_i18n::Key) { comma_i18n::text(loc, k) }
+  let (status, title, words) = match page {
+    LoopbackPage::Received => ("200 OK", say(comma_i18n::m_auth_callback_complete_title), say(comma_i18n::m_auth_callback_complete))
+    LoopbackPage::Denied | LoopbackPage::Invalid =>
+    ("400 Bad Request", say(comma_i18n::m_auth_callback_failed_title), say(comma_i18n::m_auth_callback_failed))
   }
-  let body = "<!doctype html><meta charset=utf-8><title>Comma</title><p>" + title + "</p>"
-  "HTTP/1.1 " + status + "\r\ncontent-type: text/html; charset=utf-8\r\ncache-control: no-store\r\nconnection: close\r\ncontent-length: " +
-  body.length().to_string() + "\r\n\r\n" + body
+  let mark = match page {
+    LoopbackPage::Received => ARROW_SVG
+    _ => FAILED_SVG
+  }
+  respond(status, page_html(loc, tile(COMMA_SVG) + mark + tile(GOOGLE_SVG), title, Some(words)))
 }
 
-let NOT_FOUND : String = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+// A request that is not the browser's return: the plain page, answered 404.
+pub fn not_found_response(locale : String) -> String {
+  let loc = comma_i18n::locale_of(locale)
+  respond("404 Not Found", page_html(loc, tile(COMMA_SVG), comma_i18n::text(loc, comma_i18n::m_auth_callback_not_found), None))
+}
+
+fn respond(status : String, body : String) -> String {
+  "HTTP/1.1 " + status + "\r\ncontent-type: text/html; charset=utf-8\r\ncache-control: no-store\r\nconnection: close\r\ncontent-length: " +
+  body.to_bytes().length().to_string() + "\r\n\r\n" + body
+}
+
+fn page_html(loc : comma_i18n::Locale, logos : String, heading : String, body : Option[String]) -> String {
+  let lang = match loc {
+    comma_i18n::Locale::En => "en"
+    comma_i18n::Locale::ZhCn => "zh-CN"
+  }
+  let words = match body {
+    Some(b) => "<p>" + escape_html(b) + "</p>"
+    None => ""
+  }
+  "<!doctype html><html lang=\"" + lang + "\"><head><meta charset=\"utf-8\"><title>" + escape_html(heading) +
+  "</title><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><style>" + PAGE_STYLE +
+  "</style></head><body><main><div class=\"logos\">" + logos + "</div><div class=\"text\"><h1>" + escape_html(heading) +
+  "</h1>" + words + "</div></main></body></html>"
+}
+
+fn tile(svg : String) -> String {
+  "<div class=\"tile\">" + svg + "</div>"
+}
+
+fn escape_html(v : String) -> String {
+  v.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+// (oauth-callback-page.ts `style`)
+let PAGE_STYLE : String = "html,body{margin:0;height:100%;background:#fcfcfd;" +
+  "font-family:\"Inter Variable\",Inter,-apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif;" +
+  "-webkit-font-smoothing:antialiased}" +
+  "body{display:flex;align-items:center;justify-content:center}" +
+  "main{display:flex;flex-direction:column;align-items:center;gap:24px;" +
+  "box-sizing:border-box;width:100%;max-width:514px;padding:0 16px 40px;text-align:center}" +
+  ".logos{display:flex;align-items:center;gap:16px}" +
+  ".tile{position:relative;box-sizing:border-box;width:56px;height:56px;overflow:hidden;" +
+  "border:1px solid #dfe0e2;border-radius:11.667px;background:#fff;" +
+  "box-shadow:0 1px 2px rgba(16,24,40,.05)}" +
+  ".tile svg{position:absolute;top:-1px;left:-1px;width:56px;height:56px}" +
+  ".logos>svg{display:block;flex:none}" +
+  ".text{display:flex;flex-direction:column;gap:4px;width:100%;overflow-wrap:anywhere}" +
+  "h1{margin:0;font-size:20px;font-weight:500;line-height:30px;letter-spacing:-.2px;color:#1b1c1d}" +
+  "p{margin:0;font-size:16px;font-weight:400;line-height:24px;letter-spacing:-.16px;color:#5b5e62}"
+
+// (apps/electron/src/main/assets/oauth-callback: the Figma exports, quoted with ')
+let COMMA_SVG : String = "<svg viewBox='0 0 56 56' fill='none' xmlns='http://www.w3.org/2000/svg' aria-hidden='true'><g transform='translate(10.02 10.46)'><g id='Group 33509'><path id='main' d='M19.9599 21.8102C21.6428 18.8952 25.3702 17.8964 28.2852 19.5794C31.0807 21.1934 32.1138 24.6876 30.7093 27.5424C30.7128 27.5458 30.7163 27.5492 30.7198 27.5526C30.6712 27.6425 30.6159 27.7379 30.5539 27.838C30.5415 27.8603 30.5288 27.8826 30.516 27.9047C30.201 28.4504 29.8142 28.929 29.3746 29.3353C27.9545 30.8248 25.6001 32.4799 22.3376 32.94C22.2107 32.9579 22.1389 32.804 22.2339 32.718C22.8285 32.1801 23.5262 31.5427 24.2167 30.8674C23.5222 30.7495 22.8364 30.5084 22.1906 30.1356C19.2756 28.4526 18.2769 24.7252 19.9599 21.8102Z' fill='black'/><path id='main_2' d='M16.9887 0C26.3714 0 33.9775 7.60612 33.9775 16.9887C33.9775 18.2521 33.8369 19.4825 33.574 20.6668C33.4905 21.0431 32.9599 21.0716 32.7834 20.7288C32.0096 19.2256 30.8111 17.919 29.2381 17.0109C24.8705 14.4895 19.2836 15.9872 16.762 20.3548C14.2413 24.7222 15.7389 30.3075 20.1059 32.8291C20.1462 32.8523 20.1866 32.8752 20.2271 32.8977C20.5641 33.0849 20.5198 33.6122 20.141 33.6836C19.1195 33.876 18.066 33.9775 16.9887 33.9775C7.6062 33.9775 0.000139929 26.3712 0 16.9887C9.07688e-06 7.60612 7.60612 8.18059e-06 16.9887 0Z' fill='black'/></g></g></svg>"
+
+let ARROW_SVG : String = "<svg width='20' height='20' viewBox='0 0 20 20' fill='none' xmlns='http://www.w3.org/2000/svg' aria-hidden='true'><g id='arrow-left-right, sort 2, switch horizonatl'><path id='vector' d='M6.04167 2.70833L3.29759 5.45241C2.97215 5.77785 2.97215 6.30548 3.29759 6.63092L6.04167 9.375' stroke='#7E8186' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/><path id='vector_2' d='M13.9585 10.625L16.7025 13.3691C17.028 13.6945 17.028 14.2222 16.7025 14.5476L13.9585 17.2917' stroke='#7E8186' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/><path id='vector_3' d='M4.16679 6.04167L16.8751 6.04167' stroke='#7E8186' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/><path id='vector_4' d='M3.12513 13.9583L16.0418 13.9583' stroke='#7E8186' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/></g></svg>"
+
+let FAILED_SVG : String = "<svg width='20' height='20' viewBox='0 0 20 20' fill='none' xmlns='http://www.w3.org/2000/svg' aria-hidden='true'><g id='circle-x, close, checkbox, remove'><path id='vector' d='M12.5 7.5L7.5 12.5' stroke='#D92D20' stroke-width='1.5' stroke-linecap='round'/><path id='vector_2' d='M12.5 12.5L7.5 7.5' stroke='#D92D20' stroke-width='1.5' stroke-linecap='round'/><path id='vector_3' d='M17.7083 10C17.7083 14.2572 14.2572 17.7083 10 17.7083C5.74281 17.7083 2.29167 14.2572 2.29167 10C2.29167 5.74281 5.74281 2.29167 10 2.29167C14.2572 2.29167 17.7083 5.74281 17.7083 10Z' stroke='#D92D20' stroke-width='1.5'/></g></svg>"
+
+let GOOGLE_SVG : String = "<svg viewBox='2 1 56 56' fill='none' xmlns='http://www.w3.org/2000/svg' aria-hidden='true'><g id='google_2'><g id='Clip path group'><mask id='mask0_7_2' style='mask-type:luminance' maskUnits='userSpaceOnUse' x='11' y='10' width='38' height='39'><g id='B'><path id='Vector' d='M47.9063 26.0158H30.4257V33.2639H40.4877C39.5497 37.8685 35.6273 40.5119 30.4257 40.5119C24.2862 40.5119 19.3404 35.5662 19.3404 29.4267C19.3404 23.2871 24.2862 18.3414 30.4257 18.3414C33.0691 18.3414 35.4567 19.2794 37.3327 20.8143L42.79 15.3569C39.4645 12.4577 35.2009 10.667 30.4257 10.667C20.0226 10.667 11.666 19.0236 11.666 29.4267C11.666 39.8298 20.0226 48.1864 30.4257 48.1864C39.8056 48.1864 48.3327 41.3647 48.3327 29.4267C48.3327 28.3182 48.1621 27.1244 47.9063 26.0158Z' fill='white'/></g></mask><g mask='url(#mask0_7_2)'><path id='Vector_2' d='M9.95898 40.5123V18.3418L24.4551 29.4271L9.95898 40.5123Z' fill='#FBBC05'/></g></g><g id='Clip path group_2'><mask id='mask1_7_2' style='mask-type:luminance' maskUnits='userSpaceOnUse' x='11' y='10' width='38' height='39'><g id='B_2'><path id='Vector_3' d='M47.9063 26.0158H30.4257V33.2639H40.4877C39.5497 37.8685 35.6273 40.5119 30.4257 40.5119C24.2862 40.5119 19.3404 35.5662 19.3404 29.4267C19.3404 23.2871 24.2862 18.3414 30.4257 18.3414C33.0691 18.3414 35.4567 19.2794 37.3327 20.8143L42.79 15.3569C39.4645 12.4577 35.2009 10.667 30.4257 10.667C20.0226 10.667 11.666 19.0236 11.666 29.4267C11.666 39.8298 20.0226 48.1864 30.4257 48.1864C39.8056 48.1864 48.3327 41.3647 48.3327 29.4267C48.3327 28.3182 48.1621 27.1244 47.9063 26.0158Z' fill='white'/></g></mask><g mask='url(#mask1_7_2)'><path id='Vector_4' d='M9.95898 18.3418L24.4551 29.427L30.4241 24.2255L50.8892 20.8999V8.96191H9.95898V18.3418Z' fill='#EA4335'/></g></g><g id='Clip path group_3'><mask id='mask2_7_2' style='mask-type:luminance' maskUnits='userSpaceOnUse' x='11' y='10' width='38' height='39'><g id='B_3'><path id='Vector_5' d='M47.9063 26.0158H30.4257V33.2639H40.4877C39.5497 37.8685 35.6273 40.5119 30.4257 40.5119C24.2862 40.5119 19.3404 35.5662 19.3404 29.4267C19.3404 23.2871 24.2862 18.3414 30.4257 18.3414C33.0691 18.3414 35.4567 19.2794 37.3327 20.8143L42.79 15.3569C39.4645 12.4577 35.2009 10.667 30.4257 10.667C20.0226 10.667 11.666 19.0236 11.666 29.4267C11.666 39.8298 20.0226 48.1864 30.4257 48.1864C39.8056 48.1864 48.3327 41.3647 48.3327 29.4267C48.3327 28.3182 48.1621 27.1244 47.9063 26.0158Z' fill='white'/></g></mask><g mask='url(#mask2_7_2)'><path id='Vector_6' d='M9.95898 40.5123L35.5404 20.8999L42.2768 21.7526L50.8892 8.96191V49.8921H9.95898V40.5123Z' fill='#34A853'/></g></g><g id='Clip path group_4'><mask id='mask3_7_2' style='mask-type:luminance' maskUnits='userSpaceOnUse' x='11' y='10' width='38' height='39'><g id='B_4'><path id='Vector_7' d='M47.9063 26.0158H30.4257V33.2639H40.4877C39.5497 37.8685 35.6273 40.5119 30.4257 40.5119C24.2862 40.5119 19.3404 35.5662 19.3404 29.4267C19.3404 23.2871 24.2862 18.3414 30.4257 18.3414C33.0691 18.3414 35.4567 19.2794 37.3327 20.8143L42.79 15.3569C39.4645 12.4577 35.2009 10.667 30.4257 10.667C20.0226 10.667 11.666 19.0236 11.666 29.4267C11.666 39.8298 20.0226 48.1864 30.4257 48.1864C39.8056 48.1864 48.3327 41.3647 48.3327 29.4267C48.3327 28.3182 48.1621 27.1244 47.9063 26.0158Z' fill='white'/></g></mask><g mask='url(#mask3_7_2)'><path id='Vector_8' d='M50.8918 49.8922L24.4577 29.4271L21.0469 26.8689L50.8918 18.3418V49.8922Z' fill='#4285F4'/></g></g></g></svg>"
 
 pub struct Loopback {
   pub fd : Int
@@ -101,7 +169,7 @@ pub fn loopback_listen(w : World, path : String) -> Result[Loopback, String] {
 
 // Waits for the browser's return: the visit's target and its socket (answer it with `loopback_reply`).
 // `cancelled` set (and the listener woken by a connection) ends the wait with `Err("cancelled")`.
-pub fn loopback_next(w : World, l : Loopback, cancelled : AtomicInt) -> Result[(String, Int), String] {
+pub fn loopback_next(w : World, l : Loopback, cancelled : AtomicInt, locale : String) -> Result[(String, Int), String] {
   while true {
     let c = tcp_accept(w, l.fd)
     if c < 0 {
@@ -131,14 +199,14 @@ pub fn loopback_next(w : World, l : Loopback, cancelled : AtomicInt) -> Result[(
       }
       None => ()
     }
-    let _ = tcp_write(w, c, NOT_FOUND)
+    let _ = tcp_write(w, c, not_found_response(locale))
     tcp_close(w, c)
   }
   Err("unreachable")
 }
 
-pub fn loopback_reply(w : World, conn : Int, page : LoopbackPage) -> Unit {
-  let _ = tcp_write(w, conn, page_response(page))
+pub fn loopback_reply(w : World, conn : Int, page : LoopbackPage, locale : String) -> Unit {
+  let _ = tcp_write(w, conn, page_response(page, locale))
   tcp_close(w, conn)
 }
 

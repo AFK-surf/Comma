@@ -27,52 +27,219 @@ fn panel_look(p : view::View, e : Eased, corner : Double, ground : () -> Int64, 
   .alpha(view::Live::By(fn() { let s = e.shown(p); if s < 0.0 { 0.0 } else if s > 1.0 { 1.0 } else { s } }))
 }
 
+// (TooltipBubble.tsx in `t`, as far in as `e` is; `shortcut` its keys after its words, `gap-xs`: each a keycap
+// `rounded-xs bg-tooltip-shortcut-bg text-[length:calc(var(--text-xs)*0.9)] font-medium leading-none
+// text-tooltip-shortcut-text`, `gap-xxs` apart, one character `size-[calc(18px*0.9)]`, longer `h-[calc(18px*0.9)]
+// min-w-[calc(18px*0.9)] px-xs`; optional `supporting` under it in `text-tooltip-supporting-text`)
+fn tooltip_bubble(t : view::View, e : Eased, label : () -> String, shortcut~ : Array[String] = [], supporting~ : () -> String = fn() { "" }, instant_open~ : () -> Bool = fn() { false }, instant_close~ : () -> Bool = fn() { false }) -> Unit {
+  let has_supporting = fn() { supporting() != "" }
+  let _ = t
+  .padding(view::Live::By(fn() {
+    let py = if has_supporting() { comma_tokens::space_md } else { comma_tokens::space_xs }
+    (comma_tokens::space_md, py, comma_tokens::space_md, py)
+  }))
+  .max_width(view::Live::Is(Some(320.0)))
+  .points(view::Live::Is(false))
+  .says(view::Live::By(fn() { if instant_close() { None } else { Some(view::said(view::Role::Tooltip, label=label())) } }))
+  face(t, fn() { comma_tokens::radius_md }, fn() { colors().tooltip_bg }, edge=fn() { (comma_tokens::border_width_0_5, colors().tooltip_border) }, shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+  let from = comma_tokens::motion_scale_tooltip_enter
+  let shown = fn() { if instant_close() { 0.0 } else if instant_open() { 1.0 } else { e.shown(t) } }
+  let _ = t
+  .scale(view::Live::By(fn() { from + (1.0 - from) * shown() }))
+  .alpha(view::Live::By(fn() { let s = shown(); if s < 0.0 { 0.0 } else if s > 1.0 { 1.0 } else { s } }))
+  let _ = t.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).min_width(view::Live::Is(Some(0.0)))
+    let _ = row.box(fn(w : view::View) -> Unit {
+      let _ = w.min_width(view::Live::Is(Some(0.0))).shrink(view::Live::Is(1.0)).words(view::Live::By(label), look=words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium, wrap=true)).ink(view::Live::By(fn() { colors().tooltip_text }))
+    })
+    if shortcut.length() > 0 {
+      let side = 18.0 * 0.9
+      let role = comma_tokens::TypeRole::{ size: comma_tokens::type_mini.size * 0.9, line: comma_tokens::type_mini.size * 0.9, tracking: 0.0 }
+      let _ = row.box(fn(keys : view::View) -> Unit {
+        let _ = keys.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs)).shrink(view::Live::Is(0.0))
+        for k in shortcut {
+          let key = k
+          let wide = key.length() > 1
+          let _ = keys.box(fn(cap : view::View) -> Unit {
+            let _ = cap.height(view::Live::Is(Some(side))).min_width(view::Live::Is(Some(side))).padding(view::Live::Is((if wide { comma_tokens::space_xs } else { 0.0 }, 0.0, if wide { comma_tokens::space_xs } else { 0.0 }, 0.0))).radius(view::Live::Is(comma_tokens::radius_xs)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+            .ground(view::Live::By(fn() { colors().tooltip_shortcut_bg }))
+            let _ = cap.box(fn(w : view::View) -> Unit {
+              let _ = w.words(view::Live::Is(key), look=words_in(role, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { colors().tooltip_shortcut_text }))
+            })
+          })
+        }
+      })
+    }
+  })
+  t.show(has_supporting, fn(s : view::View) -> Unit {
+    let _ = s
+    .margin(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0)))
+    .min_width(view::Live::Is(Some(0.0)))
+    .shrink(view::Live::Is(1.0))
+    .words(view::Live::By(supporting), look=words_in(comma_tokens::type_mini, wrap=true))
+    .ink(view::Live::By(fn() { colors().tooltip_supporting_text }))
+  })
+}
+
+// (the tooltip open now, for adjacent hot-handoff: Tooltip.tsx `activeTooltip` + `tooltipHandoff` grace window)
+let active_tooltip : signals::Ref[Option[(Int, () -> Unit)]] = signals::ref_new(None)
+
+let last_tooltip_shut : signals::Ref[Option[(Int, () -> Unit)]] = signals::ref_new(None)
+
+let tooltip_last_closed_at : signals::Ref[Double] = signals::ref_new(-1.0e9)
+
+let tooltip_ids : signals::Ref[Int] = signals::ref_new(0)
+
 ///|
 /// Comma's tooltip on `anchor` saying `label` on `side`, in `layer`: shown as the pointer rests on it `delay` ms or at
-/// once as the keyboard's focus shows on it (`shown`: also while it says so). Its bubble (TooltipBubble.tsx): `rounded-md
-/// border-0-5 border-tooltip-border bg-tooltip-bg px-md py-xs shadow-xs`, `max-w-[min(320px,…)]`, its words `text-xs
-/// font-medium text-tooltip-text`; entering over tooltip-enter on surface-smooth-out from `--motion-scale-tooltip-enter`,
-/// leaving over tooltip-exit on sharp-in.
-pub fn tooltip_node(layer : Layer, anchor : view::View, label : () -> String, side~ : view::Side = view::Side::Top, delay~ : Double = 300.0, shown~ : () -> Bool = fn() { false }) -> Unit {
+/// once as the keyboard's focus shows on it (`shown`: also while it says so; `disabled`: suppressed while true). Its
+/// bubble (TooltipBubble.tsx): `rounded-md border-0-5 border-tooltip-border bg-tooltip-bg px-md py-xs shadow-xs`,
+/// `max-w-[min(320px,…)]`, its words `text-xs font-medium text-tooltip-text`; entering over tooltip-enter on
+/// surface-smooth-out from `--motion-scale-tooltip-enter`, leaving over tooltip-exit on sharp-in; `shortcut` the keys
+/// that do what its anchor does, as keycaps after its words; `supporting` optional secondary copy below; auto-flips and
+/// shifts to stay inside the window; hides immediately on press, Escape, or pointer leave.
+pub fn tooltip_node(layer : Layer, anchor : view::View, label : () -> String, side~ : view::Side = view::Side::Top, delay~ : Double = 300.0, shown~ : () -> Bool = fn() { false }, shortcut~ : Array[String] = [], shortcut_by? : () -> Array[String], supporting~ : () -> String = fn() { "" }, disabled~ : () -> Bool = fn() { false }) -> Unit {
   let open : signals::Signal[Bool] = signals::signal(false)
+  let instant : signals::Signal[Bool] = signals::signal(false)
   let pending : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
-  anchor.reacts(fn() { (ui::pointing() == ui::Pointing::Mouse && anchor.pointed(), anchor.focus_shown(), shown()) }, fn(w : (Bool, Bool, Bool)) -> Unit {
-    let (over, focused, said) = w
+  let pressed_dismissed : signals::Ref[Bool] = signals::ref_new(false)
+  let was_over : signals::Ref[Bool] = signals::ref_new(false)
+  let entered_at : signals::Ref[Double] = signals::ref_new(-1.0e9)
+  tooltip_ids.v = tooltip_ids.v + 1
+  let id = tooltip_ids.v
+  let forget = fn() {
+    match active_tooltip.v {
+      Some((other, _)) if other == id => active_tooltip.v = None
+      _ => ()
+    }
+  }
+  let shut_instant = fn() {
     (pending.v)()
     pending.v = fn() { () }
-    if focused || said {
-      open.set(true)
-    } else if over {
-      pending.v = anchor.at_moment(anchor.cause_at() + delay, fn() { open.set(true) })
+    forget()
+    instant.set(true)
+    open.set(false)
+  }
+  let open_now = fn(no_motion : Bool) {
+    let mut had_other = false
+    match active_tooltip.v {
+      Some((other, close_other)) if other != id => {
+        had_other = true
+        close_other()
+      }
+      _ => ()
+    }
+    match last_tooltip_shut.v {
+      Some((other, close_other)) if other != id => {
+        close_other()
+        last_tooltip_shut.v = None
+      }
+      _ => ()
+    }
+    active_tooltip.v = Some((id, shut_instant))
+    instant.set(no_motion || had_other)
+    open.set(true)
+  }
+  anchor.reacts(fn() { (ui::pointing() == ui::Pointing::Mouse && anchor.pointed(), anchor.pressed(), anchor.focus_shown(), shown(), disabled()) }, fn(w : (Bool, Bool, Bool, Bool, Bool)) -> Unit {
+    let (over, down, focused, said, off) = w
+    (pending.v)()
+    pending.v = fn() { () }
+    if !over {
+      was_over.v = false
+      pressed_dismissed.v = false
+    } else if !was_over.v {
+      was_over.v = true
+      entered_at.v = anchor.cause_at()
+    }
+    if off {
+      forget()
+      cause(fn() { open.set(false) })
+      return
+    }
+    if down {
+      if signals::untracked(fn() { open.get() }) || anchor.cause_at() > entered_at.v {
+        pressed_dismissed.v = true
+      }
+      forget()
+      cause(fn() { open.set(false) })
+      return
+    }
+    if said {
+      open_now(true)
+    } else if focused {
+      open_now(true)
+    } else if over && !pressed_dismissed.v {
+      let now = anchor.cause_at()
+      let warm = match active_tooltip.v {
+        Some((other, _)) if other != id => true
+        _ => now - tooltip_last_closed_at.v <= comma_tokens::ms_tooltip_handoff && now >= tooltip_last_closed_at.v
+      }
+      if warm || delay <= 0.0 {
+        open_now(true)
+      } else {
+        pending.v = anchor.at_moment(now + delay, fn() { open_now(false) })
+      }
+    } else {
+      if signals::untracked(fn() { open.get() }) {
+        tooltip_last_closed_at.v = anchor.cause_at()
+        last_tooltip_shut.v = Some((id, shut_instant))
+      }
+      forget()
+      cause(fn() { open.set(false) })
+    }
+  })
+  let _ = anchor.owns(fn() {
+    (pending.v)()
+    pending.v = fn() { () }
+    forget()
+    match last_tooltip_shut.v {
+      Some((other, _)) if other == id => last_tooltip_shut.v = None
+      _ => ()
+    }
+  })
+  let h = layer.holder(anchor)
+  escape_closes(h, fn() { open.get() }, fn() {
+    forget()
+    cause(fn() { open.set(false) })
+  })
+  h.show(fn() { open.get() }, leave=comma_tokens::ms_tooltip_exit, fn(t : view::View) -> Unit {
+    let e = opening(t, fn() { open.get() }, comma_tokens::ms_tooltip_enter, comma_tokens::ms_tooltip_exit)
+    let _ = t.beside(anchor.id(), side=side, along=view::Along::Middle, offset=comma_tokens::space_sm, padding=comma_tokens::space_md)
+    let keys = match shortcut_by { Some(f) => f(); None => shortcut }
+    tooltip_bubble(t, e, label, shortcut=keys, supporting=supporting, instant_open=fn() { instant.get() && open.get() }, instant_close=fn() { instant.get() && !open.get() })
+  })
+}
+
+///|
+/// Comma's tooltip by the pointer on `anchor`, in `layer` (RightSidebar.tsx RightSidebarResizeHandle's): shown as the
+/// pointer rests on it 300 ms (`resizeTooltipShowDelay`), 14 (`resizeTooltipPointerOffset`) left of it, its
+/// middle level with it, right of it where it has not the room; gone at a press or as the pointer leaves.
+pub fn pointer_tip_node(layer : Layer, anchor : view::View, label : () -> String) -> Unit {
+  let open : signals::Signal[Bool] = signals::signal(false)
+  let pending : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  anchor.reacts(fn() { ui::pointing() == ui::Pointing::Mouse && anchor.pointed() && !anchor.pressed() }, fn(over : Bool) -> Unit {
+    (pending.v)()
+    pending.v = fn() { () }
+    if over {
+      pending.v = anchor.at_moment(anchor.cause_at() + 300.0, fn() { cause(fn() { open.set(true) }) })
     } else {
       cause(fn() { open.set(false) })
     }
   })
   let h = layer.holder(anchor)
-  h.show(fn() { open.get() }, leave=comma_tokens::ms_tooltip_exit, fn(t : view::View) -> Unit {
+  h.show(fn() { open.get() }, fn(t : view::View) -> Unit {
     let e = opening(t, fn() { open.get() }, comma_tokens::ms_tooltip_enter, comma_tokens::ms_tooltip_exit)
-    let _ = t.beside(anchor.id(), side=side, along=view::Along::Middle, offset=comma_tokens::space_sm)
-    let _ = t
-    .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs)))
-    .max_width(view::Live::Is(Some(320.0)))
-    .points(view::Live::Is(false))
-    .says(view::Live::By(fn() { Some(view::said(view::Role::Tooltip, label=label())) }))
-    face(t, fn() { comma_tokens::radius_md }, fn() { colors().tooltip_bg }, edge=fn() { (comma_tokens::border_width_0_5, colors().tooltip_border) }, shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
-    let from = comma_tokens::motion_scale_tooltip_enter
-    let _ = t
-    .scale(view::Live::By(fn() { from + (1.0 - from) * e.shown(t) }))
-    .alpha(view::Live::By(fn() { let s = e.shown(t); if s < 0.0 { 0.0 } else if s > 1.0 { 1.0 } else { s } }))
-    let _ = t.box(fn(w : view::View) -> Unit {
-      let _ = w.min_width(view::Live::Is(Some(0.0))).words(view::Live::By(label), look=words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium, wrap=true)).ink(view::Live::By(fn() { colors().tooltip_text }))
-    })
+    let _ = t.beside(anchor.id(), side=view::Side::Left, along=view::Along::Middle, offset=14.0, padding=comma_tokens::space_md, at_pointer=true)
+    tooltip_bubble(t, e, label)
   })
 }
 
 ///|
 /// A row of a menu: its words, what it does, whether it destroys (`text-error-primary`), whether it is chosen (a tick at
 /// its end), whether a separator comes before it, its leading icon, what is drawn before its words instead (a
-/// DropdownItem's `leading`: a theme's swatch), and the face its words are set in (a DropdownItem's `fontFamily`: a
-/// font family's own, a face slot given it, @ui.face_add_family).
+/// DropdownItem's `leading`: a theme's swatch), the face its words are set in (a DropdownItem's `fontFamily`: a
+/// font family's own, a face slot given it, @ui.face_add_family), and what its end says ("" none: MenuItem's
+/// `shortcut`).
 pub struct MenuRow {
   label : String
   press : () -> Unit
@@ -83,18 +250,20 @@ pub struct MenuRow {
   icon : Option[comma_icons::Icon]
   leading : Option[(view::View) -> Unit]
   face : Option[Int]
+  shortcut : String
 }
 
 ///|
 /// A row of a menu.
-pub fn menu_item(label : String, press : () -> Unit, danger~ : Bool = false, checked~ : Bool = false, divided~ : Bool = false, disabled~ : Bool = false, icon? : comma_icons::Icon, leading? : (view::View) -> Unit, face? : Int) -> MenuRow {
-  MenuRow::{ label, press, danger, checked, divided, disabled, icon, leading, face }
+pub fn menu_item(label : String, press : () -> Unit, danger~ : Bool = false, checked~ : Bool = false, divided~ : Bool = false, disabled~ : Bool = false, icon? : comma_icons::Icon, leading? : (view::View) -> Unit, face? : Int, shortcut~ : String = "") -> MenuRow {
+  MenuRow::{ label, press, danger, checked, divided, disabled, icon, leading, face, shortcut }
 }
 
 ///|
 /// A menu row's look in `r` (menuItemClasses: `rounded-sm px-md py-sm gap-lg font-medium text-sm text-secondary`, the
-/// active row `bg-quaternary` (`bg-menu-hover-error` destroying), its icon `size-xl`, a tick at its end where chosen;
-/// `chevron`: a submenu's `chevron-right-small` at its end instead).
+/// active row `bg-quaternary` (`bg-menu-hover-error` destroying), its icon `size-xl`, its shortcut at its end
+/// (`menuItemClasses.shortcut`: `shrink-0 text-xs font-regular text-quaternary tabular-nums`), a tick at its end where
+/// chosen; `chevron`: a submenu's `chevron-right-small` at its end instead).
 pub fn menu_row_look(r : view::View, it : headless::MenuItem, item : MenuRow, chevron~ : Bool = false) -> Unit {
   // (lit under the pointer, or focused from the keys: a menu opened by the pointer takes focus on its first row
   // without lighting it, as React Aria's `data-focus-visible` does)
@@ -122,32 +291,40 @@ pub fn menu_row_look(r : view::View, it : headless::MenuItem, item : MenuRow, ch
   }
   let ink = fn() { let c = colors(); if item.disabled { c.text_disabled } else if item.danger { c.text_error_primary } else { c.text_secondary } }
   let _ = r.box(fn(w : view::View) -> Unit {
-    let _ = w.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
     match item.face {
       // (its words in the face given for them: one run of them, as a font's own name is previewed)
       Some(face) => {
-        let _ = w.words_runs(view::Live::By(fn() { [text::span(item.label, weight=comma_tokens::weight_medium, face=Some(face), color=ink())] }), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium))
+        let _ = w.words_runs(view::Live::By(fn() { [text::span(item.label, weight=comma_tokens::weight_medium, face=Some(face), color=ink())] }), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, max_lines=1)).allow_ellipsis(view::Live::Is(true))
       }
       None => {
-        let _ = w.words(view::Live::Is(item.label), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium)).ink(view::Live::By(ink))
+        // (`label: min-w-0 flex-1 truncate`: one line, cut with an ellipsis at the row's end)
+        let _ = w.words(view::Live::Is(item.label), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, max_lines=1)).ink(view::Live::By(ink)).allow_ellipsis(view::Live::Is(true))
       }
     }
   })
+  if item.shortcut != "" {
+    let _ = r.box(fn(w : view::View) -> Unit {
+      let _ = w.shrink(view::Live::Is(0.0)).words(view::Live::Is(item.shortcut), look=words_in(comma_tokens::type_mini)).ink(view::Live::By(fn() { colors().text_quaternary }))
+    })
+  }
   if item.checked {
     let _ = icon_node(r, comma_icons::outlined_checkmark_1, comma_tokens::space_xl, fn() { let c = colors(); if item.disabled { c.fg_disabled } else { c.fg_brand_primary } })
   }
   if chevron {
     let _ = icon_node(r, comma_icons::outlined_chevron_right_small, comma_tokens::space_xl, fn() { colors().fg_quaternary })
   }
+  // (menuItemClasses.focused: `shadow-focus-gray` while keyboard-focused; pointer hover calls ask_focus() with visible=false)
+  ring_node(r, ink=focus_ink_gray())
 }
 
 // (the rows of a menu in `m` over the framework's headless menu: menuItemClasses gutter `px-sm`, row `rounded-sm px-md
 // py-sm gap-lg font-medium text-sm text-secondary`, active `bg-quaternary`, its icon `size-xl`; a separator `my-xs
 // border-t-0-5 border-primary`)
-fn menu_rows(m : view::View, items : () -> Array[MenuRow], label : String, close : () -> Unit, radios~ : Bool = false, first~ : Bool = false, keys_first~ : Bool = false, words? : () -> Double) -> Unit {
+fn menu_rows(m : view::View, items : () -> Array[MenuRow], label : String, close : (Bool) -> Unit, radios~ : Bool = false, first~ : Bool = false, keys_first~ : Bool = false, words? : () -> Double) -> Unit {
   let first_row : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let checked_row : signals::Ref[Option[view::View]] = signals::ref_new(None)
-  let _ = headless::menu(m, in_node=true, label=fn() { label }, on_close=close, fn(_n : view::View, menu : headless::Menu) -> Unit {
+  let _ = headless::menu(m, in_node=true, label=fn() { label }, on_close=fn() { close(true) }, fn(_n : view::View, menu : headless::Menu) -> Unit {
     let all = signals::untracked(items)
     for it0 in all {
       let item = it0
@@ -160,22 +337,25 @@ fn menu_rows(m : view::View, items : () -> Array[MenuRow], label : String, close
           Some(w) => { let _ = g.alpha(view::Live::By(w)) }
           None => ()
         }
-        let act = fn(_v : view::View) {
+        let act = fn(row_v : view::View) {
           if item.disabled {
             return
           }
           // (closed first: the keys go back to its trigger before the row's act, so what the act opens (a dialog)
-          // or moves the focus to keeps it)
-          close()
+          // or moves the focus to keeps it; pointer picks pass false so no lingering focus ring stays on the trigger, #6754)
+          let by_key = signals::untracked(fn() { row_v.focus_shown() })
+          close(by_key)
           (item.press)()
         }
         let look = fn(r : view::View, it : headless::MenuItem) -> Unit { menu_row_look(r, it, item) }
+        // (read out with its shortcut's words after its own: MenuItem's `textValue`)
+        let said = if item.shortcut != "" { item.label + " " + item.shortcut } else { item.label }
         let row = if radios {
-          menu.radio_item(g, fn() { item.label }, fn() { item.checked }, act, look, disabled=fn() { item.disabled })
+          menu.radio_item(g, fn() { said }, fn() { item.checked }, act, look, disabled=fn() { item.disabled })
         } else if item.checked {
-          menu.check_item(g, fn() { item.label }, fn() { true }, act, look, disabled=fn() { item.disabled })
+          menu.check_item(g, fn() { said }, fn() { true }, act, look, disabled=fn() { item.disabled })
         } else {
-          menu.item(g, fn() { item.label }, act, look, disabled=fn() { item.disabled })
+          menu.item(g, fn() { said }, act, look, disabled=fn() { item.disabled })
         }
         if first_row.v is None && !item.disabled {
           first_row.v = Some(row)
@@ -201,37 +381,84 @@ fn menu_rows(m : view::View, items : () -> Array[MenuRow], label : String, close
   }
 }
 
+// (what scrolls a menu's rows in `m`: as tall as they are, giving way where `m` is held shorter (its `max_height`),
+// faded `space-3xl` at most at an edge more goes on past (Menu.tsx's ScrollArea `edgeBlur`, `scrollbar={false}`))
+fn menu_scroll(m : view::View, rows : (view::View) -> Unit) -> Unit {
+  let _ = m.box(fn(a : view::View) -> Unit {
+    let scroll = view::Scroll::new()
+    let _ = a.shrink(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+    let _ = a.fades(view::Live::By(fn() {
+      let at = scroll.drawn(a.tree)
+      let rest = scroll.reach() - at
+      let top = if at < 0.0 { 0.0 } else if at > comma_tokens::space_3xl { comma_tokens::space_3xl } else { at }
+      let foot = if rest < 0.0 { 0.0 } else if rest > comma_tokens::space_3xl { comma_tokens::space_3xl } else { rest }
+      (0.0, top, 0.0, foot)
+    }))
+    let _ = a.scrolls(scroll, rows, slop=ui::touch_slop())
+  })
+}
+
 ///|
 /// Comma's menu of `anchor` in `layer`, open while `open` says (menu/styles.ts menuClasses: `w-60 py-sm rounded-xl
-/// border-0-5 border-primary bg-popup-secondary shadow-lg`), under it at its start; entering over menu-enter from
+/// border-0-5 border-primary bg-popup-secondary shadow-lg`), under it at its start (`along`: its end, `placement="bottom
+/// end"`); entering over menu-enter from
 /// `--motion-scale-menu-enter`, `--motion-distance-menu-enter` along its side; leaving over menu-exit on sharp-in to
 /// `--motion-scale-menu-exit`. Gone at a press outside, Escape, or a row done. Read out a menu named `label`.
 /// `ground_first`: its ground whole before its rows' words show (`ground_share`, `words_share`), for a menu that opens
-/// over a page's words (one wider than its trigger reaches back over a row's description).
-pub fn menu_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool], items : () -> Array[MenuRow], label~ : String = "Menu", width~ : Double = tw(60.0), side~ : view::Side = view::Side::Bottom, ground_first~ : Bool = false) -> Unit {
-  // (opened from the keys, the keys go back to its trigger as it closes: MenuKeyboard.test.tsx)
+/// over a page's words (one wider than its trigger reaches back over a row's description). `foot`: what is made at the
+/// menu's foot under its rows, not an action (MiniAppChrome's "Made by" over a `0.5px border-primary` rule).
+pub fn menu_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool], items : () -> Array[MenuRow], label~ : String = "Menu", width~ : Double = tw(60.0), side~ : view::Side = view::Side::Bottom, along~ : view::Along = view::Along::Start, ground_first~ : Bool = false, foot? : (view::View) -> Unit) -> Unit {
+  // (closing via keyboard — Escape or keyboard row pick, even in a pointer-opened menu — restores the trigger's
+  // visible focus ring; pointer picks or outside clicks never leave a lingering focus ring on the trigger: #6754)
   let keyed : signals::Ref[Bool] = signals::ref_new(false)
-  let close = fn() {
+  let close = fn(restore_visible : Bool) {
     cause(fn() { open.set(false) })
-    if keyed.v {
-      keyed.v = false
+    keyed.v = false
+    if restore_visible {
       let _ = anchor.ask_focus(visible=true)
     }
   }
   let h = layer.holder(anchor)
-  escape_closes(h, fn() { open.get() }, close)
-  h.show(fn() { open.get() }, fn(c : view::View) { closes_outside(c, close, "Close " + label) })
+  escape_closes(h, fn() { open.get() }, fn() { close(true) })
+  h.show(fn() { open.get() }, fn(c : view::View) { closes_outside(c, fn() { close(false) }, close_label(label)) })
   h.show(fn() { open.get() }, leave=comma_tokens::ms_menu_exit, fn(m : view::View) -> Unit {
     let e = opening(m, fn() { open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
-    let _ = m.beside(anchor.id(), side=side, along=view::Along::Start, offset=comma_tokens::space_xs)
+    let _ = m.beside(anchor.id(), side=side, along=along, offset=comma_tokens::space_xs)
     let _ = m.width(view::Live::Is(Some(width))).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
     panel_look(m, e, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, from=comma_tokens::motion_scale_menu_enter, exit_from=comma_tokens::motion_scale_menu_exit, open=fn() { open.get() }, rise=comma_tokens::motion_distance_menu_enter)
     keyed.v = signals::untracked(fn() { anchor.focus_shown() })
+    // (Menu.tsx MenuPopover: held to the room the window has beside its anchor on the roomier side (React Aria's
+    // `maxHeight` there, `containerPadding` 12 from the window's edge), its rows scrolled in it under a `space-3xl`
+    // edge fade and no bar; so it never covers its anchor)
+    let _ = m.max_height(view::Live::By(fn() {
+      let wh = ui::window_size_now().1
+      let (_, ay, _, ah) = anchor.laid_window_now()
+      let below = wh - (ay + ah) - comma_tokens::space_xs - comma_tokens::space_lg
+      let above = ay - comma_tokens::space_xs - comma_tokens::space_lg
+      let best = if below > above { below } else { above }
+      if wh > 0.0 { Some(if best > 48.0 { best } else { 48.0 }) } else { None }
+    }))
     if ground_first {
       let _ = m.alpha(view::Live::By(fn() { ground_share(e.shown(m)) }))
-      menu_rows(m, items, label, close, keys_first=keyed.v, words=fn() { words_share(e.shown(m)) })
-    } else {
-      menu_rows(m, items, label, close, keys_first=keyed.v)
+    }
+    menu_scroll(m, fn(rows : view::View) {
+      if ground_first {
+        menu_rows(rows, items, label, close, keys_first=keyed.v, words=fn() { words_share(e.shown(m)) })
+      } else {
+        menu_rows(rows, items, label, close, keys_first=keyed.v)
+      }
+    })
+    match foot {
+      Some(make) => {
+        let _ = m.box(fn(f : view::View) -> Unit {
+          let _ = f.margin(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, -comma_tokens::space_sm)))
+          let _ = f.box(fn(rule : view::View) -> Unit {
+            let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { colors().border_primary }))
+          })
+          make(f)
+        })
+      }
+      None => ()
     }
   })
 }
@@ -279,18 +506,19 @@ pub fn dropdown_node(parent : view::View, layer : Layer, options : Array[String]
     let _ = chevron.turn(view::Live::By(fn() { 3.141592653589793 * turn.shown(t) }))
     ring_node(t)
   })
-  // (opened from the keys, its chosen option has them, and they go back to the trigger as it closes)
+  // (closing via keyboard — Escape or keyboard row pick, even in a pointer-opened dropdown — restores the trigger's
+  // visible focus ring; pointer picks or outside clicks never leave a lingering focus ring on the trigger: #6754)
   let keyed : signals::Ref[Bool] = signals::ref_new(false)
-  let close = fn() {
+  let close = fn(restore_visible : Bool) {
     cause(fn() { open.set(false) })
-    if keyed.v {
-      keyed.v = false
+    keyed.v = false
+    if restore_visible {
       let _ = trigger.ask_focus(visible=true)
     }
   }
   let h = layer.holder(trigger)
-  escape_closes(h, fn() { open.get() }, close)
-  h.show(fn() { open.get() }, fn(c : view::View) { closes_outside(c, close, "Close " + label) })
+  escape_closes(h, fn() { open.get() }, fn() { close(true) })
+  h.show(fn() { open.get() }, fn(c : view::View) { closes_outside(c, fn() { close(false) }, close_label(label)) })
   h.show(fn() { open.get() }, leave=comma_tokens::ms_menu_exit, fn(m : view::View) -> Unit {
     let e = opening(m, fn() { open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
     let _ = m.beside(trigger.id(), side=view::Side::Bottom, along=view::Along::Start, offset=comma_tokens::space_xs, width=view::BesideWidth::Anchor)
@@ -338,7 +566,7 @@ pub fn popup_node(layer : Layer, anchor : view::View, open : signals::Signal[Boo
   let close = fn() { cause(fn() { open.set(false) }) }
   let h = layer.holder(anchor)
   escape_closes(h, fn() { open.get() }, close)
-  h.show(fn() { open.get() }, fn(c : view::View) { closes_outside(c, close, "Close " + label) })
+  h.show(fn() { open.get() }, fn(c : view::View) { closes_outside(c, close, close_label(label)) })
   h.show(fn() { open.get() }, leave=comma_tokens::ms_hover_card_exit, fn(p : view::View) -> Unit {
     let e = opening(p, fn() { open.get() }, comma_tokens::ms_hover_card_enter, comma_tokens::ms_hover_card_exit)
     let _ = p.beside(anchor.id(), side=view::Side::Bottom, along=view::Along::Start, offset=comma_tokens::space_md)

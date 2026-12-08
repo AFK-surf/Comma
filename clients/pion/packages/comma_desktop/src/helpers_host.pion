@@ -14,6 +14,9 @@
 //   answer.
 //
 // Probing runs on the desk worker (desk.pion): it reads the file system and runs programs, never on the render thread.
+// What it finds is said in codes (`HelperState`, `HelperIssue`, `helper_json`), never in words: the app's words
+// (`comma_app::en_zh`, `msg`, `locale`) read the render thread's signals, so they are made on the render thread alone
+// (`HelperIssue::words`, `Helper::guide`, desk.pion's `helper_rows`), as the probe's answer is taken in.
 
 import "comma_app"
 import "comma_protocol"
@@ -91,7 +94,18 @@ pub fn Helper::known_places(self : Helper, os : DesktopOs) -> Array[String] {
 }
 
 ///|
-/// What a person does to have it, in the app's language.
+/// The helper named `name` (Helper::name's).
+pub fn helper_named(name : String) -> Option[Helper] {
+  for h in all_helpers() {
+    if h.name() == name {
+      return Some(h)
+    }
+  }
+  None
+}
+
+///|
+/// What a person does to have it, in the app's language. The render thread's alone (it reads the locale).
 pub fn Helper::guide(self : Helper) -> String {
   match self {
     Helper::Synch => comma_app::en_zh("Install Synchronicity's `synch` (AFK-surf/synchronicity releases) and put it on PATH, or set COMMA_HELPER_SYNCH to its path.", "安装 Synchronicity 的 `synch`（AFK-surf/synchronicity 发行版）并放入 PATH，或用 COMMA_HELPER_SYNCH 指向它。")
@@ -103,13 +117,48 @@ pub fn Helper::guide(self : Helper) -> String {
 }
 
 ///|
+/// Why a helper is not there.
+#derive(Eq)
+pub enum HelperIssue {
+  NotForThisSystem
+  NotInstalled
+}
+
+///|
+/// Its code, as `helper_json` says it.
+pub fn HelperIssue::code(self : HelperIssue) -> String {
+  match self {
+    HelperIssue::NotForThisSystem => "not-for-this-system"
+    HelperIssue::NotInstalled => "not-installed"
+  }
+}
+
+///|
+/// The issue its code (HelperIssue::code's) says.
+pub fn helper_issue_of(code : String) -> Option[HelperIssue] {
+  match code {
+    "not-for-this-system" => Some(HelperIssue::NotForThisSystem)
+    "not-installed" => Some(HelperIssue::NotInstalled)
+    _ => None
+  }
+}
+
+///|
+/// It in the app's language. The render thread's alone (it reads the locale).
+pub fn HelperIssue::words(self : HelperIssue) -> String {
+  match self {
+    HelperIssue::NotForThisSystem => comma_app::en_zh("Not made for this system", "不适用于此系统")
+    HelperIssue::NotInstalled => comma_app::en_zh("Not installed", "未安装")
+  }
+}
+
+///|
 /// What a probe found.
 #derive(Eq)
 pub enum HelperState {
   // (its program's path)
   Found(String)
-  // (why not, and how to have it)
-  Missing(String, String)
+  Missing(HelperIssue)
 }
 
 ///|
@@ -167,25 +216,26 @@ pub fn helper_candidates(h : Helper, os : DesktopOs, env : String, resources : S
 
 ///|
 /// The helper probed among `candidates` (`exists` the file system's answer): found at the first that is there, else
-/// missing with its guide.
+/// missing and why. On the desk worker: no words made here.
 pub fn probe_helper(h : Helper, os : DesktopOs, candidates : Array[String], exists : (String) -> Bool) -> HelperState {
   if !h.on(os) {
-    return HelperState::Missing(comma_app::en_zh("Not made for this system", "不适用于此系统"), "")
+    return HelperState::Missing(HelperIssue::NotForThisSystem)
   }
   for c in candidates {
     if exists(c) {
       return HelperState::Found(c)
     }
   }
-  HelperState::Missing(comma_app::en_zh("Not installed", "未安装"), h.guide())
+  HelperState::Missing(HelperIssue::NotInstalled)
 }
 
 ///|
-/// A helper's state as JSON: `{"helper", "status": "available"|"unavailable", "path"?, "reason"?, "guide"?}`.
+/// A helper's state as JSON: `{"helper", "status": "available"|"unavailable", "path"?, "reason"?}`, the reason
+/// HelperIssue::code's.
 pub fn helper_json(h : Helper, s : HelperState) -> json::Json {
   match s {
     HelperState::Found(p) => comma_protocol::jobj([("helper", comma_protocol::jstr(h.name())), ("status", comma_protocol::jstr("available")), ("path", comma_protocol::jstr(p))])
-    HelperState::Missing(why, guide) => comma_protocol::jobj([("helper", comma_protocol::jstr(h.name())), ("status", comma_protocol::jstr("unavailable")), ("reason", comma_protocol::jstr(why)), ("guide", comma_protocol::jstr(guide))])
+    HelperState::Missing(issue) => comma_protocol::jobj([("helper", comma_protocol::jstr(h.name())), ("status", comma_protocol::jstr("unavailable")), ("reason", comma_protocol::jstr(issue.code()))])
   }
 }
 

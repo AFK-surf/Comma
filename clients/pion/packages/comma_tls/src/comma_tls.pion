@@ -87,6 +87,13 @@ pub fn plain_close(w : World, fd : Int, intr : Interrupt) -> Unit {
 
 pub fn secure_connect(w : World, host : String, port : Int, intr : Interrupt) -> Result[SecureConn, String] {
   let fd = plain_connect(w, host, port, intr)?
+  secure_over(w, fd, host, intr)
+}
+
+// TLS to `host` over `fd`, a connection `plain_connect` opened (to `host` itself, or a tunnel a proxy opened to it
+// with CONNECT): the same verification as `secure_connect`, the name checked being `host`'s. On failure `fd` is
+// closed.
+pub fn secure_over(w : World, fd : Int, host : String, intr : Interrupt) -> Result[SecureConn, String] {
   match tls::tls_wrap_fd(w, fd, host, true) {
     Ok(c) => Ok(SecureConn::{ conn: c, intr })
     Err(e) => {

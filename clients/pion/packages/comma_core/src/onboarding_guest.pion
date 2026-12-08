@@ -1,0 +1,117 @@
+// Onboarding Router assistant rename (GET /v1/comma/workspaces/:ws/agent-models -> PATCH .../agents/:agent_id).
+
+import "comma_protocol"
+import "json"
+
+pub enum RenameReq {
+  FetchModels(String, String) // (workspace, desired_name)
+  PatchAgent(String, String, String) // (workspace, agent_id, desired_name)
+}
+
+pub struct RenameCoreState {
+  pub mut saving : Bool
+  pub mut name : String
+  pub mut rev : Int
+  pub mut error : Option[String]
+  pub mut error_rev : Int
+}
+
+pub fn RenameCoreState::new() -> RenameCoreState {
+  RenameCoreState::{ saving: false, name: "", rev: 0, error: None, error_rev: 0 }
+}
+
+pub fn Core::rename_state(self : Core) -> RenameCoreState {
+  self.rename
+}
+
+fn Core::rename_fail(self : Core, err : String) -> Unit {
+  self.rename.saving = false
+  self.rename.error = Some(err)
+  self.rename.error_rev = self.rename.error_rev + 1
+  self.ver_account = self.ver_account + 1
+}
+
+fn Core::rename_router(self : Core, raw_name : String) -> Unit {
+  let trimmed = raw_name.trim()
+  if trimmed == "" || trimmed.length() > 80 {
+    self.rename_fail("invalid_agent_name")
+    return
+  }
+  let ws = match self.current_workspace {
+    Some(w) if w != "" => w
+    _ => {
+      self.rename_fail("workspace_unavailable")
+      return
+    }
+  }
+  let gen = self.lease_gen()
+  if gen <= 0 {
+    self.rename_fail("signed_out")
+    return
+  }
+  self.rename.saving = true
+  self.rename.error = None
+  self.ver_account = self.ver_account + 1
+  // Resolve router agent_id from current workspace's agent-models before sending PATCH.
+  let _ = self.api_request(
+    "GET",
+    comma_protocol::agent_models_path(ws),
+    None,
+    Pending::Rename(gen, RenameReq::FetchModels(ws, trimmed)),
+  )
+}
+
+fn Core::on_rename_http(self : Core, gen : Int, req : RenameReq, r : HttpResult, timed_out : Bool) -> Unit {
+  if gen != self.lease_gen() {
+    self.rename.saving = false
+    return
+  }
+  match req {
+    RenameReq::FetchModels(ws, desired) =>
+      self.on_product(
+        gen,
+        r,
+        timed_out,
+        fn(v : json::Json) {
+          let router_id = match v.get("agents") {
+            Some(a) =>
+              match a.get("router") {
+                Some(r) => r.get_str("agent_id").unwrap_or("")
+                None => ""
+              }
+            None => ""
+          }
+          if router_id != "" {
+            let _ = self.api_request(
+              "PATCH",
+              comma_protocol::agent_rename_path(ws, router_id),
+              Some(comma_protocol::agent_rename_body(desired)),
+              Pending::Rename(gen, RenameReq::PatchAgent(ws, router_id, desired)),
+            )
+          } else {
+            self.rename_fail("router_unavailable")
+          }
+        },
+        fn(e : comma_protocol::ApiError) { self.rename_fail(e.code) },
+      )
+    RenameReq::PatchAgent(_, _, desired) =>
+      self.on_product(
+        gen,
+        r,
+        timed_out,
+        fn(v : json::Json) {
+          let confirmed = v.get_str("name").unwrap_or(desired)
+          self.rename.saving = false
+          self.rename.name = confirmed
+          self.rename.error = None
+          self.rename.rev = self.rename.rev + 1
+          self.ver_account = self.ver_account + 1
+        },
+        fn(e : comma_protocol::ApiError) { self.rename_fail(e.code) },
+      )
+  }
+}
+
+fn Core::reset_rename(self : Core) -> Unit {
+  self.rename = RenameCoreState::new()
+}

@@ -1,0 +1,49 @@
+// An App's address from the Router (config/test/mini-app-run-link.test.ts) opened inside Comma, an app's `chat.draft`
+// left in Home's composer without leaving the page, and New app's request marked for the composer's wave.
+
+fn al_said(m : AppModel) -> String {
+  match m.ui.notice.get() {
+    Some(n) => n.said
+    None => ""
+  }
+}
+
+test "apps P1-191: an App's run address on a Comma origin opens the app, any other address opens as a link" {
+  debug_assert(parse_mini_app_run_link("https://app.comma.surf/#/apps/ws_1/a_1/run") == Some(MiniAppRunLink::RunLink("ws_1", "a_1")), "production")
+  debug_assert(parse_mini_app_run_link("https://app-staging.comma.surf/#/apps/ws%201/a_1/run/?version=2") == Some(MiniAppRunLink::RunLink("ws 1", "a_1")), "staging, decoded, its query kept out")
+  debug_assert(parse_mini_app_run_link("http://localhost:5173/#/apps/ws_1/a_1/run") == Some(MiniAppRunLink::RunLink("ws_1", "a_1")), "this machine")
+  debug_assert(parse_mini_app_run_link("HTTPS://APP.COMMA.SURF:443/#/apps/ws_1/a_1/run") == Some(MiniAppRunLink::RunLink("ws_1", "a_1")), "the origin as URL has it")
+  debug_assert(parse_mini_app_run_link("https://evil.example/#/apps/ws_1/a_1/run") == None, "another origin")
+  debug_assert(parse_mini_app_run_link("https://user@app.comma.surf/#/apps/ws_1/a_1/run") == None, "a user")
+  debug_assert(parse_mini_app_run_link("https://app.comma.surf/x#/apps/ws_1/a_1/run") == None, "not at the root")
+  debug_assert(parse_mini_app_run_link("https://app.comma.surf/#/apps/ws_1/a_1") == None, "not a run address")
+  debug_assert(parse_mini_app_run_link("comma://apps/link/tok") == None, "another scheme")
+  debug_assert(parse_mini_app_run_link("https://app.comma.surf/#/apps/ws_1/x/a_1/run") == Some(MiniAppRunLink::BadRunLink), "an extra segment")
+  debug_assert(parse_mini_app_run_link("https://app.comma.surf/#/apps/ws_1/a%2F1/run") == Some(MiniAppRunLink::BadRunLink), "a separator once decoded")
+  debug_assert(parse_mini_app_run_link("https://app.comma.surf/#/apps/%20/a_1/run") == Some(MiniAppRunLink::BadRunLink), "a blank id")
+}
+
+test "apps P1-191: opening an App's address selects its Workspace and Apps, never the browser; a bad one says so" {
+  let m = AppModel::new(route=Route::Home)
+  m.ui.workspace_id.set("ws_1")
+  let fx = m.dispatch(AppAction::Surface(SurfaceAct::OpenExternal("https://app.comma.surf/#/apps/ws_2/a_1/run")))
+  debug_assert(!fx.contains(Effect::Surface(SurfaceFx::OpenUrl("https://app.comma.surf/#/apps/ws_2/a_1/run"))), "not handed to the browser")
+  debug_assert(fx.contains(Effect::Surface(SurfaceFx::SelectWorkspace("ws_2"))), "its Workspace selected")
+  debug_assert(m.route.get() == Route::Place(Nav::Apps) && m.ui.app_run_link.get() == Some(("ws_2", "a_1")), "Apps, the app waiting for its Workspace")
+  let bad = m.dispatch(AppAction::Surface(SurfaceAct::OpenExternal("https://app.comma.surf/#/apps/ws_2/a%2F1/run")))
+  debug_assert(bad.length() == 0 && al_said(m) == "mini_app_unavailable_title", "unavailable, said")
+  let other = m.dispatch(AppAction::Surface(SurfaceAct::OpenExternal("https://example.com/#/apps/ws_2/a_1/run")))
+  debug_assert(other == [Effect::Surface(SurfaceFx::OpenUrl("https://example.com/#/apps/ws_2/a_1/run"))], "any other address opens as a link")
+}
+
+test "apps P2-295, P2-397: an app's draft stays on its page; New app's request goes Home, marked once" {
+  let m = AppModel::new(route=Route::Place(Nav::Apps))
+  let fx = m.dispatch(AppAction::Surface(SurfaceAct::AppDraft("hi")))
+  debug_assert(fx.length() == 0 && m.route.get() == Route::Place(Nav::Apps), "the page stays")
+  debug_assert(m.ui.draft.get().1 == "hi" && al_said(m) == "mini_app_draft_added", "in Home's composer, said")
+  debug_assert(m.ui.glint.get() == 0, "no wave for an app's draft")
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::NewAppDraft("Build a Comma app that ")))
+  let (n, words) = m.ui.draft.get()
+  debug_assert(m.route.get() == Route::Place(Nav::Apps) && m.router_open() && words == "Build a Comma app that ", "opens Floating Router in place with the request")
+  debug_assert(m.take_glint(m.ui.glint.get()) && m.ui.glint.get() == 0 && !m.take_glint(n), "the wave taken once")
+}

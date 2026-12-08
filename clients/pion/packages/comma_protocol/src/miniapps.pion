@@ -95,6 +95,10 @@ pub struct MiniApp {
   pub description : String
   pub icon_url : Option[String]
   pub cover_url : Option[String]
+  // The live (or shown) Version's screenshots, in order (`screenshot_urls`, at most 6 shown).
+  pub screenshot_urls : Array[String]
+  // The repository it is built from, `owner/name` ("" none).
+  pub repo : String
   // private | workspace | link
   pub visibility : String
   // active | disabled
@@ -158,6 +162,14 @@ pub fn decode_mini_app(v : json::Json, path : String) -> Result[MiniApp, DecodeE
     }
     None => None
   }
+  let repo = match v.get("repo") {
+    Some(r) =>
+    match r {
+      json::Json::Object(_) => req_str(r, "owner", path + ".repo")? + "/" + req_str(r, "name", path + ".repo")?
+      _ => ""
+    }
+    None => ""
+  }
   let storage = str_list(v, "storage", path)?
   for s in storage {
     if s != "app" && s != "user" && s != "device" {
@@ -172,6 +184,8 @@ pub fn decode_mini_app(v : json::Json, path : String) -> Result[MiniApp, DecodeE
     description: nullish_str(v, "description", path)?.unwrap_or(""),
     icon_url: nullish_str(v, "icon_url", path)?,
     cover_url: nullish_str(v, "cover_url", path)?,
+    screenshot_urls: str_list(v, "screenshot_urls", path)?,
+    repo,
     visibility: req_enum(v, "visibility", path, ["private", "workspace", "link"])?,
     status: req_enum(v, "status", path, ["active", "disabled"])?,
     live_version: nullable_int(v, "live_version", path)?,
@@ -482,8 +496,9 @@ fn id_chars(s : String) -> Bool {
 }
 
 ///|
-/// What an app's image URL names (miniapps.ts ICON_PATH, COVER_PATH: `/v1/comma/apps/<id>/icon?v=<n>`, `…/cover?v=<n>`):
-/// "icon" or "cover"; None for any other URL, which is never read.
+/// What an app's image URL names (miniapps.ts ICON_PATH, COVER_PATH, SCREENSHOT_PATH: `/v1/comma/apps/<id>/icon?v=<n>`,
+/// `…/cover?v=<n>`, `…/screenshots/<0-5>?v=<n>`): "icon", "cover" or "screenshot"; None for any other URL, which is never
+/// read.
 pub fn mini_app_image_kind(url : String) -> Option[String] {
   let head = "/v1/comma/apps/"
   if !url.starts_with(head) {
@@ -495,8 +510,17 @@ pub fn mini_app_image_kind(url : String) -> Option[String] {
     return None
   }
   let tail = rest.slice(slash + 1, rest.length())
-  let kind = if tail.starts_with("icon?v=") { "icon" } else if tail.starts_with("cover?v=") { "cover" } else { return None }
-  let n = tail.slice(kind.length() + 3, tail.length())
+  // (a screenshot: `screenshots/<0-5>?v=`, miniapps.ts SCREENSHOT_PATH)
+  let (kind, at) = if tail.starts_with("icon?v=") {
+    ("icon", 7)
+  } else if tail.starts_with("cover?v=") {
+    ("cover", 8)
+  } else if tail.length() > 15 && tail.starts_with("screenshots/") && tail.code_unit_at(12) >= 48 && tail.code_unit_at(12) <= 53 && tail.slice(13, 16) == "?v=" {
+    ("screenshot", 16)
+  } else {
+    return None
+  }
+  let n = tail.slice(at, tail.length())
   if n.length() == 0 || n.length() > 10 || n.code_unit_at(0) == 48 {
     return None
   }

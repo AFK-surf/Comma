@@ -128,6 +128,7 @@ type InstallAnswer = {
   authorization: { state: string; authorizationUrl?: string | undefined } | null;
   configuration?: PluginCredentialSetup | undefined;
   registration?: z.infer<typeof pluginRegistrationSchema> | undefined;
+  reauthorized?: boolean | undefined;
 };
 
 const installAnswerSchema = lazySchema(() =>
@@ -517,7 +518,9 @@ export class Plugins {
       },
       "plugin.cancel": {
         run: (p) =>
-          Effect.sync(() => this.#cancel(params.target(p))).pipe(Effect.as(null)),
+          Effect.sync(() =>
+            this.#cancel(params.target(p), params.optionalString(p, "state"))
+          ).pipe(Effect.as(null)),
       },
       "plugin.authorization.check": {
         run: () => Effect.sync(() => this.#checkNow()).pipe(Effect.as(null)),
@@ -949,18 +952,25 @@ export class Plugins {
     bindingId?: string
   ): Effect.Effect<PluginInstallAnswer, CoreError> {
     const key = targetKey(target.workspace, target.plugin);
+    const reauthTarget = connection ?? bindingId;
+    const existing = this.#requests.get(key);
     // The same install or reconnect asked again (a second press) is the one under way.
     if (
-      (operation === "install" && this.#requests.get(key)?.operation === "install") ||
+      (operation === "install" && existing?.operation === "install") ||
       (operation === "reauthorize" &&
-        this.#requests.get(key)?.operation === "reauthorize")
+        existing?.operation === "reauthorize" &&
+        existing.connection === reauthTarget)
     )
       return Effect.succeed(configValues ? { failure: "busy" } : {});
+    // Switching to another source of the same plugin supersedes the in-flight reconnect request.
+    if (operation === "reauthorize" && existing?.operation === "reauthorize") {
+      this.#requests.delete(key);
+      if (existing.fiber) this.#ctx.runner.interrupt(existing.fiber);
+    }
     // One authorization at a time: a new one replaces what was under way.
     this.#stopAuthorization();
     return this.#ctx.session.account().pipe(
       Effect.flatMap((account) => {
-        const reauthTarget = connection ?? bindingId;
         const request: Request = {
           ...target,
           operation,
@@ -1049,7 +1059,18 @@ export class Plugins {
                 return {};
               }
               if (!answer.authorization) {
-                if (operation === "reauthorize") this.#sourcesChanged(target);
+                if (operation === "reauthorize") {
+                  this.#sourcesChanged(target);
+                  if (answer.reauthorized) {
+                    this.#notice(owner, {
+                      kind: "reauthorized",
+                      origin,
+                      plugin: target.plugin,
+                      workspace: target.workspace,
+                      ...(reauthTarget ? { connection: reauthTarget } : {}),
+                    });
+                  }
+                }
                 return {};
               }
               this.#authorize({
@@ -1062,7 +1083,10 @@ export class Plugins {
                 expiresAt: this.#ctx.now() + AUTHORIZATION_MS,
               });
               return answer.authorization.authorizationUrl
-                ? { authorizationUrl: answer.authorization.authorizationUrl }
+                ? {
+                    authorizationUrl: answer.authorization.authorizationUrl,
+                    authorizationState: answer.authorization.state,
+                  }
                 : {};
             })
           ),
@@ -1369,8 +1393,20 @@ export class Plugins {
                 return;
               }
               this.#stopAuthorization();
-              if (authorization.operation === "reauthorize")
+              if (authorization.operation === "reauthorize") {
                 this.#sourcesChanged(authorization);
+                if (answer.reauthorized) {
+                  this.#notice(authorization.owner, {
+                    kind: "reauthorized",
+                    origin: authorization.origin,
+                    plugin: authorization.plugin,
+                    workspace: authorization.workspace,
+                    ...(authorization.connection
+                      ? { connection: authorization.connection }
+                      : {}),
+                  });
+                }
+              }
             })
           ),
           // A failed check does not cancel the provider's authorization: the same attempt is checked again until its
@@ -1446,8 +1482,26 @@ export class Plugins {
     }
   }
 
-  /** Stops an install or reconnect of `target` under way; a reconnect's authorization is let go on the server too. */
-  #cancel(target: Target): void {
+  /**
+   * Stops an install or reconnect of `target` under way; a reconnect's authorization is let go on the server too.
+   * When `state` is given, only that specific authorization is cancelled so a stale open failure cannot abort a
+   * newer request or authorization for the same plugin.
+   */
+  #cancel(target: Target, state?: string): void {
+    if (state !== undefined) {
+      const a = this.#authorization;
+      if (
+        a &&
+        a.workspace === target.workspace &&
+        a.plugin === target.plugin &&
+        a.state === state
+      ) {
+        if (a.operation === "reauthorize") this.#letGo(target, a.state);
+        this.#stopAuthorization();
+        this.#invalidateCatalogs();
+      }
+      return;
+    }
     const key = targetKey(target.workspace, target.plugin);
     const request = this.#requests.get(key);
     if (request && request.operation !== "uninstall") {

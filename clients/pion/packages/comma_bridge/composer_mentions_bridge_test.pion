@@ -22,12 +22,12 @@ test "skills: `/release-notes` in a message sends `skills: [{location}]` with th
     offered.push(k.id)
   }
   debug_assert(offered == ["release-notes"], "the `/` menu offers the skill, never one activated on each message: " + offered.join(","))
-  r.b.act(comma_app_state::AppAction::Send("/release-notes draft the v2 notes"))
+  r.b.act(comma_app_state::AppAction::SendTo("home", "/release-notes draft the v2 notes"))
   let bodies = posted(r, "r-demo")
   debug_assert(bodies.length() == 1, "sent: " + bodies.length().to_string())
   debug_assert(bodies[0].contains("\"skills\":[{\"location\":\"/.runtime/skills/release-notes/SKILL.md\"}]"), "the skill's location in `skills` (old behavior: no `skills`): " + bodies[0])
   debug_assert(bodies[0].contains("\"text\":\"/release-notes draft the v2 notes\""), "the words as written: " + bodies[0])
-  r.b.act(comma_app_state::AppAction::Send("no skill here, /unknown too"))
+  r.b.act(comma_app_state::AppAction::SendTo("home", "no skill here, /unknown too"))
   let again = posted(r, "r-demo")
   debug_assert(again.length() == 2 && !again[1].contains("\"skills\""), "none named: no `skills`: " + again[1])
 }

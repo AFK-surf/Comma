@@ -1,5 +1,6 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { installBrowserTestSession } from "../../../e2e/helpers/browser-auth";
+import { openFloatingRouter } from "../../../e2e/helpers/floating-router";
 import {
   chatSmokeTaskConversation,
   chatSmokeWorkspace,
@@ -786,7 +787,7 @@ async function openChat(
     token: `comma_sess_chat_${id}`,
   });
   await page.goto("/");
-  const content = page.getByRole("region", { name: "Content" });
+  const content = await openFloatingRouter(page);
   await expect(content.getByRole("textbox", { name: "AI prompt" })).toBeVisible();
   return content;
 }

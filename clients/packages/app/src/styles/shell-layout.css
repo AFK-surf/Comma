@@ -72,6 +72,28 @@ body {
   -webkit-app-region: no-drag;
 }
 
+/* Split-panel product host: presents the primary route and the trailing right
+   sidebar as two independent rounded cards over the window ground, separated
+   by a clean gutter while the right sidebar is open. */
+.comma-content-split {
+  --comma-split-panel-gap: var(--spacing-md);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
+}
+
+.comma-content-split > .comma-route-outlet {
+  border-radius: var(--comma-window-inner-corner-radius);
+  box-shadow:
+    0 0 0 var(--border-width-0-5) var(--color-border-primary),
+    var(--shadow-xs);
+}
+
+.comma-content-split[data-chat-sidebar-open="true"] > .comma-chat-sidebar {
+  margin-inline-start: var(--comma-split-panel-gap);
+}
+
 [data-slot="dropdown-popover"],
 [data-slot="menu-popover"] {
   -webkit-app-region: no-drag;
@@ -151,19 +173,70 @@ body {
 .comma-content > .comma-chat-sidebar > .comma-chat-sidebar-surface {
   width: min(
     var(--comma-right-sidebar-rendered-width),
-    max(0px, calc(100cqw - var(--comma-primary-content-min-width)))
+    max(
+      0px,
+      calc(
+        100cqw - var(--comma-primary-content-min-width) -
+          var(--comma-split-panel-gap, 0px)
+      )
+    )
   );
 }
 
 .comma-content > .comma-chat-sidebar > .comma-chat-sidebar-surface {
   min-width: min(
     var(--comma-right-sidebar-rendered-width),
-    max(0px, calc(100cqw - var(--comma-primary-content-min-width)))
+    max(
+      0px,
+      calc(
+        100cqw - var(--comma-primary-content-min-width) -
+          var(--comma-split-panel-gap, 0px)
+      )
+    )
   );
 }
 
 .comma-content > .comma-chat-sidebar[data-open="false"] {
   width: 0;
+}
+
+.comma-content-split > .comma-chat-sidebar > .comma-chat-sidebar-surface {
+  border-left: 0;
+  border-radius: var(--comma-window-inner-corner-radius);
+  box-shadow:
+    0 0 0 var(--border-width-0-5) var(--color-border-primary),
+    var(--shadow-xs);
+}
+
+.comma-content-split
+  > .comma-chat-sidebar[data-open="false"]
+  > .comma-chat-sidebar-surface {
+  transform: translateX(calc(100% + var(--comma-window-gutter) + 4px));
+}
+
+.comma-content-split > .comma-chat-sidebar .comma-chat-sidebar-header {
+  border-radius: var(--comma-window-inner-corner-radius)
+    var(--comma-window-inner-corner-radius) 0 0;
+}
+
+.comma-content-split > .comma-chat-sidebar .comma-chat-sidebar-panels {
+  border-radius: 0 0 var(--comma-window-inner-corner-radius)
+    var(--comma-window-inner-corner-radius);
+  overflow: clip;
+}
+
+/* The 16px resize handle sits at left: -12px (spanning [-12, +4] relative to
+   the right card), so its 50% midpoint (-4px) centers the indicator cleanly in
+   the 8px split gutter between the two rounded cards. */
+.comma-content-split > .comma-chat-sidebar .comma-chat-sidebar-resize-handle::after {
+  left: 50%;
+}
+
+.comma-inbox-empty-composer {
+  border: 0;
+  box-shadow:
+    0 0 0 var(--border-width-0-5) var(--color-border-primary),
+    var(--shadow-sm);
 }
 
 .comma-chat-sidebar-chat,
@@ -194,14 +267,15 @@ body {
   position: relative;
   min-height: 0;
   flex: 1;
-  background: var(--color-bg-primary);
+  background: var(--color-main-panel-bg);
 }
 
 /* The native view paints outside the content panel's rounded clip. The
    panel's hairline is outside the panel, so the viewport reaches the panel's
-   edge and takes the panel's corner: ChatSidebar hands Main this box and these
-   radii. */
+   edge and takes the panel's bottom corners: ChatSidebar hands Main this box
+   and these radii. */
 .comma-content > .comma-chat-sidebar .comma-chat-sidebar-browser-viewport {
+  border-bottom-left-radius: var(--comma-window-inner-corner-radius);
   border-bottom-right-radius: var(--comma-window-inner-corner-radius);
 }
 

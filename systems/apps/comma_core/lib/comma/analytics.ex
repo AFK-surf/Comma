@@ -179,6 +179,13 @@ defmodule Comma.Analytics do
 
   def identify(user_id), do: identify(user_id, :profile, %{})
 
+  @doc """
+  Final-attempt fallback when PostHog Delete Person is configured but stays
+  unavailable: emits one anonymized `$identify` for a deleted User even while
+  `person_deletion_configured?()` suppresses ordinary profile events.
+  """
+  def anonymize_deleted(user_id), do: identify(user_id, :deleted_anonymize, %{})
+
   defp identify(user_id, event, client) do
     if configured?() and not Process.get(:comma_analytics_suppressed, false) and
          valid_id?(user_id),

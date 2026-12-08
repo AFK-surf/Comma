@@ -1,0 +1,76 @@
+// Settings › Keyboard shortcuts' keys as this device keeps them (appShortcutSettings.ts, appKeybinding.ts), their
+// recording, the system prompt's dialog (RouterInstructionsDialog.tsx) and a request's sound (TaskRequestInbox.tsx).
+
+fn b2_feed() -> SettingsFeed {
+  SettingsFeed::{ ..settings_feed_empty, instructions: Some("Be brief.") }
+}
+
+test "shortcuts: a chord recorded for New task is kept, opens it, and ⌘N no longer does (P1-149)" {
+  let m = AppModel::new()
+  m.act(AppAction::OpenSettings(SettingsTab::KeyboardShortcuts))
+  m.act(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::Recording("app:new-task"))))
+  m.act(AppAction::Key(key("KeyN", mods="cmd+shift"), 0.0, false))
+  debug_assert(m.settings_dialog.get() == SettingsDialog::NoDialog, "recorded, the recording ends")
+  debug_assert(m.pref(shortcuts_pref, "") == "new-task=chord:cmd+shift:KeyN", "kept: \{m.pref(shortcuts_pref, "")}")
+  debug_assert(binding_caps(binding_in(m.shortcut_table(), Shortcut::NewTask), Platform::MacOS) == ["⇧", "⌘", "N"], "shown ⇧⌘N")
+  let table = m.shortcut_table()
+  debug_assert(key_step(keys_idle, key("KeyN", mods="cmd+shift"), 0.0, Platform::MacOS, bindings=table).0 == Some(Shortcut::NewTask), "⇧⌘N opens New task")
+  debug_assert(key_step(keys_idle, key("KeyN", mods="cmd"), 0.0, Platform::MacOS, bindings=table).0 == None, "⌘N no longer")
+  // (kept across a start: the preference read again)
+  debug_assert(shortcut_bindings(m.pref(shortcuts_pref, ""), Platform::MacOS) == table, "read back the same")
+}
+
+test "shortcuts: another command's keys are refused and said; Escape stops the recording (P1-149)" {
+  let m = AppModel::new()
+  m.act(AppAction::OpenSettings(SettingsTab::KeyboardShortcuts))
+  m.act(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::Recording("app:new-task"))))
+  m.act(AppAction::Key(key("KeyK", mods="cmd"), 0.0, false))
+  debug_assert(m.settings_dialog.get() == SettingsDialog::ShortcutError("app:new-task", "conflict") && m.pref(shortcuts_pref, "") == "", "⌘K is Search's")
+  m.act(AppAction::Key(key("KeyA", mods=""), 0.0, false))
+  debug_assert(m.pref(shortcuts_pref, "") == "", "a plain letter is no chord")
+  m.act(AppAction::Key(key("Escape"), 0.0, false))
+  debug_assert(m.settings_dialog.get() == SettingsDialog::NoDialog, "Escape stops")
+  // (the window's own: ⌘K still opens Search)
+  debug_assert(key_step(keys_idle, key("KeyK", mods="cmd"), 0.0, Platform::MacOS, bindings=m.shortcut_table()).0 == Some(Shortcut::GoSearch), "⌘K kept")
+}
+
+test "shortcuts: the global ones recorded as accelerators; one the app's keys take is refused (P1-150)" {
+  let m = AppModel::new()
+  m.act(AppAction::OpenSettings(SettingsTab::KeyboardShortcuts))
+  m.act(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::Recording("open_comma"))))
+  m.act(AppAction::Key(key("KeyC", mods="ctrl+alt"), 0.0, false))
+  debug_assert(m.pref(open_comma_pref, "") == "Ctrl+Alt+C" && accel_caps("Ctrl+Alt+C", Platform::MacOS) == ["⌃", "⌥", "C"], "⌃⌥C kept")
+  m.act(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::Recording("quick_chat"))))
+  m.act(AppAction::Key(key("KeyB", mods="cmd"), 0.0, false))
+  debug_assert(m.settings_dialog.get() == SettingsDialog::ShortcutError("quick_chat", "conflict"), "⌘B is the sidebar's")
+  debug_assert(m.quick_chat_shortcut() == "tap:meta" && accel_caps("tap:alt", Platform::MacOS) == ["⌥", "⌥"], "a double tap by default, shown twice")
+}
+
+test "system prompt: a refused save keeps the dialog open; a taken one closes it (P1-263)" {
+  let m = AppModel::new()
+  m.act(AppAction::Settings(SettingsAction::Loaded(b2_feed())))
+  m.act(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::SystemPrompt)))
+  m.act(AppAction::Settings(SettingsAction::Do(SettingsCmd::SaveInstructions("Answer in French."))))
+  debug_assert(m.settings_dialog.get() == SettingsDialog::SystemPrompt, "open while it saves")
+  m.act(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..b2_feed(), busy: ["instructions"] })))
+  m.act(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..b2_feed(), failed: Some(("instructions", "http_500")) })))
+  debug_assert(m.settings_dialog.get() == SettingsDialog::SystemPrompt, "refused: still open")
+  m.act(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..b2_feed(), busy: ["instructions"] })))
+  m.act(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..b2_feed(), instructions: Some("Answer in French.") })))
+  debug_assert(m.settings_dialog.get() == SettingsDialog::NoDialog, "taken: closed")
+}
+
+test "requests: a request newly waiting plays the request sound while it is on (P1-265)" {
+  let m = AppModel::new()
+  let fx : Array[Effect] = []
+  m.on_effect(fn(e : Effect) { fx.push(e) })
+  let row = IncomingRequestRow::{ id: "r1", sender_id: "", task: "", sender: "Alice", email: "", title: "Review", content: "", status: "pending", created_ms: 0L, decline_reason: "", cft: None }
+  m.act(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, incoming_requests: Some([]) })))
+  m.act(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, incoming_requests: Some([row]) })))
+  debug_assert(fx.contains(Effect::Settings(SettingsCmd::PlaySound("request"))), "played")
+  fx.clear()
+  m.act(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("requestSound", "false"))))
+  m.act(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, incoming_requests: Some([]) })))
+  m.act(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, incoming_requests: Some([row]) })))
+  debug_assert(!fx.contains(Effect::Settings(SettingsCmd::PlaySound("request"))), "off: silent")
+}

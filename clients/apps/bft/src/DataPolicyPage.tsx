@@ -2,17 +2,20 @@ import { Button } from "@comma/ui/components/Button";
 import { Dropdown } from "@comma/ui/components/dropdown";
 import { Toggle } from "@comma/ui/components/toggle";
 import { createContext, useContext, useEffect, useState } from "react";
-import type {
-  BftApi,
-  BftDataPolicy,
-  BftDataPolicyChange,
-  BftDataPolicyConnect,
-  BftDataPolicyDepartment,
-  BftDataPolicyDepartmentRule,
-  BftDataPolicyPerson,
-  BftTaskHandoffPolicy,
+import {
+  BftNotFoundError,
+  type BftApi,
+  type BftDataPolicy,
+  type BftDataPolicyBlock,
+  type BftDataPolicyChange,
+  type BftDataPolicyConnect,
+  type BftDataPolicyDepartment,
+  type BftDataPolicyDepartmentRule,
+  type BftDataPolicyPerson,
+  type BftTaskHandoffPolicy,
 } from "./api";
-import { writeErrorMessage } from "./dialogs";
+import { formatRelative } from "./format";
+import { ConfirmDialog, writeErrorMessage } from "./dialogs";
 import { messages } from "./messages";
 import { NoSwarms, SwarmPicker, useSwarmChoice, type Swarm } from "./MeetingsPage";
 import { useApi, useResource } from "./resource";
@@ -204,6 +207,22 @@ export function DataPolicyPage({
                   onOpen={setOpen}
                   policy={policy}
                 />
+                {policy.connects.some(isLarkConnect) ? (
+                  <PendingRequests
+                    key={`pending|${swarm?.id ?? ""}`}
+                    org={org}
+                    policy={policy}
+                    project={swarm?.id ?? ""}
+                  />
+                ) : null}
+                {policy.connects.some(isLarkConnect) ? (
+                  <RecentBlocks
+                    key={swarm?.id ?? ""}
+                    org={org}
+                    policy={policy}
+                    project={swarm?.id ?? ""}
+                  />
+                ) : null}
                 <MemoryWriters
                   busy={write.busy}
                   onChange={change}
@@ -397,6 +416,24 @@ function WriterName({
   );
 }
 
+const relativeMs = (ms: number) =>
+  ms > 0 ? formatRelative(new Date(ms).toISOString()) : undefined;
+
+/** A pending request's grade: red high risk, orange needs a look, grey routine. */
+type Level = "high" | "attention" | "normal";
+
+/**
+ * A grade as the console's tags show it: the warning tag for high risk
+ * (as `ModelAccounts`' "reauthorization required"), a plain tag otherwise.
+ */
+function LevelTag({ level }: { level: Level }) {
+  return (
+    <span className={level === "high" ? "bft-tag bft-tag-warn" : "bft-tag"}>
+      {t.levels[level]}
+    </span>
+  );
+}
+
 function DepartmentRow({
   policy,
   rule,
@@ -413,14 +450,40 @@ function DepartmentRow({
   const scope = rule.include_children
     ? t.departmentWithChildren
     : t.departmentDirectOnly;
+  // The last sync's outcome for this rule; none until a sync has run.
+  const sync = policy.inbound_sync;
+  const status = sync?.departments.find(
+    (item) =>
+      item.connect_id === rule.connect_id && item.department_id === rule.department_id
+  );
+  // A failed read has no count of its own; its one-line action says what to do.
+  const synced = !status
+    ? t.departmentNotSynced
+    : status.status === "failed"
+      ? null
+      : t.departmentSynced(status.count, relativeMs(sync?.synced_at ?? 0));
+  const warning =
+    status?.status === "failed"
+      ? t.departmentFailed
+      : status?.status === "truncated"
+        ? t.departmentTruncated
+        : null;
 
   return (
     <li className="bft-setting-row">
       <span className="bft-setting-row-main">
         <span>{label}</span>
-        <span className="bft-setting-row-sub">
-          {[scope, connectName(policy, rule.connect_id)].filter(Boolean).join(" · ")}
-        </span>
+        {warning ? (
+          <span className="bft-field-hint" data-warning>
+            {warning}
+          </span>
+        ) : (
+          <span className="bft-setting-row-sub">
+            {[scope, connectName(policy, rule.connect_id), synced]
+              .filter(Boolean)
+              .join(" · ")}
+          </span>
+        )}
       </span>
       {onRemove ? (
         <button
@@ -452,6 +515,10 @@ function InboundWhitelist({
     policy.inbound_whitelist;
   const larkConnects = policy.connects.filter(isLarkConnect);
   const canEdit = !locked && larkConnects.length > 0;
+  // Turning a gate off lets more people in: it is confirmed first.
+  const [turningOff, setTurningOff] = useState<"deny_external" | "restricted" | null>(
+    null
+  );
   const update = (
     patch: Partial<{
       restricted: boolean;
@@ -501,22 +568,69 @@ function InboundWhitelist({
         disabled={busy || locked}
         hint={t.inboundDenyExternalHint}
         label={t.inboundDenyExternal}
-        onChange={(event) => update({ deny_external: event.target.checked })}
+        onChange={(event) =>
+          event.target.checked
+            ? update({ deny_external: true })
+            : setTurningOff("deny_external")
+        }
         size="sm"
       />
       <Toggle
         checked={restricted}
         disabled={busy || locked}
         label={t.inboundRestricted}
-        onChange={(event) => update({ restricted: event.target.checked })}
+        onChange={(event) =>
+          event.target.checked
+            ? update({ restricted: true })
+            : setTurningOff("restricted")
+        }
         size="sm"
       />
+      {turningOff ? (
+        <ConfirmDialog
+          busy={busy}
+          confirmLabel={t.turnOffConfirm}
+          description={
+            turningOff === "deny_external"
+              ? t.turnOffDenyExternal
+              : t.turnOffRestricted(deny_external)
+          }
+          destructive
+          error={undefined}
+          onClose={() => setTurningOff(null)}
+          onConfirm={() => {
+            update(
+              turningOff === "deny_external"
+                ? { deny_external: false }
+                : { restricted: false }
+            );
+            setTurningOff(null);
+          }}
+          title={t.turnOffTitle(
+            turningOff === "deny_external" ? t.inboundDenyExternal : t.inboundRestricted
+          )}
+        >
+          <p className="bft-dialog-note">
+            <LevelTag level="high" />
+          </p>
+        </ConfirmDialog>
+      ) : null}
       {!locked && larkConnects.length === 0 ? (
         <p className="bft-quiet bft-quiet-inline">{t.inboundNoLarkConnects}</p>
       ) : null}
       {policy.department_principals_count > 0 ? (
         <p className="bft-quiet bft-quiet-inline">
           {t.inboundSyncedMembers(policy.department_principals_count)}
+        </p>
+      ) : null}
+      {policy.inbound_sync && policy.inbound_sync.unresolved > 0 ? (
+        <p className="bft-field-hint" data-warning>
+          {t.inboundUnresolved(policy.inbound_sync.unresolved)}
+        </p>
+      ) : null}
+      {policy.inbound_sync?.truncated ? (
+        <p className="bft-field-hint" data-warning>
+          {t.inboundLeadsTruncated}
         </p>
       ) : null}
       {departments.length === 0 && members.length === 0 ? (
@@ -572,6 +686,292 @@ function InboundWhitelist({
         </p>
       ) : null}
     </FormSection>
+  );
+}
+
+const shownFirst = 5;
+
+/**
+ * A read-only list only org owners and admins may read (anyone else gets 404
+ * and the section is hidden), with the names of the people on it that
+ * `named` says the directory can name.
+ */
+function useOwnerList<T extends { connect_id: string; id: string }>(
+  org: string,
+  project: string,
+  load: (signal: AbortSignal) => Promise<T[]>,
+  named: (item: T) => boolean
+) {
+  const api = useApi();
+  const [items, setItems] = useState<T[] | "hidden" | "error" | null>(null);
+  const [people, setPeople] = useState<People>({});
+
+  useEffect(() => {
+    const abort = new AbortController();
+    load(abort.signal).then(
+      (result) => {
+        if (abort.signal.aborted) return;
+        setItems(result);
+        const byConnect = new Map<string, Set<string>>();
+        for (const item of result) {
+          if (!item.id || !named(item)) continue;
+          const ids = byConnect.get(item.connect_id) ?? new Set<string>();
+          ids.add(item.id);
+          byConnect.set(item.connect_id, ids);
+        }
+        for (const [connect, ids] of byConnect) {
+          api.dataPolicyDescribe(org, project, connect, [...ids].slice(0, 20)).then(
+            (described) => {
+              if (!abort.signal.aborted)
+                setPeople((value) => ({
+                  ...value,
+                  [connect]: { ...value[connect], ...described },
+                }));
+            },
+            () => undefined
+          );
+        }
+      },
+      (failure: unknown) => {
+        if (!abort.signal.aborted)
+          setItems(failure instanceof BftNotFoundError ? "hidden" : "error");
+      }
+    );
+    return () => abort.abort();
+    // `load` and `named` are the caller's inline functions of these inputs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api, org, project]);
+
+  return [items, people] as const;
+}
+
+function ShowAll({
+  count,
+  shown,
+  onToggle,
+}: {
+  count: number;
+  shown: boolean;
+  onToggle: (shown: boolean) => void;
+}) {
+  return count > shownFirst ? (
+    <button className="bft-link-button" onClick={() => onToggle(!shown)} type="button">
+      {shown ? t.recentBlocksFewer : t.recentBlocksAll(count)}
+    </button>
+  ) : null;
+}
+
+const levelRank: Record<Level, number> = { high: 0, attention: 1, normal: 2 };
+
+/**
+ * The whitelist requests waiting for a lead, graded by the server when their
+ * card went out, highest grade first. Read-only: leads decide on the card.
+ */
+function PendingRequests({
+  org,
+  project,
+  policy,
+}: {
+  org: string;
+  project: string;
+  policy: BftDataPolicy;
+}) {
+  const api = useApi();
+  const [requests, people] = useOwnerList(
+    org,
+    project,
+    (signal) => api.dataPolicyPendingRequests(org, project, signal),
+    () => true
+  );
+  const [showAll, setShowAll] = useState(false);
+  if (requests === null || requests === "hidden") return null;
+  const sorted =
+    requests === "error"
+      ? []
+      : requests.toSorted(
+          (a, b) =>
+            levelRank[a.level] - levelRank[b.level] || b.created_at - a.created_at
+        );
+
+  return (
+    <FormSection description={t.pendingRequestsHint} title={t.pendingRequests}>
+      {requests === "error" ? (
+        <p className="bft-quiet bft-quiet-inline" role="alert">
+          {t.pendingRequestsUnavailable}
+        </p>
+      ) : sorted.length === 0 ? (
+        <p className="bft-quiet bft-quiet-inline">{t.pendingRequestsEmpty}</p>
+      ) : (
+        <>
+          {/* One card per request, as the lead's Feishu/Lark card: the grade
+              in the title, the reason first, then who, department and how.
+              The console's own panel, key-value list and tags, in the
+              overview's card grid. */}
+          <div className="bft-metrics">
+            {(showAll ? sorted : sorted.slice(0, shownFirst)).map((request) => {
+              const person = people[request.connect_id]?.[request.id];
+              const name =
+                person?.name ??
+                person?.email ??
+                `${t.blockUnknownName} · ${request.id}`;
+              return (
+                <section
+                  aria-label={t.pendingCardLabel(t.levels[request.level], name)}
+                  className="bft-panel"
+                  key={`${request.connect_id}|${request.id}`}
+                >
+                  <div className="bft-panel-header">
+                    <h2>{t.pendingCardTitle}</h2>
+                    <LevelTag level={request.level} />
+                    <time className="bft-count">{relativeMs(request.created_at)}</time>
+                  </div>
+                  <div className="bft-panel-body">
+                    <dl className="bft-kv">
+                      <div>
+                        <dt>{t.pendingWhy}</dt>
+                        <dd
+                          title={t.pendingReasons[request.reason] ?? t.pendingChecking}
+                        >
+                          {t.pendingReasons[request.reason] ?? t.pendingChecking}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>{t.pendingWho}</dt>
+                        <dd title={name}>{name}</dd>
+                      </div>
+                      <div>
+                        <dt>{t.pendingDepartment}</dt>
+                        <dd>{request.department ?? "—"}</dd>
+                      </div>
+                      <div>
+                        <dt>{t.pendingVia}</dt>
+                        <dd>
+                          {[
+                            request.via === "p2p"
+                              ? t.pendingViaP2p
+                              : t.pendingViaMention,
+                            policy.connects.filter(isLarkConnect).length > 1
+                              ? connectName(policy, request.connect_id)
+                              : null,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </dd>
+                      </div>
+                    </dl>
+                  </div>
+                </section>
+              );
+            })}
+          </div>
+          <ShowAll count={sorted.length} onToggle={setShowAll} shown={showAll} />
+        </>
+      )}
+    </FormSection>
+  );
+}
+
+/**
+ * Who the Feishu/Lark inbound gate refused or only observed lately: read-only
+ * metadata for org owners and admins. Anyone else's read is 404 and the
+ * section is not shown. It offers no way to let anyone in.
+ */
+function RecentBlocks({
+  org,
+  project,
+  policy,
+}: {
+  org: string;
+  project: string;
+  policy: BftDataPolicy;
+}) {
+  const api = useApi();
+  const [blocks, people] = useOwnerList(
+    org,
+    project,
+    (signal) => api.dataPolicyRecentBlocks(org, project, signal),
+    // Another company's person names nobody in this app's directory.
+    (block) => !block.external
+  );
+
+  const [showAll, setShowAll] = useState(false);
+  if (blocks === null || blocks === "hidden") return null;
+  // Newest first; the first few show until asked for all.
+  const sorted = blocks === "error" ? [] : blocks.toSorted((a, b) => b.at - a.at);
+
+  return (
+    <FormSection description={t.recentBlocksHint} title={t.recentBlocks}>
+      {blocks === "error" ? (
+        <p className="bft-quiet bft-quiet-inline" role="alert">
+          {t.recentBlocksUnavailable}
+        </p>
+      ) : blocks.length === 0 ? (
+        <p className="bft-quiet bft-quiet-inline">{t.recentBlocksEmpty}</p>
+      ) : (
+        <>
+          <ul className="bft-list" aria-label={t.recentBlocks}>
+            {(showAll ? sorted : sorted.slice(0, shownFirst)).map((block) => (
+              <BlockRow
+                block={block}
+                key={`${block.connect_id}|${block.id}|${block.reason}`}
+                person={people[block.connect_id]?.[block.id]}
+                policy={policy}
+              />
+            ))}
+          </ul>
+          <ShowAll count={sorted.length} onToggle={setShowAll} shown={showAll} />
+        </>
+      )}
+    </FormSection>
+  );
+}
+
+/** Who and when on the first line; the rest in one quiet line. */
+function BlockRow({
+  block,
+  person,
+  policy,
+}: {
+  block: BftDataPolicyBlock;
+  person: BftDataPolicyPerson | undefined;
+  policy: BftDataPolicy;
+}) {
+  // A name when the directory has one; the bare id only when it has none.
+  const name = person?.name ?? person?.email ?? null;
+  const where =
+    block.chat_type === "p2p"
+      ? t.blockP2p
+      : block.chat_type === "group"
+        ? t.blockGroup
+        : null;
+  return (
+    <li className="bft-setting-row">
+      <span className="bft-setting-row-main">
+        <span className="bft-row-title">
+          <span className="bft-truncate">
+            {name ?? `${t.blockUnknownName} · ${block.id || "—"}`}
+          </span>
+          <time className="bft-tag">{relativeMs(block.at)}</time>
+        </span>
+        <span className="bft-setting-row-sub bft-truncate">
+          {[
+            t.blockReasons[block.reason] ?? block.reason,
+            block.external && block.reason !== "external_sender"
+              ? t.blockExternal
+              : null,
+            policy.connects.filter(isLarkConnect).length > 1
+              ? connectName(policy, block.connect_id)
+              : null,
+            where,
+            block.count > 1 ? t.blockCount(block.count) : null,
+            block.decision === "observe_only" ? t.blockObserved : null,
+            t.blockNextSteps[block.reason],
+          ]
+            .filter(Boolean)
+            .join(" · ")}
+        </span>
+      </span>
+    </li>
   );
 }
 

@@ -19,14 +19,7 @@ fn sweep_drawn_sig_in(t : ui::Tester, rx : Double, ry : Double, rw : Double, rh 
   out
 }
 
-fn sweep_hover_changes(t : ui::Tester, r : (Double, Double, Double, Double)) -> Bool {
-  let (x, y, w, h) = r
-  t.move_to(1.0, 1.0)
-  t.run_shown(200.0)
-  let before = sweep_drawn_sig_in(t, x, y, w, h)
-  t.move_to(x + w * 0.5, y + h * 0.5)
-  t.run_shown(200.0)
-  let after = sweep_drawn_sig_in(t, x, y, w, h)
+fn sweep_hover_differs(before : Array[(Int64, Int64, Double)], after : Array[(Int64, Int64, Double)]) -> Bool {
   if before.length() != after.length() {
     return true
   }
@@ -39,6 +32,17 @@ fn sweep_hover_changes(t : ui::Tester, r : (Double, Double, Double, Double)) -> 
   false
 }
 
+fn sweep_hover_changes(t : ui::Tester, r : (Double, Double, Double, Double)) -> Bool {
+  let (x, y, w, h) = r
+  t.move_to(1.0, 1.0)
+  t.run_shown(160.0)
+  let before = sweep_drawn_sig_in(t, x, y, w, h)
+  t.move_to(x + w * 0.5, y + h * 0.5)
+  t.run_shown(120.0)
+  let after = sweep_drawn_sig_in(t, x, y, w, h)
+  sweep_hover_differs(before, after)
+}
+
 // Controls that intentionally do not change fill/ink on hover, with exact React source references:
 // 1. Selected LeftRailItemControl (`LeftRail.tsx:47-90`, already lit at `bg-sidebar-bg-item`).
 // 2. Selected Drive space row (`DriveSpacesSidebar`, already lit at `bg-sidebar-bg-item`, positioned past `left_rail_width`).
@@ -46,6 +50,11 @@ fn sweep_hover_changes(t : ui::Tester, r : (Double, Double, Double, Double)) -> 
 //    `hover:bg-fg-button hover:text-markdown-icon-primary`, tactile press scale only).
 // 4. Background buttons occluded behind an open modal dialog scrim.
 fn sweep_hover_exempt(page_name : String, label : String, bx : Double, workspace : String) -> Bool {
+  // (5. the floating Router's launcher: only its ring's colour changes under the pointer (router-floating.css
+  // `.comma-router-trigger[data-hovered]`: `border-color`, no fill, no motion))
+  if label == msg("router_chat_open", args=[("name", "Comma")]) {
+    return true
+  }
   if (page_name == "Home" && label == "Home") ||
     ((page_name == "TasksBoard" || page_name == "TasksList") && label == "Tasks") ||
     (page_name == "Inbox" && label == "Inbox") ||
@@ -54,6 +63,11 @@ fn sweep_hover_exempt(page_name : String, label : String, bx : Double, workspace
     return bx < comma_ui::left_rail_width
   }
   if page_name == "Drive" && label == workspace && bx >= comma_ui::left_rail_width {
+    return true
+  }
+  // (the column sorting Drive's list: DriveFileList.tsx DriveSortHeader `active ? "text-primary" : "text-quaternary
+  // hover:text-secondary"`, no hover of its own)
+  if page_name == "Drive" && label == msg("drive_sort_by", args=[("column", msg("drive_column_name"))]) {
     return true
   }
   if page_name == "Inbox" && (label == msg("inbox_actions") || label == msg("inbox_filters_actions")) {
@@ -69,11 +83,18 @@ fn sweep_page_report(name : String, m : comma_app_state::AppModel, w : Double, h
   m.act(comma_app_state::AppAction::Resized(w, h, 0.0))
   let workspace = m.account.get().workspace
   let t = page(m, w~, h~)
-  t.run_shown(300.0)
+  if !check_hover {
+    t.set_reduce_motion(true)
+    t.run_shown(50.0)
+  } else {
+    t.move_to(1.0, 1.0)
+    t.run_shown(250.0)
+  }
   let btns = t.all(view::Role::Button)
   let mut checked = 0
   let no_hover : Array[String] = []
   let out_of_bounds : Array[String] = []
+  let hover_targets : Array[(String, (Double, Double, Double, Double))] = []
   for b in btns {
     let (bx, by, bw, bh) = b.rect
     if bw <= 0.0 || bh <= 0.0 {
@@ -84,12 +105,18 @@ fn sweep_page_report(name : String, m : comma_app_state::AppModel, w : Double, h
         out_of_bounds.push("\{name}@\{w.to_int()}: \{b.label} rect=(\{bx.to_int()},\{by.to_int()},\{bw.to_int()},\{bh.to_int()})")
       }
       if check_hover && bx >= 0.0 && bx + bw <= w && !b.disabled && !sweep_hover_exempt(name, b.label, bx, workspace) {
-        checked += 1
-        if !sweep_hover_changes(t, b.rect) {
-          no_hover.push("\{name}@\{w.to_int()}: \{b.label}")
-        }
+        hover_targets.push((b.label, b.rect))
       }
     }
+  }
+  for item in hover_targets {
+    checked += 1
+    if !sweep_hover_changes(t, item.1) {
+      no_hover.push("\{name}@\{w.to_int()}: \{item.0}")
+    }
+  }
+  if !check_hover {
+    t.set_reduce_motion(false)
   }
   t.dispose()
   (checked, no_hover, out_of_bounds)
@@ -145,7 +172,7 @@ test "desktop button sweep: visible enabled buttons stay in bounds across widths
 test "desktop button sweep: code block Copy hover ground contrasts with dark code table surface" {
   comma_ui::set_dark(Some(true))
   let m = comma_app_state::AppModel::new()
-  let t = page(m, w=1440.0, h=900.0)
+  let t = task_cards_page(m, dark=true)
   t.run_shown(300.0)
   let btn = t.get(view::Role::Button, label=msg("markdown_copy_code"))
   let (bx, by, bw, bh) = btn.rect

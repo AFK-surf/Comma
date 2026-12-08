@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { installBrowserTestSession } from "../../../e2e/helpers/browser-auth";
+import { openFloatingRouter } from "../../../e2e/helpers/floating-router";
 import { startChatSmokeStub } from "../../../e2e/p0/chat-stub";
 
 // The canonical and Participant snapshots cross independent server owners.
@@ -22,7 +23,7 @@ test("reconnect keeps an observed reply visible through its first snapshot and l
       token: "comma_reconnect_presentation",
     });
     await page.goto("/");
-    const content = page.getByRole("region", { name: "Content" });
+    const content = await openFloatingRouter(page);
     await content
       .getByRole("textbox", { name: "AI prompt" })
       .fill("Continue after reconnect");

@@ -1,0 +1,140 @@
+// Settings › Tailscale and Settings › Apps between comma_app's model and the core:
+// - core → model: the tailnet's node and devices (comma_core connectors.pion, as tailnet.ts reads them) and the
+//   workspace's apps (comma_core miniapps.pion) as the model's `SettingsNet`, each time either changes;
+// - model → core: Settings › Apps shown reads the workspace's apps, each time it opens (useMiniAppsSettingsCategory.tsx's
+//   `miniApps` topic); an app's capabilities taken back (`PUT …/apps/:id/grants` `{"grants": []}`, which the core also
+//   applies to what runs now) or an app added from elsewhere removed (`DELETE …/apps/:id/install`), a refusal of
+//   either counted once the core settled it, for the model to say.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+
+///|
+/// What the bridge last saw of Settings › Tailscale and Settings › Apps.
+pub struct NetBridge {
+  // The core's versions of the connectors and of the apps last read.
+  mut seen : (Int, Int)
+  mut apps_open : Bool
+  // The app changes asked here not yet settled: (app, the core's settled count as it was asked).
+  pending : Array[(String, Int)]
+  mut refusals : Int
+}
+
+pub fn NetBridge::new() -> NetBridge {
+  NetBridge::{ seen: (-1, -1), apps_open: false, pending: [], refusals: 0 }
+}
+
+fn NetBridge::forget(self : NetBridge) -> Unit {
+  self.seen = (-1, -1)
+  self.apps_open = false
+  self.pending.clear()
+}
+
+fn text_of(s : Option[String]) -> String {
+  s.unwrap_or("")
+}
+
+fn tailnet_node(t : comma_protocol::TailnetStatus) -> comma_app_state::TailnetNode {
+  comma_app_state::TailnetNode::{
+    enabled: t.enabled,
+    state: t.state,
+    login_url: text_of(t.login_url),
+    tailnet: text_of(t.tailnet),
+    node_name: text_of(t.node_name),
+    addresses: t.addresses,
+    key_expiry: text_of(t.key_expiry),
+    error_code: text_of(t.error_code),
+    tags: t.settings.tags,
+    accept_routes: t.settings.accept_routes,
+    expected: text_of(t.settings.expected_tailnet),
+  }
+}
+
+///|
+/// Settings › Tailscale's and Apps' part of the model as the core holds it.
+pub fn settings_net_of(v : comma_core::ConnectorsView, apps : comma_core::MiniAppsView, refusals : Int) -> comma_app_state::SettingsNet {
+  let peers : Array[comma_app_state::TailnetPeerRow] = []
+  for p in v.peers.unwrap_or([]) {
+    peers.push(comma_app_state::TailnetPeerRow::{ name: p.name, dns_name: text_of(p.dns_name), ips: p.ips, os: text_of(p.os), online: p.online, routes: p.routes })
+  }
+  let rows : Array[comma_app_state::AppAccessRow] = []
+  for a in apps.apps {
+    rows.push(comma_app_state::AppAccessRow::{ id: a.id, name: a.name, grants: a.grants, installed: a.installed, author: a.author })
+  }
+  comma_app_state::SettingsNet::{
+    tailnet: match v.tailnet { Some(t) => Some(tailnet_node(t)); None => None },
+    peers,
+    tailnet_failed: v.errors.contains("tailnet"),
+    tailnet_busy: v.busy.contains("tailnet"),
+    tailnet_refused: match v.failed { Some((ch, _)) => ch == "tailnet"; None => false },
+    apps: if apps.loaded { Some(rows) } else { None },
+    apps_failed: !apps.loaded && apps.error is Some(_),
+    apps_busy: apps.busy,
+    apps_refusals: refusals,
+    team_admin: comma_app_state::team_admin_none,
+  }
+}
+
+// The core's connectors or apps changed: the model's `settings_net` follows, a change asked here counted as refused
+// once the core settled it so.
+fn Bridge::net_from_core(self : Bridge) -> Unit {
+  let core = self.ports.core
+  let x = self.extra.net
+  let now = (core.version_connectors(), core.version_mini_apps())
+  if now == x.seen {
+    return
+  }
+  x.seen = now
+  let apps = core.mini_apps()
+  let kept : Array[(String, Int)] = []
+  for p in x.pending {
+    let (n, refused) = core.mini_app_settled(p.0)
+    if n > p.1 {
+      if refused is Some(_) {
+        x.refusals = x.refusals + 1
+      }
+    } else if apps.busy.contains(p.0) {
+      kept.push(p)
+    }
+  }
+  x.pending.clear()
+  for p in kept {
+    x.pending.push(p)
+  }
+  let net = settings_net_of(core.connectors(), apps, x.refusals)
+  if net != self.model.settings_net.untracked() {
+    self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::NetLoaded(net)))
+  }
+}
+
+// Settings › Apps shown: the workspace's apps read, once each time it opens.
+fn Bridge::net_from_model(self : Bridge, tab : Option[comma_app_state::SettingsTab]) -> Unit {
+  let x = self.extra.net
+  let open = tab == Some(comma_app_state::SettingsTab::MiniApps)
+  if open == x.apps_open {
+    return
+  }
+  x.apps_open = open
+  if open {
+    (self.ports.dispatch)(comma_core::CoreCmd::MiniApp(comma_core::MiniAppCmd::OpenApps))
+  }
+}
+
+// An app's capabilities taken back or its install removed, as Settings › Apps asks.
+fn Bridge::net_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> Unit {
+  let core = self.ports.core
+  let ask = fn(id : String, cmd : comma_core::MiniAppCmd) {
+    let (n, _) = core.mini_app_settled(id)
+    self.extra.net.pending.push((id, n))
+    (self.ports.dispatch)(comma_core::CoreCmd::MiniApp(cmd))
+  }
+  match c {
+    comma_app_state::SettingsCmd::RevokeAppGrants(id) => {
+      let none : Array[String] = []
+      ask(id, comma_core::MiniAppCmd::SetGrants(id, none.to_imm()))
+    }
+    comma_app_state::SettingsCmd::RemoveApp(id) => ask(id, comma_core::MiniAppCmd::Uninstall(id))
+    _ => ()
+  }
+}

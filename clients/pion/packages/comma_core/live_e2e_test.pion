@@ -100,6 +100,20 @@ test "live e2e: Home resolves the Router chat after the workspace is made, then 
   debug_assert(h.closed_streams.length() == closed + 1 && !h.stream_open("/v1/comma/groups/g_1/conversations/r_1/events"), "stopped")
 }
 
+test "live e2e: a failed resolution lets go of the words held for it; the next one sends none of them" {
+  let h = lv_host()
+  h.cmd(CoreCmd::OpenHomeChat)
+  h.cmd(CoreCmd::SendHomeMessage("plan my week"))
+  debug_assert(h.core.home_chat().queued == 1, "held until the chat is known")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 500, "{\"error\":{\"code\":\"internal\"}}"), "refused")
+  let v = h.core.home_chat()
+  debug_assert(v.status == "failed" && v.queued == 0, "failed, nothing held: \{v.status} \{v.queued}")
+  h.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "resolved again")
+  debug_assert(h.core.home_chat().status == "ready", "ready")
+  debug_assert(lv_count(h, "POST", "/v1/comma/groups/g_1/conversations/r_1/messages") == 0, "none of the words sent by themselves")
+}
+
 test "live e2e: Home shows the kept chat at once on a cold start; unread replies are read on the server" {
   let h = lv_host()
   h.store.set("acct:u_1:home_chat:ws_1", "r_1")
@@ -205,6 +219,8 @@ fn lv_card_state(h : FakeHost) -> String {
     CardState::Sending => "sending"
     CardState::Answered(_) => "answered"
     CardState::AnswerFailed(c) => "failed:" + c
+    CardState::Replaced => "replaced"
+    CardState::Replied => "replied"
   }
 }
 
@@ -380,7 +396,7 @@ fn lv_plugin(id : String, installed : Bool) -> String {
   (if installed { "true" } else { "false" }) + ",\"locked\":false,\"mcps\":[],\"skills\":[]}"
 }
 
-test "live e2e: Plugins read the catalog and channels, install with a sign-in page, uninstall, disconnect" {
+test "live e2e: Plugins read the catalog, install with a sign-in page, uninstall" {
   let h = lv_host()
   h.cmd(CoreCmd::OpenPlugins)
   debug_assert(h.fail("GET", "/v1/comma/workspaces/ws_1/plugins", "offline"), "catalog lost")
@@ -388,10 +404,8 @@ test "live e2e: Plugins read the catalog and channels, install with a sign-in pa
   h.advance(10000L)
   debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/plugins", 200, "{\"data\":[" + lv_plugin("github", false) + "," + lv_plugin("linear", true) + "]}"), "read again after 10 s")
   debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/mcp-servers", 200, "{\"servers\":[{\"id\":\"m\",\"name\":\"M\",\"status\":\"connected\",\"tools\":3}]}"), "mcp")
-  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/integrations/wechat", 200, "{\"connection\":{\"connect_id\":\"wx\",\"status\":\"connected\",\"login_status\":\"confirmed\",\"connection_active\":true,\"qrcode_url\":null,\"expires_at\":1},\"pending\":null}"), "wechat")
-  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/integrations/signal", 200, "{\"bindings\":[{\"binding_id\":\"b1\",\"kind\":\"user\",\"peer\":\"p\"}],\"pending_claims\":[]}"), "signal")
   let v = h.core.plugins()
-  debug_assert(v.plugins.length() == 2 && v.error.is_none() && v.mcp_servers.length() == 1 && v.wechat.is_some(), "shown")
+  debug_assert(v.plugins.length() == 2 && v.error.is_none() && v.mcp_servers.length() == 1, "shown")
   debug_assert(h.store.get("acct:u_1:plugins:ws_1").is_some(), "the catalog is kept")
   h.cmd(CoreCmd::SetPluginEnabled("github", true))
   h.cmd(CoreCmd::SetPluginEnabled("github", true))
@@ -404,20 +418,6 @@ test "live e2e: Plugins read the catalog and channels, install with a sign-in pa
   h.cmd(CoreCmd::SetPluginEnabled("linear", false))
   debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws_1/plugins/linear", 200, lv_plugin("linear", false)), "uninstalled")
   debug_assert(!h.core.plugins().plugins[1].plugin.installed, "off")
-  h.cmd(CoreCmd::DisconnectWeChat)
-  debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws_1/integrations/wechat", 200, "{\"disconnected\":true}"), "wechat off")
-  h.cmd(CoreCmd::DisconnectSignal("b1"))
-  debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws_1/integrations/signal/bindings/b1", 200, "{\"bindings\":[],\"pending_claims\":[]}"), "signal off")
-  let ch = h.core.plugins()
-  let wx = match ch.wechat {
-    Some(w) => w.connection.is_none()
-    None => false
-  }
-  let sg = match ch.signal {
-    Some(s) => s.bindings.length() == 0
-    None => false
-  }
-  debug_assert(wx && sg && !ch.channel_busy, "both disconnected")
 }
 
 // --- Push ------------------------------------------------------------------------------------------------------------

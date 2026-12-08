@@ -478,15 +478,17 @@ test("Ask Comma attaches the readable selection to the Comma assistant chat", as
     await expect(page.getByTestId("drive-selection-bar")).toContainText("3 selected");
     await page.getByTestId("drive-ask-comma-agent").click();
 
-    // The screenshot and SVG ride along; the PDF the server no longer has is
-    // reported, not lost silently.
-    await expect(page).toHaveURL(/#\/$/);
-    const content = page.getByRole("region", { name: "Content" });
+    // The screenshot and SVG ride along into the floating Router right in place;
+    // the PDF the server no longer has is reported, not lost silently.
+    const routerWindow = page.getByTestId("floating-router-window");
+    await expect(routerWindow).toHaveAttribute("data-open", "true");
     await expect(
-      content.getByRole("button", { name: "Remove Screenshot 2026-08-29 at 10.47.png" })
+      routerWindow.getByRole("button", {
+        name: "Remove Screenshot 2026-08-29 at 10.47.png",
+      })
     ).toBeVisible();
     await expect(
-      content.getByRole("button", { name: "Remove logo-mark.svg" })
+      routerWindow.getByRole("button", { name: "Remove logo-mark.svg" })
     ).toBeVisible();
     await expect(page.getByTestId("comma-drive-ask-comma-skipped")).toContainText(
       "1 files were left out"
@@ -494,17 +496,18 @@ test("Ask Comma attaches the readable selection to the Comma assistant chat", as
 
     // The same action on one row, from its own menu, attaches just that file:
     // the draft already holds one copy from the selection, so a second lands.
-    const removeSvg = page
-      .getByRole("region", { name: "Content" })
-      .getByRole("button", { name: "Remove logo-mark.svg" });
+    const removeSvg = routerWindow.getByRole("button", {
+      name: "Remove logo-mark.svg",
+    });
     await expect(removeSvg).toHaveCount(1);
-    await page.goto("/#/drive");
+    await routerWindow.getByTestId("floating-router-close").click();
+    await expect(routerWindow).toHaveAttribute("data-open", "false");
     await expect(page.getByTestId("drive-route")).toBeVisible();
     await page
       .getByTestId("drive-file-synch:comma-drive:logo-mark.svg")
       .click({ button: "right" });
     await page.getByRole("menuitem", { name: "Ask Comma" }).click();
-    await expect(page).toHaveURL(/#\/$/);
+    await expect(routerWindow).toHaveAttribute("data-open", "true");
     await expect(removeSvg).toHaveCount(2);
   } finally {
     await stub.close();

@@ -2,6 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { installBrowserTestSession } from "../../../e2e/helpers/browser-auth";
+import { openFloatingRouter } from "../../../e2e/helpers/floating-router";
 import { startChatSmokeStub } from "../../../e2e/p0/chat-stub";
 
 type HandoffRecord = { frame: number | null; kind: string; src?: string | null };
@@ -83,6 +84,7 @@ test("a sent image keeps the thumbnail it was staged with: no second read, no pl
       token: "comma_sess_send_image",
     });
     await page.goto("/");
+    await openFloatingRouter(page);
     const outlet = page.getByTestId("comma-route-outlet");
     const composer = outlet.locator(".comma-chat-composer");
     const prompt = composer.getByRole("textbox", { name: "AI prompt" });

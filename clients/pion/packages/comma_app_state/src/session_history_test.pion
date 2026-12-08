@@ -1,0 +1,175 @@
+// Pure unit tests for Session History entry merging (P2-052), formatting (P2-051),
+// timeline 3-lane model + idle-gap folding + zoom (P2-220), and 1000-record scaling (P2-393).
+
+fn mk_sh_rec(
+  id : String,
+  kind : String,
+  event_kind : String,
+  ts : Int64,
+  summary~ : String = "",
+  tool_calls~ : Array[SessionHistoryToolCall] = [],
+  call_id~ : String = "",
+  is_tool_event~ : Bool = false,
+  tool_name~ : String = "",
+  operation~ : String = "",
+  action~ : String = "",
+  dest_id~ : String = "",
+  dest_name~ : String = "",
+  duration_ms~ : Int64 = 0L,
+  execution~ : Option[SessionHistoryExecution] = None,
+) -> SessionHistoryRichRecord {
+  SessionHistoryRichRecord::{
+    id,
+    kind,
+    event_kind,
+    summary,
+    summary_code: "",
+    input_text: "",
+    input_source: None,
+    timestamp_ms: ts,
+    lane: match execution { Some(e) => e.lane; None => "" },
+    duration_ms,
+    live: match execution { Some(e) => e.live; None => false },
+    execution,
+    tool_calls,
+    call_id,
+    is_tool_event,
+    tool_name,
+    operation,
+    action,
+    dest_id,
+    dest_name,
+    metrics: None,
+    raw_json: "{\"id\":\"" + id + "\"}",
+  }
+}
+
+test "session_history: format_session_duration and tool label mapping (P2-051)" {
+  debug_assert(format_session_duration(0L) == "", "0ms -> empty")
+  debug_assert(format_session_duration(420L) == "420ms", "420ms")
+  debug_assert(format_session_duration(1000L) == "1s", "1s")
+  debug_assert(format_session_duration(1250L) == "1.25s", "1.25s")
+  debug_assert(format_session_duration(1005L) == "1.005s", "1.005s")
+  debug_assert(session_tool_label_key("fs.read_file") == Some("session_action_read"), "read")
+  debug_assert(session_tool_label_key("env.exec") == Some("session_action_command"), "exec")
+  debug_assert(session_tool_label_key("im_api.internal.send_message") == Some("session_action_message"), "message")
+  debug_assert(session_tool_label_key("custom.tool") == None, "unknown tool")
+}
+
+test "session_history: merges assistant tool_call with running and completed result by call_id (P2-052)" {
+  let tc = SessionHistoryToolCall::{
+    id: "c1",
+    name: "env.exec",
+    summary: "pnpm test",
+    operation: "workspace · pnpm test",
+    dest_id: "",
+    dest_name: "",
+    action: "Run unit tests",
+  }
+  let r_asst = mk_sh_rec("10", "assistant", "model", 1000L, tool_calls=[tc], execution=Some(SessionHistoryExecution::{
+    id: "m1",
+    lane: "model",
+    started_at_ms: 1000L,
+    first_token_at_ms: Some(1200L),
+    observed_at_ms: 1800L,
+    completed_at_ms: Some(1800L),
+    duration_ms: 800L,
+    live: false,
+  }))
+  let r_done = mk_sh_rec("11", "tool", "success", 2000L, summary="ok", call_id="c1", is_tool_event=true, duration_ms=500L, execution=Some(SessionHistoryExecution::{
+    id: "c1",
+    lane: "tool",
+    started_at_ms: 1850L,
+    first_token_at_ms: None,
+    observed_at_ms: 2350L,
+    completed_at_ms: Some(2350L),
+    duration_ms: 500L,
+    live: false,
+  }))
+  let r_late_running = mk_sh_rec("12", "session.async_tool_call_progress", "running", 2400L, summary="still running", call_id="c1", is_tool_event=true)
+  let entries = project_session_history_entries([r_asst, r_done, r_late_running])
+  debug_assert(entries.length() == 2, "assistant + merged tool entry")
+  debug_assert(entries[0].id == "10" && !entries[0].tool, "assistant entry")
+  debug_assert(entries[1].id == "tool:c1" && entries[1].tool, "merged tool entry")
+  debug_assert(entries[1].kind == "success", "late running does not overwrite completed")
+  debug_assert(entries[1].action == "Run unit tests", "env.exec action kept")
+  debug_assert(entries[1].operation == "workspace · pnpm test", "operation kept")
+  debug_assert(entries[1].duration_ms == 500L, "duration from result")
+  debug_assert(entries[1].debug_records.length() == 3, "all 3 debug records kept")
+}
+
+test "session_history: timeline 3 swim lanes, overlapping tracks, idle-gap folding and zoom (P2-220)" {
+  let r1 = mk_sh_rec("1", "user", "input", 1000L, summary="hi")
+  let r2 = mk_sh_rec("2", "assistant", "model", 1050L, summary="working", execution=Some(SessionHistoryExecution::{
+    id: "m1",
+    lane: "model",
+    started_at_ms: 1050L,
+    first_token_at_ms: Some(1150L),
+    observed_at_ms: 1500L,
+    completed_at_ms: Some(1500L),
+    duration_ms: 450L,
+    live: false,
+  }))
+  let t1 = mk_sh_rec("3", "tool", "success", 1500L, call_id="t1", is_tool_event=true, tool_name="fs.read_file", execution=Some(SessionHistoryExecution::{
+    id: "t1",
+    lane: "tool",
+    started_at_ms: 1500L,
+    first_token_at_ms: None,
+    observed_at_ms: 2100L,
+    completed_at_ms: Some(2100L),
+    duration_ms: 600L,
+    live: false,
+  }))
+  let t2 = mk_sh_rec("4", "tool", "success", 1600L, call_id="t2", is_tool_event=true, tool_name="fs.grep", execution=Some(SessionHistoryExecution::{
+    id: "t2",
+    lane: "tool",
+    started_at_ms: 1600L,
+    first_token_at_ms: None,
+    observed_at_ms: 2000L,
+    completed_at_ms: Some(2000L),
+    duration_ms: 400L,
+    live: false,
+  }))
+  let r3 = mk_sh_rec("5", "assistant", "model", 2100L, summary="done", execution=Some(SessionHistoryExecution::{
+    id: "m2",
+    lane: "model",
+    started_at_ms: 2100L,
+    first_token_at_ms: Some(2200L),
+    observed_at_ms: 2500L,
+    completed_at_ms: Some(2500L),
+    duration_ms: 400L,
+    live: false,
+  }))
+  let r4 = mk_sh_rec("6", "user", "input", 12500L, summary="next")
+  let entries = project_session_history_entries([r1, r2, t1, t2, r3, r4])
+  let tl = session_timeline(entries, 13000L)
+  debug_assert(tl.spans.length() == 6, "6 timeline spans")
+  debug_assert(tl.tracks[2] == 2, "overlapping tools packed onto 2 tracks")
+  let axis = session_timeline_axis(tl)
+  debug_assert(axis.folds.length() == 1, "10s idle gap folded")
+  debug_assert(axis.folds[0].start_ms == 2500.0 && axis.folds[0].end_ms == 12500.0, "fold bounds")
+  let markers = session_idle_markers(axis, 400.0)
+  debug_assert(markers.length() == 1 && markers[0].duration_ms == 10000.0, "idle marker 10s")
+  let zoomed = session_zoom_axis(axis, 1050.0, 2100.0)
+  debug_assert(zoomed.to > zoomed.from && zoomed.to < 1.0, "zoomed window subset")
+}
+
+test "session_history: parse_json_tree decodes \\b, \\f, \\uXXXX and surrogate pairs cleanly" {
+  let raw = "{\"ctrl\":\"a\\bb\\fc\\u001bd\",\"zh\":\"\\u4e2d\"}"
+  match parse_json_tree(raw) {
+    JsonTreeNode::JObj(pairs) => {
+      debug_assert(pairs.length() == 2, "two keys parsed")
+      match pairs[0].1 {
+        JsonTreeNode::JStr(s) => {
+          debug_assert(s.length() == 7 && s[1] == 8 && s[3] == 12 && s[5] == 27, "control chars \\b \\f \\u001b decoded to raw code units")
+        }
+        _ => debug_assert(false, "expected JStr for ctrl")
+      }
+      match pairs[1].1 {
+        JsonTreeNode::JStr(s) => debug_assert(s == "中", "\\u4e2d decoded to 中")
+        _ => debug_assert(false, "expected JStr for zh")
+      }
+    }
+    _ => debug_assert(false, "expected JObj")
+  }
+}

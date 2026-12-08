@@ -116,3 +116,26 @@ test "bridge archive (P1-274): a Task the core cannot archive is said to have fa
   let again = match m.ui.notice.get() { Some(n) => n.serial; None => -2 }
   debug_assert(again == first, "said once: \{first} -> \{again}")
 }
+
+test "bridge archive (P2-324): the Inbox's open Task refused stays open with the failure said; archived, the Inbox has nothing open" {
+  let r = tat_signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen("t-smoke")))
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ArchiveTask("t-smoke"))))
+  r.b.sync()
+  debug_assert(r.app.host.respond("POST", tat_path, 409, "{\"error\":{\"code\":\"conflict\",\"message\":\"The task changed\"}}"), "answered 409")
+  r.app.settle()
+  t.run_shown(1000.0)
+  debug_assert(tat_drawn(t, comma_app::msg("tasks_archive_failed")), "the failure said")
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("t-smoke") && tat_has_task(m, "t-smoke"), "refused: still open, kept")
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ArchiveTask("t-smoke"))))
+  r.b.sync()
+  debug_assert(r.app.host.respond("POST", tat_path, 200, "{\"group_id\":\"g_demo\",\"id\":\"t-smoke\",\"kind\":\"agent_task\",\"status\":\"archived\",\"title\":\"\",\"runs_on\":null}"), "answered 200")
+  r.app.settle()
+  t.run_shown(1000.0)
+  debug_assert(tat_drawn(t, comma_app::msg("tasks_archive_success")), "the archive said")
+  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox) && tat_drawn(t, comma_app::msg("inbox_no_selection")), "back at the Inbox, nothing open")
+  t.dispose()
+}

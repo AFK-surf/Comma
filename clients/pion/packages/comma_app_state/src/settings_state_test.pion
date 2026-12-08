@@ -69,16 +69,17 @@ test "settings: a session signed out, a policy and a model chosen show at once; 
 
 test "device preferences: the default Home view lands after sign-in, now or as the preferences come" {
   let m = AppModel::new(route=Route::Login)
-  // (known before sign-in: landed at once)
-  let _ = m.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([("defaultHomeView", "inbox")])))
+  // (known before sign-in: landed at once; legacy inbox resolves to Home when floating layout is on,
+  // and lands in Inbox when floatingLayout=0)
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([("floatingLayout", "0"), ("defaultHomeView", "inbox")])))
   let _ = m.dispatch(AppAction::SignedIn)
-  debug_assert(m.route.get() == Route::Place(Nav::Inbox) && !m.can_back(), "landed in the Inbox, no way back")
+  debug_assert(m.route.get() == Route::Place(Nav::Inbox) && !m.can_back(), "landed in the Inbox with floatingLayout=0, no way back")
   // (coming after sign-in: on to it, unless the person moved first)
   let late = AppModel::new(route=Route::Login)
   let _ = late.dispatch(AppAction::SignedIn)
   debug_assert(late.route.get() == Route::Home, "Home while the preferences are not known")
   let _ = late.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([("defaultHomeView", "tasks")])))
-  debug_assert(late.route.get() == Route::Tasks(TasksView::Board, None, None), "on to Tasks")
+  debug_assert(late.route.get() == Route::Tasks(TasksView::Inbox, None, None), "on to Tasks")
   let moved = AppModel::new(route=Route::Login)
   let _ = moved.dispatch(AppAction::SignedIn)
   let _ = moved.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
@@ -116,8 +117,8 @@ test "sign-in: Try again sends the refused code once more; with fewer characters
   let _ = m.dispatch(AppAction::LoginRefused(LoginTrouble::CodeRejected("That code is not right")))
   debug_assert(m.dispatch(AppAction::RetryCode) == [Effect::VerifyCode("lin@example.com", "123456")], "the same code again")
   debug_assert(m.trouble.get() == LoginTrouble::NoTrouble, "the refusal cleared while it is asked")
-  let _ = m.dispatch(AppAction::TypeCode("12"))
   let _ = m.dispatch(AppAction::LoginRefused(LoginTrouble::CodeRejected("x")))
+  let _ = m.dispatch(AppAction::TypeCode("12"))
   debug_assert(m.dispatch(AppAction::RetryCode).length() == 0 && m.login.get() == LoginStage::Code("lin@example.com", ""), "cleared for a new code")
 }
 

@@ -24,7 +24,6 @@ import {
   useContext,
   useEffect,
   useLayoutEffect,
-  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -60,18 +59,15 @@ import {
 import {
   chatSidebarMaxWidthForFrame,
   commaDefaultPrimaryContentMinWidth,
-  commaHomeGreetPreferredMinWidth,
-  commaHomeRailFoldsOpen,
-  commaHomeTasksPreferredWidth,
   commaSidebarRailWidth,
   railFitsFrame,
 } from "./shellGeometry";
 import { isHomePath, showsProductRouteOutlet } from "./productShellPaths";
-import { HomeRailFoldProvider, HomeRailFolds } from "./home/HomeRailFolds";
-import {
-  toggleCollapsedHomeRail,
-  useCollapsedHomeRails,
-} from "./home/homeRailCollapse";
+import { useFloatingLayoutEnabled } from "./home/floatingLayoutPreference";
+import { FloatingRouterChatHost } from "./router-floating/FloatingRouterChat";
+import { RouterChatFloatingProvider } from "./router-floating/RouterChatFloatingContext";
+import { NotificationsPopover } from "./notifications/NotificationsPopover";
+import { NotificationsPopoverProvider } from "./notifications/NotificationsPopoverContext";
 import {
   isWindowResizing,
   subscribeWindowResizing,
@@ -100,7 +96,7 @@ import { NearbyInvites } from "./nearby/NearbyInvites";
 import { CommaConnectorRuntimeOwner } from "./useCommaConnectorScope";
 import { OnboardingHost } from "./onboarding/OnboardingHost";
 import { WebIntroCard } from "./web-intro/WebIntroCard";
-import { LegacyActiveWorkspace } from "./activeWorkspace";
+import { LegacyActiveWorkspace, useActiveWorkspace } from "./activeWorkspace";
 import { LostWorkspaceDialog } from "./LostWorkspaceDialog";
 import { ScreenWindowHost } from "./remote-screen/ScreenWindowHost";
 
@@ -197,14 +193,6 @@ function CommaAuthenticatedSession() {
               <CommaCenterStatusProvider>
                 <TaskStepsProvider>
                   <InboxFiltersProvider>
-                    {/* A guest Session has only its Router chat: no AirDrop owner.
-                      AirDrop toasts are the window's own: each shows the
-                      transfers sent to it. */}
-                    {isGuest ? null : (
-                      <ChatConsumerBoundary>
-                        <AirDropToasts />
-                      </ChatConsumerBoundary>
-                    )}
                     {/* Someone nearby asked to connect, over AirDrop. */}
                     {isGuest ? null : <NearbyInvites />}
                     <Outlet />
@@ -228,6 +216,7 @@ function CommaAuthenticatedSession() {
  */
 function CommaProductSessionOwners() {
   const { isGuest = false } = useCommaAuth();
+  const floatingLayoutEnabled = useFloatingLayoutEnabled();
 
   return (
     <>
@@ -237,7 +226,9 @@ function CommaProductSessionOwners() {
       {isGuest ? null : <CommaConnectorRuntimeOwner />}
       <ChatConsumerBoundary>
         {isGuest ? null : <NotchTaskSync />}
-        <HomeConversationTargetBootstrap />
+        <HomeConversationTargetBootstrap
+          standDownOnHome={isGuest || !floatingLayoutEnabled}
+        />
         <CommaCenterStatusOwner />
       </ChatConsumerBoundary>
     </>
@@ -284,14 +275,11 @@ export function CommaProductLayout() {
           {productSessionLayout}
           {/* First-launch introduction: route-independent, beside the shell and
               outside its content containment, one per signed-in account. The
-              desktop app shows the onboarding; the web shows a small card
-              instead. A guest Session has only its Router chat, so it has none. */}
-          {userId && !isGuest ? (
-            needsDesktopApp() ? (
-              <WebIntroCard key={userId} userId={userId} />
-            ) : (
-              <OnboardingHost key={userId} userId={userId} />
-            )
+              desktop app shows the onboarding; the web shows WebIntroCard inside
+              CommaProductFrame so it steps clear of the left icon rail. A guest
+              Session has only its Router chat, so it has none. */}
+          {userId && !isGuest && !needsDesktopApp() ? (
+            <OnboardingHost key={userId} userId={userId} />
           ) : null}
         </div>
       </OverlayPortalProvider>
@@ -355,7 +343,6 @@ function CommaProductLayoutFrame({ nativeInfo }: { nativeInfo: NativeInfo }) {
       ref={shellRef}
     >
       <CommaSettingsOverlayProvider>
-        <MessageNotificationSync />
         <CommaRailFitProvider shellElement={shellElement}>
           <CommaProductFrame />
         </CommaRailFitProvider>
@@ -430,29 +417,63 @@ function CommaProductFrame() {
   // a layout effect, and React attaches an ancestor's ref only after its
   // descendants' layout effects have run.
   const [frameElement, setFrameElement] = useState<HTMLDivElement | null>(null);
+  const { isGuest = false, userId } = useCommaAuth();
+  const floatingLayoutEnabled = useFloatingLayoutEnabled();
+  const floatingRouterEnabled = !isGuest && floatingLayoutEnabled;
+  const notificationsPopoverEnabled = !isGuest && floatingLayoutEnabled;
   useWindowResizingFlag();
   useProvideCommandPaletteFilePreview(useChatSidebarActions().openFilePreview);
 
   return (
-    <div
-      className="comma-window-frame relative flex min-h-0 w-full min-w-0 flex-col bg-window"
-      ref={setFrameElement}
-    >
-      <AppProductShortcutListener />
-      <ChatConsumerBoundary>
-        <WindowBar />
-      </ChatConsumerBoundary>
-      <div className="comma-window-body flex min-h-0 min-w-0 flex-1">
-        <CommaSidebarPanel>
-          <SidebarChrome />
-        </CommaSidebarPanel>
-        <CommaContent frameElement={frameElement} />
-      </div>
-    </div>
+    <RouterChatFloatingProvider enabled={floatingRouterEnabled}>
+      <NotificationsPopoverProvider enabled={notificationsPopoverEnabled}>
+        <MessageNotificationSync />
+        {/* A guest Session has only its Router chat: no AirDrop owner.
+          AirDrop toasts sit inside RouterChatFloatingProvider so accepting an
+          AirDrop offer into Comma automatically opens the floating Router. */}
+        {isGuest ? null : (
+          <ChatConsumerBoundary>
+            <AirDropToasts />
+          </ChatConsumerBoundary>
+        )}
+        <div
+          className="comma-window-frame relative flex min-h-0 w-full min-w-0 flex-col bg-window"
+          ref={setFrameElement}
+        >
+          <AppProductShortcutListener />
+          <ChatConsumerBoundary>
+            <WindowBar />
+          </ChatConsumerBoundary>
+          <div className="comma-window-body flex min-h-0 min-w-0 flex-1">
+            <CommaSidebarPanel>
+              <SidebarChrome />
+            </CommaSidebarPanel>
+            <CommaContent
+              floatingRouterEnabled={floatingRouterEnabled}
+              frameElement={frameElement}
+            />
+          </div>
+          {notificationsPopoverEnabled ? (
+            <ChatConsumerBoundary>
+              <NotificationsPopover />
+            </ChatConsumerBoundary>
+          ) : null}
+          {userId && !isGuest && needsDesktopApp() ? (
+            <WebIntroCard key={userId} userId={userId} />
+          ) : null}
+        </div>
+      </NotificationsPopoverProvider>
+    </RouterChatFloatingProvider>
   );
 }
 
-function CommaContent({ frameElement }: { frameElement: HTMLElement | null }) {
+function CommaContent({
+  floatingRouterEnabled,
+  frameElement,
+}: {
+  floatingRouterEnabled: boolean;
+  frameElement: HTMLElement | null;
+}) {
   const messages = useCommaMessages();
   const [recorderArea, setRecorderArea] = useState<HTMLDivElement | null>(null);
   const routeOutletRef = useRef<HTMLDivElement | null>(null);
@@ -515,8 +536,21 @@ function CommaContent({ frameElement }: { frameElement: HTMLElement | null }) {
   const [homeSurface, setHomeSurface] = useState(() => ({
     accountKey,
     mounted: homeVisible,
+    pinnedByRouteWorkspace: routeWorkspace,
+    selectedAtPin: undefined as string | undefined,
     workspace: routeWorkspace,
   }));
+  // If the user explicitly switches workspaces (e.g. Personal <-> Team) after
+  // arriving via an earlier `/?workspace=...` link, drop the pinned workspace
+  // override so the floating Router follows the newly selected workspace.
+  // Record whichever workspace was already selected when the deep link pinned
+  // so an existing selection (e.g. Personal while opening a Team deep link)
+  // neither clears the deep link nor oscillates against `?workspace=...`.
+  const activeWorkspace = useActiveWorkspace(Boolean(homeSurface.workspace));
+  const readySelectedWorkspaceId =
+    activeWorkspace?.status === "ready" && activeWorkspace.selected
+      ? activeWorkspace.workspace?.id
+      : undefined;
   const homeSurfaceRef = useRef<HTMLDivElement | null>(null);
   // A Home hidden mid-transition would keep the main thread at display rate
   // until it shows again (commaSurfaceMotion.ts).
@@ -524,36 +558,32 @@ function CommaContent({ frameElement }: { frameElement: HTMLElement | null }) {
     if (!homeVisible && homeSurfaceRef.current)
       finishHiddenSurfaceMotion(homeSurfaceRef.current);
   }, [homeVisible]);
-  const [railFolds, setRailFolds] = useState(commaHomeRailFoldsOpen);
-  // Collapsing a rail is a reading choice, not a geometry one: it survives
-  // every window width the route can hold the rail at, route changes, and
-  // the app's next launch (homeRailCollapse.ts).
-  const railCollapsed = useCollapsedHomeRails();
-  const [railWidths, setRailWidths] = useState({
-    greet: commaHomeGreetPreferredMinWidth,
-    tasks: commaHomeTasksPreferredWidth,
-  });
-  const setRailWidth = useCallback((rail: "greet" | "tasks", width: number) => {
-    setRailWidths((current) =>
-      current[rail] === width ? current : { ...current, [rail]: width }
-    );
-  }, []);
-  const railState = useMemo(
-    () => ({
-      widths: railWidths,
-      setWidth: setRailWidth,
-      collapsed: railCollapsed,
-      folds: railFolds,
-      toggleCollapsed: toggleCollapsedHomeRail,
-    }),
-    [railCollapsed, railFolds, railWidths, setRailWidth]
-  );
 
   if (
     homeSurface.accountKey !== accountKey ||
-    (homeVisible && (!homeSurface.mounted || homeSurface.workspace !== routeWorkspace))
+    (homeVisible &&
+      (!homeSurface.mounted || homeSurface.pinnedByRouteWorkspace !== routeWorkspace))
   ) {
-    setHomeSurface({ accountKey, mounted: homeVisible, workspace: routeWorkspace });
+    setHomeSurface({
+      accountKey,
+      mounted: homeVisible,
+      pinnedByRouteWorkspace: routeWorkspace,
+      selectedAtPin: undefined,
+      workspace: routeWorkspace,
+    });
+  } else if (homeSurface.workspace && readySelectedWorkspaceId !== undefined) {
+    if (homeSurface.selectedAtPin === undefined) {
+      setHomeSurface({
+        ...homeSurface,
+        selectedAtPin: readySelectedWorkspaceId,
+      });
+    } else if (readySelectedWorkspaceId !== homeSurface.selectedAtPin) {
+      setHomeSurface({
+        ...homeSurface,
+        selectedAtPin: readySelectedWorkspaceId,
+        workspace: undefined,
+      });
+    }
   }
   const homeMounted = homeSurface.mounted;
   useSelectionAsideWhilePaused(homeSurfaceRef, homeMounted && !homeVisible);
@@ -561,7 +591,7 @@ function CommaContent({ frameElement }: { frameElement: HTMLElement | null }) {
   return (
     <section
       aria-label={messages.shell_content()}
-      className="comma-content relative flex min-h-0 min-w-0 flex-1 overflow-clip bg-main-panel-bg"
+      className="comma-content comma-content-split relative flex min-h-0 min-w-0 flex-1"
       data-chat-sidebar-open={chatSidebarOpen ? "true" : "false"}
       data-sidebar-collapsed={collapsed ? "true" : "false"}
     >
@@ -569,7 +599,8 @@ function CommaContent({ frameElement }: { frameElement: HTMLElement | null }) {
           area like the recorder: native browser views paint above the DOM. */}
       <ChatPanelVideoPictureInPictureProvider containment={recorderArea}>
         <div
-          className="comma-route-outlet relative flex min-h-0 min-w-0 flex-1"
+          className="comma-route-outlet relative flex min-h-0 min-w-0 flex-1 overflow-clip bg-main-panel-bg"
+          data-floating-router={floatingRouterEnabled ? "true" : undefined}
           ref={setRouteOutlet}
           data-testid="comma-route-outlet"
         >
@@ -587,33 +618,36 @@ function CommaContent({ frameElement }: { frameElement: HTMLElement | null }) {
                     reveal={revealHome}
                     visible={homeVisible}
                   >
-                    <HomeRailFoldProvider state={railState}>
-                      <HomeRoute
-                        workspaceId={homeSurface.workspace}
-                        onConnectApps={handleConnectApps}
-                        onRequestedDraftTaken={takeRouteDraft}
-                        requestedDraft={homeVisible ? routeDraft : undefined}
-                        requestedDraftEntry={routeDraftEntry}
-                        surfaceActive={homeVisible}
-                      />
-                    </HomeRailFoldProvider>
+                    <HomeRoute
+                      workspaceId={homeSurface.workspace}
+                      onConnectApps={handleConnectApps}
+                      onRequestedDraftTaken={
+                        floatingRouterEnabled ? undefined : takeRouteDraft
+                      }
+                      requestedDraft={
+                        !floatingRouterEnabled && homeVisible ? routeDraft : undefined
+                      }
+                      requestedDraftEntry={
+                        floatingRouterEnabled ? undefined : routeDraftEntry
+                      }
+                      surfaceActive={homeVisible}
+                    />
                   </ChatPanelVideoSurfaceProvider>
                 </div>
-              ) : null}
-              {homeMounted ? (
-                <HomeRailFolds
-                  active={homeVisible}
-                  greetWidth={railWidths.greet}
-                  greetCollapsed={railCollapsed.greet}
-                  tasksCollapsed={railCollapsed.tasks}
-                  onStateChange={setRailFolds}
-                  routeRef={homeSurfaceRef}
-                />
               ) : null}
               {showProductRoute ? (
                 <div className="relative z-[1] flex min-h-0 min-w-0 flex-1">
                   <Outlet />
                 </div>
+              ) : null}
+              {floatingRouterEnabled ? (
+                <FloatingRouterChatHost
+                  key={accountKey}
+                  onRequestedDraftTaken={takeRouteDraft}
+                  requestedDraft={routeDraft}
+                  requestedDraftEntry={routeDraftEntry}
+                  workspaceId={homeSurface.workspace}
+                />
               ) : null}
             </ChatConsumerBoundary>
           </OverlayBoundaryProvider>

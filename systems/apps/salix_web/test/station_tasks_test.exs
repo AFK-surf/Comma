@@ -40,10 +40,12 @@ defmodule SalixWeb.StationTasksTest do
         case Enum.find(state.messages, &(&1["client_request_id"] == attrs["client_request_id"])) do
           nil ->
             message = Map.put(attrs, "seq", length(state.messages) + 1)
-            {{:ok, message}, %{state | messages: state.messages ++ [message]}}
+
+            {{:ok, Map.put(message, "inserted", true)},
+             %{state | messages: state.messages ++ [message]}}
 
           message ->
-            {{:ok, message}, state}
+            {{:ok, Map.put(message, "inserted", false)}, state}
         end
       end)
     end
@@ -1164,6 +1166,67 @@ defmodule SalixWeb.StationTasksTest do
                "session" => "ember:c-1"
              }
            } = List.last(FakeTask.messages())
+  end
+
+  test "a turn that ended without a result, and a sandbox that stopped, count the Task's interruption by where and why",
+       context do
+    run_id = connect!(context.view)
+    assert :ok = StationTasks.joined(context.row)
+    settle_receive({:asked, ^run_id, "task.put", %{"through" => 2}})
+
+    handler = "interrupted-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    pid = SystemsRuntime.Proc.self()
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:salix, :task, :interrupted],
+        fn _event, _measurements, metadata, pid ->
+          SystemsRuntime.Proc.send(pid, {:interrupted, metadata})
+        end,
+        pid
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+    post = %{"task" => "cnv_task", "session" => "ember:c-1", "text" => "done", "key" => "k1"}
+
+    # The Worker's own Message is no interruption.
+    assert {:ok, %{"seq" => 3}} = StationTasks.post(context.view, post)
+    refute_received {:interrupted, _}
+
+    failed = %{post | "key" => "k2", "text" => "⚠️ This turn failed"}
+    assert {:ok, _} = StationTasks.post(context.view, Map.put(failed, "turn_failed", "exited"))
+    assert_received {:interrupted, %{kind: :device, reason: :turn_exited}}
+
+    # The station asks again with the same key when no answer came: one Message, counted once.
+    assert {:ok, _} = StationTasks.post(context.view, Map.put(failed, "turn_failed", "exited"))
+    refute_received {:interrupted, _}
+
+    # A reason this Salix does not know is counted, under no name of the station's.
+    unknown = %{failed | "key" => "k3"}
+    assert {:ok, _} = StationTasks.post(context.view, Map.put(unknown, "turn_failed", "cnv_task"))
+    assert_received {:interrupted, %{kind: :device, reason: :other}}
+
+    notice = fn key ->
+      StationTasks.notice(
+        context.row.group_id,
+        context.row.conversation_id,
+        context.row.agent_id,
+        key,
+        "The sandbox says so."
+      )
+    end
+
+    assert {:ok, _} = notice.("lost:3")
+    assert_received {:interrupted, %{kind: :sandbox, reason: :sandbox_lost}}
+
+    # A notice said once per key (a refusal to pay, at each reply) is counted once.
+    assert {:ok, _} = notice.("lost:3")
+    refute_received {:interrupted, _}
+
+    # A notice of something else (the keepalive's, say) is none.
+    assert {:ok, _} = notice.("keepalive:1796000000")
+    refute_received {:interrupted, _}
   end
 
   test "the Task moves: the station that ran it is told to leave, and the one that runs it now is given it from its start",

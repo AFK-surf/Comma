@@ -945,6 +945,50 @@ defmodule CommaWeb.StationEndpointsTest do
     assert_sse_closed(events)
   end
 
+  test "offline cloud_vm stations are omitted from the workspace list while devices and online cloud_vm stations stay",
+       ctx do
+    device = keypair()
+    cloud = keypair()
+    %{status: 200} = enroll(ctx, device, enrollment_token(ctx))
+
+    assert {:ok, _place} =
+             Comma.Stations.admit_cloud_station(
+               ctx.workspace.salix_tenant_id,
+               ctx.workspace.salix_group_id,
+               cloud.id,
+               nil,
+               "0.2.0"
+             )
+
+    # Both are offline: the enrolled device is listed; the offline cloud_vm is omitted.
+    assert %{status: 200, body: %{"stations" => listed_offline}} =
+             get(ctx, "/v1/comma/workspaces/#{ctx.workspace.id}/stations")
+
+    assert Enum.map(listed_offline, & &1["id"]) == [device.id]
+
+    # Once the cloud_vm connects, SSE triggers a roster refresh and GET lists it as online.
+    events = sse(ctx)
+    {:ok, socket} = Station.start(ctx.base, cloud, as: :cloud)
+    state_frame(:cloud)
+    assert_sse(events, "stations", %{})
+
+    assert %{status: 200, body: %{"stations" => listed_online}} =
+             get(ctx, "/v1/comma/workspaces/#{ctx.workspace.id}/stations")
+
+    assert Enum.map(listed_online, & &1["id"]) == [device.id, cloud.id]
+    assert Enum.find(listed_online, &(&1["id"] == cloud.id))["online"] == true
+
+    # Closing the cloud_vm socket triggers another roster refresh and omits it again.
+    Process.unlink(socket)
+    Process.exit(socket, :shutdown)
+    assert_sse(events, "stations", %{})
+
+    assert %{status: 200, body: %{"stations" => listed_after}} =
+             get(ctx, "/v1/comma/workspaces/#{ctx.workspace.id}/stations")
+
+    assert Enum.map(listed_after, & &1["id"]) == [device.id]
+  end
+
   test "where a station may be reached: told its peers and clients while it is online, never stored",
        ctx do
     a = keypair()

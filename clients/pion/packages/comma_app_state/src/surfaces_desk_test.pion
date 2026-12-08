@@ -54,7 +54,7 @@ test "inbox: day grouping, compact relative time boundaries, DeleteInbox closing
 
   // DeleteInbox removes from feed + unread and closes InboxOpen if the deleted row was open.
   let m = AppModel::new(route=Route::InboxOpen("a"), tasks=[t_today, t_yday], unread=["a", "b"])
-  let _ = m.dispatch(AppAction::InboxLoaded(InboxFeed::{ rows: [t_today, t_yday], unread: ["a", "b"], has_more: false, loading_more: false }))
+  let _ = m.dispatch(AppAction::InboxLoaded(InboxFeed::{ rows: [t_today, t_yday], unread: ["a", "b"], has_more: false, loading_more: false, more_error: "" }))
   let _ = m.dispatch(AppAction::DeleteInbox(["a"]))
   debug_assert(m.route.get() == Route::Place(Nav::Inbox), "deleting open row returns to Inbox list")
   debug_assert(!m.unread("a") && m.unread("b"), "deleted row removed from unread")
@@ -121,23 +121,23 @@ test "attachments & send: thread isolation, blocks Attaching, refuses empty send
   // Switching to another thread isolates attachments.
   let _ = m.dispatch(AppAction::Navigate(Route::Chat("t-q4")))
   debug_assert(m.attachments_for("t-q4").length() == 0, "t-q4 has no attachments")
-  debug_assert(m.dispatch(AppAction::Send("hello task")) == [Effect::SendMessage("t-q4", "hello task")], "t-q4 sends cleanly")
+  debug_assert(m.dispatch(AppAction::SendTo("t-q4", "hello task")) == [Effect::SendMessage("t-q4", "hello task")], "t-q4 sends cleanly")
   debug_assert(m.attachments_for("home").length() == 1, "home attachment preserved")
 
   // Back to Home: Send blocked while Attaching.
   let _ = m.dispatch(AppAction::Navigate(Route::Home))
-  debug_assert(m.dispatch(AppAction::Send("see file")).length() == 0 && m.ui.notice.get().is_some(), "blocked while uploading")
+  debug_assert(m.dispatch(AppAction::SendTo("home", "see file")).length() == 0 && m.ui.notice.get().is_some(), "blocked while uploading")
 
   // Regression: if the only attachment was refused and text is blank, Send must NOT emit an empty SendMessage!
   let _ = m.dispatch(AppAction::Surface(SurfaceAct::AttachmentSaid(aid, AttachStage::AttachRefused("too large"))))
-  debug_assert(m.dispatch(AppAction::Send("   ")).length() == 0, "empty send with only refused attachment must not send")
+  debug_assert(m.dispatch(AppAction::SendTo("home", "   ")).length() == 0, "empty send with only refused attachment must not send")
   debug_assert(m.attachments_for("home").length() == 1, "refused attachment stays visible so user sees error")
 
   // Attach a valid file and send with blank text -> uses default attachment lead-in.
   let _ = m.dispatch(AppAction::Surface(SurfaceAct::Picked(PickFor::PickAttach, [PickedFile::{ name: "ok.txt", size: 10L }])))
   let aid2 = m.attachments_for("home")[1].id
   let _ = m.dispatch(AppAction::Surface(SurfaceAct::AttachmentSaid(aid2, AttachStage::Attached("/ws/ok.txt"))))
-  let sent = m.dispatch(AppAction::Send(""))
+  let sent = m.dispatch(AppAction::SendTo("home", ""))
   debug_assert(sent == [Effect::SendMessage("home", "I've attached some files:\n\nAttached files in your workspace:\n- ok.txt (workspace file: /ws/ok.txt)")], "attachment-only send composed")
   debug_assert(m.attachments_for("home").length() == 0, "home attachments cleared after send")
 }
@@ -169,11 +169,11 @@ test "browser tabs, Home review snooze/done, TryPluginInChat draft handoff, and 
   let _ = m.dispatch(AppAction::Clock(fixture_now_ms + 60000L))
   debug_assert(m.review_tasks().length() == 1, "reappears at exact snooze expiry")
 
-  // TryPluginInChat sets draft, closes detail, navigates Home; TakeDraft consumes once.
+  // TryPluginInChat from Plugins sets draft, closes detail, navigates Home and opens Floating Router; TakeDraft consumes once.
   let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Plugins)))
   let _ = m.dispatch(AppAction::OpenPlugin(Some("linear")))
   let _ = m.dispatch(AppAction::Surface(SurfaceAct::TryPluginInChat("List open Linear issues")))
-  debug_assert(m.route.get() == Route::Home && m.plugin_open.get().is_none() && m.ui.draft.get().1 == "List open Linear issues", "draft handed off")
+  debug_assert(m.route.get() == Route::Home && m.router_open() && m.plugin_open.get().is_none() && m.ui.draft.get().1 == "List open Linear issues", "draft handed off")
   let _ = m.dispatch(AppAction::Surface(SurfaceAct::TakeDraft))
   debug_assert(m.ui.draft.get().1 == "", "draft consumed")
 

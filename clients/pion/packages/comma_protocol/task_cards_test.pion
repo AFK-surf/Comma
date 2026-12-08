@@ -1,0 +1,57 @@
+// What the Task list carries for a card beside its title (comma/schemas.ts taskConversationSchema, comma/task-loop.ts
+// taskLoop): its Loop, its pull request, the Monoid station it runs on and how many people it has; one this client
+// cannot read leaves the Task without, never fails its list. A Task's participants' status as the stream words it.
+
+import "json"
+
+fn tc_json(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => {
+      debug_assert(false, "bad json: " + s)
+      json::Json::Null
+    }
+  }
+}
+
+fn tc_task(more : String) -> TaskConversation {
+  match decode_task(tc_json("{\"group_id\":\"g\",\"id\":\"t\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"T\"" + more + "}"), "$") {
+    Ok(t) => t
+    Err(e) => {
+      debug_assert(false, e.to_string())
+      panic("unreachable")
+    }
+  }
+}
+
+test "decode_task: a Loop's state, reason, cadence and next run, as taskLoop reads them" {
+  let cron = tc_task(",\"loop\":{\"state\":\"active\",\"cadence\":{\"cron\":\"0 9 * * *\",\"timezone\":\"Asia/Shanghai\"},\"started_at\":1719000000000,\"wake_count\":3,\"next_run_at\":1719100000000}")
+  debug_assert(cron.task_loop == Some(TaskLoop::{ state: "active", reason: "", cadence: TaskCadence::Cron("0 9 * * *", "Asia/Shanghai"), next_run_at: Some(1719100000000L) }), "an active cron")
+  let paused = tc_task(",\"loop\":{\"state\":\"paused\",\"reason\":\"failed\",\"cadence\":{\"every_minutes\":30},\"started_at\":1,\"wake_count\":0}")
+  debug_assert(paused.task_loop == Some(TaskLoop::{ state: "paused", reason: "failed", cadence: TaskCadence::EveryMinutes(30), next_run_at: None }), "paused on an error")
+  let events = tc_task(",\"loop\":{\"state\":\"active\",\"reason\":\"completed\",\"cadence\":{\"events\":\"a pull request\"},\"started_at\":1,\"wake_count\":0}")
+  debug_assert(events.task_loop == Some(TaskLoop::{ state: "active", reason: "", cadence: TaskCadence::Events("a pull request"), next_run_at: None }), "events; an ended Loop's reason on an active one is none")
+  let unknown = tc_task(",\"loop\":{\"state\":\"paused\",\"reason\":\"moon\",\"cadence\":{\"lunar\":true},\"started_at\":1,\"wake_count\":0}")
+  debug_assert(unknown.task_loop == Some(TaskLoop::{ state: "paused", reason: "", cadence: TaskCadence::NoCadence, next_run_at: None }), "a reason and a cadence not known leave only themselves unsaid")
+  for bad in ["{\"state\":\"sleeping\",\"started_at\":1,\"wake_count\":0}", "{\"state\":\"pending\",\"wake_count\":0}", "{\"state\":\"active\",\"started_at\":1}", "{\"state\":\"active\",\"started_at\":1,\"wake_count\":0,\"next_run_at\":-5}"] {
+    debug_assert(tc_task(",\"loop\":" + bad).task_loop is None, "not the schema's: no Loop read: " + bad)
+  }
+  debug_assert(tc_task("").task_loop is None, "no Loop")
+}
+
+test "decode_task: a pull request, the station it runs on and its people; an unreadable one leaves the Task without" {
+  let t = tc_task(",\"pull_request\":{\"number\":12,\"state\":\"open\",\"url\":\"https://github.com/example/repo/pull/12\"},\"runs_on\":{\"kind\":\"stillfail\",\"workspace\":\"Lab\"},\"together\":[\"u1\",\"u2\"],\"together_count\":5")
+  debug_assert(t.pull_request == Some(TaskPullRequest::{ number: 12, state: "open", url: "https://github.com/example/repo/pull/12" }), "the pull request")
+  debug_assert(t.runs_on == Some("Lab") && t.together_count == Some(5) && t.together == ["u1", "u2"], "the station and the people")
+  for bad in ["{\"number\":0,\"state\":\"open\",\"url\":\"https://x.example/1\"}", "{\"number\":3,\"state\":\"reopened\",\"url\":\"https://x.example/1\"}", "{\"number\":3,\"state\":\"open\",\"url\":\"http://x.example/1\"}", "{\"number\":3,\"state\":\"open\",\"url\":\"javascript:alert(1)\"}"] {
+    debug_assert(tc_task(",\"pull_request\":" + bad).pull_request is None, "unreadable: none: " + bad)
+  }
+  debug_assert(tc_task(",\"runs_on\":{\"kind\":\"elsewhere\"}").runs_on is None && tc_task(",\"runs_on\":{\"kind\":\"stillfail\"}").runs_on == Some(""), "only a still.fail station, named or not")
+}
+
+test "task_participant_statuses: each participant's status as the server words it" {
+  match decode_task_participant_statuses(tc_json("{\"type\":\"task_participant_statuses\",\"group_id\":\"g\",\"conversation_id\":\"t\",\"participants\":[{\"conversation_id\":\"t\",\"participant_id\":\"w\",\"name\":\"Kai\",\"actor_role\":\"worker\",\"state\":\"active\",\"status\":\"is thinking...\",\"updated_at\":1}]}"), "$") {
+    Ok((conv, ps)) => debug_assert(conv == "t" && ps.length() == 1 && ps[0].status == "is thinking..." && ps[0].state == "active", "its status kept")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+}

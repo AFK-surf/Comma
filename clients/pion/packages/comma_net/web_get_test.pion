@@ -1,0 +1,33 @@
+// A web picture's read (`HostCall::WebGet`): its origin and request target, and the hosts it may not reach.
+
+test "web pictures: the origin and target an address reads, an address with a user or an IPv6 literal refused" {
+  match web_target("https://images.example.com:8443/a/b.png?w=2") {
+    Ok((o, t)) => debug_assert(o.scheme == "https" && o.host == "images.example.com" && o.port == 8443 && t == "/a/b.png?w=2", "origin and target")
+    Err(_) => debug_assert(false, "read")
+  }
+  match web_target("https://images.example.com?x=1") {
+    Ok((_, t)) => debug_assert(t == "/?x=1", "a bare query asks the root")
+    Err(_) => debug_assert(false, "read")
+  }
+  debug_assert(web_target("https://u:p@images.example.com/a.png") is Err(_) && web_target("https://[::1]/a.png") is Err(_) && web_target("ftp://e.com/a") is Err(_), "refused")
+}
+
+test "web pictures: this machine and private networks are never reached, but the API's own origin is" {
+  let base = "https://salix.example.com"
+  let refused = fn(u : String) -> Bool {
+    match web_target(u) {
+      Ok((o, _)) => web_host_refused(o, base)
+      Err(_) => true
+    }
+  }
+  for u in ["https://localhost/a.png", "https://x.localhost/a.png", "https://127.0.0.1/a.png", "https://10.1.2.3/a.png", "https://192.168.1.9/a.png", "https://172.20.0.1/a.png", "https://169.254.169.254/latest", "https://100.64.0.1/a.png", "https://2130706433/a.png", "https://0x7f.1/a.png", "https://printer.local/a.png", "http://images.example.com/a.png"] {
+    debug_assert(refused(u), "refused: " + u)
+  }
+  for u in ["https://images.example.com/a.png", "https://8.8.8.8/a.png", "https://salix.example.com/v1/x.png"] {
+    debug_assert(!refused(u), "read: " + u)
+  }
+  match web_target("http://127.0.0.1:4200/a.png") {
+    Ok((o, _)) => debug_assert(!web_host_refused(o, "http://127.0.0.1:4200"), "the loopback API stand-in itself")
+    Err(_) => debug_assert(false, "read")
+  }
+}

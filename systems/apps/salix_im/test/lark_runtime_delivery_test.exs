@@ -593,6 +593,137 @@ defmodule SalixIM.LarkRuntimeDeliveryTest do
       refute SalixIM.LarkThreads.joined?(connect, "oc_task", "omt_other")
     end
 
+    # A Loop Task's card said only "Work in progress": people could not see
+    # when its Loop runs next, or that it had stopped.
+    test "a Loop Task's card shows its next and last run, and how its Loop stopped", ctx do
+      {conversation_id, worker_id} =
+        create_slack_task!(ctx.tenant, ctx.group_id, ctx.router_id, "Daily mail digest")
+
+      API.messages(%{"om_loop" => "oc_task"})
+
+      # 2026-12-09 (a Wednesday) 02:00 UTC is 10:00 in Shanghai; the last run
+      # was a day earlier.
+      {:ok, _} =
+        SalixStore.Loops.create(%{
+          "id" => "lop1_task_card",
+          "tenant_id" => "ten_task_card",
+          "group_id" => ctx.group_id,
+          "agent_id" => "agt1_loop_worker",
+          "session_id" => "ses_loop_worker",
+          "task_conversation_id" => conversation_id,
+          "elf_sha256" => "deadbeef",
+          "elf_path" => "/loops/main.elf",
+          "config" => %{},
+          "ifc" => %{},
+          "trigger" => %{"cron" => "0 10 * * *", "timezone" => "Asia/Shanghai"},
+          "status" => "active",
+          "next_run_at" => 1_796_781_600_000,
+          "last_run_at" => 1_796_695_200_000,
+          "run_count" => 12,
+          "created_at" => 1_796_000_000_000
+        })
+
+      params = %{
+        "conversation_id" => conversation_id,
+        "chat_id" => "oc_task",
+        "message_id" => "om_loop"
+      }
+
+      assert {:ok, %{"delivery_status" => "queued"}} =
+               call(ctx.router_id, "lark", "lark.post_task_card", ctx.connect_id, params)
+
+      assert eventually(fn -> length(API.requests(:reply)) == 1 end)
+      [reply] = API.requests(:reply)
+      initial = card(reply)
+
+      assert card_status(initial) == "Work in progress"
+
+      assert card_text(initial) == [
+               "Loop · on a schedule · next run Wed 12-09 10:00 (Asia/Shanghai) · last run Tue 12-08 10:00 · 12 runs\nModel: Comma"
+             ]
+
+      # The Loop restarted after a fault, which left its diagnostic, then its
+      # program finished cleanly at 10:44: paused, not an error.
+      stop_loop!(%{
+        "paused_by" => "exited",
+        "exit_code" => 0,
+        "failure" => "guest fault: loop.next_run unavailable",
+        "updated_at" => 1_796_784_240_000
+      })
+
+      worker_message!(ctx, conversation_id, worker_id, "loop-card-finished")
+
+      assert eventually(fn ->
+               patched?(
+                 "Loop paused",
+                 "grey",
+                 "Loop paused Wed 12-09 10:44 (Asia/Shanghai): its program finished · 12 runs\nModel: Comma"
+               )
+             end)
+
+      # A non-zero exit at 10:50 is an error, and people must act on it.
+      stop_loop!(%{"exit_code" => 1, "updated_at" => 1_796_784_600_000})
+      worker_message!(ctx, conversation_id, worker_id, "loop-card-failed")
+
+      assert eventually(fn ->
+               patched?(
+                 "Loop stopped",
+                 "red",
+                 "Loop stopped Wed 12-09 10:50 (Asia/Shanghai): it stopped after an error · 12 runs\nModel: Comma"
+               )
+             end)
+
+      # The Loop's own error text stays off the card.
+      refute inspect(API.requests(:patch_card)) =~ "unavailable"
+    end
+
+    # An interval trigger has no timezone, and a Lark requester no device
+    # timezone: the card showed the next run in UTC.
+    test "an interval Loop's card shows its times in the requester's stated timezone", ctx do
+      {conversation_id, _worker_id} =
+        create_slack_task!(ctx.tenant, ctx.group_id, ctx.router_id, "Balance check",
+          conversation_metadata: %{
+            "origin" => %{"provider" => "lark", "stated_timezone" => "Asia/Shanghai"}
+          }
+        )
+
+      API.messages(%{"om_loop" => "oc_task"})
+
+      {:ok, _} =
+        SalixStore.Loops.create(%{
+          "id" => "lop1_task_card_tz",
+          "tenant_id" => "ten_task_card",
+          "group_id" => ctx.group_id,
+          "agent_id" => "agt1_loop_worker",
+          "session_id" => "ses_loop_worker",
+          "task_conversation_id" => conversation_id,
+          "elf_sha256" => "deadbeef",
+          "elf_path" => "/loops/main.elf",
+          "config" => %{},
+          "ifc" => %{},
+          "trigger" => %{"every_minutes" => 15},
+          "status" => "active",
+          "next_run_at" => 1_796_781_600_000,
+          "last_run_at" => 1_796_780_700_000,
+          "run_count" => 3,
+          "created_at" => 1_796_000_000_000
+        })
+
+      assert {:ok, %{"delivery_status" => "queued"}} =
+               call(ctx.router_id, "lark", "lark.post_task_card", ctx.connect_id, %{
+                 "conversation_id" => conversation_id,
+                 "chat_id" => "oc_task",
+                 "message_id" => "om_loop"
+               })
+
+      assert eventually(fn -> length(API.requests(:reply)) == 1 end)
+      [reply] = API.requests(:reply)
+
+      assert card_text(card(reply)) == [
+               "Loop · every 15 min · next run Wed 12-09 10:00 (Asia/Shanghai) · last run Wed 12-09 09:45 · 3 runs\nModel: Comma"
+             ]
+    end
+
     test "Tasks that answer one Lark thread share one card, updated in place", ctx do
       refs = %{
         "task_reply_source" => %{
@@ -1190,6 +1321,35 @@ defmodule SalixIM.LarkRuntimeDeliveryTest do
 
       deliver!(ctx, conversation_id, mixed, "failed")
       assert length(API.requests(:reply)) == 1
+    end
+  end
+
+  defp stop_loop!(attrs) do
+    {:ok, _} =
+      SalixStore.Loops.update("lop1_task_card", fn loop ->
+        {:ok, loop |> Map.merge(%{"status" => "paused"}) |> Map.merge(attrs)}
+      end)
+  end
+
+  defp worker_message!(ctx, conversation_id, worker_id, request_id) do
+    assert {:ok, %{"inserted" => true}} =
+             ConversationServer.append_group_conversation_agent_message(
+               ctx.group_id,
+               conversation_id,
+               worker_id,
+               %{"content" => "Checked the mail.", "client_request_id" => request_id}
+             )
+  end
+
+  defp patched?(status, template, text) do
+    case List.last(API.requests(:patch_card)) do
+      %{} = patch ->
+        card_status(card(patch)) == status and
+          get_in(card(patch), ["header", "template"]) == template and
+          card_text(card(patch)) == [text]
+
+      _none ->
+        false
     end
   end
 end

@@ -161,7 +161,8 @@ test "session: Google sign-in unsupported, cancel, error, direct issue and retir
     debug_assert(!b.contains("bearer-g3"), "no bearer leaked")
   }
 
-  // Web GIS ID-token flow: attempt platform "web" + credential body (no PKCE fields) signs in directly.
+  // Web GIS ID-token flow (Web Cookie transport): cold-start probes /auth/session, attempt uses platform "web"
+  // + credential body (no PKCE fields, no bearer transport header), and signs in without a VaultBook bearer.
   let web_info = HostInfo::{
     ..test_host_info(),
     client: comma_protocol::ClientIdentity::{ kind: "web", platform: "macos", version: Some("1.0") },
@@ -170,18 +171,24 @@ test "session: Google sign-in unsupported, cancel, error, direct issue and retir
   }
   let hw = FakeHost::new(web_info)
   hw.start()
+  debug_assert(hw.respond("GET", "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}"), "web cold-start probe")
+  let _ = hw.respond("GET", "/v1/comma/auth/guest", 200, "{\"enabled\":true}")
   hw.cmd(CoreCmd::SignInWithGoogle)
   debug_assert(hw.respond("POST", "/v1/comma/auth/google/attempt", 200, "{\"attempt_id\":\"gla_web_9\",\"client_id\":\"cid-web\",\"nonce\":\"nw9\",\"platform\":\"web\"}"), "web google attempt")
   debug_assert(hw.grant_google_id_token("eyJ.id.token.web"), "web gis token granted")
   let mut sent_web_google = ""
+  let mut checked_web_google_headers = false
   for r in hw.sent {
     if r.req.path == "/v1/comma/auth/google" {
       sent_web_google = r.req.body.unwrap_or("")
+      assert_web_cookie_headers(r.req, "none")
+      checked_web_google_headers = true
     }
   }
+  debug_assert(checked_web_google_headers, "web cookie auth sends 3-header cookie protocol (not bearer)")
   debug_assert(sent_web_google.contains("\"credential\":\"eyJ.id.token.web\"") && sent_web_google.contains("\"client_kind\":\"web\"") && !sent_web_google.contains("\"authorization_code\""), "web google body uses credential: " + sent_web_google)
-  debug_assert(hw.respond("POST", "/v1/comma/auth/google", 200, sa_session_json("s_gw", "bearer-gw", "u_1", "lin@example.com")), "web google issued")
-  debug_assert(phase(hw) == "signed_in" && hw.active_bearer() == Some("bearer-gw"), "web google signed in")
+  debug_assert(hw.respond("POST", "/v1/comma/auth/google", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_gw\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "web google cookie issued")
+  debug_assert(phase(hw) == "signed_in" && hw.active_bearer().is_none(), "web google signed in via cookie without bearer")
 
   // CancelSignIn while /auth/google is in flight quarantines late issued credential and notifies ok=false.
   let h4 = FakeHost::new(test_host_info())
@@ -205,7 +212,7 @@ test "session: email resend, retryable vs terminal verify errors, and conflict w
   h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
   let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}")
   // Resending to same email (case/whitespace variant) reuses attempt without dropping authenticating.
-  h.cmd(CoreCmd::RequestEmailCode("  LIN@EXAMPLE.COM "))
+  h.cmd(CoreCmd::ResendEmailCode("  LIN@EXAMPLE.COM "))
   debug_assert(phase(h) == "authenticating", "stays authenticating on resend")
   let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_2\"}")
   // 429 on verify is retryable: keeps attempt and awaiting_code.
@@ -387,4 +394,273 @@ test "session: every /v1/comma/auth/* request carries x-comma-session-transport:
     }
   }
   debug_assert(auth_seen >= 7 && product_seen >= 1, "checked both auth (" + auth_seen.to_string() + ") and product (" + product_seen.to_string() + ") routes")
+}
+
+fn assert_web_cookie_headers(r : HttpRequest, expected_sid : String) -> Unit {
+  let tr = comma_protocol::header_value(r.headers, comma_protocol::SESSION_TRANSPORT_HEADER)
+  let ver = comma_protocol::header_value(r.headers, comma_protocol::SESSION_LIFECYCLE_VERSION_HEADER)
+  let exp = comma_protocol::header_value(r.headers, comma_protocol::EXPECTED_AUTH_SESSION_HEADER)
+  debug_assert(tr == Some("cookie"), "expected cookie transport on " + r.method + " " + r.path)
+  debug_assert(ver == Some("1"), "expected lifecycle version 1 on " + r.method + " " + r.path)
+  debug_assert(exp == Some(expected_sid), "expected auth-session-id=" + expected_sid + " on " + r.method + " " + r.path + ", got " + exp.unwrap_or("<none>"))
+}
+
+fn web_cookie_host_info() -> HostInfo {
+  HostInfo::{
+    ..test_host_info(),
+    client: comma_protocol::ClientIdentity::{ kind: "web", platform: "linux", version: Some("1.0") },
+    client_kind: comma_protocol::ClientKind::Web,
+    google: false,
+  }
+}
+
+test "web cookie lifecycle: 3-header protocol, cold-start probe, guest PoW retry, handoff single-flight, import redemption, and sign-out" {
+  let web_info = web_cookie_host_info()
+  let h = FakeHost::new(web_info)
+  h.now = 1700000000000L
+  h.start()
+  debug_assert(h.vault_reads == 0, "web cookie cold start never reads native bearer vault")
+  match h.find("GET", "/v1/comma/auth/session") {
+    Some(r) => assert_web_cookie_headers(r.req, "unknown")
+    None => debug_assert(false, "cold-start probe sent")
+  }
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}"), "cold-start session probe 401")
+  debug_assert(phase(h) == "signed_out", "signed out after 401 probe")
+  match h.find("GET", "/v1/comma/auth/guest") {
+    Some(r) => assert_web_cookie_headers(r.req, "none")
+    None => debug_assert(false, "guest availability sent")
+  }
+  debug_assert(h.respond("GET", "/v1/comma/auth/guest", 200, "{\"enabled\":true}"), "guest availability check")
+  debug_assert(h.core.guest_available(), "guest mode available")
+
+  // Start guest session: first PoW rejected with guest_pow_invalid -> retries once with fresh challenge -> succeeds.
+  h.cmd(CoreCmd::StartGuestSession)
+  debug_assert(phase(h) == "authenticating", "authenticating guest")
+  debug_assert(h.respond("GET", "/v1/comma/auth/guest", 200, "{\"enabled\":true,\"pow\":{\"challenge\":\"c_old\",\"difficulty\":8,\"expires_at\":2000000000}}"), "challenge 1")
+  match h.find("POST", "/v1/comma/auth/guest") {
+    Some(r) => assert_web_cookie_headers(r.req, "none")
+    None => debug_assert(false, "guest create 1 sent")
+  }
+  debug_assert(h.respond("POST", "/v1/comma/auth/guest", 400, "{\"error\":\"guest_pow_invalid\"}"), "pow rejected once")
+  debug_assert(h.respond("GET", "/v1/comma/auth/guest", 200, "{\"enabled\":true,\"pow\":{\"challenge\":\"c_new\",\"difficulty\":8,\"expires_at\":2000000000}}"), "challenge 2 retry")
+  let mut solved_body = ""
+  for r in h.sent {
+    if r.req.method == "POST" && r.req.path == "/v1/comma/auth/guest" {
+      solved_body = r.req.body.unwrap_or("")
+    }
+  }
+  debug_assert(solved_body.contains("\"challenge\":\"c_new\"") && solved_body.contains("\"client_kind\":\"web\""), "retried with fresh challenge: " + solved_body)
+  debug_assert(h.respond("POST", "/v1/comma/auth/guest", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_guest_1\",\"user\":{\"id\":\"g_1\",\"email\":\"guest@example.com\",\"kind\":\"guest\"}}"), "guest session created")
+  debug_assert(phase(h) == "signed_in" && h.core.is_guest(), "signed in as guest")
+  match h.find("GET", "/v1/comma/me/profile") {
+    Some(r) => assert_web_cookie_headers(r.req, "s_guest_1")
+    None => debug_assert(false, "guest profile request carries session_id")
+  }
+
+  // Guest handoff: persists 3600s fallback marker before request, single-flight ignores double-click, updates expires_at on 200.
+  let mkey = comma_protocol::guest_import_marker_key(h.core.config().api_base_url)
+  h.cmd(CoreCmd::BeginGuestSignUp)
+  h.cmd(CoreCmd::BeginGuestSignUp)
+  debug_assert(sa_count(h, "POST", "/v1/comma/auth/guest/handoff") == 1, "handoff double-click is single-flight")
+  match h.find("POST", "/v1/comma/auth/guest/handoff") {
+    Some(r) => assert_web_cookie_headers(r.req, "s_guest_1")
+    None => debug_assert(false, "handoff sent with session_id")
+  }
+  debug_assert(h.store.get(mkey) == Some("{\"expiresAtEpochSeconds\":1700003600}"), "import marker persisted with 3600s TTL before handoff completes")
+  debug_assert(h.respond("POST", "/v1/comma/auth/guest/handoff", 200, "{\"expires_at\":1700003999}"), "handoff 200")
+  debug_assert(phase(h) == "signed_out" && h.store.get(mkey) == Some("{\"expiresAtEpochSeconds\":1700003999}"), "handoff updated marker & signed out")
+
+  // Registered sign-in (or reload with persisted marker) redeems guest import once and clears marker (anti-reimport).
+  let h2 = FakeHost::new(web_info)
+  h2.now = 1700000100000L
+  h2.store.set(mkey, "{\"expiresAtEpochSeconds\":1700003999}")
+  h2.start()
+  debug_assert(h2.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_reg_1\",\"user\":{\"id\":\"u_reg\",\"email\":\"lin@example.com\"}}"), "cold-start cookie session restored")
+  debug_assert(phase(h2) == "signed_in" && !h2.core.is_guest(), "restored registered session")
+  match h2.find("POST", "/v1/comma/guest-imports") {
+    Some(r) => assert_web_cookie_headers(r.req, "s_reg_1")
+    None => debug_assert(false, "guest import carries session_id")
+  }
+  debug_assert(h2.respond("POST", "/v1/comma/guest-imports", 200, "{\"import_id\":\"imp_99\"}"), "guest import redeemed")
+  debug_assert(h2.core.guest_imports() == 1 && h2.store.get(mkey).is_none(), "import counted and marker cleared to prevent re-import")
+
+  // Sign out calls /v1/comma/auth/logout with Cookie 3-header protocol and cleans up on confirmed 200.
+  h2.cmd(CoreCmd::SignOut)
+  match h2.find("POST", "/v1/comma/auth/logout") {
+    Some(r) => assert_web_cookie_headers(r.req, "s_reg_1")
+    None => debug_assert(false, "cookie logout carries session_id")
+  }
+  debug_assert(h2.respond("POST", "/v1/comma/auth/logout", 200, "{\"signed_out\":true}"), "cookie logout")
+  debug_assert(phase(h2) == "signed_out" && h2.store.get(mkey).is_none(), "signed out cleanly")
+}
+
+test "web cookie hardening: logout failure keeps gate closed and reconciles, cancel during verify reconciles late cookie, and chunked PoW yields via timer" {
+  let web_info = web_cookie_host_info()
+
+  // 1) Logout 500 / network error must NOT fake signed_out; gate stays closed and session is reconciled.
+  let h = FakeHost::new(web_info)
+  h.now = 1700000000000L
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_live\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "signed in")
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.fail("POST", "/v1/comma/auth/logout", "network dropped"), "logout network failure")
+  debug_assert(phase(h) == "indeterminate" && h.core.lease().is_none(), "logout failure stays indeterminate with closed gate")
+  match h.find("GET", "/v1/comma/auth/session") {
+    Some(r) => assert_web_cookie_headers(r.req, "unknown")
+    None => debug_assert(false, "reconcile probe fired after logout network error")
+  }
+  // If server still holds the Cookie session, reconcile restores real identity rather than lying signed_out.
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_live\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "reconcile sees live cookie")
+  debug_assert(phase(h) == "signed_in", "reconcile adopted live cookie")
+  // HTTP 500 on logout also stays indeterminate and reconciles to signed_out once server confirms 401.
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.respond("POST", "/v1/comma/auth/logout", 500, "{\"error\":\"internal\"}"), "logout 500")
+  debug_assert(phase(h) == "indeterminate" && h.core.lease().is_none(), "logout 500 stays indeterminate with closed gate")
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}"), "reconcile confirms 401")
+  debug_assert(phase(h) == "signed_out", "reconcile settled signed_out after 401")
+
+  // 2) Cancel during in-flight Cookie-issuing verify: late 200 triggers session reconcile so UI matches Cookie.
+  let h2 = FakeHost::new(web_info)
+  h2.now = 1700000000000L
+  h2.start()
+  debug_assert(h2.respond("GET", "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}"), "cold 401")
+  let _ = h2.respond("GET", "/v1/comma/auth/guest", 200, "{\"enabled\":true}")
+  h2.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h2.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_c\",\"expires_in\":600}"), "code sent")
+  h2.cmd(CoreCmd::VerifyEmailCode("123456"))
+  h2.cmd(CoreCmd::CancelSignIn)
+  debug_assert(phase(h2) == "signed_out", "cancelled locally")
+  // While verify is still in flight, starting another Cookie-issuing attempt is serialized (refused with conflict).
+  h2.cmd(CoreCmd::StartGuestSession)
+  debug_assert(sa_count(h2, "GET", "/v1/comma/auth/guest") == 1, "cannot start concurrent guest auth while verify is in flight")
+  // Late 200 from the cancelled verify sets Cookie in the browser -> Core reconciles via /v1/comma/auth/session!
+  debug_assert(h2.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_late\",\"user\":{\"id\":\"u_late\",\"email\":\"lin@example.com\"}}"), "late verify 200")
+  match h2.find("GET", "/v1/comma/auth/session") {
+    Some(r) => assert_web_cookie_headers(r.req, "unknown")
+    None => debug_assert(false, "reconcile probe triggered after late verify 200")
+  }
+  debug_assert(h2.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_late\",\"user\":{\"id\":\"u_late\",\"email\":\"lin@example.com\"}}"), "reconcile adopts late cookie")
+  debug_assert(phase(h2) == "signed_in", "UI synchronized with late Set-Cookie identity")
+
+  // 3) Chunked PoW yields via timer and stops cleanly if cancelled between batches or if challenge expired.
+  let h3 = FakeHost::new(web_info)
+  h3.now = 1700000000000L
+  h3.start()
+  debug_assert(h3.respond("GET", "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}"), "cold 401")
+  let _ = h3.respond("GET", "/v1/comma/auth/guest", 200, "{\"enabled\":true}")
+  h3.cmd(CoreCmd::StartGuestSession)
+  // Difficulty 24 will not solve within the first 2048-nonce batch -> must yield via timer instead of blocking.
+  debug_assert(h3.respond("GET", "/v1/comma/auth/guest", 200, "{\"enabled\":true,\"pow\":{\"challenge\":\"pow_yield_test\",\"difficulty\":24,\"expires_at\":2000000000}}"), "hard challenge")
+  debug_assert(sa_count(h3, "POST", "/v1/comma/auth/guest") == 0, "yielded after 1 batch without blocking")
+  h3.cmd(CoreCmd::CancelSignIn)
+  h3.advance(50L)
+  debug_assert(sa_count(h3, "POST", "/v1/comma/auth/guest") == 0 && phase(h3) == "signed_out", "cancelled PoW never posts")
+}
+
+test "web cookie recovery: 409 session_changed revokes old lease and probes unknown, uncertain verify/handoff preserve lock and marker" {
+  let web_info = web_cookie_host_info()
+
+  // 1) A -> B account switch: 409 session_changed immediately revokes old lease A, probes expected=unknown, recovers B.
+  let h = FakeHost::new(web_info)
+  h.now = 1700000000000L
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"11111111-1111-4111-8111-111111111111\",\"user\":{\"id\":\"u_a\",\"email\":\"a@example.com\"}}"), "signed in as A")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 409, "{\"error\":\"session_changed\"}"), "product 409 session_changed")
+  debug_assert(phase(h) == "indeterminate" && h.core.lease().is_none(), "old lease A revoked immediately on 409 session_changed")
+  match h.find("GET", "/v1/comma/auth/session") {
+    Some(r) => assert_web_cookie_headers(r.req, "unknown")
+    None => debug_assert(false, "409 recovery probe must send expected=unknown (not old lease A)")
+  }
+  // While recovery probe is in flight, starting a new login is refused so it cannot drop the probe.
+  h.cmd(CoreCmd::RequestEmailCode("other@example.com"))
+  debug_assert(sa_count(h, "POST", "/v1/comma/auth/email/login") == 0, "new login blocked during 409 reconcile probe")
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"22222222-2222-4222-8222-222222222222\",\"user\":{\"id\":\"u_b\",\"email\":\"b@example.com\"}}"), "recovered session B")
+  debug_assert(phase(h) == "signed_in", "recovered to B")
+  match h.find("GET", "/v1/comma/me/profile") {
+    Some(r) => assert_web_cookie_headers(r.req, "22222222-2222-4222-8222-222222222222")
+    None => debug_assert(false, "product request re-issued under session B")
+  }
+
+  // 2) Uncancelled verify network drop enters Indeterminate + probes unknown, blocking concurrent login until resolved.
+  let h2 = FakeHost::new(web_info)
+  h2.now = 1700000000000L
+  h2.start()
+  let _ = h2.respond("GET", "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}")
+  let _ = h2.respond("GET", "/v1/comma/auth/guest", 200, "{\"enabled\":true}")
+  h2.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  let _ = h2.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_u\",\"expires_in\":600}")
+  h2.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h2.fail("POST", "/v1/comma/auth/email/verify", "response body interrupted"), "verify body drop")
+  debug_assert(phase(h2) == "indeterminate", "uncertain verify enters indeterminate")
+  h2.cmd(CoreCmd::StartGuestSession)
+  debug_assert(sa_count(h2, "GET", "/v1/comma/auth/guest") == 1, "cannot start new login while uncertain verify reconciles")
+  match h2.find("GET", "/v1/comma/auth/session") {
+    Some(r) => assert_web_cookie_headers(r.req, "unknown")
+    None => debug_assert(false, "uncertain verify triggers unknown session probe")
+  }
+  debug_assert(h2.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"33333333-3333-4333-8333-333333333333\",\"user\":{\"id\":\"u_v\",\"email\":\"lin@example.com\"}}"), "adopted issued cookie")
+  debug_assert(phase(h2) == "signed_in", "recovered issued cookie session")
+
+  // 3) Guest handoff response drop preserves import marker, revokes guest gate, reconciles 401 -> GuestHandoff, and redeems once on registered sign-in.
+  let h3 = FakeHost::new(web_info)
+  h3.now = 1700000000000L
+  h3.start()
+  debug_assert(h3.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"44444444-4444-4444-8444-444444444444\",\"user\":{\"id\":\"g_h\",\"email\":\"guest@example.com\",\"kind\":\"guest\"}}"), "signed in as guest")
+  let mkey = comma_protocol::guest_import_marker_key(h3.core.config().api_base_url)
+  h3.cmd(CoreCmd::BeginGuestSignUp)
+  debug_assert(h3.fail("POST", "/v1/comma/auth/guest/handoff", "connection reset"), "handoff response interrupted")
+  debug_assert(phase(h3) == "indeterminate" && h3.core.lease().is_none(), "handoff drop closes guest gate")
+  debug_assert(h3.store.get(mkey).is_some(), "import marker preserved after handoff response drop")
+  match h3.find("GET", "/v1/comma/auth/session") {
+    Some(r) => assert_web_cookie_headers(r.req, "unknown")
+    None => debug_assert(false, "handoff drop probes unknown session")
+  }
+  // Server already revoked guest Cookie and issued claim Cookie -> probe returns 401 -> signed_out(GuestHandoff) WITH marker intact!
+  debug_assert(h3.respond("GET", "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}"), "probe confirms guest revoked")
+  debug_assert(phase(h3) == "signed_out" && h3.store.get(mkey).is_some(), "marker still intact after 401 reconcile")
+  let _ = h3.respond("GET", "/v1/comma/auth/guest", 200, "{\"enabled\":true}")
+  // Now user signs in as registered user -> automatically redeems guest import once and clears marker!
+  h3.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  let _ = h3.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_r\",\"expires_in\":600}")
+  h3.cmd(CoreCmd::VerifyEmailCode("654321"))
+  debug_assert(h3.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"55555555-5555-4555-8555-555555555555\",\"user\":{\"id\":\"u_r\",\"email\":\"lin@example.com\"}}"), "registered login")
+  debug_assert(h3.respond("POST", "/v1/comma/guest-imports", 200, "{\"import_id\":\"imp_recovered\"}"), "guest import redeemed after handoff drop")
+  debug_assert(h3.core.guest_imports() == 1 && h3.store.get(mkey).is_none(), "imported once and marker cleared")
+
+  // 4) 200 OK with malformed/incomplete JSON body on Cookie-issuing endpoints (distinct from network drop) triggers expected=unknown reconcile with ProtocolMismatch and keeps login blocked until probe settles.
+  let h4 = FakeHost::new(web_info)
+  h4.now = 1700000000000L
+  h4.start()
+  let _ = h4.respond("GET", "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}")
+  let _ = h4.respond("GET", "/v1/comma/auth/guest", 200, "{\"enabled\":true}")
+  h4.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  let _ = h4.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_m\",\"expires_in\":600}")
+  h4.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h4.respond("POST", "/v1/comma/auth/email/verify", 200, "{not-valid-json"), "verify 200 malformed body")
+  debug_assert(phase(h4) == "indeterminate", "malformed 200 enters indeterminate instead of signed_out")
+  h4.cmd(CoreCmd::StartGuestSession)
+  debug_assert(sa_count(h4, "GET", "/v1/comma/auth/guest") == 1, "login blocked while malformed-200 reconcile probe is in flight")
+  match h4.find("GET", "/v1/comma/auth/session") {
+    Some(r) => assert_web_cookie_headers(r.req, "unknown")
+    None => debug_assert(false, "malformed 200 triggers expected=unknown reconcile probe")
+  }
+  debug_assert(h4.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"66666666-6666-4666-8666-666666666666\",\"user\":{\"id\":\"u_m\",\"email\":\"lin@example.com\"}}"), "reconcile syncs real session")
+  debug_assert(phase(h4) == "signed_in", "recovered true cookie session after malformed 200")
+
+  // Same for GuestCreate returning 200 OK with missing session object.
+  let h5 = FakeHost::new(web_info)
+  h5.now = 1700000000000L
+  h5.start()
+  let _ = h5.respond("GET", "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}")
+  let _ = h5.respond("GET", "/v1/comma/auth/guest", 200, "{\"enabled\":true}")
+  h5.cmd(CoreCmd::StartGuestSession)
+  let _ = h5.respond("GET", "/v1/comma/auth/guest", 200, "{\"enabled\":true,\"pow\":{\"challenge\":\"c0\",\"difficulty\":8,\"expires_at\":2000000000}}")
+  debug_assert(h5.respond("POST", "/v1/comma/auth/guest", 200, "{\"ok\":true}"), "guest create 200 missing session")
+  debug_assert(phase(h5) == "indeterminate", "malformed guest 200 enters indeterminate")
+  match h5.find("GET", "/v1/comma/auth/session") {
+    Some(r) => assert_web_cookie_headers(r.req, "unknown")
+    None => debug_assert(false, "malformed guest 200 triggers expected=unknown reconcile probe")
+  }
+  debug_assert(h5.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"77777777-7777-4777-8777-777777777777\",\"user\":{\"id\":\"g_m\",\"email\":\"guest@example.com\",\"kind\":\"guest\"}}"), "reconcile syncs guest session")
+  debug_assert(phase(h5) == "signed_in", "recovered guest session after malformed 200")
 }

@@ -179,6 +179,20 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     post("/orgs/:org/personal-link/approve", DashboardAPIController, :approve_personal_link)
     delete("/orgs/:org/personal-link", DashboardAPIController, :unlink_personal_link)
 
+    # The Data policy page's recent inbound blocks: metadata of refused
+    # Feishu and Lark events, for an org owner or admin in a browser only.
+    get(
+      "/orgs/:org/data-policy/:project_id/recent-blocks",
+      DashboardAPIController,
+      :data_policy_recent_blocks
+    )
+
+    get(
+      "/orgs/:org/data-policy/:project_id/pending-requests",
+      DashboardAPIController,
+      :data_policy_pending_requests
+    )
+
     get("/cli/device-login/:user_code", DashboardAPIController, :cli_login)
     post("/cli/device-login/:user_code/approve", DashboardAPIController, :approve_cli_login)
     post("/cli/device-login/:user_code/deny", DashboardAPIController, :deny_cli_login)
@@ -310,10 +324,12 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     # (messaging channels and accounts), the Overview's Websites panel, and
     # Settings with Access.
     scope "/orgs/:org/projects/:id" do
-      # The swarm's still.fail link: how it stands, its usage, connecting it.
+      # The swarm's still.fail link: how it stands, its usage, connecting it,
+      # and whether a connected Monoid workspace takes over as its Router.
       get("/usage", DashboardAPIController, :project_usage)
       get("/stillfail", DashboardAPIController, :project_stillfail)
       post("/stillfail/line", DashboardAPIController, :connect_project_stillfail)
+      put("/stillfail/takeover", DashboardAPIController, :set_project_stillfail_takeover)
       delete("/stillfail/stations", DashboardAPIController, :disconnect_project_stillfail)
 
       delete(

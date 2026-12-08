@@ -44,7 +44,18 @@ fn action_icon(s : comma_app_state::Shortcut) -> String {
     comma_app_state::Shortcut::GoSettings => "SettingsIcon"
     comma_app_state::Shortcut::ToggleLeftSidebar => "PanelLeftIcon"
     comma_app_state::Shortcut::ToggleRightSidebar => "PanelRightIcon"
+    // (Open Comma: `sparkles`)
+    comma_app_state::Shortcut::ToggleCommaChat => "SparklesIcon"
     _ => "SearchIcon"
+  }
+}
+
+// (an entry chosen; Check for Updates says what holds already, as Settings › About's button does)
+fn palette_choose(m : comma_app_state::AppModel, e : comma_app_state::PaletteEntry) -> Unit {
+  m.act(comma_app_state::AppAction::PaletteChoose(e))
+  match e {
+    comma_app_state::PaletteEntry::PaletteMenu(comma_app_state::MenuCommand::CheckUpdates) => updates_asked(m)
+    _ => ()
   }
 }
 
@@ -187,7 +198,8 @@ fn row_look(m : comma_app_state::AppModel, e : comma_app_state::PaletteEntry, wo
       }
     comma_app_state::PaletteEntry::PaletteAction(s) => {
       let t = shortcut_title(s)
-      RowLook::{ ..plain, icon: action_icon(s), title: t, title_marks: comma_app_state::find_text_highlights(t, words), keys: comma_app_state::keycaps(s, m.platform) }
+      let keys = comma_app_state::binding_caps(comma_app_state::binding_in(signals::untracked(fn() { m.shortcut_table() }), s), m.platform)
+      RowLook::{ ..plain, icon: action_icon(s), title: t, title_marks: comma_app_state::find_text_highlights(t, words), keys }
     }
     comma_app_state::PaletteEntry::PaletteMenu(c) => {
       let t = msg(c.title_key())
@@ -211,7 +223,7 @@ fn row_look(m : comma_app_state::AppModel, e : comma_app_state::PaletteEntry, wo
 // gap-xs`), its meta `text-sm text-quaternary` or its keycaps; lit (`bg-sidebar-bg-item`) as the model's lit row is,
 // by the keys or the pointer, over `duration-[50ms]`)
 fn palette_row(parent : view::View, m : comma_app_state::AppModel, e : comma_app_state::PaletteEntry, look : RowLook, lit : () -> Bool, pointed : () -> Unit, left : () -> Unit) -> view::View {
-  plain_button(parent, fn() { look.title }, fn() { m.act(comma_app_state::AppAction::PaletteChoose(e)) }, fn(r : view::View) {
+  plain_button(parent, fn() { look.title }, fn() { palette_choose(m, e) }, fn(r : view::View) {
     let shown = comma_ui::eased_by(r, lit, 50.0, comma_tokens::ease_smooth_out)
     let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_lg))
     .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().sidebar_bg_item, shown.shown(r)) }))
@@ -399,7 +411,7 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
           let all = signals::untracked(fn() { rows() })
           let at = match signals::untracked(fn() { m.palette.get() }) { Some(p) => p.active; None => 0 }
           if at >= 0 && at < all.length() {
-            m.act(comma_app_state::AppAction::PaletteChoose(all[at]))
+            palette_choose(m, all[at])
           }
         }
         // (header: the field `text-sm text-primary placeholder:text-placeholder` and the close `size-2xl` X)

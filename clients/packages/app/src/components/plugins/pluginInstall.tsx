@@ -8,7 +8,10 @@ import {
 import { useCommaMessages } from "@comma/i18n/react";
 import { toast } from "@comma/ui/components/toast";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { openNativePlatformExternalUrl } from "../../nativePlatformActions";
+import {
+  openNativePlatformExternalUrl,
+  openNativePlatformExternalUrlFromUserAction,
+} from "../../nativePlatformActions";
 import { PluginCredentialsDialog } from "./PluginCredentialsDialog";
 
 export type { PluginInstallOrigin };
@@ -23,44 +26,93 @@ type Target = { pluginId: string; workspaceId: string; origin?: PluginInstallOri
  */
 export function usePluginInstall() {
   const call = useCall();
-  const open = useCallback(
-    async (answer: { authorizationUrl?: string } | undefined) => {
-      if (answer?.authorizationUrl)
-        await openNativePlatformExternalUrl(answer.authorizationUrl);
+  const messages = useCommaMessages();
+  const latest = useRef(new Map<string, number>());
+  const run = useCallback(
+    async (
+      target: Pick<Target, "pluginId" | "workspaceId">,
+      start: () => Promise<
+        { authorizationUrl?: string; authorizationState?: string } | undefined
+      >,
+      failureMessage: string
+    ) => {
+      const key = `${target.workspaceId}:${target.pluginId}`;
+      const seq = (latest.current.get(key) ?? 0) + 1;
+      latest.current.set(key, seq);
+      let startFailed = false;
+      let authorizationState: string | undefined;
+      try {
+        await openNativePlatformExternalUrlFromUserAction(
+          async () => {
+            try {
+              const answer = await start();
+              authorizationState = answer?.authorizationState;
+              return answer?.authorizationUrl;
+            } catch (error) {
+              startFailed = true;
+              throw error;
+            }
+          },
+          { optional: true }
+        );
+      } catch {
+        // A failure is said by the core's notices (PluginNotices); a cancel says nothing.
+        if (startFailed) return;
+        if (authorizationState) {
+          void call("plugin.cancel", {
+            plugin: target.pluginId,
+            workspace: target.workspaceId,
+            state: authorizationState,
+          }).catch(() => undefined);
+        }
+        if (latest.current.get(key) === seq) {
+          toast.error(failureMessage);
+        }
+      }
     },
-    []
+    [call]
   );
   return useMemo(
     () => ({
       install: ({ pluginId, workspaceId, origin }: Target) =>
-        call("plugin.install", {
-          plugin: pluginId,
-          workspace: workspaceId,
-          ...(origin ? { origin } : {}),
-        })
-          .then(open)
-          // A failure is said by the core's notices (PluginNotices); a cancel says nothing.
-          .catch(() => undefined),
+        run(
+          { pluginId, workspaceId },
+          () =>
+            call("plugin.install", {
+              plugin: pluginId,
+              workspace: workspaceId,
+              ...(origin ? { origin } : {}),
+            }),
+          origin === "onboarding"
+            ? messages.plugins_install_failed_app()
+            : messages.plugins_install_failed()
+        ),
       reauthorize: ({
         pluginId,
         workspaceId,
         connectionId,
         bindingId,
       }: Target & { connectionId: string; bindingId?: string }) =>
-        call("plugin.reauthorize", {
-          connection: connectionId,
-          ...(bindingId ? { bindingId } : {}),
-          plugin: pluginId,
-          workspace: workspaceId,
-        })
-          .then(open)
-          .catch(() => undefined),
-      cancel: ({ pluginId, workspaceId }: Target) =>
+        run(
+          { pluginId, workspaceId },
+          () =>
+            call("plugin.reauthorize", {
+              connection: connectionId,
+              ...(bindingId ? { bindingId } : {}),
+              plugin: pluginId,
+              workspace: workspaceId,
+            }),
+          messages.plugins_reauthorize_failed()
+        ),
+      cancel: ({ pluginId, workspaceId }: Target) => {
+        const key = `${workspaceId}:${pluginId}`;
+        latest.current.set(key, (latest.current.get(key) ?? 0) + 1);
         void call("plugin.cancel", { plugin: pluginId, workspace: workspaceId }).catch(
           () => undefined
-        ),
+        );
+      },
     }),
-    [call, open]
+    [call, messages, run]
   );
 }
 
@@ -110,14 +162,40 @@ function memberSignInDescription(message: string, messages: Messages) {
     : message;
 }
 
+const reauthorizedConnectionNames: Readonly<Record<string, string>> = {
+  "gmail-composio": "Gmail",
+  "googlecalendar-composio": "Google Calendar",
+  "googledrive-composio": "Google Drive",
+  "slack-composio": "Slack",
+};
+
 function sayNotice(notice: PluginNotice, messages: Messages) {
   const app = notice.origin === "onboarding";
   switch (notice.kind) {
     case "configure":
       return;
     case "authorize":
-      if (notice.url) void openNativePlatformExternalUrl(notice.url);
+      if (notice.url) {
+        void openNativePlatformExternalUrl(notice.url).catch(() => {
+          toast.error(
+            app
+              ? messages.plugins_install_failed_app()
+              : messages.plugins_install_failed()
+          );
+        });
+      }
       return;
+    case "reauthorized": {
+      const name = notice.connection
+        ? reauthorizedConnectionNames[notice.connection]
+        : undefined;
+      toast.success(
+        name
+          ? messages.plugins_reauthorized_named({ name })
+          : messages.plugins_reauthorized()
+      );
+      return;
+    }
     case "not_personal":
       toast.error(messages.plugins_personal_source_not_personal());
       return;

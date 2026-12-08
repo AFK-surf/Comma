@@ -1,0 +1,283 @@
+// The composer as the Electron app's (Wave E-18D): a mention a token (Backspace takes it whole, ← steps over it, sent
+// as the Agent reads it), `@` anywhere the caret is, the `/` menu's groups (Tools first, Agent commands only at Home,
+// a skill named once), `@` People (both ways behind a chevron, one way at once, none who cannot be worked with), a
+// failed file holding the message, files still uploading going with it, a long paste a text card, the voice button
+// beside Send with ⌃D, the recording strip, the editing menu.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn cp_value(t : ui::Tester) -> String {
+  t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).value
+}
+
+fn cp_page(m : comma_app_state::AppModel) -> ui::Tester {
+  let t = page(m)
+  t.run_shown(400.0)
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.run_shown(50.0)
+  t
+}
+
+test "P1-035 token: a picked Task stands as its title; Backspace after it takes it whole; ← steps over it; sent as the Agent reads it" {
+  let m = mention_home()
+  let fx = effects_of(m)
+  let t = cp_page(m)
+  t.type_text("Fix @Ship")
+  t.run_shown(300.0)
+  t.key(ui::key_enter)
+  t.run_shown(200.0)
+  debug_assert(cp_value(t) == "Fix Ship v2 ", "the title and its spacer (old behavior: the link written out): '\{cp_value(t)}'")
+  t.key(ui::key_code_backspace)
+  t.run_shown(100.0)
+  debug_assert(cp_value(t) == "Fix", "one Backspace after the spacer takes the token, its spacer and its leading space (dom/editing.ts): '\{cp_value(t)}'")
+  t.type_text(" @Ship")
+  t.run_shown(300.0)
+  t.key(ui::key_enter)
+  t.run_shown(200.0)
+  t.type_text("now")
+  for _ in 0..<4 {
+    t.key(ui::key_code_left)
+  }
+  t.type_text("X")
+  t.run_shown(100.0)
+  debug_assert(cp_value(t) == "Fix XShip v2 now", "three ← to the spacer's end, the fourth over the token to its start (#6714): '\{cp_value(t)}'")
+  t.key(ui::key_enter)
+  t.run_shown(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::SendMessage("home", "Fix X[Ship v2](comma:task/t-1) now")), "sent as the Agent reads it")
+  t.dispose()
+}
+
+test "P2-097 `@` with the caret inside the words: the menu opens, the pick takes the trigger's place, the words after it stay" {
+  let m = mention_home()
+  let fx = effects_of(m)
+  let t = cp_page(m)
+  t.type_text("看 一下")
+  t.key(ui::key_code_left)
+  t.key(ui::key_code_left)
+  t.type_text("@Ship")
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Ship v2"), "the menu at the caret (old behavior: only at the words' end): \{joined(drawn_words(t))}")
+  t.key(ui::key_enter)
+  t.run_shown(200.0)
+  debug_assert(cp_value(t) == "看 Ship v2 一下", "'一下' kept after it: '\{cp_value(t)}'")
+  t.key(ui::key_enter)
+  t.run_shown(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::SendMessage("home", "看 [Ship v2](comma:task/t-1) 一下")), "sent as the Agent reads it")
+  t.dispose()
+}
+
+test "P2-169 `/` menu: Tools first, Agent commands only in the Router chat, a skill the words name not offered again" {
+  let m = mention_home()
+  more_fed(m, comma_app_state::MoreFeed::Skills([
+    comma_app_state::SkillRow::{ id: "computer-use", name: "Computer Use", description: "" },
+    comma_app_state::SkillRow::{ id: "release-notes", name: "Release Notes", description: "Draft release notes" },
+  ], false))
+  let none = fn(_l : String, _w : String, _d : String) { () }
+  let home = composer_sections(m, "home", ("/", ""), "", none, fn(_w : String) { () }, fn(_l : String) { () })
+  debug_assert(section_titles(home) == [msg("chat_tool_commands_group"), msg("chat_control_commands_group"), msg("chat_skill_menu_group")], "Tools, Agent commands, skills: \{section_titles(home).join(" | ")}")
+  debug_assert(entry_labels(home[0].1) == ["Computer use"] && entry_labels(home[2].1) == ["Release Notes"], "a tool not listed again as a skill")
+  let task = composer_sections(m, "t-1", ("/", ""), "", none, fn(_w : String) { () }, fn(_l : String) { () })
+  debug_assert(section_titles(task) == [msg("chat_tool_commands_group"), msg("chat_skill_menu_group")], "no Agent commands in a Task (old behavior: Home's list there too): \{section_titles(task).join(" | ")}")
+  let named = composer_sections(m, "home", ("/", ""), "", none, fn(_w : String) { () }, fn(_l : String) { () }, wire="/release-notes and /computer-use ")
+  debug_assert(section_titles(named) == [msg("chat_control_commands_group")], "what the words name is gone (deriveMentionedSkills): \{section_titles(named).join(" | ")}")
+}
+
+test "P2-170 `@` People: both ways behind a chevron, one way put in at once, none who cannot be worked with" {
+  let m = mention_home()
+  let row = fn(id : String, name : String, receives : String, blocked : Bool) { comma_app_state::PersonRow::{ id, name, email: id + "@example.com", sends: None, receives, blocked } }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    people: Some([row("u-a", "Ada", "g-a", false), row("u-b", "Ben", "", false), row("u-c", "Cy", "g-c", true), row("u-d", "Dee", "", true)]),
+  })))
+  let picked : Array[String] = []
+  let stepped : Array[String] = []
+  let take = fn(_l : String, w : String, _d : String) { picked.push(w) }
+  let secs = composer_sections(m, "home", ("@", ""), "", take, fn(_w : String) { () }, fn(l : String) { stepped.push(l) })
+  let mut people : Array[MenuEntry] = []
+  for s in secs {
+    if s.0 == msg("nav_people") {
+      people = s.1
+    }
+  }
+  debug_assert(entry_labels(people) == ["Ada", "Ben", "Cy"], "Dee can be neither shared with nor asked (old behavior: everyone the app knew): \{entry_labels(people).join(" | ")}")
+  debug_assert(people[0].steps && !people[1].steps && !people[2].steps, "a chevron only where there are two ways")
+  (people[1].press)()
+  (people[2].press)()
+  debug_assert(picked == ["[Ben](comma:share/u-b)", "[Cy](comma:request/g-c)"], "one way put in at once: \{picked.join(" | ")}")
+  (people[0].press)()
+  debug_assert(stepped == ["@person:u-a"], "Ada's two ways a level of their own")
+  let two = composer_sections(m, "home", ("@", ""), "@person:u-a", take, fn(_w : String) { () }, fn(_l : String) { () })
+  debug_assert(two.length() == 1 && entry_labels(two[0].1) == [msg("chat_menu_shares_group"), msg("chat_menu_requests_group")], "Collaborate, Request their Comma")
+  (two[0].1[1].press)()
+  debug_assert(picked[2] == "[Ada](comma:request/g-a)", "her Comma asked through her grant")
+}
+
+test "P2-298 a failed file holds the message: Send off, Enter sends nothing; taken away, it goes" {
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")])
+  let fx = effects_of(m)
+  let (a0, _) = comma_app_state::Attachments::new().add([("k-1", "a.txt", 12L)], true)
+  more_fed(m, comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with("home", a0.uploaded("k-1", Err("http_500")))))
+  let t = cp_page(m)
+  t.type_text("hi")
+  t.key(ui::key_enter)
+  t.run_shown(200.0)
+  let sent = fn() {
+    let mut n = 0
+    for e in fx {
+      match e {
+        comma_app_state::Effect::SendMessage(_, _) | comma_app_state::Effect::SendAfterUploads(_, _, _) => n += 1
+        _ => ()
+      }
+    }
+    n
+  }
+  debug_assert(sent() == 0 && cp_value(t) == "hi", "nothing sent, the words kept (old behavior: sent without the file)")
+  t.click(view::Role::Button, label=msg("ui_ai_send_message"))
+  t.run_shown(200.0)
+  debug_assert(sent() == 0, "the send arrow is off")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveAttachment("k-1"))))
+  t.run_shown(200.0)
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.key(ui::key_enter)
+  t.run_shown(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::SendMessage("home", "hi")), "taken away, it goes")
+  t.dispose()
+}
+
+test "P2-092 files still uploading go with the message: the words leave the composer now, one send once they are in" {
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")])
+  let fx = effects_of(m)
+  let (a0, _) = comma_app_state::Attachments::new().add([("k-1", "a.txt", 12L), ("k-2", "b.txt", 12L)], true)
+  more_fed(m, comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with("home", a0.uploaded("k-2", Ok("/uploads/b.txt")))))
+  let t = cp_page(m)
+  t.type_text("see these")
+  t.key(ui::key_enter)
+  t.run_shown(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::SendAfterUploads("home", "see these", [("a.txt", "k-1"), ("b.txt", "k-2")])), "queued with its files (old behavior: refused with a notice)")
+  debug_assert(cp_value(t) == "" && m.pasted_for("home").items.length() == 0, "the composer emptied")
+  t.dispose()
+}
+
+test "P2-096 a paste of 5,000 characters or more is a text card; Show in text field puts it in the words" {
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")])
+  let t = cp_page(m)
+  let long = StringBuilder::new()
+  long.write_string("Spec draft\n")
+  for _ in 0..<520 {
+    long.write_string("0123456789")
+  }
+  t.paste(long.to_string())
+  t.run_shown(300.0)
+  debug_assert(cp_value(t) == "" && m.snippets_for("home").length() == 1, "not in the words, a card (old behavior: all of it in the field)")
+  debug_assert(shows(t, "Spec draft"), "titled by its first line: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("ui_ai_show_in_text_field_named", args=[("name", "Spec draft")]))
+  t.run_shown(300.0)
+  debug_assert(m.snippets_for("home").length() == 0 && cp_value(t) == long.to_string(), "in the words, the card gone")
+  t.dispose()
+}
+
+test "P2-094 and P2-007: with words, Voice input beside Send; ⌃D records: the strip's time, Cancel leaves nothing" {
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")])
+  let fx = effects_of(m)
+  let t = cp_page(m)
+  t.type_text("hi")
+  t.run_shown(200.0)
+  let (vx, _, vw, _) = t.get(view::Role::Button, label=msg("ui_ai_voice_input")).rect
+  let (sx, _, _, _) = t.get(view::Role::Button, label=msg("ui_ai_send_message")).rect
+  debug_assert(sx - (vx + vw) > 7.0 && sx - (vx + vw) < 9.0, "both, `gap-md` apart (old behavior: Send alone): \{sx - (vx + vw)}")
+  t.key(1000 + 100, mods=ui::mod_ctrl)
+  t.run_shown(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::StartDictation)), "⌃D starts it")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Ticket)))
+  t.run_shown(2200.0)
+  debug_assert(shows(t, "0:02") && t.query(view::Role::Button, label=msg("ui_ai_cancel_voice_recording")) is Some(_) && t.query(view::Role::Button, label=msg("ui_ai_confirm_voice_recording")) is Some(_), "the waveform's strip, its time, Cancel and Confirm: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("ui_ai_cancel_voice_recording"))
+  t.run_shown(300.0)
+  debug_assert(m.more.dictation.get() == comma_app_state::Dictation::DictationIdle && cp_value(t) == "hi" && m.pasted_for("home").items.length() == 0, "cancelled: no words, no file")
+  // (stopped, nothing heard live: transcribing, then its words at the caret)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Start)))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Ticket)))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Stop)))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Ended(""))))
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("ui_ai_transcribing")), "Transcribing… in the strip")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Transcribed("你好"))))
+  t.run_shown(300.0)
+  debug_assert(cp_value(t) == "hi你好", "the words at the caret: '\{cp_value(t)}'")
+  t.dispose()
+}
+
+test "P2-095 the composer's editing menu: a secondary press opens Copy, Paste, Cut, Select All; Copy writes the clipboard" {
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")])
+  let t = cp_page(m)
+  t.type_text("copy me")
+  t.key(ui::key_code_select_all)
+  let (fx, fy, fw, fh) = t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).rect
+  t.right_click(fx + fw / 2.0, fy + fh / 2.0)
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("common_copy")) is Some(_) && t.query(view::Role::MenuItem, label=msg("common_select_all")) is Some(_), "its rows (old behavior: no menu): \{joined(drawn_words(t))}")
+  t.act(view::Role::MenuItem, view::Action::Activate, label=msg("common_copy"))
+  t.run_shown(200.0)
+  debug_assert(t.clipboard() == "copy me", "on the clipboard: '\{t.clipboard()}'")
+  t.dispose()
+}
+
+test "P2-093 the round buttons' tooltips after 300 ms, with their keys" {
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")])
+  set_locale(comma_i18n::Locale::En)
+  let t = cp_page(m)
+  let (px, py, pw, ph) = t.get(view::Role::Button, label=msg("ui_ai_add_attachment")).rect
+  t.move_to(px + pw / 2.0, py + ph / 2.0)
+  t.run_shown(150.0)
+  debug_assert(!shows(t, msg("ui_ai_add_files_and_more")), "not yet")
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("ui_ai_add_files_and_more")) && shows(t, "@"), "Add files and more with @ (old behavior: none): \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+test "P1-197 two composers at once (Home's and a Task's in the sidebar): the strip and the words only in the one that started it" {
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")])
+  let _fx = effects_of(m)
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let home = ui::Field::new()
+  let task = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let _ = root.box(fn(b : view::View) -> Unit {
+      let _ = b.fill()
+      let _ = compact_composer(b, home, fn(_w : String) { () }, placeholder="Home words", model=m, thread="home", keeps_draft=false)
+      let _ = compact_composer(b, task, fn(_w : String) { () }, placeholder="Task words", model=m, thread="t-1", keeps_draft=false)
+    })
+  }, w=720.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  t.click(view::Role::TextField, label="Task words")
+  t.type_text("hi")
+  t.key(key_d, mods=ui::mod_ctrl)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Ticket)))
+  t.run_shown(600.0)
+  let cancels = t.all(view::Role::Button, label=msg("ui_ai_cancel_voice_recording"))
+  let (_, hy, _, _) = t.get(view::Role::TextField, label="Home words").rect
+  let (_, ty, _, _) = t.get(view::Role::TextField, label="Task words").rect
+  debug_assert(cancels.length() == 1 && cancels[0].rect.1 > hy + (ty - hy) / 2.0, "one strip, the Task's (old behavior: one in each composer): \{cancels.length()}")
+  // (⌃D in Home's while the Task's listens takes nothing over: the strip stays the Task's)
+  t.click(view::Role::TextField, label="Home words")
+  t.key(key_d, mods=ui::mod_ctrl)
+  t.run_shown(300.0)
+  let still = t.all(view::Role::Button, label=msg("ui_ai_cancel_voice_recording"))
+  debug_assert(m.more.dictation.get() != comma_app_state::Dictation::DictationIdle && still.length() == 1 && still[0].rect.1 > hy + (ty - hy) / 2.0, "still the Task's: \{still.length()}")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Stop)))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Ended(""))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Transcribed("你好"))))
+  t.run_shown(300.0)
+  let hv = t.get(view::Role::TextField, label="Home words").value
+  let tv = t.get(view::Role::TextField, label="Task words").value
+  debug_assert(tv == "hi你好" && hv == "", "the words in the Task's alone (old behavior: in both): '\{hv}' '\{tv}'")
+  t.dispose()
+}

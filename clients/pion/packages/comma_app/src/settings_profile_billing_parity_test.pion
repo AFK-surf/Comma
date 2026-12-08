@@ -1,0 +1,180 @@
+// Settings › Profile and Settings › Usage & billing as the React pages write them (BillingSettings.tsx,
+// useUsageBillingCategory.tsx, AppSettingsRoute.tsx, avatarImage.ts): prices by the locale, the plans' actions and
+// badge, the packs, the allowance meter, Comma for Teams, the errors' words, a name's limits and the avatar's picture.
+
+let pb_pro : comma_app_state::BillingPlanRow = comma_app_state::BillingPlanRow::{ key: "pro-monthly", name: "Pro", mode: "subscription", currency: "usd", amount_minor: 2000L, credits: 20000L, period: "month", package_code: "pro", package_version: "1" }
+
+let pb_max : comma_app_state::BillingPlanRow = comma_app_state::BillingPlanRow::{ ..pb_pro, key: "max-monthly", name: "Max", amount_minor: 10000L, credits: 120000L, package_code: "max" }
+
+let pb_pack : comma_app_state::BillingPlanRow = comma_app_state::BillingPlanRow::{ ..pb_pro, key: "credits-10", name: "10,000 credits", mode: "payment", amount_minor: 1000L, credits: 10000L, period: "", package_code: "credits10" }
+
+fn pb_feed() -> comma_app_state::SettingsFeed {
+  comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    billing: Some(comma_app_state::BillingView::{
+      ..comma_app_state::billing_view_none,
+      plan: "Pro",
+      status: "active",
+      subscribed: true,
+      active: Some(pb_pro),
+      package_code: "pro",
+      package_version: "1",
+      credits: 12840L,
+      allowance: Some((64, 20000L)),
+      sub_expires_ms: comma_app_state::iso_ms("2026-12-31T12:00:00Z"),
+      org: "Lin's workspace",
+    }),
+    plans: [pb_pro, pb_max, pb_pack],
+  }
+}
+
+test "billing words: prices by the locale, the plan rows' details and actions (P2-065, P1-270)" {
+  debug_assert(price_words("usd", 2000L, false) == "$20.00" && price_words("usd", 2000L, true) == "US$20.00", "USD in English and Chinese")
+  debug_assert(price_words("usd", 1000L, false) == "$10.00" && price_words("eur", 123456L, false) == "€1,234.56", "grouped, two decimals")
+  set_locale(comma_i18n::Locale::En)
+  debug_assert(subscription_detail(pb_pro) == "$20.00 / month · 20,000 credits every month", "English plan row: \{subscription_detail(pb_pro)}")
+  debug_assert(plan_action_words(pb_max, Some(pb_pro)) == "Upgrade to Max" && plan_action_words(pb_pro, Some(pb_max)) == "Downgrade to Pro" && plan_action_words(pb_max, None) == "Subscribe", "the actions")
+  set_locale(comma_i18n::Locale::ZhCn)
+  debug_assert(subscription_detail(pb_pro) == "US$20.00 / 月 · 每月到账 20,000 credits", "Chinese plan row: \{subscription_detail(pb_pro)}")
+  set_locale(comma_i18n::Locale::En)
+}
+
+test "billing words: refusals, Comma for Teams by channel, a plan change's quote (P2-240, P2-241, P2-357)" {
+  set_locale(comma_i18n::Locale::En)
+  debug_assert(billing_error_words("redeem_code_expired") == "That redeem code has expired." && billing_error_words("redeem_code_max_redemptions_reached") == "That redeem code has reached its redemption limit." && billing_error_words("redeem_code_account_limit_reached") == "This account has already redeemed that code.", "redeem refusals told apart")
+  debug_assert(billing_error_words("http_500") == "That didn’t work. Check the details and try again.", "anything else")
+  debug_assert(teams_signup_url("production", false) == "https://teams.bridge.surf/signup/teams?from=personal" && teams_signup_url("staging", true) == "https://teams-staging.bridge.surf/signup/teams?from=personal&locale=zh_Hans", "the seats' page")
+  let q = comma_app_state::PlanQuote::{ plan: "max-monthly", effect: "upgrade", amount_minor: 8000L, currency: "usd", period_end_ms: 0L }
+  debug_assert(quote_words(q, false).starts_with("Pay $80.00 now."), "an upgrade's charge")
+  debug_assert(quote_words(comma_app_state::PlanQuote::{ ..q, effect: "keep_current" }, false) == "Cancel the scheduled downgrade and keep your current plan.", "keep")
+  debug_assert(list_words(["Acme", "Beta", "Core"], false) == "Acme, Beta, and Core" && list_words(["Acme", "Beta"], true) == "Acme和Beta", "organizations listed")
+}
+
+test "profile words: a name saves only trimmed, changed and at most 64 characters (P2-235)" {
+  debug_assert(!name_savable("   ", "Lin") && !name_savable(" Lin ", "Lin") && name_savable("Lin Chen", "Lin"), "empty and unchanged refused")
+  let long = StringBuilder::new()
+  for _i in 0..<64 {
+    long.write_string("名")
+  }
+  debug_assert(name_savable(long.to_string(), "Lin"), "64 characters (192 bytes) still saved")
+  long.write_string("x")
+  debug_assert(!name_savable(long.to_string(), "Lin") && name_length(long.to_string()) == 65, "65 refused")
+}
+
+test "avatar picture: a crop becomes a JPEG at most 512 px; a small whole square goes as it is (P1-153)" {
+  let w = 600
+  let h = 400
+  let rgba : FixedArray[Byte] = FixedArray::make(w * h * 4, b'\x00')
+  for y in 0..<h {
+    for x in 0..<w {
+      let i = (y * w + x) * 4
+      rgba[i] = (x % 256).to_byte()
+      rgba[i + 1] = (y % 256).to_byte()
+      rgba[i + 2] = b'\x80'
+      rgba[i + 3] = b'\xFF'
+    }
+  }
+  let src = pixels::png(w, h, rgba)
+  match avatar_upload(src, 100.0, 0.0, 400.0) {
+    Some((out, kind)) => {
+      debug_assert(kind == "image/jpeg" && out.length() <= 204800, "a JPEG of 200 KB or less")
+      match pixels::decode_jpeg(out) {
+        Some((ow, oh, _)) => debug_assert(ow == 400 && oh == 400, "the crop's square: \{ow}x\{oh}")
+        None => debug_assert(false, "unreadable JPEG")
+      }
+    }
+    None => debug_assert(false, "no picture")
+  }
+  let small : FixedArray[Byte] = FixedArray::make(64 * 64 * 4, b'\xFF')
+  let square = pixels::png(64, 64, small)
+  debug_assert(avatar_upload(square, 0.0, 0.0, 64.0) == Some((square, "image/png")), "kept as it is")
+  debug_assert(avatar_upload("not a picture".to_bytes(), 0.0, 0.0, 10.0) is None, "unreadable")
+  debug_assert(avatar_file_name("me.photo.heic", "image/jpeg") == "me.photo.jpg" && avatar_crop_at(600, 400, -5.0, 9.0, 400.0) == (0.0, 0.0), "name and clamp")
+  debug_assert(avatar_zoom_max(600, 400) == 4.0 && avatar_zoom_max(100, 100) < 2.0, "zoom limit")
+}
+
+test "Usage & billing: the plan card, the meter, the plans' badge and actions, the packs and Comma for Teams (P1-157, P1-270, P2-064, P2-241)" {
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::UsageBilling, feed=pb_feed())
+  debug_assert(shows(t, "$20.00 / month · Active"), "the plan's price and status: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, "64% left") && shows(t, "Lin's workspace · 20,000 original credits across active grants · Subscription credits expire Dec 31, 2026"), "the allowance and its end")
+  debug_assert(shows(t, "Current plan") && shows(t, "Upgrade to Max") && shows(t, msg("settings_add_credits")) && shows(t, "$10.00"), "badge, action, pack")
+  debug_assert(shows(t, "Cancel renewal") && shows(t, "Comma for Teams") && shows(t, "Buy seats"), "cancel row, Comma for Teams")
+  // (the redeem row: its field gives way, Redeem stays whole inside the card, its end on the other rows' buttons' end)
+  match (t.query(view::Role::Button, label="Redeem"), t.query(view::Role::TextField, label="Redeem code"), t.query(view::Role::Button, label="Buy seats")) {
+    (Some(r), Some(f), Some(seats)) => {
+      let (rx, _, rw, _) = r.rect
+      let (fx, _, fw, _) = f.rect
+      let (sx, _, sw, _) = seats.rect
+      debug_assert(rw > 0.0 && fx + fw <= rx && (rx + rw - (sx + sw)).abs() < 1.0, "Redeem at \{rx}+\{rw}, field to \{fx + fw}, the card's buttons end at \{sx + sw}")
+    }
+    _ => debug_assert(false, "the redeem row's parts")
+  }
+  t.act(view::Role::Button, view::Action::Activate, label="Upgrade to Max")
+  t.run_shown(100.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::PreviewChange("max-monthly")) && !sent(fx, comma_app_state::SettingsCmd::Checkout("max-monthly")), "quoted, never checked out")
+  t.act(view::Role::Button, view::Action::Activate, label="$10.00")
+  t.run_shown(100.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::Checkout("credits-10")), "the pack checks out")
+  t.act(view::Role::Button, view::Action::Activate, label="Buy seats")
+  t.run_shown(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl("https://teams.bridge.surf/signup/teams?from=personal"))), "the seats' page")
+  t.act(view::Role::Button, view::Action::Activate, label="Cancel renewal")
+  t.run_shown(100.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::CancelRenewal), "the renewal cancelled")
+  // (a portal refused: the plan card says why, red)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..pb_feed(), failed: Some(("billing:portal", "http_500")) })))
+  t.run_shown(200.0)
+  debug_assert(shows(t, "That didn’t work. Check the details and try again."), "the portal's refusal")
+  t.dispose()
+}
+
+test "Usage & billing: nothing read says so with Retry, never the code; a redeem's outcome (P2-357, P2-240)" {
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, billing_failed: "http_503" }
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::UsageBilling, feed~)
+  debug_assert(shows(t, "Billing is temporarily unavailable. Try again shortly.") && !shows(t, "http_503"), "said, not the code: \{joined(drawn_words(t))}")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("tasks_archive_retry"))
+  t.run_shown(100.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::OpenArea("usage")), "read again")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..pb_feed(), redeemed: true })))
+  t.run_shown(200.0)
+  debug_assert(shows(t, "Code redeemed. Your credits are ready."), "redeemed")
+  t.dispose()
+}
+
+test "Usage & billing in Chinese: US$ and 每月到账 (P2-065)" {
+  set_locale(comma_i18n::Locale::ZhCn)
+  let (_m, t, _fx) = opened(comma_app_state::SettingsTab::UsageBilling, feed=pb_feed(), reset_locale=false)
+  debug_assert(shows(t, "US$20.00 / 月 · 每月到账 20,000 credits") && shows(t, "剩余 64%") && shows(t, "当前套餐"), "\{joined(drawn_words(t))}")
+  t.dispose()
+  set_locale(comma_i18n::Locale::En)
+}
+
+test "Profile: the avatar shows the saved picture once its bytes are here; other accounts on the desktop (P1-019, P1-154)" {
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, avatar_id: "av_1", other_accounts: [("u_2", "kai@example.com")] }
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Profile, feed~)
+  // (the web keeps no other accounts)
+  debug_assert(!shows(t, "kai@example.com"), "not here")
+  debug_assert(own_avatar_src(m) is None, "initials until the bytes come")
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia("team-avatar::av_1"))), "the saved picture read")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media("team-avatar::av_1", comma_app_state::MediaState::MediaHere(pixels::png(2, 2, FixedArray::make(16, b'\xFF')), "image/png")))))
+  t.run_shown(100.0)
+  debug_assert(own_avatar_src(m) is Some(_), "the picture shown")
+  t.dispose()
+  // (another account's rows only where the app keeps accounts: the desktop's, which says so as it starts)
+  let m = comma_app_state::AppModel::new()
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::app_menu]))))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Profile))
+  let t = page(m)
+  t.run_shown(800.0)
+  debug_assert(shows(t, "kai@example.com") && shows(t, msg("settings_add_account")), "listed, with Add account")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_switch_account"))
+  t.run_shown(100.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::SwitchAccount("u_2")), "switched")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_add_account"))
+  t.run_shown(100.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::AddAccount), "added")
+  t.dispose()
+}

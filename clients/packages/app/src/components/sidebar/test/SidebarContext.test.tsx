@@ -71,4 +71,19 @@ describe("CommaSidebarProvider", () => {
     );
     expect(probe()).toHaveTextContent("shown");
   });
+
+  it("handles two toggles within the same batch without dropping the second toggle", () => {
+    render(
+      <CommaSidebarProvider railFits>
+        <RailProbe />
+      </CommaSidebarProvider>
+    );
+    expect(probe()).toHaveTextContent("shown");
+
+    act(() => {
+      probe().click();
+      probe().click();
+    });
+    expect(probe()).toHaveTextContent("shown");
+  });
 });

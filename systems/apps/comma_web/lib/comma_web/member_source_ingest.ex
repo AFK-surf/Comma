@@ -184,10 +184,9 @@ defmodule CommaWeb.MemberSourceIngest do
          read = Enum.filter(enabled, &(is_nil(opts[:source_ids]) or &1 in opts[:source_ids])) do
       if enabled == [] and not MemberSourceItems.has_pooled_data?(profile.id) do
         if opts[:proactive] == true do
-          # The portrait, glossary, and web radar can still learn from Home
-          # messages, memory notes, and Tasks even without external sources.
+          # The portrait and glossary can still learn from Home messages,
+          # memory notes, and Tasks even without external sources.
           CommaWeb.MemberPortrait.enqueue(profile)
-          CommaWeb.ProactiveWebRadar.enqueue(profile)
           CommaWeb.MemberGlossary.enqueue(workspace["id"])
         end
 
@@ -201,8 +200,6 @@ defmodule CommaWeb.MemberSourceIngest do
             if enabled != [], do: MemberSourceTriggers.ensure(workspace, profile.id)
             # The portrait tells the consumer which arrivals are the owner's.
             CommaWeb.MemberPortrait.enqueue(profile)
-            # Low-frequency public web mention radar for watched portrait terms.
-            CommaWeb.ProactiveWebRadar.enqueue(profile)
             # The same day's glossary refresh reads the same Home conversation.
             CommaWeb.MemberGlossary.enqueue(workspace["id"])
             # What the owner left open in their own Slack messages, for the notebook.

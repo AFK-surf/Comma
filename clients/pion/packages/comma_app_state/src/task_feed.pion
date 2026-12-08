@@ -1,0 +1,193 @@
+// The Task Feed as the page reads it (packages/ui task-feed/types.ts `TaskFeedEntry`, useTaskFeed.ts `TaskFeedState`):
+// each entry's Task, status column, time, words, steps, media, files and pull request; whether the feed was read,
+// failed or has more; the reader's watermark; each entry's accept and reply as they go. And a Task's place in the
+// sequence its page steps through (TaskSequenceNavigator.tsx, taskSequence.tsx): the board's cards in reading order,
+// column by column as the board shows them (its status filter and facets, each column's saved order).
+
+///|
+/// A step of an entry (TaskFeedMilestone): its words, when (epoch ms; 0 not said), its message ("" none).
+#derive(Eq, Debug)
+pub struct FeedMilestone {
+  title : String
+  at_ms : Int64
+  message_id : String
+}
+
+///|
+/// A picture or video an entry shows (TaskFeedMedia): its attachment, kind, size where said (0 not), file name.
+#derive(Eq, Debug)
+pub struct FeedMedia {
+  attachment_id : String
+  mime_type : String
+  width : Int
+  height : Int
+  filename : String
+}
+
+///|
+/// A file an entry names (TaskFeedFile).
+#derive(Eq, Debug)
+pub struct FeedFile {
+  name : String
+  mime_type : String
+}
+
+///|
+/// A Task Feed entry (TaskFeedEntry): `state` its status column; `review_version` 0 where it has none to accept.
+#derive(Eq, Debug)
+pub struct FeedEntry {
+  id : String
+  conversation : String
+  group : String
+  title : String
+  state : TaskState
+  occurred_ms : Int64
+  review_version : Int64
+  trigger_text : String
+  outcome_text : String
+  outcome_message_id : String
+  milestones : Array[FeedMilestone]
+  milestone_count : Int
+  media : Array[FeedMedia]
+  files : Array[FeedFile]
+  pull : Option[TaskPull]
+}
+
+///|
+/// The feed as the core holds it (useTaskFeed.ts): its entries, whether more follow, read at all, being read, why the
+/// read failed ("" not), the next page under way or failed, the watermark (epoch ms; 0 none), and each entry's accept
+/// and reply by conversation (`sending`, `sent` or the server's code).
+#derive(Eq, Debug)
+pub struct TaskFeedData {
+  entries : Array[FeedEntry]
+  has_more : Bool
+  loaded : Bool
+  loading : Bool
+  error : String
+  more_loading : Bool
+  more_failed : Bool
+  last_seen_ms : Int64
+  accepts : Array[(String, String)]
+  replies : Array[(String, String)]
+}
+
+///|
+/// No feed read yet.
+pub let task_feed_none : TaskFeedData = TaskFeedData::{ entries: [], has_more: false, loaded: false, loading: false, error: "", more_loading: false, more_failed: false, last_seen_ms: 0L, accepts: [], replies: [] }
+
+///|
+/// How an entry's accept or reply goes now ("" never asked).
+pub fn feed_status_of(xs : Array[(String, String)], conversation : String) -> String {
+  for x in xs {
+    if x.0 == conversation {
+      return x.1
+    }
+  }
+  ""
+}
+
+///|
+/// The feed's columns, in the deck's order (TaskFeedView.tsx ALL_COLUMNS).
+pub fn feed_columns() -> Array[TaskState] {
+  [TaskState::NeedsReview, TaskState::InProgress, TaskState::Done, TaskState::Cancelled]
+}
+
+///|
+/// The columns the deck shows at first (DEFAULT_VISIBLE_COLUMNS).
+pub fn feed_default_columns() -> Array[TaskState] {
+  [TaskState::NeedsReview, TaskState::InProgress, TaskState::Done]
+}
+
+///|
+/// A status's bucket as the board's saved order names it (`visibleTaskStatusBuckets`, task-status.ts:11-17).
+pub fn task_order_bucket(state : TaskState) -> String {
+  match state {
+    TaskState::InProgress => "in_progress"
+    TaskState::NeedsReview => "needs_review"
+    TaskState::Loops => "loops"
+    TaskState::Done => "done"
+    TaskState::Cancelled => "cancelled"
+  }
+}
+
+///|
+/// `arranged(ids, order)` (task-order.ts:46-56): the Tasks no order names first, in list order, then those it names in
+/// its order.
+pub fn apply_board_order(tasks : Array[TaskItem], saved : Array[String]) -> Array[TaskItem] {
+  if saved.length() == 0 || tasks.length() <= 1 {
+    return tasks
+  }
+  let in_saved : Map[String, Bool] = Map::new()
+  for id in saved {
+    if id != "" {
+      in_saved.set(id, true)
+    }
+  }
+  let by_id : Map[String, TaskItem] = Map::new()
+  for t in tasks {
+    by_id.set(t.id, t)
+  }
+  let out : Array[TaskItem] = []
+  for t in tasks {
+    if !in_saved.contains(t.id) {
+      out.push(t)
+    }
+  }
+  let seen : Map[String, Bool] = Map::new()
+  for id in saved {
+    if id != "" && !seen.contains(id) {
+      match by_id.get(id) {
+        Some(t) => {
+          out.push(t)
+          seen.set(id, true)
+        }
+        None => ()
+      }
+    }
+  }
+  out
+}
+
+///|
+/// The board's columns with each one's saved order applied (TaskBoard.tsx over useTaskOrder.ts).
+pub fn ordered_board_columns(tasks : Array[TaskItem], orders : Array[(String, Array[String])]) -> Array[(TaskState, Array[TaskItem])] {
+  let out : Array[(TaskState, Array[TaskItem])] = []
+  for col in board_columns(tasks) {
+    let (state, raw) = col
+    let bucket = task_order_bucket(state)
+    let mut saved : Array[String] = []
+    for kv in orders {
+      if kv.0 == bucket {
+        saved = kv.1
+      }
+    }
+    out.push((state, apply_board_order(raw, saved)))
+  }
+  out
+}
+
+///|
+/// The Tasks a Task's page steps through with K and M and its arrows (taskSequence.tsx `taskSequence`: the Tasks page's
+/// cards as the reader sees them, in reading order): the board's columns in turn, each in its saved order, as the
+/// status filter and the facets let them through.
+pub fn AppModel::task_sequence(self : AppModel) -> Array[String] {
+  let filter = match self.route.get() {
+    Route::Tasks(_, f, _) => f
+    _ => None
+  }
+  let hits = self.task_facet_hits.get()
+  let listed : Array[TaskItem] = []
+  for t in filter_tasks(self.tasks.get(), filter) {
+    match hits {
+      Some(h) => if h.contains(t.id) { listed.push(t) }
+      None => listed.push(t)
+    }
+  }
+  let out : Array[String] = []
+  for col in ordered_board_columns(listed, self.more.task_orders.get()) {
+    for t in col.1 {
+      out.push(t.id)
+    }
+  }
+  out
+}

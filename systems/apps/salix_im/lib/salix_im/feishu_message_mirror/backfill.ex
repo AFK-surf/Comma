@@ -64,11 +64,12 @@ defmodule SalixIM.FeishuMessageMirror.Backfill do
     ledger = opts[:ledger] || FeishuMirrorBackfillLedger
     budget = opts[:page_budget] || @default_page_budget
 
-    with :ok <- admitted(connect),
+    with {:ok, policy} <- backfill_policy(connect),
+         connect = maybe_resolve_tenant_key(connect, policy),
          # Strict Swarm governance: a chat a non-lead brought the bot into is
          # neither read nor kept (`SalixIM.SwarmGovernance`).
          {:ok, blocked?} <- SalixIM.SwarmGovernance.backfill_blocked(connect),
-         opts = Keyword.put(opts, :blocked?, blocked?),
+         opts = opts |> Keyword.put(:blocked?, blocked?) |> Keyword.put(:backfill_policy, policy),
          {:ok, containers} <- containers(connect, scope, ledger, budget, opts) do
       walk(connect, scope, containers, ledger, opts, {false, false})
     end
@@ -76,13 +77,36 @@ defmodule SalixIM.FeishuMessageMirror.Backfill do
 
   # A connect whose Group admits nothing (`SalixIM.LarkSuiteInboundGate`)
   # has none of its history read or kept.
-  defp admitted(connect) do
-    case SalixIM.LarkSuiteInboundGate.admit_connect(connect) do
-      :allow -> :ok
+  defp backfill_policy(connect) do
+    case SalixIM.LarkSuiteInboundGate.backfill_policy(connect) do
+      {:ok, policy} -> {:ok, policy}
       {:deny, reason} -> {:error, reason}
       {:error, _reason} = error -> error
     end
   end
+
+  defp maybe_resolve_tenant_key(connect, %{deny_external: true}) do
+    if is_binary(connect["tenant_key"]) and String.trim(connect["tenant_key"]) != "" do
+      connect
+    else
+      case API.get(connect, "/tenant/v2/tenant/query") do
+        {:ok, %{"tenant" => %{"tenant_key" => tk}}} when is_binary(tk) ->
+          case String.trim(tk) do
+            "" ->
+              connect
+
+            trimmed ->
+              _ = SalixIM.ProviderConnects.note_lark_suite_tenant_key(connect, trimmed)
+              Map.put(connect, "tenant_key", trimmed)
+          end
+
+        _ ->
+          connect
+      end
+    end
+  end
+
+  defp maybe_resolve_tenant_key(connect, _policy), do: connect
 
   defp containers(connect, scope, ledger, budget, opts) do
     case ledger.next_containers(scope, budget) do
@@ -210,9 +234,17 @@ defmodule SalixIM.FeishuMessageMirror.Backfill do
 
   defp land_page(connect, scope, container, data, observed_us, ledger, opts) do
     items = Enum.filter(List.wrap(data["items"]), &is_map/1)
+    policy = opts[:backfill_policy] || %{deny_external: false}
+
+    all_rows =
+      for item <- items,
+          {:ok, row} <- [Row.from_history(connect, item, observed_us)],
+          do: {item, row}
 
     rows =
-      for item <- items, {:ok, row} <- [Row.from_history(connect, item, observed_us)], do: row
+      for {item, row} <- all_rows,
+          SalixIM.LarkSuiteInboundGate.admit_history_item?(connect, policy, item),
+          do: row
 
     threads =
       if container["container_type"] == "chat" do
@@ -227,8 +259,8 @@ defmodule SalixIM.FeishuMessageMirror.Backfill do
     exhausted? = is_nil(next)
 
     oldest_us =
-      rows
-      |> Enum.map(& &1["create_time_us"])
+      all_rows
+      |> Enum.map(fn {_item, row} -> row["create_time_us"] end)
       |> Enum.filter(&(&1 > 0))
       |> Enum.min(fn -> nil end)
 

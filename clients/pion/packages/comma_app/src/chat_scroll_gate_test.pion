@@ -1,5 +1,5 @@
 // Chat Scroll: a long conversation opens at its newest message and follows it as a reply streams in, on Home, a
-// Task and the Inbox alike; the rows of the messages already there are kept (only the streaming one is made again);
+// Task and the Inbox alike; the rows of the messages are kept, the streaming one's too;
 // scrolled up by the hand it stays where it was put while the reply goes on, Back to bottom shown; Back to bottom, or
 // the wheel carried back to the end, follows it again.
 
@@ -39,6 +39,7 @@ fn csg_tester(m : comma_app_state::AppModel) -> (ui::Tester, Array[view::Scroll]
   ui::set_pointing(None)
   let made : Array[view::Scroll] = []
   thread_scroll_probe[0] = Some(fn(sc : view::Scroll) { made.push(sc) })
+  router_in_home(m)
   let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
   (t, made)
 }
@@ -70,7 +71,7 @@ fn csg_gate(label : String, m : comma_app_state::AppModel, load : (Array[comma_a
   debug_assert(most0 > 900.0, "\{label}: 60 messages overflow the window: most=\{most0}")
   debug_assert((at0 - most0).abs() <= 1.0, "\{label}: opens at its foot: at=\{at0} most=\{most0}")
   debug_assert(!csg_seen(t, msg("chat_back_to_bottom")), "\{label}: no Back to bottom at the foot")
-  // 2. a reply streaming in: followed, only its own row made again
+  // 2. a reply streaming in: followed, no row made again, its own neither
   let mut last_most = most0
   for k in 1..<6 {
     let rows_before = thread_rows_made.v
@@ -79,7 +80,7 @@ fn csg_gate(label : String, m : comma_app_state::AppModel, load : (Array[comma_a
     let (at, most) = csg_at(sc)
     debug_assert(most > last_most + 1.0, "\{label}: chunk \{k} grows the thread: most \{last_most} -> \{most}")
     debug_assert((at - most).abs() <= 1.0, "\{label}: chunk \{k} followed: at=\{at} most=\{most}")
-    debug_assert(thread_rows_made.v - rows_before == 1, "\{label}: chunk \{k} makes only the streaming row again: \{thread_rows_made.v - rows_before} rows made")
+    debug_assert(thread_rows_made.v == rows_before, "\{label}: chunk \{k} makes no row again: \{thread_rows_made.v - rows_before} rows made")
     last_most = most
   }
   debug_assert(physical_equal(made[made.length() - 1], sc), "\{label}: no scroll made again while streaming")

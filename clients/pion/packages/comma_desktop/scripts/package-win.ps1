@@ -125,6 +125,11 @@ if (Test-Path -LiteralPath $Pkg) { Remove-Item -Recurse -Force -LiteralPath $Pkg
 New-Item -ItemType Directory -Force -Path (Join-Path $Pkg "resources") | Out-Null
 Copy-Item -LiteralPath $Program -Destination (Join-Path $Pkg "Comma.exe")
 Copy-Item -Recurse -LiteralPath $Fonts -Destination (Join-Path $Pkg "resources/fonts")
+# (the notification and request sounds: notificationSound.ts, played by src/desk.pion)
+New-Item -ItemType Directory -Force -Path (Join-Path $Pkg "resources/sounds") | Out-Null
+foreach ($n in @("notification", "request")) {
+  Copy-Item -LiteralPath (Join-Path $Clients "packages/app/src/components/notifications/assets/$n.wav") -Destination (Join-Path $Pkg "resources/sounds/$n.wav")
+}
 Copy-Item -LiteralPath $BuildJson -Destination (Join-Path $Pkg "resources/build.json")
 $Zip = Join-Path $OutDir "$Name.zip"
 if (Test-Path -LiteralPath $Zip) { Remove-Item -Force -LiteralPath $Zip }

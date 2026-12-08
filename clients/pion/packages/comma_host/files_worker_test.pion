@@ -1,0 +1,139 @@
+// Pictures made to fit on the files worker: the files let go together wait as tiles of the composer they were let go on and
+// go on its message in their order, whichever page is open by then; one taken away, or the person signed out, goes nowhere.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "pixels"
+import "signals"
+import "ui"
+import "view"
+
+// (a picture past 4096 px)
+fn wide_png() -> Bytes {
+  let px = FixedArray::make(4200 * 4 * 4, 255.to_byte())
+  pixels::png(4200, 4, px)
+}
+
+// (a worker that answers when told to: what it was asked, and how it answers)
+struct HeldWorker {
+  worker : ui::Worker[FilesCmd, FilesEv]
+  held : Array[(FilesCmd, (FilesEv) -> Unit)]
+}
+
+fn held_worker() -> HeldWorker {
+  let held : Array[(FilesCmd, (FilesEv) -> Unit)] = []
+  HeldWorker::{ worker: ui::Worker::inline(fn(c : FilesCmd, emit : (FilesEv) -> Unit) { held.push((c, emit)) }), held }
+}
+
+fn HeldWorker::answer(self : HeldWorker) -> Unit {
+  let (c, emit) = self.held[self.held.length() - 1]
+  files_step(c, emit)
+}
+
+fn frames(t : ui::Tester, n : Int) -> Unit {
+  for _i in 0..<n {
+    t.frame(ms=16.0)
+  }
+}
+
+fn on_message(b : comma_bridge::Bridge, thread : String) -> Array[String] {
+  let out : Array[String] = []
+  for a in signals::untracked(fn() { b.model.attachments_for(thread) }) {
+    out.push(a.name)
+  }
+  for a in signals::untracked(fn() { b.model.pasted_for(thread) }).items {
+    out.push(a.name)
+  }
+  out
+}
+
+fn blank() -> ui::Tester {
+  ui::Tester::tree(fn(root : view::View) { let _ = root.fill() })
+}
+
+test "files worker: a picture to fit holds its drop back off the render thread; all go on in their order" {
+  let b = signed_in()
+  let t = blank()
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  let ended : Array[(Bool, Int)] = []
+  let files = [("first.txt", bytes_of(3)), ("wide.png", wide_png()), ("dir/", Bytes::new(0)), ("last.txt", bytes_of(4))]
+  take_files(b, files, fn(any : Bool, refused : Array[Refusal]) { ended.push((any, refused.length())) })
+  debug_assert(w.held.length() == 1, "the picture alone is the worker's")
+  frames(t, 6)
+  debug_assert(on_message(b, "home") == ["first.txt"] && ended.length() == 0, "what is before it goes on, what is after waits")
+  w.answer()
+  frames(t, 6)
+  debug_assert(on_message(b, "home") == ["first.txt", "wide.png", "last.txt"], "in their order: " + on_message(b, "home").join(","))
+  debug_assert(ended == [(true, 1)], "told once, the folder's entry refused")
+  // (what fits already goes on at once, the worker not asked)
+  take_files(b, [("small.txt", bytes_of(2))], fn(any : Bool, _r : Array[Refusal]) { ended.push((any, 0)) })
+  debug_assert(w.held.length() == 1 && ended.length() == 2 && on_message(b, "home").length() == 4, "at once")
+  h.close()
+  t.dispose()
+}
+
+test "files worker: let go on one page, its files go on that page's message though another is open by then" {
+  let b = signed_in()
+  let t = blank()
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  take_files(b, [("wide.png", wide_png())], fn(_any : Bool, _r : Array[Refusal]) { () })
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("t-other")))
+  w.answer()
+  frames(t, 6)
+  debug_assert(on_message(b, "home") == ["wide.png"] && on_message(b, "t-other").length() == 0, "Home's, not the page open now")
+  h.close()
+  t.dispose()
+}
+
+test "files worker: one picture at a time; one taken away while it waits is never sent; signed out, none go on" {
+  let b = signed_in()
+  let t = blank()
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  let ended : Array[Bool] = []
+  take_files(b, [("a.png", wide_png()), ("b.png", wide_png()), ("c.png", wide_png())], fn(any : Bool, _r : Array[Refusal]) { ended.push(any) })
+  debug_assert(w.held.length() == 1, "the second waits for the first")
+  let b_key = preparing_key(h.batches[0].files[1].id)
+  h.let_go(b_key)
+  w.answer()
+  frames(t, 4)
+  debug_assert(w.held.length() == 2, "then the third: the second was taken away")
+  match w.held[1].0 {
+    FilesCmd::Fit(_, name, _, _) => debug_assert(name == "c.png", name)
+    _ => debug_assert(false, "a picture")
+  }
+  debug_assert(on_message(b, "home") == ["a.png"], "the first is there")
+  let under_way = h.batches[0].files[0].gone
+  b.sign_out()
+  frames(t, 4)
+  w.answer()
+  frames(t, 4)
+  debug_assert(under_way.load() == 1 && ended.length() == 0 && on_message(b, "home").length() == 0, "nothing goes on another account's message")
+  h.close()
+  t.dispose()
+}
+
+test "files worker: an Office file asked of comma_app's reader is read on it" {
+  let b = signed_in()
+  let open = signals::signal(false)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root.show(fn() { open.get() }, at_once=true, fn(v : view::View) -> Unit { comma_app::office_file_node(v, "old.doc", bytes_of(9)) })
+  })
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  open.set(true)
+  frames(t, 2)
+  debug_assert(w.held.length() == 1 && w.held[0].0 is FilesCmd::ReadOffice(_, _), "asked of the worker")
+  w.answer()
+  frames(t, 3)
+  let mut said = false
+  for d in t.drawn() {
+    said = said || d.words == comma_app::msg("file_preview_unavailable")
+  }
+  debug_assert(said, "its answer drawn")
+  h.close()
+  t.dispose()
+}

@@ -285,18 +285,23 @@ defmodule MCPRemoteOAuthE2E.MockProvider do
     request = decode_json!(body)
     run_id = MCPRemoteOAuthE2E.MockState.get(:run_id)
 
-    unless is_list(request["redirect_uris"]) and request["redirect_uris"] != [] do
-      send_resp(conn, 400, "redirect_uris required")
-    else
-      client_id = "dcr-client-#{run_id}"
-      MCPRemoteOAuthE2E.MockState.update(:registered_clients, &[client_id | &1])
+    cond do
+      not (is_list(request["redirect_uris"]) and request["redirect_uris"] != []) ->
+        send_resp(conn, 400, "redirect_uris required")
 
-      json(conn, %{
-        "client_id" => client_id,
-        "token_endpoint_auth_method" => "none",
-        "registration_access_token" => "dcr-registration-secret-#{run_id}",
-        "redirect_uris" => request["redirect_uris"]
-      })
+      request["client_name"] != "Salix" ->
+        send_resp(conn, 400, "client_name must be Salix, got #{inspect(request["client_name"])}")
+
+      true ->
+        client_id = "dcr-client-#{run_id}"
+        MCPRemoteOAuthE2E.MockState.update(:registered_clients, &[client_id | &1])
+
+        json(conn, %{
+          "client_id" => client_id,
+          "token_endpoint_auth_method" => "none",
+          "registration_access_token" => "dcr-registration-secret-#{run_id}",
+          "redirect_uris" => request["redirect_uris"]
+        })
     end
   end
 

@@ -1312,6 +1312,107 @@ defmodule BridgeForTeams.Cmft do
     end
   end
 
+  @doc """
+  The Monoid takeover a Swarm admin turns on and off on the CFT dashboard: on
+  when the Swarm is in `"cmft"` and its bound workspace runs `"full"`, so that
+  Monoid workspace is the Swarm's Router. `"workspace"` is
+  `workspace_status/3` (nil when no workspace is bound).
+  """
+  def workspace_takeover(project_ref) when is_binary(project_ref) do
+    with {:ok, project, org} <- fetch_active_project_with_org(project_ref) do
+      {:ok, takeover_status(project, workspace_status(project, org, []))}
+    end
+  end
+
+  defp takeover_status(project, workspace) do
+    %{
+      "enabled" =>
+        project.execution_mode == "cmft" and is_map(workspace) and workspace["mode"] == "full",
+      "workspace" => workspace
+    }
+  end
+
+  @doc """
+  Turns the takeover on: binds the group's still.fail Device `device_id` in
+  `"full"` and switches the Swarm to `"cmft"`. The caller verified that the
+  device is one of the group's still.fail devices. Refused with
+  `:workspace_not_ready` unless that device is ready now (connected, CMFT v2,
+  session-scoped MCP), so the Swarm never leaves the cloud for a workspace
+  that cannot answer. A failed switch restores the binding it replaced.
+  """
+  def start_workspace_takeover(project_ref, device_id)
+      when is_binary(project_ref) and is_binary(device_id) do
+    with {:ok, project, org} <- fetch_active_project_with_org(project_ref),
+         true <- takeover_ready?(project, org, device_id) || {:error, :workspace_not_ready},
+         {:ok, _status} <- bind_workspace(project.id, device_id, "full") do
+      case set_execution_mode(project.id, "cmft") do
+        {:ok, _status} ->
+          workspace_takeover(project.id)
+
+        {:error, _reason} = error ->
+          with {:ok, current, org} <- fetch_active_project_with_org(project.id) do
+            update_workspace(current, org, %{
+              cmft_workspace_device_id: project.cmft_workspace_device_id,
+              cmft_workspace_mode: project.cmft_workspace_mode
+            })
+          end
+
+          error
+      end
+    end
+  end
+
+  @doc """
+  Whether the group's still.fail Device `device_id` could take over now
+  (`start_workspace_takeover/2` would not refuse it as not ready): connected,
+  CMFT v2 and session-scoped MCP. One Device read.
+  """
+  def workspace_takeover_ready?(project_ref, device_id)
+      when is_binary(project_ref) and is_binary(device_id) do
+    case fetch_active_project_with_org(project_ref) do
+      {:ok, project, org} -> takeover_ready?(project, org, device_id)
+      _ -> false
+    end
+  end
+
+  defp takeover_ready?(project, org, device_id) do
+    candidate = %{project | cmft_workspace_device_id: device_id, cmft_workspace_mode: "full"}
+    workspace_status(candidate, org, [])["ready"] == true
+  end
+
+  @doc """
+  Turns the takeover off: unbinds the workspace (`unbind_workspace/1`, which
+  returns a Swarm with no eligible managed station to the cloud). A binding
+  that is no takeover (`"workers_only"`, or a Swarm in `"cloud"`) stays.
+  """
+  def stop_workspace_takeover(project_ref) when is_binary(project_ref) do
+    case workspace_takeover(project_ref) do
+      {:ok, %{"enabled" => true}} ->
+        with {:ok, _status} <- unbind_workspace(project_ref), do: workspace_takeover(project_ref)
+
+      other ->
+        other
+    end
+  end
+
+  @doc """
+  Unbinds the workspace when it is the still.fail Device `device_id` (any
+  bound Device for `:any`), before that Device is removed from the group: a
+  removed workspace answers nothing, so the Swarm must not route to it.
+  """
+  def release_workspace_device(project_ref, device_id)
+      when is_binary(project_ref) and (is_binary(device_id) or device_id == :any) do
+    case fetch_active_project_with_org(project_ref) do
+      {:ok, %Project{cmft_workspace_device_id: bound} = project, _org}
+      when is_binary(bound) and (device_id == :any or device_id == bound) ->
+        with {:ok, _status} <- unbind_workspace(project.id), do: :ok
+
+      # Unbound, bound to another device, or no longer active: nothing routes to it.
+      _other ->
+        :ok
+    end
+  end
+
   defp update_workspace(project, org, attrs) do
     attrs = Map.put(attrs, :mcp_revision, (project.mcp_revision || 1) + 1)
 

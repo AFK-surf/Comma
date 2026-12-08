@@ -638,6 +638,17 @@ defmodule SalixIM.ConversationMessage do
           delivery
       end
 
+    # The timezone the Router stated for the Task's requester, for display on
+    # the Task card only: Agent messages never take it as the local time.
+    delivery =
+      case conversation["metadata"] do
+        %{"origin" => %{"stated_timezone" => zone}} when is_binary(zone) and zone != "" ->
+          Map.put(delivery, "conversation_stated_timezone", zone)
+
+        _other ->
+          delivery
+      end
+
     # The Loop request that a Task's command starts, for the Worker's
     # guidance (`SalixIM.TaskLoop.worker_guidance/2`).
     delivery =

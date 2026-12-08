@@ -90,7 +90,7 @@ defmodule SalixAgent.Tools.Schedules do
     params =
       %{agent_id: ctx.agent_id, session_id: session_id!(ctx), prompt: prompt}
       |> Map.merge(timing(args))
-      |> put_optional(args, "timezone", :timezone)
+      |> put_timezone(args)
       |> put_present(:name, ScheduleReceipt.title(arg(args, "title")))
       |> put_creator(ctx)
       |> put_origin_chat(ctx)
@@ -245,10 +245,25 @@ defmodule SalixAgent.Tools.Schedules do
   defp put_present(params, _key, ""), do: params
   defp put_present(params, key, value), do: Map.put(params, key, value)
 
-  defp put_optional(params, args, key, target) do
-    case arg(args, key) do
-      "" -> params
-      val -> Map.put(params, target, val)
+  # A cron expression is evaluated in its timezone, so an unknown name is an
+  # error the Router has to see. With run_at or interval_minutes the timezone
+  # only sets the zone the confirmation shows times in: an unknown name there
+  # (`UTC+8`, `Beijing`) is dropped rather than failing the whole schedule.
+  defp put_timezone(params, args) do
+    zone = args |> arg("timezone") |> String.trim()
+
+    cond do
+      zone == "" ->
+        params
+
+      match?({:ok, _}, DateTime.now(zone)) ->
+        Map.put(params, :timezone, zone)
+
+      Map.has_key?(params, :cron) ->
+        raise "'timezone' must be an IANA timezone name, for example Asia/Shanghai"
+
+      true ->
+        params
     end
   end
 

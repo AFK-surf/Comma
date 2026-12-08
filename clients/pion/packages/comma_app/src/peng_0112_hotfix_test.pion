@@ -1,0 +1,340 @@
+// What staging 0.1.112 showed wrong on Windows beside the Electron app: the window bar's own window buttons (WindowBar.tsx
+// WindowButtons) clear of Recent tasks and the Chat Sidebar toggle; a timestamp over each message that opens a new
+// interval (messageTimestamp.ts); Router Chat's open question first in the dock over its composer (ChatTaskPanel.tsx);
+// a To decide card's long source cut short with its arrow inside the card, and its Original button at the end of the
+// summary's last line (home-desk.css).
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn hf_reset() -> Unit {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+}
+
+fn hf_r(r : (Double, Double, Double, Double)) -> String {
+  "(\{r.0}, \{r.1}, \{r.2}, \{r.3})"
+}
+
+fn hf_right(r : (Double, Double, Double, Double)) -> Double {
+  r.0 + r.2
+}
+
+fn hf_apart(a : (Double, Double, Double, Double), b : (Double, Double, Double, Double)) -> Bool {
+  a.0 + a.2 <= b.0 + 0.5 || b.0 + b.2 <= a.0 + 0.5 || a.1 + a.3 <= b.1 + 0.5 || b.1 + b.3 <= a.1 + 0.5
+}
+
+fn hf_words(t : ui::Tester) -> Array[String] {
+  let out : Array[String] = []
+  for d in t.drawn() {
+    if d.words != "" && d.alpha > 0.5 {
+      out.push(d.words)
+    }
+  }
+  out
+}
+
+fn hf_count(t : ui::Tester, w : String) -> Int {
+  let mut n = 0
+  for x in hf_words(t) {
+    if x == w {
+      n += 1
+    }
+  }
+  n
+}
+
+fn hf_drawn_rect(t : ui::Tester, w : String) -> (Double, Double, Double, Double) {
+  for d in t.drawn() {
+    if d.words == w && d.alpha > 0.5 {
+      return (d.x, d.y, d.w, d.h)
+    }
+  }
+  debug_assert(false, "not drawn: " + w + " in " + hf_words(t).join(" | "))
+  (0.0, 0.0, 0.0, 0.0)
+}
+
+// ---- P0-2: the Windows window bar
+
+fn hf_window(platform : Int, w~ : Double = 1280.0) -> ui::Tester {
+  hf_reset()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  router_in_home(m)
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=w, h=820.0, theme=comma_ui::ui_theme, platform~, window_inset=true)
+  t.run_shown(400.0)
+  t
+}
+
+test "window bar on Windows: its own minimize, maximize and close after a divider, clear of the sidebar toggle" {
+  for w in [1280.0, 960.0, 720.0] {
+    let t = hf_window(3, w~)
+    debug_assert(t.query(view::Role::Button, label=msg("nav_recent_tasks")) is None, "old clock RecentTasksMenu removed (D11)")
+    let panel = t.get(view::Role::Button, label=msg("settings_toggle_right_sidebar")).rect
+    let min = t.get(view::Role::Button, label=msg("shell_window_minimize")).rect
+    let max = t.get(view::Role::Button, label=msg("shell_window_maximize")).rect
+    let close = t.get(view::Role::Button, label=msg("shell_window_close")).rect
+    let all = [panel, min, max, close]
+    for i, a in all {
+      debug_assert(a.0 >= 0.0 && hf_right(a) <= w && a.1 >= 0.0 && a.1 + a.3 <= 42.0, "inside the 42-high bar at \{w}: \{hf_r(a)}")
+      for j, b in all {
+        if i < j {
+          debug_assert(hf_apart(a, b), "no two overlap at \{w}: \{hf_r(a)} \{hf_r(b)}")
+        }
+      }
+    }
+    // (in order, the bar's `pr-lg` after close; the toggle's right edge as far from the window's right as the
+    // buttons' whole group is wide, the divider's `mx-xs` with it)
+    debug_assert(hf_right(panel) <= min.0 && hf_right(min) <= max.0 && hf_right(max) <= close.0, "toggle, minimize, maximize, close in order")
+    debug_assert((w - hf_right(close) - comma_tokens::space_lg).abs() < 0.5, "close ends `lg` in from the window's edge: \{hf_r(close)}")
+    debug_assert(w - hf_right(panel) >= hf_right(close) - min.0 + comma_tokens::space_lg + 2.0 * comma_tokens::space_xs, "the toggle clears the buttons' group at \{w}: \{hf_r(panel)} \{hf_r(min)}")
+    t.dispose()
+  }
+}
+
+test "window bar on Windows: the buttons act on the window, maximize is the host's for Snap Layouts, restore while maximized" {
+  let t = hf_window(3)
+  t.run_shown(50.0)
+  let max = t.get(view::Role::Button, label=msg("shell_window_maximize")).rect
+  let (sx, sy, sw, sh) = t.window_snap_rect()
+  debug_assert((sx - max.0).abs() < 0.5 && (sy - max.1).abs() < 0.5 && (sw - max.2).abs() < 0.5 && (sh - max.3).abs() < 0.5, "the host told where maximize is: \{hf_r(t.window_snap_rect())} vs \{hf_r(max)}")
+  t.click(view::Role::Button, label=msg("shell_window_minimize"))
+  t.click(view::Role::Button, label=msg("shell_window_maximize"))
+  t.click(view::Role::Button, label=msg("shell_window_close"))
+  t.run_shown(100.0)
+  debug_assert(t.window_acts() == [1, 2, 3], "minimize, maximize, close asked of the host: \{t.window_acts().length()}")
+  t.set_window_zoomed(true)
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Button, label=msg("shell_window_restore")) is Some(_) && t.query(view::Role::Button, label=msg("shell_window_maximize")) is None, "maximized: Restore in maximize's place")
+  // (full screen, the title bar the system's again: no buttons, the host told none)
+  t.set_window_inset(false)
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Button, label=msg("shell_window_close")) is None, "no window buttons without an inset title bar")
+  debug_assert(t.window_snap_rect().2 == 0.0, "the host told maximize is gone")
+  t.dispose()
+}
+
+test "window bar on macOS: the system's traffic lights, none of the app's" {
+  let t = hf_window(0)
+  debug_assert(t.query(view::Role::Button, label=msg("shell_window_close")) is None && t.query(view::Role::Button, label=msg("shell_window_minimize")) is None, "macOS draws its own")
+  t.dispose()
+}
+
+// ---- P1-1: a timestamp over each message that opens an interval
+
+// (2024-07-02 22:07, the day before the fixture's clock, then the fixture's day)
+let hf_t0 : Int64 = comma_app_state::fixture_now_ms - 11L * 3600000L - 39L * 60000L
+
+fn hf_said(id : String, at : Int64, words : String, from~ : String = "") -> comma_app_state::Message {
+  let parts = if from == "" { [comma_app_state::Part::Said(words)] } else { [comma_app_state::Part::Markdown(words)] }
+  comma_app_state::Message::{ id, from, at_ms: at, parts }
+}
+
+fn hf_stamped_chat() -> Array[comma_app_state::Message] {
+  let min = 60000L
+  [
+    hf_said("m1", hf_t0, "Joe asked to close his account."),
+    hf_said("m2", hf_t0 + 20000L, "I will draft the checklist.", from="Comma"),
+    hf_said("m3", hf_t0 + 3L * min, "Drafted it.", from="Comma"),
+    hf_said("m4", hf_t0 + 227L * min, "The L4ES alert fired again."),
+    hf_said("m5", hf_t0 + 228L * min, "Looking into it.", from="Comma"),
+    hf_said("m6", hf_t0 + 505L * min, "Hashim says two workspaces are stuck.", from="Comma"),
+    hf_said("m7", hf_t0 + 505L * min + 30000L, "Check them."),
+  ]
+}
+
+test "thread timestamps: a person's message a minute on, an agent's own after five quiet minutes; a reply shares its request's" {
+  let rows = thread_rows(hf_stamped_chat())
+  debug_assert(thread_stamp_keys(rows) == ["id:m1", "id:m4", "id:m6"], "opening messages: " + thread_stamp_keys(rows).join(",") + "")
+  // (a message with no time opens none; a person's second message within the minute shares the first's)
+  let quick = thread_rows([hf_said("a", hf_t0, "one"), hf_said("b", hf_t0 + 59000L, "two"), hf_said("c", 0L, "untimed"), hf_said("d", hf_t0 + 60000L, "three")])
+  debug_assert(thread_stamp_keys(quick) == ["id:a", "id:d"], "within the minute: " + thread_stamp_keys(quick).join(",") + "")
+}
+
+test "thread timestamps: drawn centred over each opening message, once each" {
+  hf_reset()
+  let chat = hf_stamped_chat()
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = thread_node(root, chat, []) }, w=900.0, h=1400.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(400.0)
+  let stamp = fn(at : Int64) { comma_app_state::message_stamp(at, comma_app_state::fixture_now_ms, false) }
+  let first = stamp(hf_t0)
+  let night = stamp(hf_t0 + 227L * 60000L)
+  let morning = stamp(hf_t0 + 505L * 60000L)
+  debug_assert(first != night && night != morning, "three distinct stamps: \{first} \{night} \{morning}")
+  debug_assert(hf_count(t, first) == 1 && hf_count(t, night) == 1 && hf_count(t, morning) == 1, "each stamp drawn once: " + hf_words(t).join(" | "))
+  // (in order down the thread, each over the message it opens, centred on the same line as the first's)
+  let r1 = hf_drawn_rect(t, first)
+  let r4 = hf_drawn_rect(t, night)
+  let r6 = hf_drawn_rect(t, morning)
+  let m4 = hf_drawn_rect(t, "The L4ES alert fired again.")
+  let m3 = hf_drawn_rect(t, "Drafted it.")
+  debug_assert(r1.1 < r4.1 && r4.1 < r6.1, "stamps in order")
+  // (the first under the thread's 24 top inset (`.comma-chat-thread { padding: 24px 24px 0 }`), not at its edge)
+  debug_assert((r1.1 - chat_thread_inset).abs() < 3.0, "the first stamp 24 under the thread's top: \{hf_r(r1)}")
+  debug_assert(m3.1 + m3.3 < r4.1 && r4.1 + r4.3 < m4.1, "the stamp between the quiet gap's two messages")
+  debug_assert((r1.0 + r1.2 / 2.0 - (r4.0 + r4.2 / 2.0)).abs() < 1.0 && (r4.0 + r4.2 / 2.0 - (r6.0 + r6.2 / 2.0)).abs() < 1.0, "centred as the first: \{hf_r(r1)} \{hf_r(r4)} \{hf_r(r6)}")
+  t.dispose()
+}
+
+// ---- P1-2: Router Chat's open question first in the dock
+
+fn hf_question_chat() -> Array[comma_app_state::Message] {
+  let q = comma_app_state::Card::Question("q1", "Want me to look into the stuck workspaces?", [
+    comma_app_state::Choice::{ id: "yes", label: "Check and draft a reply", detail: "", recommended: true },
+    comma_app_state::Choice::{ id: "no", label: "Not now", detail: "", recommended: false },
+  ], comma_app_state::QuestionMeta::{ multi: false, allow_other: true, dismiss: true })
+  let out = [
+    hf_said("q", hf_t0, "Hashim emailed support.", from="Comma"),
+    comma_app_state::Message::{ id: "qc", from: "Comma", at_ms: hf_t0 + 1000L, parts: [comma_app_state::Part::Card(q)] },
+    comma_app_state::Message::{ id: "tc", from: "Comma", at_ms: hf_t0 + 2000L, parts: [comma_app_state::Part::TaskCard("t-run")] },
+  ]
+  for i in 0..<14 {
+    out.push(hf_said("f\{i}", hf_t0 + 120000L * (i + 1).to_int64(), "Follow-up note \{i}: the queue drained, the alert cleared and the replicas caught up again after the failover.", from=if i % 2 == 0 { "" } else { "Comma" }))
+  }
+  out
+}
+
+test "dock: Router Chat's open question leads it with Question, Answer and +N; Answer brings the question into view" {
+  hf_reset()
+  let review = comma_app_state::TaskItem::{ id: "t-r", title: "Approve the outage summary", state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 1000L, report: "" }
+  let running = comma_app_state::TaskItem::{ id: "t-run", title: "Recover the stalled turns", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 1000L, report: "" }
+  let m = comma_app_state::AppModel::new(tasks=[review, running])
+  router_in_home(m)
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(400.0)
+  m.act(comma_app_state::AppAction::ChatLoaded("home", hf_question_chat()))
+  t.run_shown(600.0)
+  let prompt = "Want me to look into the stuck workspaces?"
+  let label = prompt
+  let focus = t.get(view::Role::Button, label~).rect
+  debug_assert(hf_count(t, msg("chat_dock_action_answer")) == 1 && hf_count(t, msg("chat_dock_card_question")) == 1 && hf_count(t, "+1") == 1, "the question's bubble with its kind, action and +1 (the Task to review): " + hf_words(t).join(" | "))
+  // (the question's bubble before `1 running`, on the composer's line)
+  let pill = hf_drawn_rect(t, "1 running")
+  debug_assert(hf_right(focus) <= pill.0 && (focus.1 + focus.3 / 2.0 - (pill.1 + pill.3 / 2.0)).abs() < 4.0, "beside 1 running: \{hf_r(focus)} \{hf_r(pill)}")
+  debug_assert(hf_count(t, prompt) == 1, "the thread is at its foot, the question off view: " + hf_words(t).join(" | "))
+  t.click(view::Role::Button, label=msg("chat_dock_card_question") + " · " + msg("chat_dock_action_answer"))
+  t.run_shown(800.0)
+  debug_assert(hf_count(t, prompt) == 2, "Answer brought the question's card into view: " + hf_words(t).join(" | "))
+  // (+1 opens what waits: the question, then the Task)
+  t.click(view::Role::Button, label=msg("chat_dock_attention_more_aria", args=[("formattedCount", "2")]))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Button, label="Approve the outage summary") is Some(_), "the Task to review in the popover: " + hf_words(t).join(" | "))
+  // (answered: the Task takes the focus bar back)
+  m.act(comma_app_state::AppAction::CardsLoaded([comma_app_state::CardMark::{ id: "q1", state: comma_app_state::CardState::{ ..comma_app_state::card_state_blank(), answer: comma_app_state::CardAnswer::Picked("yes") } }]))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Button, label~) is None && hf_count(t, msg("chat_dock_action_answer")) == 0, "an answered question leaves the dock")
+  t.dispose()
+}
+
+test "dock: at 960 the question's title gives way; its kind, Answer and +N keep their room" {
+  hf_reset()
+  let review = comma_app_state::TaskItem::{ id: "t-r", title: "Approve the outage summary", state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 1000L, report: "" }
+  let running = comma_app_state::TaskItem::{ id: "t-run", title: "Recover the stalled turns", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 1000L, report: "" }
+  let m = comma_app_state::AppModel::new(tasks=[review, running], w=960.0, h=720.0)
+  router_in_home(m)
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=960.0, h=720.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(400.0)
+  m.act(comma_app_state::AppAction::ChatLoaded("home", hf_question_chat()))
+  t.run_shown(600.0)
+  let kind = hf_drawn_rect(t, msg("chat_dock_card_question"))
+  let answer = hf_drawn_rect(t, msg("chat_dock_action_answer"))
+  let more = hf_drawn_rect(t, "+1")
+  let pill = hf_drawn_rect(t, "1 running")
+  debug_assert(hf_right(kind) <= answer.0 && hf_right(answer) <= more.0 && hf_right(more) <= pill.0, "kind, Answer, +1 and the pill in order, apart: \{hf_r(kind)} \{hf_r(answer)} \{hf_r(more)} \{hf_r(pill)}")
+  t.dispose()
+}
+
+// ---- P0-4: a To decide card's source and Original
+
+fn hf_long_brief() -> comma_app_state::RoutineItem {
+  let url = "https://mail.google.com/mail/u/0/#inbox/m9"
+  comma_app_state::RoutineItem::{
+    id: "r-l4es",
+    title: "Investigate the production L4ES control plane /readyz multi-region probe failure",
+    text: "Investigate the production L4ES control plane /readyz multi-region probe failure",
+    action: Some(comma_app_state::RoutineAction::{ kind: "send_to_comma", label: "Investigate", prompt: "Investigate the alert", href: "" }),
+    source_id: "src-r-l4es",
+    source_url: url,
+    image_url: "",
+    detail: comma_app_state::RoutineDetail::{
+      ..comma_app_state::routine_detail_none,
+      link_href: url,
+      app_id: "gmail",
+      source_name: "Gmail",
+      quote: "Google Cloud Alerting: /readyz failing in two probe regions.",
+      origin: comma_app_state::RoutineOrigin::{ ..comma_app_state::routine_origin_none, author: "Google Cloud Alerting", channel: "'Google Cloud Alerting' via Developers alerts mailing list" },
+      brief: Some(comma_app_state::RoutineBrief::{
+        delivery_mode: "task",
+        understanding: "A P1 production alert says L4ES /readyz is failing in at least two probe regions; it's unclear whether it's still firing or recovered.",
+        options: [comma_app_state::RoutineBriefOption::{ label: "Investigate", draft: "", effect: "task" }],
+      }),
+    },
+  }
+}
+
+test "to decide: a long source is cut short with its arrow inside the card; Original follows the summary's last line" {
+  for w in [1440.0, 960.0] {
+    hf_reset()
+    let m = comma_app_state::AppModel::new(tasks=[])
+    router_in_home(m)
+    let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w~, h=900.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_shown(400.0)
+    m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{
+      ..comma_app_state::routines_none,
+      workspace: "w",
+      state: "fresh",
+      cards: [comma_app_state::RoutineCard::{ id: "c1", title: "Today", template: "text-list@1", fallback_text: "", items: [hf_long_brief()] }],
+    }))
+    t.run_shown(500.0)
+    let open = t.get(view::Role::Button, has="Open in Gmail").rect
+    // (the card: the card-grounded box round its title)
+    let title = hf_drawn_rect(t, "Investigate the production L4ES control plane /readyz multi-region probe failure")
+    let mut card = (0.0, 0.0, 0.0, 0.0)
+    for d in t.drawn() {
+      if d.ground == card_bg() && d.x <= title.0 && title.0 + title.2 <= d.x + d.w && d.y <= title.1 && d.w > card.2 {
+        card = (d.x, d.y, d.w, d.h)
+      }
+    }
+    debug_assert(card.2 > 0.0, "the card is drawn at \{w}")
+    debug_assert(hf_right(open) <= hf_right(card) - card_pad_x + 0.5, "the source and its arrow end inside the card's padding at \{w}: \{hf_r(open)} in \{hf_r(card)}")
+    debug_assert(open.2 <= card.2 * 0.48 + 0.5, "the source takes at most 48% of the head at \{w}: \{hf_r(open)}")
+    debug_assert(hf_apart(title, open), "the title and the source do not overlap at \{w}: \{hf_r(title)} \{hf_r(open)}")
+    // (Original right after the summary's words, not pushed to the card's edge, on the summary's last line)
+    let summary = "A P1 production alert says L4ES /readyz is failing in at least two probe regions; it's unclear whether it's still firing or recovered."
+    let s = hf_drawn_rect(t, summary)
+    let orig = t.get(view::Role::Button, label=msg("home_review_brief_original_toggle")).rect
+    debug_assert(orig.1 >= s.1 + s.3 / 2.0 - 1.0 && orig.1 + orig.3 <= s.1 + s.3 + 1.0, "Original on the summary's last line at \{w}: \{hf_r(orig)} in \{hf_r(s)}")
+    debug_assert(hf_right(orig) < hf_right(card) - card_pad_x - 16.0, "Original follows the words, not the card's edge, at \{w}: \{hf_r(orig)} \{hf_r(card)}")
+    debug_assert(orig.0 > s.0 + 40.0, "Original after the last line's words, not over them, at \{w}: \{hf_r(orig)} \{hf_r(s)}")
+    t.dispose()
+  }
+}
+
+test "inline end: a part after words goes on their last line where it fits, else on a line of its own" {
+  hf_reset()
+  // (the words measured as the window's host lays them out)
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = words_node(root, fn() { "x" }, comma_tokens::type_small, fn() { 0L }) }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(50.0)
+  let look = comma_ui::words_in(role_of(12.5, 12.5 * 1.55), wrap=true)
+  let (x1, y1, alone1) = inline_end_place("Short words.", look, 400.0, 60.0, 4.0, 18.0)
+  debug_assert(!alone1 && x1 > 4.0 && x1 < 200.0 && y1 < 19.375, "one short line: right after it: \{x1} \{y1}")
+  let long = "A P1 production alert says L4ES /readyz is failing in at least two probe regions; it's unclear whether it's still firing or recovered."
+  let (x2, y2, alone2) = inline_end_place(long, look, 300.0, 60.0, 4.0, 18.0)
+  debug_assert(!alone2 || x2 == 0.0, "wrapped: \{x2} \{y2} \{alone2}")
+  debug_assert(y2 >= 19.0, "past the first line: \{y2}")
+  // (a word never splits across the last line: the part comes past the whole of its last word, at every width)
+  let (tail_w, _th) = ui::host_words_measure("recovered.", comma_ui::words_in(role_of(12.5, 12.5 * 1.55)), -1.0, 1.0)
+  let mut width = 160.0
+  while width <= 420.0 {
+    let (x, _y, alone) = inline_end_place(long, look, width, 50.0, 4.0, 18.0)
+    debug_assert(alone || x >= tail_w + 4.0 - 0.5, "past the whole last word at \{width}: \{x} < \{tail_w}")
+    width = width + 7.0
+  }
+  let (x3, _y3, alone3) = inline_end_place("Short words.", look, 400.0, 395.0, 4.0, 18.0)
+  debug_assert(alone3 && x3 == 0.0, "no room left on the line: a line of its own")
+  t.dispose()
+}

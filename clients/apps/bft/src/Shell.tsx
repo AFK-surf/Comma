@@ -28,6 +28,7 @@ import {
 } from "./navSpec";
 import { go, normalizePath, spaLinkClick } from "./router";
 import { restartOnboarding, signOut } from "./session";
+import { WhatsNew } from "./WhatsNew";
 
 const t = messages.topBar;
 
@@ -53,6 +54,7 @@ export function Shell({
     [context, pathname]
   );
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [whatsNewOpen, setWhatsNewOpen] = useState(false);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -82,7 +84,14 @@ export function Shell({
           <kbd>{isApplePlatform() ? "⌘K" : "Ctrl K"}</kbd>
         </button>
         <div className="bft-topbar-end">
-          {context ? <UserMenu user={context.user} /> : null}
+          {context ? (
+            <UserMenu
+              onWhatsNew={
+                context.whats_new.length > 0 ? () => setWhatsNewOpen(true) : undefined
+              }
+              user={context.user}
+            />
+          ) : null}
         </div>
       </header>
       <div className="bft-body">
@@ -94,6 +103,15 @@ export function Shell({
       </div>
       {context ? (
         <NavPalette nav={nav} onOpenChange={setPaletteOpen} open={paletteOpen} />
+      ) : null}
+      {context ? (
+        <WhatsNew
+          entries={context.whats_new}
+          key={context.user.id}
+          listOpen={whatsNewOpen}
+          onListOpenChange={setWhatsNewOpen}
+          userId={context.user.id}
+        />
       ) : null}
     </div>
   );
@@ -157,7 +175,14 @@ function OrgSwitcher({ context }: { context: BftOrgContext | undefined }) {
   );
 }
 
-function UserMenu({ user }: { user: BftOrgContext["user"] }) {
+function UserMenu({
+  onWhatsNew,
+  user,
+}: {
+  /** Opens the What's new list; none while it has no entry. */
+  onWhatsNew: (() => void) | undefined;
+  user: BftOrgContext["user"];
+}) {
   const label = user.name ?? user.email ?? "";
   return (
     <MenuTrigger>
@@ -180,6 +205,11 @@ function UserMenu({ user }: { user: BftOrgContext["user"] }) {
             </span>
           </MenuItem>
           <MenuSeparator />
+          {onWhatsNew ? (
+            <MenuItem id="whats-new" onAction={onWhatsNew}>
+              {t.whatsNew}
+            </MenuItem>
+          ) : null}
           <MenuItem id="restart-onboarding" onAction={restartOnboarding}>
             {t.restartOnboarding}
           </MenuItem>

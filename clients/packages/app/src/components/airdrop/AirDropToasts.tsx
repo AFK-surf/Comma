@@ -5,6 +5,7 @@ import {
   type AirDropState,
   type AirDropTransfer,
 } from "@comma/native-bridge";
+import { useOptionalRouterChatFloatingActions } from "../router-floating/RouterChatFloatingContext";
 import { toast, type FileTransferToastProps } from "@comma/ui/components/toast";
 import { useEffect, useMemo, useRef, useState } from "react";
 
@@ -24,6 +25,7 @@ export function AirDropToasts() {
   const isDesktop = bridge.platform === "electron";
   const messages = useCommaMessages();
   const locale = useCommaLocale();
+  const routerFloating = useOptionalRouterChatFloatingActions();
   const [state, setState] = useState<AirDropState | null>(null);
   const raised = useRef(new Set<string>());
   const shown = useMemo(
@@ -47,6 +49,9 @@ export function AirDropToasts() {
   useEffect(() => {
     if (!state) return;
     const act: AirDropAct = (action, requestId) => {
+      if (action === "accept" && routerFloating?.enabled) {
+        routerFloating.open({ focus: false });
+      }
       void bridge.airDrop.act({ action, requestId }).catch(() => undefined);
     };
     const ids = new Set(shown.map((transfer) => airDropToastId(transfer.requestId)));
@@ -69,7 +74,7 @@ export function AirDropToasts() {
         }),
       });
     }
-  }, [bridge, locale, messages, previewUrls, shown, state]);
+  }, [bridge, locale, messages, previewUrls, routerFloating, shown, state]);
 
   useEffect(
     () => () => {

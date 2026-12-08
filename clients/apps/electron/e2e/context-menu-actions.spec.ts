@@ -57,7 +57,10 @@ test(
         email: "context-menu@comma.local",
         userId: apiStub.userId,
       });
-      await appWindow.getByRole("link", { name: "Inbox", exact: true }).click();
+      // The Inbox page stays at its address; the rail's bell now opens a popover.
+      await appWindow.evaluate(() => {
+        window.location.hash = "#/inbox";
+      });
       const content = appWindow.getByRole("region", { name: "Content" });
       // The host list supplies the notification used to open this Chat.
       const workspaceChatItem = content.getByTestId("inbox-item");
@@ -345,7 +348,17 @@ test(
         Menu.getApplicationMenu()
       );
       await click("go-inbox");
-      await expect(page).toHaveURL(/#\/inbox/);
+      await expect(page.getByTestId("notifications-popover")).toHaveAttribute(
+        "data-mode",
+        "pinned"
+      );
+      await click("go-inbox");
+      await expect(page.getByTestId("notifications-popover")).toHaveAttribute(
+        "data-open",
+        "false"
+      );
+      await click("go-tasks");
+      await expect(page).toHaveURL(/#\/tasks/);
       await click("go-comma-assistant");
       await expect(page).toHaveURL(/#\/$/);
       expect(
@@ -355,8 +368,8 @@ test(
         )
       ).toBe(true);
       await installedMenu.dispose();
-      await click("go-inbox");
-      await expect(page).toHaveURL(/#\/inbox/);
+      await click("go-tasks");
+      await expect(page).toHaveURL(/#\/tasks/);
       const before = (await item("toggle-left-sidebar"))?.checked;
       await click("toggle-left-sidebar");
       await expect

@@ -12,6 +12,7 @@ defmodule Salix.Control.RemoteMCPOAuth do
   @refresh_leeway_ms 60_000
   @provider "mcp"
   @provider_kind "remote_mcp"
+  @client_name "Salix"
 
   def start_authorization(tenant_id, group_id, binding_id, params \\ %{}) do
     params = if is_map(params), do: stringify(params), else: %{}
@@ -288,7 +289,7 @@ defmodule Salix.Control.RemoteMCPOAuth do
 
   defp register_device_client(tenant_id, identity, key, endpoint) do
     body = %{
-      "client_name" => "Comma",
+      "client_name" => @client_name,
       "grant_types" => ["urn:ietf:params:oauth:grant-type:device_code", "refresh_token"],
       "token_endpoint_auth_method" => "none"
     }
@@ -487,7 +488,9 @@ defmodule Salix.Control.RemoteMCPOAuth do
   end
 
   defp client_for_authorization(tenant_id, identity) do
-    case get_client_registration(tenant_id, identity["provider_key"]) do
+    registration_key = dynamic_registration_key(identity["provider_key"])
+
+    case get_client_registration(tenant_id, registration_key) do
       {:ok, client} ->
         if compatible_client_registration?(client, callback_url()) do
           {:ok, client}
@@ -572,9 +575,10 @@ defmodule Salix.Control.RemoteMCPOAuth do
 
   defp register_dynamic_client(tenant_id, identity, registration_endpoint) do
     redirect_uri = callback_url()
+    registration_key = dynamic_registration_key(identity["provider_key"])
 
     body = %{
-      "client_name" => "Salix MCP " <> string(identity["mcp_definition_id"]),
+      "client_name" => @client_name,
       "redirect_uris" => [redirect_uri],
       "grant_types" => ["authorization_code", "refresh_token"],
       "response_types" => ["code"],
@@ -589,7 +593,9 @@ defmodule Salix.Control.RemoteMCPOAuth do
 
       client =
         %{
-          "client_registration_id" => "mcpreg-" <> provider_hash(identity),
+          "client_registration_id" => "mcpreg-salix-" <> provider_hash(identity),
+          "client_registration_key" => registration_key,
+          "client_name" => @client_name,
           "provider_kind" => @provider_kind,
           "provider_key" => identity["provider_key"],
           "tenant_id" => tenant_id,
@@ -604,7 +610,7 @@ defmodule Salix.Control.RemoteMCPOAuth do
           "updated_at" => Store.now()
         }
 
-      put_client_registration(tenant_id, identity["provider_key"], client)
+      put_client_registration(tenant_id, registration_key, client)
     else
       "" -> {:error, {:bad_request, "dynamic client registration response missing client_id"}}
       {:error, reason} -> {:error, reason}
@@ -662,6 +668,7 @@ defmodule Salix.Control.RemoteMCPOAuth do
         "binding_revision" => binding["revision"],
         "target_ref" => binding["target_ref"],
         "client_registration_id" => client["client_registration_id"],
+        "client_registration_key" => client["client_registration_key"],
         "client_source" => client["client_source"],
         "oauth_metadata" => identity,
         "expires_at" =>
@@ -786,7 +793,17 @@ defmodule Salix.Control.RemoteMCPOAuth do
 
     case string(auth["client_source"]) do
       "dynamic" ->
-        get_client_registration(auth["tenant"], provider_key)
+        registration_key =
+          dynamic_client_registration_key(
+            provider_key,
+            auth["client_registration_id"],
+            auth["client_registration_key"]
+          )
+
+        case get_client_registration(auth["tenant"], registration_key) do
+          {:ok, client} -> {:ok, client}
+          {:error, reason} -> {:error, {auth, reason}}
+        end
 
       "static" ->
         case OAuthApps.get_remote_mcp(auth["tenant"], provider_key) do
@@ -865,6 +882,7 @@ defmodule Salix.Control.RemoteMCPOAuth do
           ])
           |> Map.merge(%{
             "client_registration_id" => client["client_registration_id"],
+            "client_registration_key" => client["client_registration_key"],
             "client_source" => client["client_source"],
             "token_endpoint" =>
               get_in(metadata, ["authorization_server_metadata", "token_endpoint"]),
@@ -1110,7 +1128,14 @@ defmodule Salix.Control.RemoteMCPOAuth do
 
     case get_in(conn, ["metadata", "client_source"]) do
       "dynamic" ->
-        case get_client_registration(tenant_id, provider_key) do
+        registration_key =
+          dynamic_client_registration_key(
+            provider_key,
+            get_in(conn, ["metadata", "client_registration_id"]),
+            get_in(conn, ["metadata", "client_registration_key"])
+          )
+
+        case get_client_registration(tenant_id, registration_key) do
           {:ok, client} -> {:ok, client}
           _ -> {:error, :reauthorization_required}
         end
@@ -1169,6 +1194,21 @@ defmodule Salix.Control.RemoteMCPOAuth do
   end
 
   # ---- client registration store ----
+
+  defp dynamic_registration_key(provider_key), do: string(provider_key) <> "-salix"
+
+  defp dynamic_client_registration_key(provider_key, registration_id, registration_key) do
+    cond do
+      string(registration_key) != "" ->
+        string(registration_key)
+
+      String.starts_with?(string(registration_id), "mcpreg-salix-") ->
+        dynamic_registration_key(provider_key)
+
+      true ->
+        string(provider_key)
+    end
+  end
 
   defp get_client_registration(tenant_id, provider_key) do
     case Store.get_record(Keys.ctl_oauth_remote_mcp_client_registration(tenant_id, provider_key)) do

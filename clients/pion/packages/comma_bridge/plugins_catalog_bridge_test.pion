@@ -164,9 +164,10 @@ test "plugins P1-246: a sign-in waited on is not checked for a workspace left" {
 test "plugins P1-247: WeChat and Signal connected are no plugins: the list is the catalog's" {
   let r = pcb_run()
   r.answer("GET", PCB_AT, 200, pcb_catalog(false, true))
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Channels))
   r.answer("GET", "/v1/comma/workspaces/ws_1/integrations/wechat", 200, "{\"connection\":{\"connect_id\":\"wx\",\"status\":\"connected\",\"login_status\":\"confirmed\",\"connection_active\":true,\"qrcode_url\":null,\"expires_at\":1},\"pending\":null}")
   r.answer("GET", "/v1/comma/workspaces/ws_1/integrations/signal", 200, "{\"bindings\":[{\"binding_id\":\"b1\",\"kind\":\"user\",\"peer\":\"p\"}],\"pending_claims\":[]}")
-  let v = r.h.core.plugins()
+  let v = r.h.core.connectors()
   debug_assert(v.wechat.is_some() && v.signal.is_some(), "both read")
   let ids : Array[String] = []
   for p in r.b.model.plugins.get() {

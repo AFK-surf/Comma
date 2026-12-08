@@ -1,0 +1,668 @@
+// A PDF reader (PdfFilePreview.tsx): the pages in one scrolling column at a zoom (the zoom menu: Fit width, 50% to
+// 200%; 100% is a point at 4/3 px, the page at its printed size), a thumbnail rail (`w-11xl`, open where the reader has
+// room for it), the page pill (`cur / total`) where the rail is closed, the keys (PageUp / PageDown / Left / Right a
+// page, Home / End the first and the last) while the reader has the focus, and, where `ask` is given, an area of a
+// page chosen and sent with a request. Only the pages near the view and the one being read are made: a long document
+// costs what its view shows (`mountedIndices`). The pages are the host's (`ui::Pdf`, `PdfDoc::of_pdf`) or any images
+// of known sizes (`PdfDoc`), so the native apps and the browser's share page draw the same reader.
+
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// The pages a reader shows: how many, each one's size in points (as it shows, rotation applied) and the image source
+/// it is drawn from (`ui::Pdf::page_src`: drawn at the size it is shown).
+pub struct PdfDoc {
+  pages : Int
+  sizes : Array[(Double, Double)]
+  src : (Int) -> String
+}
+
+///|
+/// Pages of these sizes drawn from these sources (pictures of pages: a host's rendering, the tests').
+pub fn PdfDoc::new(pages : Int, sizes : Array[(Double, Double)], src : (Int) -> String) -> PdfDoc {
+  PdfDoc::{ pages, sizes, src }
+}
+
+///|
+/// The pages of a PDF the host opened.
+pub fn PdfDoc::of_pdf(pdf : ui::Pdf) -> PdfDoc {
+  PdfDoc::{ pages: if pdf.pages < 0 { 0 } else { pdf.pages }, sizes: pdf.sizes, src: fn(i : Int) { pdf.page_src(i) } }
+}
+
+///|
+/// What a person asked about one area of a page (pdfRegionEdit.ts PdfRegionEdit): the request, the page (from 1) of
+/// how many, the page's size and the area on it in points from its top-left corner as it shows.
+#derive(Eq, Debug)
+pub struct PdfAsk {
+  prompt : String
+  page : Int
+  page_count : Int
+  page_size : (Double, Double)
+  region : (Double, Double, Double, Double)
+}
+
+///|
+/// The reader's zoom: the page as wide as the view (less its gutters), or a step of its printed size.
+#derive(Eq, Debug)
+pub enum PdfZoom {
+  ZoomFit
+  ZoomStep(Double)
+}
+
+///|
+/// The zoom menu's steps (`zoomSteps`).
+pub let pdf_zoom_steps : Array[Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+
+///|
+/// At 100% a point is 4/3 px (`CSS_PER_POINT`).
+pub let pdf_px_per_point : Double = 96.0 / 72.0
+
+// (space around and between the pages: `pageGutter` spacing.xl, `pageGap` spacing.lg)
+let pdf_gutter : Double = comma_tokens::space_xl
+
+let pdf_gap : Double = comma_tokens::space_lg
+
+// (the rail's thumbnail: `thumbWidth` spacing 9xl, `thumbPadding` sm, `thumbGap` xxs)
+let pdf_thumb_width : Double = comma_tokens::space_9xl
+
+let pdf_thumb_pad : Double = comma_tokens::space_sm
+
+let pdf_thumb_gap : Double = comma_tokens::space_xxs
+
+// (a selection smaller than this on either side is a click, not an area: `minRegion`)
+let pdf_min_region : Double = 4.0
+
+// (pages kept made on each side of the one being read: `mountedAround`)
+let pdf_mounted_around : Int = 2
+
+///|
+/// The top of each of `heights` down a column: `start` before, `gap` between (`offsets`).
+pub fn pdf_offsets(heights : Array[Double], start : Double, gap : Double) -> Array[Double] {
+  let out : Array[Double] = []
+  let mut top = start
+  for h in heights {
+    out.push(top)
+    top = top + h + gap
+  }
+  out
+}
+
+///|
+/// The index of the last top at or above `y`: the page a height down the column falls in (`pageAt`).
+pub fn pdf_page_at(tops : Array[Double], y : Double) -> Int {
+  if tops.length() == 0 {
+    return 0
+  }
+  let mut low = 0
+  let mut high = tops.length() - 1
+  while low < high {
+    let mid = (low + high + 1) / 2
+    if tops[mid] <= y {
+      low = mid
+    } else {
+      high = mid - 1
+    }
+  }
+  low
+}
+
+///|
+/// The pages made: `first` to `last`, and `around` each side of each of `kept`, in order (`mountedIndices`).
+pub fn pdf_mounted(count : Int, first : Int, last : Int, kept : Array[Int]) -> Array[Int] {
+  let on : Array[Bool] = Array::make(if count > 0 { count } else { 0 }, false)
+  let add = fn(from : Int, to : Int) {
+    let mut i = if from < 0 { 0 } else { from }
+    while i <= to && i < count {
+      on[i] = true
+      i = i + 1
+    }
+  }
+  add(first, last)
+  for k in kept {
+    add(k - pdf_mounted_around, k + pdf_mounted_around)
+  }
+  let out : Array[Int] = []
+  for i, b in on {
+    if b {
+      out.push(i)
+    }
+  }
+  out
+}
+
+///|
+/// Px per point at `zoom` in a view `view_width` wide whose widest page is `widest` points (`scale`).
+pub fn pdf_scale(zoom : PdfZoom, view_width : Double, widest : Double) -> Double {
+  match zoom {
+    PdfZoom::ZoomStep(s) => s * pdf_px_per_point
+    PdfZoom::ZoomFit =>
+      if view_width <= 0.0 || widest <= 0.0 {
+        pdf_px_per_point
+      } else {
+        let s = (view_width - 2.0 * pdf_gutter) / widest
+        if s < 0.1 { 0.1 } else { s }
+      }
+  }
+}
+
+///|
+/// The page a key goes to from `current` of `count` (None: not the reader's key): PageUp, Left and, in the rail, Up the
+/// one before; PageDown, Right and, in the rail, Down the one after; Home the first; End the last.
+pub fn pdf_key_target(code : Int, current : Int, count : Int, in_rail~ : Bool = false) -> Option[Int] {
+  if count <= 1 {
+    return None
+  }
+  let t = if code == ui::key_code_page_up || code == ui::key_code_left || (in_rail && code == ui::key_code_up) {
+    current - 1
+  } else if code == ui::key_code_page_down || code == ui::key_code_right || (in_rail && code == ui::key_code_down) {
+    current + 1
+  } else if code == ui::key_code_home {
+    0
+  } else if code == ui::key_code_end {
+    count - 1
+  } else {
+    return None
+  }
+  Some(if t < 0 { 0 } else if t > count - 1 { count - 1 } else { t })
+}
+
+///|
+/// The zoom as the menu's button says it: its percent of the printed size.
+pub fn pdf_percent(scale : Double) -> Int {
+  (scale / pdf_px_per_point * 100.0 + 0.5).to_int()
+}
+
+///|
+/// A reader made: the page being read (from 0), the zoom, the rail and the areas mode, the pages made now (their
+/// indices) and the reader's node; `go(i)` takes the view to page `i`, `zoom_to(z)` keeps the page being read at the top.
+pub struct PdfReader {
+  current : signals::Signal[Int]
+  zoom : signals::Signal[PdfZoom]
+  rail : signals::Signal[Bool]
+  editing : signals::Signal[Bool]
+  mounted : signals::Signal[Array[Int]]
+  scale : () -> Double
+  go : (Int) -> Unit
+  zoom_to : (PdfZoom) -> Unit
+  view : view::View
+}
+
+// (an area being chosen: its page (from 0) and its two corners in points)
+#derive(Eq, Debug)
+struct PdfPick {
+  page : Int
+  from : (Double, Double)
+  to : (Double, Double)
+}
+
+fn pick_rect(p : PdfPick) -> (Double, Double, Double, Double) {
+  let x = if p.from.0 < p.to.0 { p.from.0 } else { p.to.0 }
+  let y = if p.from.1 < p.to.1 { p.from.1 } else { p.to.1 }
+  (x, y, (p.to.0 - p.from.0).abs(), (p.to.1 - p.from.1).abs())
+}
+
+fn clamp_to(v : Double, most : Double) -> Double {
+  if v < 0.0 { 0.0 } else if v > most { most } else { v }
+}
+
+///|
+/// The reader of `doc` in `parent`, filling it. `ask`: the areas mode (Request edits) and where a request goes; `layer`:
+/// where the zoom menu floats (else a layer of the reader's own); `rail`: whether the rail starts open (by
+/// default where the reader is at least `width-lg` wide).
+pub fn pdf_reader_node(parent : view::View, doc : PdfDoc, ask? : (PdfAsk) -> Unit, layer? : comma_ui::Layer, rail? : Bool, label~ : String = "") -> PdfReader {
+  let count = doc.pages
+  let sizes : Array[(Double, Double)] = []
+  for i in 0..<count {
+    let s = if i < doc.sizes.length() { doc.sizes[i] } else { (612.0, 792.0) }
+    sizes.push(if s.0 > 0.0 && s.1 > 0.0 { s } else { (612.0, 792.0) })
+  }
+  let mut widest = 1.0
+  for s in sizes {
+    if s.0 > widest {
+      widest = s.0
+    }
+  }
+  let current = signals::signal(0)
+  let zoom = signals::signal(PdfZoom::ZoomFit)
+  let rail_open : signals::Signal[Option[Bool]] = signals::signal(rail)
+  let rail_now = signals::signal(rail.unwrap_or(false))
+  let editing = signals::signal(false)
+  let pick : signals::Signal[Option[PdfPick]] = signals::signal(None)
+  let dragging = signals::signal(false)
+  let mounted : signals::Signal[Array[Int]] = signals::signal([])
+  let pages_scroll = view::Scroll::new()
+  let rail_scroll = view::Scroll::new()
+  // (a page the person went to stays the one being read while all of it is in view)
+  let chosen : signals::Ref[Option[Int]] = signals::ref_new(None)
+  // (where the view is: the page being read, how far into it, and the scale that was read at)
+  let anchor : signals::Ref[(Int, Double, Double)] = signals::ref_new((0, 0.0, 0.0))
+  let reader_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  // (the pages' view's size as last laid out: what the bar, the rail and the pages read, made before the view is)
+  let area_seen : signals::Signal[(Double, Double)] = signals::signal((0.0, 0.0))
+  let area_size = fn() -> (Double, Double) { area_seen.get() }
+  let scale_of = fn(z : PdfZoom) { pdf_scale(z, area_size().0, widest) }
+  let scale = fn() { scale_of(zoom.get()) }
+  let tops_at = fn(s : Double) {
+    let hs : Array[Double] = []
+    for sz in sizes {
+      hs.push(sz.1 * s)
+    }
+    pdf_offsets(hs, pdf_gutter, pdf_gap)
+  }
+  let thumb_tops = {
+    let hs : Array[Double] = []
+    for sz in sizes {
+      hs.push(sz.1 / sz.0 * pdf_thumb_width + 2.0 * pdf_thumb_pad)
+    }
+    pdf_offsets(hs, pdf_thumb_pad, pdf_thumb_gap)
+  }
+  // (Keys jump: the view's top at the page's, less the gutter)
+  let go = fn(i : Int) {
+    if count <= 0 {
+      return
+    }
+    let p = if i < 0 { 0 } else if i > count - 1 { count - 1 } else { i }
+    let tops = tops_at(signals::untracked(scale))
+    pages_scroll.put(tops[p] - pdf_gutter)
+    chosen.v = Some(p)
+    anchor.v = (p, 0.0, signals::untracked(scale))
+    comma_ui::cause(fn() { current.set(p) })
+  }
+  // (a zoom keeps the page being read at the top, from as far into it as the view was: the view's place kept by
+  // `anchor` as it moves, put again as the scale changes, the rail opening or closing included)
+  let zoom_to = fn(z : PdfZoom) { comma_ui::cause(fn() { zoom.set(z) }) }
+  let stop_editing = fn() {
+    comma_ui::cause(fn() {
+      editing.set(false)
+      pick.set(None)
+      dragging.set(false)
+    })
+  }
+  let reader_box = parent.box(fn(rd : view::View) -> Unit {
+    reader_ref.v = Some(rd)
+    let _ = rd.fill().row(view::Live::Is(true)).focusable(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Group, label=if label != "" { label } else { msg("file_preview_pdf_navigation") }))))
+    let _ = rd.on_focused_key(fn(k : view::Key) -> Bool {
+      if k.code == ui::key_escape && signals::untracked(fn() { editing.get() }) {
+        if signals::untracked(fn() { pick.get() }) != None {
+          comma_ui::cause(fn() { pick.set(None) })
+        } else {
+          stop_editing()
+        }
+        return true
+      }
+      // (a request being written keeps its keys)
+      if k.mods != 0 || signals::untracked(fn() { pick.get() }) != None {
+        return false
+      }
+      match pdf_key_target(k.code, signals::untracked(fn() { current.get() }), count) {
+        Some(t) => {
+          go(t)
+          true
+        }
+        None => false
+      }
+    })
+    // (the rail opens by default where the reader has room for it beside a readable page)
+    rd.reacts(fn() { rd.laid_size_told() }, fn(s : Option[(Double, Double)]) {
+      match (s, signals::untracked(fn() { rail_open.get() })) {
+        (Some((w, _)), None) => {
+          rail_open.set(Some(w >= comma_tokens::width_lg))
+          rail_now.set(w >= comma_tokens::width_lg)
+        }
+        _ => ()
+      }
+    })
+    // ---- the rail (`w-11xl border-r-[0.5px] border-primary bg-primary`)
+    rd.show(fn() { rail_now.get() }, fn(rl : view::View) -> Unit {
+      let _ = rl.width(view::Live::Is(Some(comma_tokens::space_11xl))).shrink(view::Live::Is(0.0)).row(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().bg_primary })).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("file_preview_pdf_thumbnails")))))
+      // (in the rail Up and Down step through the pages, as in a source list: a thumbnail pressed gives the rail the keys)
+      let _ = rl.focusable(view::Live::Is(true), tab=false)
+      let rail_node = rl
+      let _ = rl.on_focused_key(fn(k : view::Key) -> Bool {
+        if k.mods != 0 || (k.code != ui::key_code_up && k.code != ui::key_code_down) {
+          return false
+        }
+        match pdf_key_target(k.code, signals::untracked(fn() { current.get() }), count, in_rail=true) {
+          Some(t) => {
+            go(t)
+            true
+          }
+          None => false
+        }
+      })
+      let _ = rl.box(fn(rl : view::View) -> Unit {
+      let _ = rl.fill()
+      // (`py-sm pr-sm pl-lg`: "N pages" `text-sm text-tertiary` and the rail's toggle)
+      let _ = rl.box(fn(h : view::View) -> Unit {
+        let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))
+        let _ = words_node(h, fn() { msg("file_preview_pdf_pages", args=[("count", count.to_string()), ("formattedCount", count.to_string())]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+        let _ = spring_node(h)
+        let _ = comma_ui::icon_button_node(h, ic("PanelLeftIcon"), fn() { msg("file_preview_pdf_hide_pages") }, fn() { comma_ui::cause(fn() { rail_now.set(false) }) }, size=comma_ui::Size::Xs)
+      })
+      let _ = rl.box(fn(ra : view::View) -> Unit {
+        let _ = ra.fill().clips(view::Live::Is(true))
+        let rail_h = if count > 0 { thumb_tops[count - 1] + sizes[count - 1].1 / sizes[count - 1].0 * pdf_thumb_width + 3.0 * pdf_thumb_pad } else { 0.0 }
+        let _ = ra.scrolls(rail_scroll, fn(col : view::View) {
+          let _ = col.height(view::Live::Is(Some(rail_h)))
+          col.switch_by(fn() {
+            let (_, vh) = match ra.laid_size_told() { Some(s) => s; None => (0.0, 0.0) }
+            let y = rail_scroll.drawn_now()
+            let view_h = if vh > 0.0 { vh } else { 800.0 }
+            pdf_mounted(count, pdf_page_at(thumb_tops, y - view_h), pdf_page_at(thumb_tops, y + 2.0 * view_h), [current.get()])
+          }, fn(c : view::View, shown : Array[Int]) -> Unit {
+            if shown.length() == 0 {
+              return
+            }
+            let first = shown[0]
+            let _ = c.box(fn(sp : view::View) -> Unit { let _ = sp.height(view::Live::Is(Some(thumb_tops[first] - pdf_thumb_pad))) })
+            let mut prev = first - 1
+            for i in shown {
+              if i > prev + 1 {
+                let gap_h = thumb_tops[i] - thumb_tops[prev + 1]
+                let _ = c.box(fn(sp : view::View) -> Unit { let _ = sp.height(view::Live::Is(Some(gap_h))) })
+              }
+              prev = i
+              let index = i
+              let th = sizes[i].1 / sizes[i].0 * pdf_thumb_width
+              let _ = plain_button(c, fn() { msg("file_preview_pdf_thumbnail", args=[("page", (index + 1).to_string())]) }, fn() { go(index); let _ = rail_node.ask_focus() }, fn(b : view::View) {
+                let selected = fn() { current.get() == index }
+                let focused = fn() { match reader_ref.v { Some(r) => r.has_focus_within(); None => false } }
+                let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+                let _ = b.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((pdf_thumb_pad, pdf_thumb_pad, pdf_thumb_pad, pdf_thumb_pad))).margin(view::Live::Is((pdf_thumb_pad, 0.0, pdf_thumb_pad, pdf_thumb_gap))).radius(view::Live::Is(comma_tokens::radius_lg))
+                .ground(view::Live::By(fn() {
+                  let cl = comma_ui::colors()
+                  if selected() { if focused() { cl.bg_brand_primary } else { cl.bg_tertiary } } else { comma_ui::alpha(cl.bg_secondary_hover, hand.shown(b)) }
+                }))
+                let _ = b.box(fn(n : view::View) -> Unit {
+                  let _ = n.min_width(view::Live::Is(Some(comma_tokens::space_xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::End)))
+                  let _ = words_node(n, fn() { (index + 1).to_string() }, comma_tokens::type_mini, fn() { let cl = comma_ui::colors(); if selected() { if focused() { cl.text_brand_secondary } else { cl.text_primary } } else { cl.text_tertiary } })
+                })
+                let _ = b.box(fn(img : view::View) -> Unit {
+                  let _ = img.width(view::Live::Is(Some(pdf_thumb_width))).height(view::Live::Is(Some(th))).shrink(view::Live::Is(0.0)).clips(view::Live::Is(true))
+                  comma_ui::face(img, fn() { comma_tokens::radius_xs }, fn() { 0xFFFFFFFFL }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+                  let _ = img.box(fn(p : view::View) -> Unit {
+                    let _ = p.over(view::Live::Is(true)).image(view::Live::Is(Some(((doc.src)(index), "", 0)))).image_contains(view::Live::Is(true)).image_fades(view::Live::Is(false))
+                  })
+                })
+              })
+            }
+          })
+        }, slop=ui::touch_slop(), bar=ui::tree_scroll_bar())
+      })
+      })
+      let _ = rl.box(fn(line : view::View) -> Unit {
+        let _ = line.width(view::Live::Is(Some(comma_tokens::border_width_0_5))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+      })
+    })
+    // ---- the pages (`bg-secondary`), the zoom's bar over them
+    let _ = rd.box(fn(main : view::View) -> Unit {
+      let _ = main.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+      // (the file toolbar's controls: the zoom menu and Request edits, at the end)
+      let _ = main.box(fn(bar : view::View) -> Unit {
+        let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xs, comma_tokens::space_lg, comma_tokens::space_xs))).ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+        let _ = spring_node(bar)
+        let open = signals::signal(false)
+        let percent = fn() { pdf_percent(scale()) }
+        let zb = comma_ui::button_node(bar, fn() { percent().to_string() + "%" }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, trailing=ic("ChevronDownSmallIcon"))
+        let _ = zb.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=msg("file_preview_pdf_zoom", args=[("percent", percent().to_string())]))) }))
+        let items = fn() -> Array[comma_ui::MenuRow] {
+          let z = zoom.get()
+          let rows = [comma_ui::menu_item(msg("file_preview_pdf_zoom_fit"), fn() { zoom_to(PdfZoom::ZoomFit) }, checked=z == PdfZoom::ZoomFit)]
+          for s in pdf_zoom_steps {
+            let step = s
+            rows.push(comma_ui::menu_item(pdf_percent(step * pdf_px_per_point).to_string() + "%", fn() { zoom_to(PdfZoom::ZoomStep(step)) }, checked=z == PdfZoom::ZoomStep(step)))
+          }
+          rows
+        }
+        // (the app's layer where one is given; else the reader's own, so a reader in a window of its own floats its
+        // menu in that window)
+        match layer {
+          Some(l) => comma_ui::menu_node(l, zb, open, items, label=msg("file_preview_pdf_zoom", args=[("percent", "")]), width=comma_ui::tw(40.0))
+          None => {
+            let own = comma_ui::Layer::new()
+            comma_ui::layer_node(rd, own)
+            comma_ui::menu_node(own, zb, open, items, label=msg("file_preview_pdf_zoom", args=[("percent", "")]), width=comma_ui::tw(40.0))
+          }
+        }
+        match ask {
+          Some(_) => {
+            let eb = comma_ui::icon_button_node(bar, ic("SquareCursorIcon"), fn() { msg("file_preview_pdf_request_edits") }, fn() {
+              if signals::untracked(fn() { editing.get() }) { stop_editing() } else { comma_ui::cause(fn() { editing.set(true) }) }
+            }, size=comma_ui::Size::Xs)
+            let _ = eb.ink(view::Live::By(fn() { let cl = comma_ui::colors(); if editing.get() { cl.fg_brand_primary } else { cl.button_tertiary_fg } }))
+          }
+          None => ()
+        }
+      })
+      let _ = main.box(fn(line : view::View) -> Unit {
+        let _ = line.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+      })
+      let _ = main.box(fn(area : view::View) -> Unit {
+        area.reacts(fn() { area.laid_size_told() }, fn(sz : Option[(Double, Double)]) {
+          match sz {
+            Some(v) => if v != signals::untracked(fn() { area_seen.get() }) { area_seen.set(v) }
+            None => ()
+          }
+        })
+        let _ = area.fill().clips(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::ScrollArea, label="pdf-pages"))))
+        let _ = area.on_press(fn() { let _ = rd.ask_focus() })
+        // (the page being read: the one that fills most of the view, the earlier on a tie; one gone to stays while all
+        // of it shows)
+        area.reacts(fn() {
+          let s = scale()
+          let tops = tops_at(s)
+          let (_, vh) = area_size()
+          (pages_scroll.drawn_now(), vh, s, tops)
+        }, fn(k : (Double, Double, Double, Array[Double])) {
+          let (y, vh, s, tops) = k
+          if count == 0 {
+            return
+          }
+          // (the scale changed: the view is put back at its page first, below)
+          if anchor.v.2 > 0.0 && anchor.v.2 != s {
+            return
+          }
+          let bottom = y + vh
+          let top = pdf_page_at(tops, y)
+          let mut best = top
+          let mut most = 0.0
+          let mut p = top
+          while p < count && tops[p] < bottom {
+            let h = sizes[p].1 * s
+            let a = if bottom < tops[p] + h { bottom } else { tops[p] + h }
+            let b = if y > tops[p] { y } else { tops[p] }
+            if a - b > most {
+              most = a - b
+              best = p
+            }
+            p = p + 1
+          }
+          match chosen.v {
+            Some(c) =>
+              if tops[c] >= y - 1.0 && tops[c] + sizes[c].1 * s <= bottom + 1.0 {
+                best = c
+              } else {
+                chosen.v = None
+              }
+            None => ()
+          }
+          if signals::untracked(fn() { current.get() }) != best {
+            current.set(best)
+          }
+          let into = (y - tops[best] + pdf_gutter) / (sizes[best].1 * s + pdf_gap)
+          anchor.v = (best, if into > 0.0 { into } else { 0.0 }, s)
+        })
+        area.reacts(scale, fn(s : Double) {
+          let (page, into, was) = anchor.v
+          if count == 0 || was == s {
+            return
+          }
+          anchor.v = (page, into, s)
+          let tops = tops_at(s)
+          pages_scroll.put(tops[page] - pdf_gutter + into * (sizes[page].1 * s + pdf_gap))
+        })
+        let _ = area.scrolls(pages_scroll, fn(col : view::View) {
+          let _ = col.lines_up(view::Live::Is(Some(view::Along::Middle)))
+          col.switch_by(fn() {
+            let s = scale()
+            let tops = tops_at(s)
+            let (_, vh) = area_size()
+            let view_h = if vh > 0.0 { vh } else { 800.0 }
+            let y = pages_scroll.drawn_now()
+            let kept = [current.get()]
+            match pick.get() {
+              Some(pk) => kept.push(pk.page)
+              None => ()
+            }
+            (pdf_mounted(count, pdf_page_at(tops, y - view_h), pdf_page_at(tops, y + 2.0 * view_h), kept), s)
+          }, fn(c : view::View, k : (Array[Int], Double)) -> Unit {
+            let (shown, s) = k
+            mounted.set(shown)
+            let tops = tops_at(s)
+            let total = if count > 0 { tops[count - 1] + sizes[count - 1].1 * s + pdf_gutter } else { 0.0 }
+            let _ = c.height(view::Live::Is(Some(total))).min_width(view::Live::Is(Some(widest * s + 2.0 * pdf_gutter)))
+            if shown.length() == 0 {
+              return
+            }
+            let mut at = 0.0
+            for i in shown {
+              if tops[i] > at {
+                let h = tops[i] - at
+                let _ = c.box(fn(sp : view::View) -> Unit { let _ = sp.height(view::Live::Is(Some(h))).shrink(view::Live::Is(0.0)) })
+              }
+              let index = i
+              let (pw, ph) = sizes[i]
+              let _ = c.box(fn(pg : view::View) -> Unit {
+                let _ = pg.width(view::Live::Is(Some(pw * s))).height(view::Live::Is(Some(ph * s))).shrink(view::Live::Is(0.0))
+                .says(view::Live::Is(Some(view::said(view::Role::Image, label=msg("file_preview_pdf_page", args=[("page", (index + 1).to_string())])))))
+                .cursor(view::Live::By(fn() { if editing.get() { Some(view::Cursor::Crosshair) } else { None } }))
+                comma_ui::face(pg, fn() { 0.0 }, fn() { 0xFFFFFFFFL }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+                let _ = pg.box(fn(img : view::View) -> Unit {
+                  let _ = img.over(view::Live::Is(true)).image(view::Live::Is(Some(((doc.src)(index), "", 0)))).image_contains(view::Live::Is(true)).image_fades(view::Live::Is(false))
+                })
+                // (an area chosen while Request edits is on: from where the pointer went down to where it is let go)
+                let _ = pg.on_drag(fn(d : view::Drag) {
+                  if !signals::untracked(fn() { editing.get() }) {
+                    if d.kind == view::DragIs::Down {
+                      let _ = rd.ask_focus()
+                    }
+                    return
+                  }
+                  let pt = (clamp_to(d.x / s, pw), clamp_to(d.y / s, ph))
+                  match d.kind {
+                    view::DragIs::Down =>
+                      comma_ui::cause(fn() {
+                        pick.set(Some(PdfPick::{ page: index, from: pt, to: pt }))
+                        dragging.set(true)
+                      })
+                    view::DragIs::Moved =>
+                      match signals::untracked(fn() { pick.get() }) {
+                        Some(pk) if pk.page == index => pick.set(Some(PdfPick::{ ..pk, to: pt }))
+                        _ => ()
+                      }
+                    view::DragIs::Up => {
+                      dragging.set(false)
+                      match signals::untracked(fn() { pick.get() }) {
+                        Some(pk) => {
+                          let (_, _, w, h) = pick_rect(pk)
+                          if w < pdf_min_region || h < pdf_min_region {
+                            pick.set(None)
+                          }
+                        }
+                        None => ()
+                      }
+                    }
+                    view::DragIs::Off => comma_ui::cause(fn() { dragging.set(false); pick.set(None) })
+                  }
+                })
+                pg.show(fn() { match pick.get() { Some(pk) => pk.page == index; None => false } }, fn(ov : view::View) -> Unit {
+                  pdf_pick_node(ov, index, count, (pw, ph), s, pick, dragging, ask, fn() { comma_ui::cause(fn() { pick.set(None) }); let _ = rd.ask_focus() }, stop_editing)
+                })
+              })
+              at = tops[i] + ph * s
+              if i < count - 1 {
+                let gap_h = pdf_gap
+                let _ = c.box(fn(sp : view::View) -> Unit { let _ = sp.height(view::Live::Is(Some(gap_h))).shrink(view::Live::Is(0.0)) })
+                at = at + pdf_gap
+              }
+            }
+          })
+        }, slop=ui::touch_slop(), bar=ui::tree_scroll_bar())
+        // (the page pill where the rail is closed: `absolute top-sm left-sm rounded-lg bg-primary py-xxs pr-md pl-xxs
+        // text-sm text-secondary tabular-nums shadow-xs ring-[0.5px] ring-primary`; the whole pill opens the rail)
+        area.show(fn() { !rail_now.get() && count > 0 }, fn(o : view::View) -> Unit {
+          let _ = o.over(view::Live::Is(true)).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Start))).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, 0.0, 0.0)))
+          let _ = plain_button(o, fn() { msg("file_preview_pdf_show_pages") }, fn() { comma_ui::cause(fn() { rail_now.set(true) }) }, fn(b : view::View) {
+            let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+            let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_md, comma_tokens::space_xxs)))
+            comma_ui::face(b, fn() { comma_tokens::radius_lg }, fn() { let cl = comma_ui::colors(); comma_ui::mix(cl.bg_secondary_hover, hand.shown(b), cl.bg_primary) }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+            let _ = b.box(fn(ib : view::View) -> Unit {
+              let _ = ib.width(view::Live::Is(Some(comma_tokens::space_4xl))).height(view::Live::Is(Some(comma_tokens::space_4xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+              let _ = comma_ui::icon_node(ib, ic("PanelLeftIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().button_tertiary_fg })
+            })
+            let _ = b.box(fn(w : view::View) -> Unit {
+              let _ = w.says(view::Live::By(fn() { Some(view::said(view::Role::Status, label="pdf-page-pill:" + (current.get() + 1).to_string() + "/" + count.to_string())) }))
+              let _ = words_node(w, fn() { msg("file_preview_page_count", args=[("page", (current.get() + 1).to_string()), ("total", count.to_string())]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary })
+            })
+          })
+        })
+        // (`bottom-lg`: how to choose an area, while none is)
+        area.show(fn() { editing.get() && pick.get() == None }, fn(o : view::View) -> Unit {
+          let _ = o.over(view::Live::Is(true)).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::End)).padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_lg)))
+          let _ = o.box(fn(h : view::View) -> Unit {
+            let _ = h.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xs, comma_tokens::space_lg, comma_tokens::space_xs)))
+            comma_ui::face(h, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+            let _ = words_node(h, fn() { msg("file_preview_pdf_edit_hint") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary })
+          })
+        })
+      })
+    })
+  })
+  let _ = reader_box
+  PdfReader::{ current, zoom, rail: rail_now, editing, mounted, scale, go, zoom_to, view: match reader_ref.v { Some(r) => r; None => parent } }
+}
+
+// (the area being chosen or asked about on its page (`border-2 border-dashed border-brand-solid bg-brand-solid/10`),
+// and, once it is let go, where the request is written under it (the compact Composer: at most `width-xxs + 4xl`,
+// its words, Close and Send))
+fn pdf_pick_node(ov : view::View, index : Int, count : Int, size : (Double, Double), s : Double, pick : signals::Signal[Option[PdfPick]], dragging : signals::Signal[Bool], ask : Option[(PdfAsk) -> Unit], cancel : () -> Unit, done : () -> Unit) -> Unit {
+  let _ = ov.over(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start)))
+  let rect = fn() { match pick.get() { Some(pk) => pick_rect(pk); None => (0.0, 0.0, 0.0, 0.0) } }
+  let _ = ov.box(fn(r : view::View) -> Unit {
+    let _ = r.margin(view::Live::By(fn() { let (x, y, _, _) = rect(); (x * s, y * s, 0.0, 0.0) })).width(view::Live::By(fn() { Some(rect().2 * s) })).height(view::Live::By(fn() { Some(rect().3 * s) })).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+    .says(view::Live::Is(Some(view::said(view::Role::Group, label="pdf-area:" + (index + 1).to_string()))))
+    comma_ui::face(r, fn() { 0.0 }, fn() { comma_ui::alpha(comma_ui::colors().bg_brand_solid, 0.1) }, edge=fn() { (2.0, comma_ui::colors().border_brand_solid) })
+  })
+  ov.show(fn() { !dragging.get() }, fn(cw : view::View) -> Unit {
+    let pw = size.0 * s
+    let width = if comma_tokens::width_xxs + comma_tokens::space_4xl < pw { comma_tokens::width_xxs + comma_tokens::space_4xl } else { pw }
+    let _ = cw.margin(view::Live::By(fn() {
+      let (x, _, _, _) = rect()
+      let left = if x * s > pw - width { pw - width } else { x * s }
+      (if left < 0.0 { 0.0 } else { left }, comma_tokens::space_md, 0.0, 0.0)
+    })).width(view::Live::Is(Some(width))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
+    comma_ui::face(cw, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
+    let _ = comma_ui::icon_button_node(cw, ic("CrossLargeIcon"), fn() { msg("common_close") }, cancel, size=comma_ui::Size::Xs)
+    let field = ui::Field::new()
+    let send = fn(words : String) {
+      let w = words.trim(" \n\t").to_string()
+      match (ask, signals::untracked(fn() { pick.get() })) {
+        (Some(f), Some(pk)) if w != "" => {
+          f(PdfAsk::{ prompt: w, page: pk.page + 1, page_count: count, page_size: size, region: pick_rect(pk) })
+          done()
+        }
+        _ => ()
+      }
+    }
+    let _ = cw.box(fn(fb : view::View) -> Unit {
+      let _ = fb.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let input = comma_ui::input_node(fb, field, placeholder=msg("file_preview_pdf_edit_placeholder"), label=msg("file_preview_pdf_edit_placeholder"), size=comma_ui::ControlSize::ControlSm, submitted=send)
+      let _ = input.ask_focus()
+    })
+    let _ = comma_ui::icon_button_node(cw, ic("ArrowUpIcon"), fn() { msg("file_preview_pdf_request_edits") }, fn() { send(field.text()) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs)
+  })
+}

@@ -128,10 +128,13 @@ defmodule BridgeForTeams.Models do
 
   With an allowed list, its choices that an account serves, as the admins
   stored them: a plain choice for a subscription, a pay-per-use choice
-  (`allow_paid`) for a Provider API key. Without one, each catalog model a
-  subscription serves as a plain choice and each model a key serves as a
-  pay-per-use choice, then the pay-per-use choices of the models only a
-  custom endpoint lists. `paid_label` labels each pay-per-use choice. When
+  (`allow_paid`) for a Provider API key. Without one, each served catalog
+  model once: a model only a subscription serves as a plain choice, one only
+  keys serve as a pay-per-use choice, and one both serve as a pay-per-use
+  choice when the org lets a used-up subscription hand over to keys
+  (`pay_per_use_fallback`, which runs the subscription first), plain
+  otherwise; then the pay-per-use choices of the models only a custom
+  endpoint lists. `paid_label` labels each pay-per-use choice. When
   what serves each model is unknown, the allowed choices are returned as
   `allowed/2` gives them.
   """
@@ -157,7 +160,7 @@ defmodule BridgeForTeams.Models do
     end
   end
 
-  def offered(%Organization{}, {:ok, catalog}, {:ok, served}, paid_label) do
+  def offered(%Organization{} = org, {:ok, catalog}, {:ok, served}, paid_label) do
     names = MapSet.new(catalog, & &1["choice"]["model"])
 
     listed =
@@ -171,12 +174,15 @@ defmodule BridgeForTeams.Models do
 
     Enum.flat_map(catalog ++ listed, fn option ->
       model = served[option["choice"]["model"]] || %{}
-      paid = Map.put(option["choice"], "allow_paid", true)
+      choice = Map.put(option["choice"], "allow_paid", true)
+      paid = %{option | "choice" => choice, "key" => key(choice), "label" => paid_label.(option)}
 
-      if(model["served_by"] == "subscription", do: [option], else: []) ++
-        if match?([_ | _], model["key_sources"]),
-          do: [%{option | "choice" => paid, "key" => key(paid), "label" => paid_label.(option)}],
-          else: []
+      case {model["served_by"] == "subscription", match?([_ | _], model["key_sources"])} do
+        {true, true} -> if org.pay_per_use_fallback == true, do: [paid], else: [option]
+        {true, false} -> [option]
+        {false, true} -> [paid]
+        {false, false} -> []
+      end
     end)
   end
 
@@ -185,17 +191,18 @@ defmodule BridgeForTeams.Models do
 
   @doc """
   Whether an enabled account of the org serves `choice` now, by
-  `servable/1`'s result: a subscription for a plain catalog choice, a
-  Provider API key for a pay-per-use one. Other choices, and any choice when
-  what serves each model is unknown, count as served.
+  `servable/1`'s result: a subscription serves any catalog choice of its
+  model, as `SalixAgent.AccountPool` runs a pay-per-use choice on a
+  subscription before a key; a Provider API key serves only a pay-per-use
+  one. Other choices, and any choice when what serves each model is unknown,
+  count as served.
   """
   @spec served?(term(), {:ok, map()} | {:error, term()}) :: boolean()
   def served?(%{"kind" => "catalog", "model" => id} = choice, {:ok, served}) do
     case {choice["allow_paid"], served[id]} do
+      {_any, %{"served_by" => "subscription"}} -> true
       {true, %{"key_sources" => [_ | _]}} -> true
-      {true, _model} -> false
-      {_plain, %{"served_by" => "subscription"}} -> true
-      {_plain, _model} -> false
+      {_any, _model} -> false
     end
   end
 

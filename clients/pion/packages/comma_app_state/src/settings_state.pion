@@ -5,6 +5,7 @@
 // command into the client core's (comma_bridge: `CoreCmd::Extra`); the model shows a change at once where the React
 // pages do (a toggle, a dropdown, a row taken off its list) and the core's answer replaces it.
 
+import "dmath"
 import "signals"
 
 ///|
@@ -19,26 +20,79 @@ pub struct DeviceSession {
 }
 
 ///|
-/// A plan Usage & billing offers.
+/// A plan Usage & billing offers (`billingPlanSchema`): a subscription's or a one-time credit pack's (`mode` payment),
+/// its price in the currency's minor unit, the credits it grants and its period ("" none).
 #derive(Eq, Debug)
 pub struct BillingPlanRow {
   key : String
   name : String
-  price : String
+  mode : String
+  currency : String
+  amount_minor : Int64
   credits : Int64
   period : String
+  package_code : String
+  package_version : String
 }
 
 ///|
-/// The workspace's balance and subscription.
+/// The workspace's balance and subscription as Usage & billing shows them (useUsageBillingCategory.tsx): the
+/// subscription's plan ("" none; `active` its catalog row where the summary names one) and status, its package, its
+/// renewal cancelled and when its period ends (ms, 0 unknown), a downgrade the renewal makes (the plan's name and when,
+/// ms); the balance (`credits`), the credits for sandboxes and storage and when they end (ms, 0 never), what is left of
+/// the active grants (percent, the credits they started with; None unknown), when the subscription's credits end (ms,
+/// 0 none), when bought credit packs end (`YYYY-MM-DD`), and the workspace's name.
 #derive(Eq, Debug)
 pub struct BillingView {
   plan : String
   status : String
   subscribed : Bool
+  active : Option[BillingPlanRow]
+  package_code : String
+  package_version : String
+  cancelled : Bool
+  period_end_ms : Int64
+  scheduled : Option[(String, Int64)]
   credits : Int64
   non_llm : Int64
+  non_llm_expires_ms : Int64
+  allowance : Option[(Int, Int64)]
+  sub_expires_ms : Int64
+  pack_expiries : Array[String]
   org : String
+}
+
+///|
+/// No subscription, nothing read of the balance: what a view is made from.
+pub let billing_view_none : BillingView = BillingView::{
+  plan: "",
+  status: "",
+  subscribed: false,
+  active: None,
+  package_code: "",
+  package_version: "",
+  cancelled: false,
+  period_end_ms: 0L,
+  scheduled: None,
+  credits: 0L,
+  non_llm: 0L,
+  non_llm_expires_ms: 0L,
+  allowance: None,
+  sub_expires_ms: 0L,
+  pack_expiries: [],
+  org: "",
+}
+
+///|
+/// A plan change quoted and waiting to be confirmed (`billingChangePreviewSchema`): the plan, its effect (upgrade,
+/// downgrade, keep_current), what is due now and in what currency, and when the next bill is (ms).
+#derive(Eq, Debug)
+pub struct PlanQuote {
+  plan : String
+  effect : String
+  amount_minor : Int64
+  currency : String
+  period_end_ms : Int64
 }
 
 ///|
@@ -51,6 +105,44 @@ pub struct LabelRow {
   description : String
   created_ms : Int64
   task_count : Option[Int]
+}
+
+///|
+/// An Agent's label proposal waiting in Settings › Labels (LabelProposalList.tsx): what it would do (`create`,
+/// `update`, `delete`, `apply`), the labels it names, its Task's title ("" none) and the Agent's summary.
+#derive(Eq, Debug)
+pub struct LabelProposalRow {
+  pub id : String
+  pub op : String
+  pub names : Array[String]
+  pub task_title : String
+  pub summary : String
+}
+
+///|
+/// A link pasted in Settings › Task requests › Enter invite (useTaskRequestsCategory.tsx `detail`): an invite
+/// (`invite`: the inviter's name, whether it is the person's own) or a chat account link (`link`: the chat app and the
+/// account's name); `ready` once its preview was read, `accepted` once taken.
+#derive(Eq, Debug)
+pub struct EnteredLink {
+  pub kind : String
+  pub ready : Bool
+  pub accepted : Bool
+  pub inviter : String
+  pub workspace : String
+  pub own : Bool
+  pub provider : String
+  pub account : String
+}
+
+///|
+/// A chat account linked to the person (Settings › Task requests › Linked accounts): its id, the chat app, and the
+/// name shown (the account's name, its email, else the chat app's).
+#derive(Eq, Debug)
+pub struct LinkedAccountRow {
+  pub id : String
+  pub provider : String
+  pub title : String
 }
 
 ///|
@@ -245,12 +337,125 @@ pub struct PersonRow {
 #derive(Eq, Debug)
 pub struct IncomingRequestRow {
   pub id : String
+  // The sender's User id ("" not said) and the request's Task once accepted (its id, "" none).
+  pub sender_id : String
+  pub task : String
   pub sender : String
   pub email : String
   pub title : String
   pub content : String
   pub status : String
   pub created_ms : Int64
+  // Why the owner declined it ("" none), and where a Comma for Teams request came from (None: a person's).
+  pub decline_reason : String
+  pub cft : Option[CftView]
+}
+
+///|
+/// Where a Comma for Teams request came from (`CftRequestSource`): its organization and Swarm ("" unknown), the chat
+/// its reply goes back to (provider, chat, thread) and the reply held for the owner's review.
+#derive(Eq, Debug)
+pub struct CftView {
+  pub org : String
+  pub swarm : String
+  pub destination : Option[(String, String, String)]
+  pub reply : Option[CftReplyView]
+}
+
+///|
+/// A Comma for Teams request's reply: its status (pending_review | publishing | published | published_confirmed |
+/// suppressed | publish_uncertain), its draft, what was published (None: nothing yet) and when (0: not).
+#derive(Eq, Debug)
+pub struct CftReplyView {
+  pub status : String
+  pub draft : String
+  pub published : Option[String]
+  pub published_ms : Int64
+}
+
+///|
+/// A request the person sent (`TaskRequestSent`): whom it went to, what came of it (pending | accepted | declined |
+/// withdrawn | expired), its Task's status and reply as the Task last reported them ("" none), and when it last
+/// changed.
+#derive(Eq, Debug)
+pub struct SentRequestRow {
+  pub id : String
+  // The recipient workspace owner's User id ("" not said).
+  pub to_id : String
+  pub to : String
+  pub email : String
+  pub title : String
+  pub content : String
+  pub status : String
+  pub decline_reason : String
+  pub task_status : String
+  pub reply : String
+  pub updated_ms : Int64
+}
+
+///|
+/// Where an accepted request's Task runs: where the workspace's default puts it, or in Comma's cloud on a model (a
+/// catalog model's id; "" Comma's built-in one).
+#derive(Eq, Debug)
+pub enum RequestPlace {
+  RequestDefault
+  RequestCloud(String)
+}
+
+///|
+/// What a Comma for Teams request's held reply is answered with: published (with the draft as edited; None as it
+/// stands), kept back, or a publish of unknown arrival confirmed.
+#derive(Eq, Debug)
+pub enum CftAnswer {
+  CftPublish(Option[String])
+  CftKeep
+  CftConfirm
+}
+
+///|
+/// A workspace whose invite the person accepted, where a request can go (`TaskRequestTarget`): its grant, its owner
+/// (User id and name as People says them), its name, what was sent through it today of its daily limit, and whether it
+/// takes no request now (`targetFull`: its daily or waiting limit reached).
+#derive(Eq, Debug)
+pub struct TargetRow {
+  pub grant : String
+  pub owner_id : String
+  pub owner : String
+  pub workspace : String
+  pub sent_today : Int
+  pub daily_limit : Int
+  pub full : Bool
+}
+
+///|
+/// A Task together another person hosts (`Collaboration`): its row, invited or active, title, Task (id, Group,
+/// workspace), host (User id, name, avatar_id), the User ids of its active people, its active/invited member people
+/// `(id, name, avatar_id)`, and when it was offered (ms).
+#derive(Eq, Debug)
+pub struct CollabRow {
+  pub id : String
+  pub invited : Bool
+  pub title : String
+  pub task : String
+  pub group : String
+  pub workspace : String
+  pub host : String
+  pub host_name : String
+  pub host_avatar : String
+  pub members : Array[String]
+  pub member_people : Array[(String, String, String)]
+  pub at_ms : Int64
+}
+
+///|
+/// Active subscription OAuth sign-in attempt (models.ts `SubscriptionSignIn`).
+#derive(Eq, Debug)
+pub struct SubscriptionSignInView {
+  pub id : String
+  pub url : String
+  pub mode : String
+  pub user_code : String
+  pub provider : String
 }
 
 ///|
@@ -260,15 +465,33 @@ pub struct SettingsFeed {
   sessions : Option[Array[DeviceSession]]
   sessions_failed : Bool
   deletion_sent : Bool
-  // The email change: 0 not begun, 1 the held address's code mailed, 2 the new address's code mailed, 3 changed.
+  // What stops the account's deletion ("" nothing, `subscription`, `sole_owner`) and the organizations it names.
+  deletion_block : String
+  deletion_orgs : Array[String]
+  // The email change (EmailChangeDialog.tsx): 0 intro, 1 the held address's code mailed, 2 that code typed (the new
+  // address asked), 3 the new address's code mailed, 4 changed; when an address waiting to be deleted frees (ms, 0).
   email_step : Int
+  email_pending_ms : Int64
+  // The profile's name as shown (the one being saved first; "" not read) and its avatar (`avatar_id`, "" none); a
+  // picture being sent, shown from its bytes meanwhile (its turn, its bytes).
+  profile_name : String
+  avatar_id : String
+  avatar_pending : Option[(Int, Bytes)]
+  // The accounts this device keeps signed in besides this one: (user id, email).
+  other_accounts : Array[(String, String)]
   billing : Option[BillingView]
   plans : Array[BillingPlanRow]
   billing_failed : String
   redeemed : Bool
+  quote : Option[PlanQuote]
+  // The app's channel (production, staging, development): where Comma for Teams is bought.
+  channel : String
   models : Option[ModelsView]
   models_failed : String
+  sign_in : Option[SubscriptionSignInView]
+  sign_in_error : String
   instructions : Option[String]
+  instructions_failed : Bool
   labels : Option[Array[LabelRow]]
   label_auto : Bool
   label_colors : Array[String]
@@ -285,12 +508,30 @@ pub struct SettingsFeed {
   voice_failed : Bool
   people : Option[Array[PersonRow]]
   people_failed : String
+  // The targets the person may ask; the Tasks together others host (None: not read).
+  targets : Array[TargetRow]
+  collabs : Option[Array[CollabRow]]
+  // Active grants accepted via an invite link (`joinedGrants`, TaskRequestInbox.tsx:90-98): (grant_id, person_id, name).
+  joined_grants : Option[Array[(String, String, String)]]
   condensed : Option[CondensedView]
   condensed_failed : Bool
   enrollment : Option[DeviceEnrollmentView]
   enrollment_failed : Bool
   incoming_requests : Option[Array[IncomingRequestRow]]
   incoming_requests_failed : Bool
+  // The workspace has more requests than were read; the requests the person sent (None: not read yet).
+  incoming_requests_more : Bool
+  incoming_page_gen : Int
+  sent_requests : Option[Array[SentRequestRow]]
+  // Settings › Labels' proposals waiting; Settings › Task requests: the invite made (its link, when it ends in ms, 0
+  // never said), the link pasted, the linked chat accounts, whether the person's own requests become Tasks at once,
+  // and the linked Comma for Teams organizations (id, name); None not read.
+  label_proposals : Array[LabelProposalRow]
+  invite : Option[(String, Int64)]
+  entered : Option[EnteredLink]
+  linked_accounts : Option[Array[LinkedAccountRow]]
+  own_auto : Option[Bool]
+  cft_links : Option[Array[(String, String)]]
   team : Bool
   // The changes in flight by key, and the one that failed last (key, code).
   busy : Array[String]
@@ -303,14 +544,26 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
   sessions: None,
   sessions_failed: false,
   deletion_sent: false,
+  deletion_block: "",
+  deletion_orgs: [],
   email_step: 0,
+  email_pending_ms: 0L,
+  profile_name: "",
+  avatar_id: "",
+  avatar_pending: None,
+  other_accounts: [],
   billing: None,
   plans: [],
   billing_failed: "",
   redeemed: false,
+  quote: None,
+  channel: "production",
   models: None,
   models_failed: "",
+  sign_in: None,
+  sign_in_error: "",
   instructions: None,
+  instructions_failed: false,
   labels: None,
   label_auto: false,
   label_colors: [],
@@ -327,12 +580,24 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
   voice_failed: false,
   people: None,
   people_failed: "",
+  targets: [],
+  collabs: None,
+  joined_grants: None,
   condensed: None,
   condensed_failed: false,
   enrollment: None,
   enrollment_failed: false,
   incoming_requests: None,
   incoming_requests_failed: false,
+  incoming_requests_more: false,
+  incoming_page_gen: 0,
+  sent_requests: None,
+  label_proposals: [],
+  invite: None,
+  entered: None,
+  linked_accounts: None,
+  own_auto: None,
+  cft_links: None,
   team: false,
   busy: [],
   failed: None,
@@ -350,18 +615,37 @@ pub enum SettingsCmd {
   DeleteAccount(String)
   SaveName(String)
   RequestEmailCode
-  // (the new address, the held address's code)
-  SendNewEmailCode(String, String)
+  // The held address's code typed (it goes with the new address); the new address; the new address's code.
+  EmailHeldCode(String)
+  SendNewEmailCode(String)
   ConfirmEmail(String)
+  // A flow's dialog opened again: it starts over (`email`, `deletion`).
+  ResetFlow(String)
+  // A picture for the avatar: its bytes, its type, its name.
+  UploadAvatar(Bytes, String, String)
+  // The accounts kept signed in on this device: another added, a kept one switched to or signed out (user id).
+  AddAccount
+  SwitchAccount(String)
+  SignOutAccount(String)
   // en | zh-CN
   SetLanguage(String)
   OpenBillingPortal
   Checkout(String)
   Redeem(String)
+  // The balance read again; a plan change quoted, dropped or confirmed; the renewal cancelled; the redeem's outcome
+  // put away (the next code typed).
+  RefreshBilling
+  PreviewChange(String)
+  DropPreview
+  ConfirmChange
+  CancelRenewal
+  ClearBillingNotice
   CreateLabel(String, String, String)
   UpdateLabel(String, String, String, String)
   DeleteLabel(String)
   SetLabelPolicy(Bool)
+  // A label proposal approved (true) or rejected.
+  ResolveLabelProposal(String, Bool)
   Unarchive(String)
   // A Task archived (the phone's Task menu).
   ArchiveTask(String)
@@ -392,6 +676,10 @@ pub enum SettingsCmd {
   ChangeProfile(String, String, String)
   DeleteProfile(String)
   CheckProfile(String)
+  // Subscription OAuth sign-in: begin (provider, account_id, version), complete (attempt_id, code), clear.
+  SignInBegin(String, String, String)
+  SignInComplete(String, String)
+  SignInClear
   SaveInstructions(String)
   SetRequestMode(String, Bool)
   RevokeGrant(String)
@@ -401,6 +689,26 @@ pub enum SettingsCmd {
   SendRequest(String, String, String)
   AcceptTaskRequest(String)
   DeclineTaskRequest(String, String)
+  // A request accepted as a Task that runs where chosen; the next page of requests; a held reply answered; a sent
+  // request withdrawn while it waits, or hidden once decided.
+  AcceptTaskRequestOn(String, RequestPlace)
+  MoreTaskRequests
+  ReplyCftRequest(String, CftAnswer)
+  WithdrawSentRequest(String)
+  HideSentRequest(String)
+  // A sound played by the host (`notification` or `request`: notificationSound.ts), and the system's settings of the
+  // app's notifications opened (Settings › Notifications).
+  PlaySound(String)
+  OpenNotificationSettings
+  // Settings › Task requests: an invite made; a pasted link previewed, accepted, or put away (the made invite with it);
+  // a chat account unlinked; the own requests' mode; a Comma for Teams organization unlinked.
+  CreateInvite
+  EnterInvite(String)
+  AcceptEntered
+  ClearInvite
+  Unlink(String)
+  SetOwnAuto(Bool)
+  UnlinkCft(String)
   SetPref(String, String)
   SetCondensedEnabled(Bool)
   AddCondensed(String)
@@ -408,7 +716,91 @@ pub enum SettingsCmd {
   RemoveCondensed(String)
   EnrollDevice
   ClearEnrollment
+  // Settings › Apps: an app's capabilities taken back (`grants: []`), and an app added from elsewhere removed.
+  RevokeAppGrants(String)
+  RemoveApp(String)
+  // Settings › Team Workspace (team-admin.ts `teamAdmin.*`): the organization's name, slug, default language (""
+  // none) and icon (the picture's bytes and type; None removed); its model policy (each part None kept, a default
+  // None Comma's built-in); an invitation (email, role "" the server's, Comma email "" none, cap credits -1 none);
+  // Team › MCP's servers read (`mcpServers.refresh`); the overview read again (Retry).
+  SaveTeamName(String)
+  SaveTeamSlug(String)
+  SaveTeamLocale(String)
+  SaveTeamIcon(Option[(Bytes, String)])
+  SaveTeamModels(Option[Array[TeamModelOption]], Option[Option[TeamModelOption]], Option[Option[TeamModelOption]])
+  InviteTeamMember(String, String, String, Int64)
+  ReadTeamMcp
+  RefreshTeam
+  RefreshTeamPlugins
 }
+
+///|
+/// Settings › Tailscale's node as the core read it (tailnet.ts `TailnetStatus`): its state (one of
+/// `disabled idle starting needs_login needs_approval running error`), the login link while it waits for a tailnet
+/// admin ("" none), the tailnet and node ("" unknown), its addresses, when its key ends (ISO 8601, "" never), the
+/// error's code ("" none) and the settings it runs with (tags, accept routes, the expected tailnet, "" none).
+#derive(Eq, Debug)
+pub struct TailnetNode {
+  pub enabled : Bool
+  pub state : String
+  pub login_url : String
+  pub tailnet : String
+  pub node_name : String
+  pub addresses : Array[String]
+  pub key_expiry : String
+  pub error_code : String
+  pub tags : Array[String]
+  pub accept_routes : Bool
+  pub expected : String
+}
+
+///|
+/// A device of the tailnet (tailnet.ts `peers`): its name, DNS name ("" none), addresses, system ("" unknown), whether
+/// it is online, and the subnets it routes.
+#derive(Eq, Debug)
+pub struct TailnetPeerRow {
+  pub name : String
+  pub dns_name : String
+  pub ips : Array[String]
+  pub os : String
+  pub online : Bool
+  pub routes : Array[String]
+}
+
+///|
+/// An app of the workspace as Settings › Apps lists it (useMiniAppsSettingsCategory.tsx): the capabilities granted
+/// to it, whether it was added from elsewhere (`installed`), and who made it.
+#derive(Eq, Debug)
+pub struct AppAccessRow {
+  pub id : String
+  pub name : String
+  pub grants : Array[String]
+  pub installed : Bool
+  pub author : String
+}
+
+///|
+/// Settings › Tailscale and Settings › Apps as the core read them: the node (None: not read), its devices, whether its
+/// read failed, whether a change is under way and whether the last one was refused; the workspace's apps (None: not read yet), whether their read failed,
+/// the apps whose change is under way, and how many changes asked here the server refused (each said once).
+#derive(Eq, Debug)
+pub struct SettingsNet {
+  pub tailnet : Option[TailnetNode]
+  pub peers : Array[TailnetPeerRow]
+  pub tailnet_failed : Bool
+  pub tailnet_busy : Bool
+  pub tailnet_refused : Bool
+  pub apps : Option[Array[AppAccessRow]]
+  pub apps_failed : Bool
+  pub apps_busy : Array[String]
+  pub apps_refusals : Int
+  // Settings › Team Workspace's organization as the core read it (team_settings.pion).
+  pub team_admin : TeamAdminView
+}
+
+///|
+/// Nothing read yet.
+pub let settings_net_empty : SettingsNet = SettingsNet::{ tailnet: None, peers: [], tailnet_failed: false, tailnet_busy: false, tailnet_refused: false, apps: None, apps_failed: false, apps_busy: [], apps_refusals: 0, team_admin: team_admin_none }
 
 ///|
 /// A dialog over Settings or People.
@@ -418,6 +810,8 @@ pub enum SettingsDialog {
   EditName
   ChangeEmail
   DeleteAccount
+  // The avatar's crop (AvatarCropDialog.tsx) over the picture picked: its name and bytes.
+  CropAvatar(String, Bytes)
   SystemPrompt
   AddProvider
   // A profile's page: its quota, turning it on or off, its name, its key, removing it.
@@ -429,9 +823,15 @@ pub enum SettingsDialog {
   VoiceCustom
   VoiceAddNumber(String)
   VoiceSetPin(String)
+  VoiceRemoveNumber(String)
   VoiceNewKey
+  VoiceDeleteKey(String, String)
   // People: a request to a person (their grant, their name).
   RequestTo(String, String)
+  // Settings › Keyboard shortcuts: a shortcut's keys being recorded (`app:<slug>`, `open_comma`, `quick_chat`), and
+  // the keys last pressed for it refused (`conflict`: another command has them).
+  Recording(String)
+  ShortcutError(String, String)
 }
 
 ///|
@@ -440,6 +840,10 @@ pub enum SettingsDialog {
 pub enum SettingsAction {
   // The host's read (whole).
   Loaded(SettingsFeed)
+  // Settings › Tailscale's and Settings › Apps' read (whole).
+  NetLoaded(SettingsNet)
+  // Settings › Team Workspace's organization as the core read it.
+  TeamAdminLoaded(TeamAdminView)
   // This device's preferences as kept (the host, at start).
   PrefsLoaded(Array[(String, String)])
   // The sidebar's search.
@@ -447,6 +851,10 @@ pub enum SettingsAction {
   Dialog(SettingsDialog)
   // A command for the host; a preference or a change the model shows at once.
   Do(SettingsCmd)
+  // A picture picked for the avatar (its name and bytes): cropped if it is one the server takes, else refused.
+  AvatarPicked(String, Bytes)
+  // The window came back in front (useUsageBillingCategory.tsx's `focus`): Usage & billing reads the balance again.
+  Refocused
 }
 
 ///|
@@ -471,6 +879,37 @@ pub fn AppModel::pref_on(self : AppModel, key : String, default : Bool) -> Bool 
 /// this device turned it on in Debug (`peopleEnabled`).
 pub fn AppModel::people_enabled(self : AppModel) -> Bool {
   self.settings_feed.get().team || self.pref_on("peopleEnabled", false)
+}
+
+///|
+/// This device's default Home view as it can be shown: People only where it is offered, else Home
+/// (AppSettingsRoute.tsx `app.default-home-view`).
+pub fn AppModel::home_view(self : AppModel) -> String {
+  let v = self.pref("defaultHomeView", "home")
+  if v == "people" && !self.people_enabled() {
+    "home"
+  } else if v == "inbox" && self.floating_layout_enabled() {
+    "home"
+  } else {
+    v
+  }
+}
+
+// (where signing in lands: the default Home view)
+fn AppModel::landing_route(self : AppModel) -> Route {
+  signals::untracked(fn() { home_view_route(self.home_view(), self.tasks_view.get()) })
+}
+
+// (signed in and not moved since: on to the default Home view)
+fn AppModel::land(self : AppModel) -> Unit {
+  if self.landing && signals::untracked(fn() { self.login.get() }) == LoginStage::SignedIn {
+    let want = self.landing_route()
+    if signals::untracked(fn() { self.route.get() }) != want {
+      self.route.set(want)
+      self.refold()
+      self.note_route()
+    }
+  }
 }
 
 ///|
@@ -535,9 +974,80 @@ pub fn AppModel::settings_failed_prefix(self : AppModel, prefix : String) -> Boo
 fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect] {
   let none : Array[Effect] = []
   match a {
+    SettingsAction::NetLoaded(fed) => {
+      let was = signals::untracked(fn() { self.settings_net.get() })
+      // (the organization is read on its own: kept as it is)
+      let n = SettingsNet::{ ..fed, team_admin: was.team_admin }
+      if was != n {
+        self.settings_net.set(n)
+      }
+      // (an app's revoke or removal the server refused: useMiniAppsSettingsCategory.tsx `failed`)
+      if n.apps_refusals > was.apps_refusals {
+        self.say("", said="settings_apps_failed", tone=NoticeTone::NoticeFailed)
+      }
+      none
+    }
+    SettingsAction::TeamAdminLoaded(t) => {
+      let was = signals::untracked(fn() { self.settings_net.get() })
+      if was.team_admin != t {
+        self.settings_net.set(SettingsNet::{ ..was, team_admin: t })
+      }
+      none
+    }
     SettingsAction::Loaded(f) => {
-      if signals::untracked(fn() { self.settings_feed.get() }) != f {
+      let was = signals::untracked(fn() { self.settings_feed.get() })
+      if was != f {
         self.settings_feed.set(f)
+      }
+      // (the system prompt's dialog closes once its save was taken; a refusal keeps it open with the text typed:
+      // RouterInstructionsDialog.tsx `finish`)
+      if was.busy.contains("instructions") && !f.busy.contains("instructions") && (match f.failed { Some((k, _)) => k != "instructions"; None => true }) {
+        if signals::untracked(fn() { self.settings_dialog.get() }) == SettingsDialog::SystemPrompt {
+          self.settings_dialog.set(SettingsDialog::NoDialog)
+        }
+      }
+      // Add provider profile dialog closes only when adding the API key or completing OAuth sign-in succeeds;
+      // on failure it stays open with the typed value and error preserved (P1-238, P1-116).
+      if was.busy.contains("model:profile") && !f.busy.contains("model:profile") && (match f.failed { Some((k, _)) => k != "model:profile"; None => true }) {
+        if signals::untracked(fn() { self.settings_dialog.get() }) == SettingsDialog::AddProvider {
+          self.settings_dialog.set(SettingsDialog::NoDialog)
+        }
+      }
+      if (was.busy.contains("model:signin") && !f.busy.contains("model:signin") || was.sign_in.is_some()) && f.sign_in.is_none() && f.sign_in_error == "" && (match f.failed { Some((k, _)) => k != "model:signin"; None => true }) {
+        if signals::untracked(fn() { self.settings_dialog.get() }) == SettingsDialog::AddProvider {
+          self.settings_dialog.set(SettingsDialog::NoDialog)
+        }
+      }
+      // Voice destructive confirmation dialogs close only when DELETE succeeds; failures stay inside the dialog (P1-074, P1-075).
+      match signals::untracked(fn() { self.settings_dialog.get() }) {
+        SettingsDialog::VoiceRemoveNumber(e164) => {
+          let bk = "voice:" + e164
+          if was.busy.contains(bk) && !f.busy.contains(bk) && (match f.failed { Some((k, _)) => k != bk; None => true }) {
+            self.settings_dialog.set(SettingsDialog::NoDialog)
+          }
+        }
+        SettingsDialog::VoiceDeleteKey(kid, _) => {
+          let bk = "voicekey:" + kid
+          if was.busy.contains(bk) && !f.busy.contains(bk) && (match f.failed { Some((k, _)) => k != bk; None => true }) {
+            self.settings_dialog.set(SettingsDialog::NoDialog)
+          }
+        }
+        _ => ()
+      }
+      // (the workspace's kind known or changed while People is the default Home view: there once it is offered, Home
+      // where it is not)
+      if was.team != f.team && self.pref("defaultHomeView", "home") == "people" {
+        match signals::untracked(fn() { self.route.get() }) {
+          Route::Home | Route::Place(Nav::People) => self.land()
+          _ => ()
+        }
+      }
+      // (a language the server refused: this device keeps its own, and says so (AppSettingsRoute.tsx `saveLocale`))
+      if was.failed != f.failed {
+        match f.failed {
+          Some(("profile:locale", _)) => self.say("", said="settings_profile_save_failed", tone=NoticeTone::NoticeFailed)
+          _ => ()
+        }
       }
       if f.team {
         match signals::untracked(fn() { self.settings.get() }) {
@@ -549,20 +1059,30 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
           None => ()
         }
       }
+      // (the own requests' mode refused: the switch went back, and that is said (useTaskRequestsCategory.tsx `run`))
+      if was.failed != f.failed {
+        match f.failed {
+          Some(("own", _)) => self.say("", said="task_requests_failed", tone=NoticeTone::NoticeFailed)
+          _ => ()
+        }
+      }
+      // (in-app arrival toasts + request sound, TaskRequestInbox.tsx `useRequestArrivalToasts`: incoming requests,
+      // sent-request results, and people joined via invite; first read raises nothing; single PlaySound avoids double-play)
+      let arrival = diff_request_arrivals(was, f, self.pref_on("requestSound", true), suppressed=self.ui.sent_backfill_suppressed)
+      self.ui.sent_backfill_suppressed = arrival.suppressed
+      for t in arrival.toasts {
+        self.say("", detail=t.detail, tone=NoticeTone::NoticeInfo, said=t.said, said_args=t.said_args, actions=t.actions, key=t.key)
+      }
+      if arrival.play_sound {
+        return [Effect::Settings(SettingsCmd::PlaySound("request"))]
+      }
       none
     }
     SettingsAction::PrefsLoaded(ps) => {
       self.prefs.set(ps)
       self.appearance_from_prefs(ps)
-      // (signed in before the preferences came, and not moved since: on to the default Home view)
-      if self.landing && signals::untracked(fn() { self.login.get() }) == LoginStage::SignedIn {
-        let want = home_view_route(self.pref("defaultHomeView", "home"), signals::untracked(fn() { self.tasks_view.get() }))
-        if signals::untracked(fn() { self.route.get() }) != want {
-          self.route.set(want)
-          self.refold()
-          self.note_route()
-        }
-      }
+      // (signed in before the preferences came)
+      self.land()
       none
     }
     SettingsAction::Search(q) => {
@@ -570,9 +1090,43 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
       none
     }
     SettingsAction::Dialog(d) => {
+      let prev = signals::untracked(fn() { self.settings_dialog.get() })
       self.settings_dialog.set(d)
-      none
+      // (EmailChangeDialog and AccountDeletionDialog are made as they open: each starts from its first step)
+      match d {
+        SettingsDialog::ChangeEmail => [Effect::Settings(SettingsCmd::ResetFlow("email"))]
+        SettingsDialog::DeleteAccount => [Effect::Settings(SettingsCmd::ResetFlow("deletion"))]
+        SettingsDialog::AddProvider => {
+          let fd = signals::untracked(fn() { self.settings_feed.get() })
+          match fd.failed {
+            Some(("model:profile", _)) => self.settings_feed.set(SettingsFeed::{ ..fd, failed: None })
+            _ => ()
+          }
+          none
+        }
+        SettingsDialog::NoDialog =>
+          match prev {
+            SettingsDialog::ManageProfile(_) | SettingsDialog::AddProvider => [Effect::Settings(SettingsCmd::SignInClear)]
+            _ => none
+          }
+        _ => none
+      }
     }
+    SettingsAction::AvatarPicked(name, bytes) =>
+      if avatar_accepted(name, bytes) {
+        self.avatar_refused.set(false)
+        self.settings_dialog.set(SettingsDialog::CropAvatar(name, bytes))
+        none
+      } else {
+        self.avatar_refused.set(true)
+        none
+      }
+    SettingsAction::Refocused =>
+      if signals::untracked(fn() { self.settings.get() }) == Some(SettingsTab::UsageBilling) {
+        [Effect::Settings(SettingsCmd::RefreshBilling)]
+      } else {
+        none
+      }
     SettingsAction::Do(c) => {
       let f = signals::untracked(fn() { self.settings_feed.get() })
       // (what the React pages show at once)
@@ -609,6 +1163,31 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
             Some(v) => self.settings_feed.set(SettingsFeed::{ ..f, voice: Some(VoiceView::{ ..v, keys: without_id(v.keys, fn(x : (String, String, String, Bool)) { x.0 != k }) }) })
             None => ()
           }
+        // Mark team admin writes busy immediately per field so repeat or concurrent saves never collide with another field or stale "ok".
+        SettingsCmd::SaveTeamName(_) => {
+          let net = signals::untracked(fn() { self.settings_net.get() })
+          self.settings_net.set(SettingsNet::{ ..net, team_admin: TeamAdminView::{ ..net.team_admin, writes: with_pref(net.team_admin.writes, "general:name", "busy") } })
+        }
+        SettingsCmd::SaveTeamSlug(_) => {
+          let net = signals::untracked(fn() { self.settings_net.get() })
+          self.settings_net.set(SettingsNet::{ ..net, team_admin: TeamAdminView::{ ..net.team_admin, writes: with_pref(net.team_admin.writes, "general:slug", "busy") } })
+        }
+        SettingsCmd::SaveTeamLocale(_) => {
+          let net = signals::untracked(fn() { self.settings_net.get() })
+          self.settings_net.set(SettingsNet::{ ..net, team_admin: TeamAdminView::{ ..net.team_admin, writes: with_pref(net.team_admin.writes, "general:locale", "busy") } })
+        }
+        SettingsCmd::SaveTeamIcon(_) => {
+          let net = signals::untracked(fn() { self.settings_net.get() })
+          self.settings_net.set(SettingsNet::{ ..net, team_admin: TeamAdminView::{ ..net.team_admin, writes: with_pref(net.team_admin.writes, "icon", "busy") } })
+        }
+        SettingsCmd::SaveTeamModels(_, _, _) => {
+          let net = signals::untracked(fn() { self.settings_net.get() })
+          self.settings_net.set(SettingsNet::{ ..net, team_admin: TeamAdminView::{ ..net.team_admin, writes: with_pref(net.team_admin.writes, "models", "busy") } })
+        }
+        SettingsCmd::InviteTeamMember(email, _, _, _) => {
+          let net = signals::untracked(fn() { self.settings_net.get() })
+          self.settings_net.set(SettingsNet::{ ..net, team_admin: TeamAdminView::{ ..net.team_admin, writes: with_pref(net.team_admin.writes, "invite:" + email.trim().to_string(), "busy") } })
+        }
         SettingsCmd::ClearVoiceCreatedKey =>
           match f.voice {
             Some(v) =>
@@ -625,8 +1204,10 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
               }
             None => ()
           }
-        // (a dialog that sent what it asked closes)
-        SettingsCmd::SaveName(_) | SettingsCmd::SaveInstructions(_) | SettingsCmd::AddProfile(_, _, _) | SettingsCmd::CreateLabel(_, _, _) | SettingsCmd::UpdateLabel(_, _, _, _) | SettingsCmd::SendRequest(_, _, _) =>
+        // (a picture sent: the crop closes, the row shows it at once)
+        SettingsCmd::UploadAvatar(_, _, _) => self.settings_dialog.set(SettingsDialog::NoDialog)
+        // (a dialog that sent what it asked closes; AddProfile waits for server settlement so errors stay visible)
+        SettingsCmd::SaveName(_) | SettingsCmd::CreateLabel(_, _, _) | SettingsCmd::UpdateLabel(_, _, _, _) | SettingsCmd::SendRequest(_, _, _) =>
           self.settings_dialog.set(SettingsDialog::NoDialog)
         SettingsCmd::ClearEnrollment =>
           if f.enrollment.is_some() || f.enrollment_failed {
@@ -997,4 +1578,250 @@ pub fn settings_search_context(it : SettingsItem, query : String) -> String {
     }
   }
   it.description
+}
+
+// --- Profile and Usage & billing helpers ------------------------------------------------------------------------------
+
+///|
+/// The largest picture picked for the avatar (avatarImage.ts:6 `maxAvatarSourceBytes`).
+pub let AVATAR_SOURCE_MAX : Int = 10485760
+
+///|
+/// The picture's kind by its first bytes: `image/jpeg`, `image/png`, `image/webp`, `image/gif`, "" another.
+pub fn image_kind(b : Bytes) -> String {
+  let at = fn(i : Int) -> Int { if i < b.length() { b[i].to_int() } else { -1 } }
+  if at(0) == 0xFF && at(1) == 0xD8 && at(2) == 0xFF {
+    "image/jpeg"
+  } else if at(0) == 0x89 && at(1) == 0x50 && at(2) == 0x4E && at(3) == 0x47 {
+    "image/png"
+  } else if at(0) == 0x52 && at(1) == 0x49 && at(2) == 0x46 && at(3) == 0x46 && at(8) == 0x57 && at(9) == 0x45 && at(10) == 0x42 && at(11) == 0x50 {
+    "image/webp"
+  } else if at(0) == 0x47 && at(1) == 0x49 && at(2) == 0x46 {
+    "image/gif"
+  } else {
+    ""
+  }
+}
+
+///|
+/// Whether a picked file can be an avatar (avatarImage.ts:29 `isAcceptedAvatarFile`): a JPEG, PNG, WebP or GIF, not
+/// empty, at most 10 MB.
+pub fn avatar_accepted(_name : String, b : Bytes) -> Bool {
+  b.length() > 0 && b.length() <= AVATAR_SOURCE_MAX && image_kind(b) != ""
+}
+
+///|
+/// A day with its year (`toLocaleDateString(locale, { year: "numeric", month: "short", day: "numeric" })`) on this
+/// machine's clock: "Dec 8, 2026", or in Chinese "2026年12月8日"; "" for 0.
+pub fn long_date(ms : Int64, zh : Bool) -> String {
+  if ms == 0L {
+    return ""
+  }
+  let local = local_ms(ms)
+  let (y, m, d) = civil(day_of(local))
+  if zh {
+    "\{y}年\{m}月\{d}日"
+  } else {
+    short_date(local) + ", \{y}"
+  }
+}
+
+///|
+/// A moment written in ISO 8601 (`2026-12-31T00:00:00Z`, `2026-12-31T08:00:00.123+08:00`, `2026-12-31`) as ms since
+/// the epoch; 0 when it is not one.
+pub fn iso_ms(s : String) -> Int64 {
+  let num = fn(from : Int, len : Int) -> Int64 {
+    if from + len > s.length() {
+      return -1L
+    }
+    let mut n = 0L
+    for i in from..<(from + len) {
+      let c = s.code_unit_at(i)
+      if c < 0x30 || c > 0x39 {
+        return -1L
+      }
+      n = n * 10L + (c - 0x30).to_int64()
+    }
+    n
+  }
+  let y = num(0, 4)
+  let mo = num(5, 2)
+  let d = num(8, 2)
+  if y < 0L || mo < 1L || mo > 12L || d < 1L || d > 31L || s.length() < 10 {
+    return 0L
+  }
+  let days = days_from_civil(y, mo.to_int(), d.to_int())
+  if s.length() < 16 {
+    return days * 86400000L
+  }
+  let h = num(11, 2)
+  let mi = num(14, 2)
+  let sec = if s.length() >= 19 { num(17, 2) } else { 0L }
+  if h < 0L || mi < 0L || sec < 0L {
+    return 0L
+  }
+  let mut ms = days * 86400000L + h * 3600000L + mi * 60000L + sec * 1000L
+  // (fraction digits skipped; then Z or an offset)
+  let mut i = 19
+  if i < s.length() && s.code_unit_at(i) == 0x2E {
+    i += 1
+    while i < s.length() && s.code_unit_at(i) >= 0x30 && s.code_unit_at(i) <= 0x39 {
+      i += 1
+    }
+  }
+  if i < s.length() {
+    let c = s.code_unit_at(i)
+    if c == 0x2B || c == 0x2D {
+      let oh = num(i + 1, 2)
+      let om = num(i + 4, 2)
+      if oh >= 0L && om >= 0L {
+        let off = oh * 3600000L + om * 60000L
+        ms = if c == 0x2B { ms - off } else { ms + off }
+      }
+    }
+  }
+  ms
+}
+
+///|
+/// A date as `formatDate(…, { dateStyle: "medium" })` writes it on this machine's clock: "Dec 31, 2026", or in
+/// Chinese "2026年12月31日"; "" for 0.
+pub fn medium_date(ms : Int64, zh : Bool) -> String {
+  if ms == 0L {
+    return ""
+  }
+  let (y, m, d) = civil(day_of(local_ms(ms)))
+  if zh {
+    "\{y}年\{m}月\{d}日"
+  } else {
+    let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    "\{names[m - 1]} \{d}, \{y}"
+  }
+}
+
+///|
+/// The last day of the UTC month of `ms`, as `YYYY-MM-DD` (useUsageBillingCategory.tsx `estimatedPackEnd`).
+pub fn month_end_utc(ms : Int64) -> String {
+  let (y, m, _) = civil(day_of(ms))
+  let (ny, nm) = if m == 12 { (y + 1L, 1L) } else { (y, (m + 1).to_int64()) }
+  let last = days_from_civil(ny, nm.to_int(), 1) - 1L
+  let (ly, lm, ld) = civil(last)
+  let two = fn(n : Int) -> String { if n < 10 { "0\{n}" } else { "\{n}" } }
+  "\{ly}-" + two(lm) + "-" + two(ld)
+}
+
+///|
+/// The app's shortcuts with this device's changes (Settings › Keyboard shortcuts, the window's keys).
+pub fn AppModel::shortcut_table(self : AppModel) -> Array[(Shortcut, Binding)] {
+  shortcut_bindings(self.pref(shortcuts_pref, ""), self.platform)
+}
+
+///|
+/// The global shortcut that brings Comma to the front (`openCommaShortcut`, an accelerator as `hostapi::hotkey_set`
+/// takes it), and Quick Chat's (`quickChatShortcut`: an accelerator, or `tap:<modifier>` a double tap of it; "" the
+/// platform's own double tap).
+pub let open_comma_pref : String = "openCommaShortcut"
+
+pub let quick_chat_pref : String = "quickChatShortcut"
+
+pub let open_comma_default : String = "Alt+,"
+
+///|
+/// A chord as an accelerator (`Ctrl+Alt+Shift+Cmd+<key>`).
+pub fn accel_of(k : KeyPress) -> String {
+  let parts : Array[String] = []
+  if k.control { parts.push("Ctrl") }
+  if k.alt { parts.push("Alt") }
+  if k.shift { parts.push("Shift") }
+  if k.meta { parts.push("Cmd") }
+  parts.push(code_cap(k.code))
+  parts.join("+")
+}
+
+///|
+/// An accelerator or a double tap's keycaps on `platform` (a double tap shows its modifier twice).
+pub fn accel_caps(accel : String, platform : Platform) -> Array[String] {
+  let mac = platform == Platform::MacOS
+  let modifier = fn(m : String) -> String {
+    if m == "Ctrl" || m == "control" { if mac { "⌃" } else { "Ctrl" } }
+    else if m == "Alt" || m == "alt" { if mac { "⌥" } else { "Alt" } }
+    else if m == "Shift" || m == "shift" { if mac { "⇧" } else { "Shift" } }
+    else if m == "Cmd" || m == "CmdOrCtrl" || m == "meta" { if mac { "⌘" } else if m == "CmdOrCtrl" { "Ctrl" } else if platform == Platform::Windows { "Win" } else { "Super" } }
+    else { m }
+  }
+  if accel.starts_with("tap:") {
+    let m = modifier(accel.slice(4, accel.length()).to_string())
+    return [m, m]
+  }
+  let out : Array[String] = []
+  for p in accel.split("+") {
+    let x = p.to_string()
+    if x != "" {
+      out.push(modifier(x))
+    }
+  }
+  out
+}
+
+///|
+/// Quick Chat's shortcut as kept, "" read as the platform's own double tap (⌘ on the Mac, Ctrl elsewhere).
+pub fn AppModel::quick_chat_shortcut(self : AppModel) -> String {
+  let saved = self.pref(quick_chat_pref, "")
+  if saved != "" { saved } else if self.platform == Platform::MacOS { "tap:meta" } else { "tap:control" }
+}
+
+///|
+/// A key pressed while a shortcut's keys are recorded (SettingsShortcut.tsx `onChange`): Escape stops; a chord (a
+/// letter, digit, `,`, `[` or `]` with ⌘, ⌃ or ⌥) another command does not take becomes the shortcut's keys, kept on
+/// this device; one taken says so under the row and the recording goes on.
+pub fn AppModel::record_key(self : AppModel, target : String, press : KeyPress) -> Array[Effect] {
+  let none : Array[Effect] = []
+  if press.code == "Escape" {
+    self.settings_dialog.set(SettingsDialog::NoDialog)
+    return none
+  }
+  if !bindable_code(press.code) || !(press.meta || press.control || press.alt) {
+    return none
+  }
+  let table = self.shortcut_table()
+  let chord = Binding::Chord(press)
+  let accel = accel_of(press)
+  let refuse = fn() { self.settings_dialog.set(SettingsDialog::ShortcutError(target, "conflict")); none }
+  if target.starts_with("app:") {
+    let slug = target.slice(4, target.length()).to_string()
+    for s in shortcuts() {
+      if s.slug() == slug {
+        // (taken by another shortcut, or by a global one: AppSettingsRoute.tsx `conflictsWithOpenComma`)
+        if binding_conflict(table, s, chord) != None || accel == self.pref(open_comma_pref, open_comma_default) || accel == self.quick_chat_shortcut() {
+          return refuse()
+        }
+        let next : Array[(Shortcut, Binding)] = []
+        for e in table {
+          next.push(if e.0 == s { (s, chord) } else { e })
+        }
+        self.settings_dialog.set(SettingsDialog::NoDialog)
+        return self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(shortcuts_pref, shortcuts_saved(next, self.platform))))
+      }
+    }
+    return none
+  }
+  // (a global shortcut: not one of the app's, nor the other global one)
+  let other = if target == "open_comma" { self.quick_chat_shortcut() } else { self.pref(open_comma_pref, open_comma_default) }
+  for e in table {
+    if bindings_conflict(e.1, chord) {
+      return refuse()
+    }
+  }
+  if accel == other {
+    return refuse()
+  }
+  self.settings_dialog.set(SettingsDialog::NoDialog)
+  self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(if target == "open_comma" { open_comma_pref } else { quick_chat_pref }, accel)))
+}
+
+///|
+/// The web app's address on the app's `channel` (comma_protocol config.pion `web_base_url`): where Settings › Task
+/// requests' Link an organization goes from the desktop (useTaskRequestsCategory.tsx, Electron).
+pub fn web_base_of(channel : String) -> String {
+  if channel == "staging" { "https://app-staging.comma.surf" } else if channel == "development" { "http://127.0.0.1:5173" } else { "https://app.comma.surf" }
 }

@@ -1,0 +1,121 @@
+// Attachment bounds and fitting against React's: `chatAttachmentUploadMaxBytes` (10,000,000, decimal),
+// `fitImageAttachment` (4096 px, 16,777,216 pixels, within the upload bound), and Electron's picker
+// (`routesByLocalPath`, `pickForChat`, `pickQuota`).
+
+import "pixels"
+
+// A `w` × `h` picture with detail everywhere (no encoder makes it small), opaque unless `alpha`.
+fn picture(w : Int, h : Int, alpha : Bool) -> FixedArray[Byte] {
+  let px = FixedArray::make(w * h * 4, 0.to_byte())
+  for y in 0..<h {
+    for x in 0..<w {
+      let noise = (x * 13 + y * 7 + x * y % 17) % 16
+      let i = (y * w + x) * 4
+      px[i] = ((x * 7 + noise) % 256).to_byte()
+      px[i + 1] = ((y * 5 + noise * 3) % 256).to_byte()
+      px[i + 2] = ((x + y + noise * 5) % 256).to_byte()
+      px[i + 3] = (if alpha { (x + y) % 256 } else { 255 }).to_byte()
+    }
+  }
+  px
+}
+
+fn size_of_jpeg(b : Bytes) -> (Int, Int) {
+  match pixels::decode_jpeg(b) {
+    Some((w, h, _)) => (w, h)
+    None => (0, 0)
+  }
+}
+
+test "attachments: an upload's bound is 10,000,000 bytes, decimal" {
+  debug_assert(ATTACH_FILE_MAX == 10000000, "10,000,000")
+  let a = admit_files(0, [("report.bin", Bytes::new(10200000)), ("edge.bin", Bytes::new(10000001)), ("exact.bin", Bytes::new(10000000))])
+  debug_assert(a.refused.contains(Refusal::TooLarge("report.bin", 10200000)), "10,200,000 bytes are too large")
+  debug_assert(a.refused.contains(Refusal::TooLarge("edge.bin", 10000001)), "one byte past is too large (it was taken under 10 MiB)")
+  debug_assert(a.taken.length() == 1 && a.taken[0].0 == "exact.bin", "exactly 10,000,000 is taken")
+}
+
+test "attachments: a picture past 4096 px and 10,000,000 bytes is scaled and encoded to fit, then taken" {
+  let w = 4800
+  let h = 1200
+  let png = pixels::png(w, h, picture(w, h, false))
+  debug_assert(png.length() > ATTACH_FILE_MAX, "the picture is over the bound: " + png.length().to_string())
+  let a = admit_files(0, [("screenshot.png", png)])
+  debug_assert(a.refused.length() == 0 && a.taken.length() == 1, "taken")
+  let (name, bytes) = a.taken[0]
+  let (fw, fh) = size_of_jpeg(bytes)
+  debug_assert(name == "screenshot.jpg", "a JPEG now: " + name)
+  debug_assert(bytes.length() <= ATTACH_FILE_MAX, "within 10,000,000 bytes: " + bytes.length().to_string())
+  debug_assert(fw == 4096 && fh == 1024, "4096 on its longest edge, its shape kept: " + fw.to_string() + "x" + fh.to_string())
+}
+
+test "attachments: a picture within 4096 px but over 10,000,000 bytes keeps its size and is re-encoded" {
+  let w = 1800
+  let h = 1500
+  let png = pixels::png(w, h, picture(w, h, true))
+  debug_assert(png.length() > ATTACH_FILE_MAX, "over the bound")
+  let (name, bytes) = fit_image("photo.png", png)
+  let (fw, fh) = size_of_jpeg(bytes)
+  debug_assert(name == "photo.jpg" && bytes.length() <= ATTACH_FILE_MAX && fw == 1800 && fh == 1500, name + " " + bytes.length().to_string() + " " + fw.to_string() + "x" + fh.to_string())
+}
+
+test "attachments: a picture within the bounds, a GIF and any other file stay as they are" {
+  let small = pixels::png(40, 30, picture(40, 30, false))
+  debug_assert(fit_image("small.png", small) == ("small.png", small), "within the bounds")
+  let gif = Bytes::new(ATTACH_FILE_MAX + 1)
+  debug_assert(fit_image("anim.gif", gif).1.length() == ATTACH_FILE_MAX + 1, "a GIF is not redrawn")
+  debug_assert(fit_image("broken.png", Bytes::new(ATTACH_FILE_MAX + 5)).1.length() == ATTACH_FILE_MAX + 5, "what does not decode stays")
+  debug_assert(fit_image("data.bin", Bytes::new(12)).0 == "data.bin", "not a picture")
+}
+
+test "attachments: what a pick names by its path, as Electron's picker routes it" {
+  let mb = 1000000L
+  debug_assert(routes_by_local_path("backup.zip", 200L * mb, LocalPathMode::PathsRouted), "an archive at any size")
+  debug_assert(routes_by_local_path("Installer.DMG", 3L, LocalPathMode::PathsRouted), "a disk image, any case")
+  debug_assert(routes_by_local_path("logs.tar.gz", 3L, LocalPathMode::PathsRouted), "a tarball")
+  debug_assert(routes_by_local_path("notes.txt", 20L * mb, LocalPathMode::PathsRouted), "past the upload bound")
+  debug_assert(routes_by_local_path("table.parquet", 3L, LocalPathMode::PathsRouted), "a type the server does not take")
+  debug_assert(!routes_by_local_path("notes.txt", 3L, LocalPathMode::PathsRouted), "a small text file uploads")
+  debug_assert(!routes_by_local_path("backup.zip", 200L * mb, LocalPathMode::PathsNone), "never without a path mode")
+  debug_assert(routes_by_local_path("notes.txt", 3L, LocalPathMode::PathsAllNonImages), "every one on this computer's Task")
+}
+
+fn file(name : String, size : Int64) -> PickedPath {
+  PickedPath::{ name, path: "/Users/lin/Downloads/" + name, size, folder: false, readable: true }
+}
+
+test "attachments: a pick takes 50 local files and 8 pictures; a 200 MB archive goes by its path" {
+  let quota = match pick_quota(0, 0, 0L) {
+    Some(q) => q
+    None => {
+      debug_assert(false, "room")
+      return
+    }
+  }
+  let twenty : Array[PickedPath] = []
+  for i in 0..<20 {
+    twenty.push(file("f" + i.to_string() + ".txt", 100L))
+  }
+  let a = admit_pick(quota, LocalPathMode::PathsNone, twenty)
+  debug_assert(a.items.length() == 20 && a.refused.length() == 0, "20 small files all taken")
+  let pics : Array[PickedPath] = []
+  for i in 0..<9 {
+    pics.push(file("p" + i.to_string() + ".png", 100L))
+  }
+  let b = admit_pick(quota, LocalPathMode::PathsRouted, pics)
+  debug_assert(b.items.length() == 8 && b.refused == [PickRefusal::PickTooMany("p8.png")], "8 pictures upload, the 9th is refused")
+  let zip = file("backup.zip", 200000000L)
+  let c = admit_pick(quota, LocalPathMode::PathsRouted, [zip])
+  debug_assert(c.items == [PickItem::PickLocalPath("backup.zip", "/Users/lin/Downloads/backup.zip", 200000000L)], "named by its path")
+  let d = admit_pick(quota, LocalPathMode::PathsNone, [zip])
+  debug_assert(d.items == [PickItem::PickLocalFile("backup.zip", 200000000L)], "without a path mode: kept and uploaded in parts")
+  let e = admit_pick(quota, LocalPathMode::PathsRouted, [file("big.bin", 700000000L), zip, file("bigger.bin", 700000000L), file("after.bin", 10L)])
+  debug_assert(e.items == [PickItem::PickLocalPath("big.bin", "/Users/lin/Downloads/big.bin", 700000000L), PickItem::PickLocalPath("backup.zip", "/Users/lin/Downloads/backup.zip", 200000000L), PickItem::PickLocalPath("bigger.bin", "/Users/lin/Downloads/bigger.bin", 700000000L), PickItem::PickLocalPath("after.bin", "/Users/lin/Downloads/after.bin", 10L)], "by their path, no 1 GiB bound applies")
+  let f = admit_pick(quota, LocalPathMode::PathsNone, [file("a.txt", 700000000L), file("b.txt", 700000000L), file("c.txt", 10L)])
+  debug_assert(f.items.length() == 0 && f.refused == [PickRefusal::PickTooLarge("b.txt"), PickRefusal::PickTooLarge("c.txt")], "past 1 GiB kept, the pick's kept files are let go")
+  debug_assert(pick_quota(8, 50, 0L) is None, "a full draft has no room")
+  match pick_quota(3, 10, 1000L) {
+    Some(q) => debug_assert(q.max_files == 40 && q.max_upload_files == 5 && q.max_total_size == LOCAL_FILES_TOTAL_MAX - 1000L, "the room left")
+    None => debug_assert(false, "room left")
+  }
+}

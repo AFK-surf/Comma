@@ -54,12 +54,38 @@ defmodule SalixIM.LarkSocket.CatchUp do
   end
 
   defp do_run(connect, since_ms, handler, opts) do
+    connect = ensure_tenant_key(connect)
+
     {count, failed} =
       connect
       |> chats()
       |> Enum.reduce({0, []}, fn chat, acc -> chat(connect, chat, since_ms, handler, acc) end)
 
     retry(connect, Enum.reverse(failed), handler, @retry_delays_ms, count, opts)
+  end
+
+  # Legacy connects created before `tenant_key` persistence lack it in storage;
+  # resolve it once per catch-up pass so `LarkSuiteInboundGate` can enforce
+  # `deny_external` accurately without dropping internal missed messages.
+  defp ensure_tenant_key(connect) do
+    if text(connect["tenant_key"]) != "" do
+      connect
+    else
+      case api(connect).get(connect, "/tenant/v2/tenant/query") do
+        {:ok, %{"tenant" => %{"tenant_key" => tenant_key}}} when is_binary(tenant_key) ->
+          case String.trim(tenant_key) do
+            "" ->
+              connect
+
+            tk ->
+              _ = ProviderConnects.note_lark_suite_tenant_key(connect, tk)
+              Map.put(connect, "tenant_key", tk)
+          end
+
+        _ ->
+          connect
+      end
+    end
   end
 
   defp retry(_connect, [], _handler, _delays, count, _opts), do: count

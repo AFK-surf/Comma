@@ -1,0 +1,539 @@
+// Home and its To decide deck held to HomeFirstPrinciples.tsx, HomeTaskReviewPreview.tsx, ChatTaskDock.tsx,
+// RouteScreens.tsx, reviewSnooze.ts, RoutinesCleared.tsx and home-desk.css: the cards and their buttons lit under the
+// pointer over 150ms (the card's lift eased, not stepped); a Task card's result read for the first eight cards, asked
+// for past them, with its skeleton, empty note and Retry; files held over Router Chat lighting its composer; only
+// `text-list@1` cards on the deck; the dock's `N running` only the Tasks Router Chat made; the Router chat's resolution
+// said with Retry and the words given back; the snooze times on this machine's clock, its offset that day, each at its
+// row's end; a card leaving as a fading copy while those under it glide, and the cleared note celebrating once.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (Tasks waiting for review are no part of Home's deck, which carries the briefing's rows alone (RouteScreens.tsx:
+// they wait in Router Chat's dock): their card, `deck_task_card`, drawn here in a column of its own right of the deck
+// (from x 800), the first eight reading their result at once as the deck read them, beside the deck itself)
+fn task_cards_page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0, dark~ : Bool = false) -> ui::Tester {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(dark))
+  ui::set_pointing(None)
+  let open_task = fn(id : String) {
+    m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some(id))))
+  }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    follow_device_prefs(root, m)
+    let layer = own_layer(root, None)
+    let f = Frame::{ layer, model: m }
+    let _ = root.box(fn(row : view::View) -> Unit {
+      let _ = row.fill().row(view::Live::Is(true))
+      let _ = deck_node(row, f, fn() { 560.0 }, open_task~)
+      let _ = row.box(fn(g : view::View) -> Unit { let _ = g.width(view::Live::Is(Some(240.0))).shrink(view::Live::Is(0.0)) })
+      let _ = row.box(fn(side : view::View) -> Unit {
+        let _ = side.width(view::Live::Is(Some(560.0))).shrink(view::Live::Is(0.0))
+        let _ = comma_ui::scroll_area_node(side, fn(col : view::View) {
+          let _ = col.gap(view::Live::Is(comma_tokens::space_2xl))
+          col.each(fn() { m.review_tasks() }, fn(tk : comma_app_state::TaskItem) { tk.id }, fn(r : view::View, item : signals::Signal[comma_app_state::TaskItem]) {
+            r.switch_by(fn() { item.get() }, fn(c : view::View, tk : comma_app_state::TaskItem) -> Unit {
+              let mut idx = 0
+              for rt in signals::untracked(fn() { m.review_tasks() }) {
+                if rt.id == tk.id {
+                  break
+                }
+                idx += 1
+              }
+              let _ = deck_task_card(c, f, tk, open_task~, eager=idx < 8)
+            })
+          })
+        })
+      })
+    })
+  }, w~, h~, dark~, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(600.0)
+  t
+}
+
+fn hd_page(m : comma_app_state::AppModel) -> ui::Tester {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  router_in_home(m)
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(600.0)
+  t
+}
+
+fn hd_words(t : ui::Tester) -> Array[String] {
+  let out : Array[String] = []
+  for d in t.drawn() {
+    if d.words != "" && d.alpha > 0.5 {
+      out.push(d.words)
+    }
+  }
+  out
+}
+
+fn hd_shows(t : ui::Tester, w : String) -> Bool {
+  hd_words(t).contains(w)
+}
+
+// (the words `w` as drawn: where, how opaque; None not drawn)
+fn hd_drawn(t : ui::Tester, w : String, deck~ : Bool = false) -> Option[view::Drawn] {
+  for d in t.drawn() {
+    if d.words == w && (!deck || d.x > 800.0) {
+      return Some(d)
+    }
+  }
+  None
+}
+
+fn hd_rect(t : ui::Tester, label : String) -> (Double, Double, Double, Double) {
+  match t.query(view::Role::Button, label~) {
+    Some(n) => n.rect
+    None => {
+      debug_assert(false, "no button " + label + ": " + hd_words(t).join(" | "))
+      (0.0, 0.0, 0.0, 0.0)
+    }
+  }
+}
+
+fn hd_press(t : ui::Tester, label : String) -> Unit {
+  let (x, y, w, h) = hd_rect(t, label)
+  t.tap(x + w / 2.0, y + h / 2.0)
+  t.run_shown(300.0)
+}
+
+// (the grounds drawn within `r`)
+fn hd_grounds_in(t : ui::Tester, r : (Double, Double, Double, Double)) -> Array[Int64] {
+  let (x, y, w, h) = r
+  let out : Array[Int64] = []
+  for d in t.drawn() {
+    if d.w > 0.0 && d.x >= x - 1.0 && d.y >= y - 1.0 && d.x + d.w <= x + w + 1.0 && d.y + d.h <= y + h + 1.0 {
+      out.push(d.ground)
+    }
+  }
+  out
+}
+
+fn hd_task(id : String, title : String, state : comma_app_state::TaskState, report~ : String = "") -> comma_app_state::TaskItem {
+  comma_app_state::TaskItem::{ id, title, state, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 1000L, report }
+}
+
+fn hd_row(id : String, title : String, url : String) -> comma_app_state::RoutineItem {
+  comma_app_state::RoutineItem::{
+    id,
+    title,
+    text: title,
+    action: Some(comma_app_state::RoutineAction::{ kind: "send_to_comma", label: "Reply", prompt: title, href: "" }),
+    source_id: "src-" + id,
+    source_url: url,
+    image_url: "",
+    detail: comma_app_state::RoutineDetail::{ ..comma_app_state::routine_detail_none, app_id: "gmail", source_name: "Gmail", link_href: url, quote: title + "\nDana: can you take a look?" },
+  }
+}
+
+fn hd_feed(cards : Array[comma_app_state::RoutineCard]) -> comma_app_state::RoutinesFeed {
+  comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w", state: "fresh", cards }
+}
+
+fn hd_card(id : String, template : String, items : Array[comma_app_state::RoutineItem], fallback~ : String = "") -> comma_app_state::RoutineCard {
+  comma_app_state::RoutineCard::{ id, title: "Today", template, fallback_text: fallback, items }
+}
+
+// --- P1-051: hover ------------------------------------------------------------------------------------------------
+
+test "home deck: each button and the card light under the pointer to React's tokens over 150ms, and let go as long" {
+  let mut long = "The migration moved every table to the new cluster."
+  for _i in 0..<8 {
+    long = long + " It kept the indexes and the replicas in step."
+  }
+  let m = comma_app_state::AppModel::new(tasks=[hd_task("t-hover", "Approve the migration", comma_app_state::TaskState::NeedsReview, report=long)])
+  let t = task_cards_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c1", "text-list@1", [hd_row("r-1", "Reply to Dana", "https://mail.google.com/mail/u/0/#inbox/m1")])])))
+  t.run_shown(400.0)
+  let c = comma_ui::colors()
+  let away = fn() {
+    t.move_to(2.0, 890.0)
+    t.run_shown(160.0)
+  }
+  // (a ground the button wears only under the pointer: on after 150ms, gone 150ms after it leaves)
+  let lights = fn(label : String, ground : Int64) {
+    away()
+    let r = hd_rect(t, label)
+    debug_assert(!hd_grounds_in(t, r).contains(ground), label + ": unlit at rest")
+    let (x, y, w, h) = r
+    t.move_to(x + w / 2.0, y + h / 2.0)
+    t.run_shown(160.0)
+    debug_assert(hd_grounds_in(t, r).contains(ground), label + ": lit to \{ground} after 150ms")
+    away()
+    debug_assert(!hd_grounds_in(t, r).contains(ground), label + ": back 150ms after the pointer left")
+  }
+  lights(msg("home_review_action_approve_task"), c.bg_secondary_hover)
+  lights(msg("home_review_snooze"), c.bg_secondary_hover)
+  lights(msg("home_review_refresh_briefing"), c.bg_secondary_hover)
+  lights(msg("home_review_show_more"), c.sidebar_bg_item)
+  lights(en_zh("Mark as done", "标记已处理"), c.bg_secondary_hover)
+  // (words alone: Details and the source's name go to text-primary)
+  let inks = fn(label : String, words : String) {
+    away()
+    let (x, y, w, h) = hd_rect(t, label)
+    debug_assert(match hd_drawn(t, words) { Some(d) => d.ink != c.text_primary; None => false }, words + ": quiet at rest")
+    t.move_to(x + w / 2.0, y + h / 2.0)
+    t.run_shown(160.0)
+    debug_assert(match hd_drawn(t, words) { Some(d) => d.ink == c.text_primary; None => false }, words + ": text-primary under the pointer")
+  }
+  inks(msg("home_review_task_details"), msg("home_review_task_details"))
+  inks(en_zh("Open in Gmail", "在 Gmail 中打开"), "Gmail")
+  // (the card itself: shadow-xs lifting to shadow-sm over 150ms, eased: not there in a step; the deepest of its layers
+  // read (xs 0x0D, sm's second 0x1A, all of them #101828))
+  let sm_second = comma_tokens::shadow_sm()[1].color
+  let xs_alpha = comma_tokens::shadow_xs()[0].color & 0xFFL
+  let lifted = fn() {
+    let (_x, ty, _w, _h) = match hd_drawn(t, "Approve the migration", deck=true) { Some(d) => (d.x, d.y, d.w, d.h); None => (0.0, 0.0, 0.0, 0.0) }
+    let mut best = 0L
+    for s in t.drawn_shadows() {
+      let (_sx, sy, sw, _sh, _r, _b, col) = s
+      if sw > 300.0 && sy < ty && sy > ty - 60.0 && (col & 0xFFFFFF00L) == (sm_second & 0xFFFFFF00L) && (col & 0xFFL) > best {
+        best = col & 0xFFL
+      }
+    }
+    best
+  }
+  away()
+  debug_assert(lifted() == xs_alpha, "the card at rest wears shadow-xs: \{lifted()}")
+  let (bx, by) = match hd_drawn(t, "Approve the migration", deck=true) { Some(d) => (d.x + d.w / 2.0, d.y + d.h / 2.0); None => (0.0, 0.0) }
+  t.move_to(bx, by)
+  t.run_shown(30.0)
+  let early = lifted()
+  t.run_shown(140.0)
+  let full = lifted()
+  debug_assert(full == (sm_second & 0xFFL), "lifted to shadow-sm after 150ms: \{full}")
+  debug_assert(early < full, "not in one step: \{early} at 30ms of \{full}")
+  away()
+  debug_assert(lifted() == xs_alpha, "back to shadow-xs as the pointer leaves: \{lifted()}")
+  t.dispose()
+}
+
+// --- P1-226: a Task's result ---------------------------------------------------------------------------------------
+
+test "home deck: a Task card with no report reads its result (the first eight at once, past them on Show result): skeleton, the Worker's words, the empty note, Retry" {
+  let tasks : Array[comma_app_state::TaskItem] = []
+  for i in 0..<9 {
+    tasks.push(hd_task("t-\{i}", "Task \{i}", comma_app_state::TaskState::NeedsReview))
+  }
+  let m = comma_app_state::AppModel::new(tasks~)
+  let fx = effects_of(m)
+  let t = task_cards_page(m)
+  let asked = fn(id : String) { fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadTaskPreview(id))) }
+  for i in 0..<8 {
+    debug_assert(asked("t-\{i}"), "card \{i} read as it shows")
+  }
+  debug_assert(!asked("t-8"), "the ninth waits for the reader")
+  let feed = fn(rows : Array[(String, comma_app_state::TaskPreviewState)]) {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviews(rows))))
+    t.run_shown(50.0)
+  }
+  feed([("t-0", comma_app_state::TaskPreviewState::PreviewLoading)])
+  debug_assert(t.query(view::Role::Status, label=msg("home_review_task_result_loading")) is Some(_), "its skeleton while it reads")
+  feed([("t-0", comma_app_state::TaskPreviewState::PreviewReady("已完成迁移")), ("t-1", comma_app_state::TaskPreviewState::PreviewReady("")), ("t-2", comma_app_state::TaskPreviewState::PreviewFailed)])
+  t.run_shown(200.0)
+  debug_assert(hd_shows(t, "已完成迁移"), "the Worker's words: " + hd_words(t).join(" | "))
+  debug_assert(hd_shows(t, msg("home_review_task_result_empty")) && t.all(view::Role::Button, label=msg("home_review_task_open_conversation")).length() >= 2, "no reply: the empty note and Open conversation")
+  debug_assert(hd_shows(t, msg("home_review_task_result_failed")), "a failed read said")
+  let before = fx.length()
+  hd_press(t, msg("common_retry"))
+  let mut again = false
+  for i, e in fx {
+    if i >= before && e == comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadTaskPreview("t-2")) {
+      again = true
+    }
+  }
+  debug_assert(again, "Retry reads it again")
+  t.scroll_all_to_end()
+  t.run_shown(200.0)
+  hd_press(t, msg("home_review_task_result_show"))
+  debug_assert(asked("t-8"), "Show result asks for the ninth")
+  t.dispose()
+}
+
+// --- P2-112: files held over Router Chat ---------------------------------------------------------------------------
+
+test "home: files held over Router Chat light its composer (138 tall, the dashed brand frame inset md, Drop anything here); over the deck it rests; taken away it rests at once" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = hd_page(m)
+  let c = comma_ui::colors()
+  let field = t.get(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  let (fx0, fy0, fw0, fh0) = field.rect
+  let shell = fn() -> Option[view::Drawn] {
+    for d in t.drawn() {
+      if d.ground == c.ai_input_panel_bg_input && d.alpha > 0.5 && d.h >= 138.0 && d.y < fy0 + fh0 && d.y + d.h > fy0 {
+        return Some(d)
+      }
+    }
+    None
+  }
+  let frame = fn() -> Option[view::Drawn] {
+    for d in t.drawn() {
+      if d.edge.1 == c.border_brand && d.alpha > 0.5 {
+        return Some(d)
+      }
+    }
+    None
+  }
+  // (the window's drop host says where files are held: comma_host drops.pion)
+  let hold = fn(at : Option[(Double, Double)]) { m.act(comma_app_state::AppAction::FilesHeld(at)) }
+  debug_assert(shell() is None && !hd_shows(t, msg("ui_ai_drop_anything_here")), "at rest")
+  hold(Some((fx0 + fw0 / 2.0, fy0 - 200.0)))
+  t.run_shown(250.0)
+  debug_assert(hd_shows(t, msg("ui_ai_drop_anything_here")), "Drop anything here: " + hd_words(t).join(" | "))
+  match (shell(), frame()) {
+    (Some(s), Some(f)) => {
+      debug_assert(s.h >= 138.0, "the composer at least 138 tall: \{s.h}")
+      debug_assert((f.x - s.x - comma_tokens::space_md).abs() < 1.0 && (s.y + s.h - (f.y + f.h) - comma_tokens::space_md).abs() < 1.0, "the dashed frame `inset-md`: \{f.x - s.x}, \{s.y + s.h - (f.y + f.h)}")
+    }
+    _ => debug_assert(false, "the lit composer and its dashed brand frame")
+  }
+  hold(None)
+  t.run_shown(100.0)
+  debug_assert(shell() is None && !hd_shows(t, msg("ui_ai_drop_anything_here")), "taken away: at rest within 100ms")
+  // (held over the deck: Router Chat's composer is not where they go)
+  hold(Some((1300.0, 300.0)))
+  t.run_shown(250.0)
+  debug_assert(shell() is None && !hd_shows(t, msg("ui_ai_drop_anything_here")), "over the deck: at rest")
+  t.dispose()
+}
+
+// --- P2-200: only text-list cards decide -----------------------------------------------------------------------------
+
+test "to decide: a media-list card, or one of a template the app does not draw, makes no card; a text-list's rows do" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = hd_page(m)
+  let media = comma_app_state::RoutineItem::{ ..hd_row("p-1", "Poster one", "https://example.com/p1"), image_url: "https://cdn.example.com/p1.png" }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([
+    hd_card("c-m", "media-list@1", [media]),
+    hd_card("c-x", "chart@2", [], fallback="3 launches shipped this week."),
+    hd_card("c-t", "text-list@1", [hd_row("r-t", "Reply to Dana", "https://mail.google.com/mail/u/0/#inbox/m1")]),
+  ])))
+  t.run_shown(400.0)
+  debug_assert(deck_routines(m).length() == 1 && hd_shows(t, "Reply to Dana"), "the text-list row")
+  debug_assert(!hd_shows(t, "Poster one") && !hd_shows(t, "3 launches shipped this week.") && t.query(view::Role::Image, label="Poster one") is None, "nothing of the others: " + hd_words(t).join(" | "))
+  debug_assert(hd_shows(t, "1"), "the count is the text-list's")
+  // (only those: the deck is cleared, never an empty card)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c-m", "media-list@1", [media])])))
+  t.run_shown(400.0)
+  debug_assert(deck_routines(m).length() == 0 && hd_shows(t, msg("home_deck_cleared_title")), "cleared")
+  t.dispose()
+}
+
+// --- P2-302: the dock's N running ----------------------------------------------------------------------------------
+
+test "home: the dock's N running counts the Tasks Router Chat made, not the workspace's; its focus bar keeps every review" {
+  let m = comma_app_state::AppModel::new(tasks=[
+    hd_task("t-made", "Migrate billing", comma_app_state::TaskState::InProgress),
+    hd_task("t-other", "Index the docs", comma_app_state::TaskState::InProgress),
+    hd_task("t-loop", "Sync the CRM", comma_app_state::TaskState::Loops),
+    hd_task("r-1", "Review the copy", comma_app_state::TaskState::NeedsReview),
+    hd_task("r-2", "Review the plan", comma_app_state::TaskState::NeedsReview),
+  ])
+  let t = hd_page(m)
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [
+    comma_app_state::Message::{ id: "m-1", from: "", at_ms: comma_app_state::fixture_now_ms - 5000L, parts: [comma_app_state::Part::Said("Migrate billing please")] },
+    comma_app_state::Message::{ id: "m-2", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 4000L, parts: [comma_app_state::Part::Markdown("Started."), comma_app_state::Part::TaskCard("t-made")] },
+  ]))
+  t.run_shown(400.0)
+  let one = match comma_i18n::key_named("chat_dock_active_count") {
+    Some(k) => comma_i18n::plural(comma_i18n::Locale::En, k, 1, [("count", "1"), ("formattedCount", "1")])
+    None => "1 running"
+  }
+  debug_assert(t.query(view::Role::Button, label=one) is Some(_), "1 running: " + hd_words(t).join(" | "))
+  hd_press(t, one)
+  debug_assert(hd_shows(t, msg("chat_dock_active_title", args=[("formattedCount", "1")])), "the popover's one")
+  debug_assert(!hd_shows(t, "Index the docs") && !hd_shows(t, "Sync the CRM"), "nothing the chat did not make")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_dock_attention_more_aria", args=[("formattedCount", "2")])) is Some(_), "the focus bar: both reviews (+1)")
+  t.dispose()
+}
+
+// --- P2-318 / P2-372: the Router chat's resolution -----------------------------------------------------------------
+
+test "home: the workspace being made and the chat not read are said with Retry; the words sent meanwhile come back to the composer" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = hd_page(m)
+  m.act(comma_app_state::AppAction::HomeChatSaid("loading"))
+  m.act(comma_app_state::AppAction::HomeChatSaid("provisioning"))
+  t.run_shown(300.0)
+  debug_assert(hd_shows(t, msg("home_workspace_preparing")), "preparing: " + hd_words(t).join(" | "))
+  hd_press(t, msg("common_retry"))
+  debug_assert(m.home_retries.get() == 1, "Retry asks the host again")
+  m.act(comma_app_state::AppAction::HomeChatSaid("failed"))
+  m.act(comma_app_state::AppAction::HomeWordsReturned("plan my week"))
+  t.run_shown(300.0)
+  debug_assert(hd_shows(t, msg("chat_unavailable")), "unavailable: " + hd_words(t).join(" | "))
+  debug_assert(t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).value == "plan my week", "the words back in the composer")
+  debug_assert(m.draft_for("home") == "plan my week", "and kept as its draft")
+  hd_press(t, msg("common_retry"))
+  debug_assert(m.home_retries.get() == 2, "Retry from the failure too")
+  t.dispose()
+}
+
+// --- P2-319: snooze times ------------------------------------------------------------------------------------------
+
+test "to decide: the snooze times on this machine's clock (Wednesday 14:10: 20:00, Thursday 09:00, Monday 09:00, the zone's offset that day), each at its row's end" {
+  set_locale(comma_i18n::Locale::En)
+  // (UTC+8, Wednesday 2026-12-09 14:10)
+  comma_app_state::set_local_offset(fn(_ms : Int64) { 480 })
+  let wed = 1796796600000L
+  let p = snooze_presets(wed)
+  debug_assert(p[0].2 == 1796817600000L && p[1].2 == 1796864400000L && p[2].2 == 1797210000000L, "until: \{p[0].2} \{p[1].2} \{p[2].2}")
+  debug_assert(p[0].1 == "8:00 PM" && p[1].1 == "9:00 AM" && p[2].1 == "Mon, 9:00 AM", "times: \{p[0].1} | \{p[1].1} | \{p[2].1}")
+  // (US Eastern, Wednesday 2026-10-28 14:10 EDT; summer time ends Sunday 2026-11-01: next Monday 09:00 is EST)
+  comma_app_state::set_local_offset(fn(ms : Int64) { if ms < 1793512800000L { -240 } else { -300 } })
+  let q = snooze_presets(1793211000000L)
+  debug_assert(q[0].2 == 1793232000000L && q[1].2 == 1793278800000L, "today and tomorrow in EDT: \{q[0].2} \{q[1].2}")
+  debug_assert(q[2].2 == 1793628000000L, "next Monday 09:00 EST, not 08:00: \{q[2].2}")
+  // (the menu: each preset's label, its time at the row's end)
+  comma_app_state::set_local_offset(fn(_ms : Int64) { 480 })
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::Clock(wed))
+  let t = hd_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c1", "text-list@1", [hd_row("r-1", "Reply to Dana", "https://mail.google.com/mail/u/0/#inbox/m1")])])))
+  t.run_shown(400.0)
+  hd_press(t, msg("home_review_snooze"))
+  let (bx, by, _bw, bh) = hd_rect(t, msg("home_review_snooze"))
+  for i, row in p {
+    let (label, time, _) = row
+    debug_assert(hd_shows(t, label) && hd_shows(t, time), "row \{i}: its label and, apart, its time: " + hd_words(t).join(" | "))
+    match (hd_drawn(t, label), hd_drawn(t, time)) {
+      (Some(l), Some(r)) => debug_assert(r.x > l.x + l.w && (r.y - l.y).abs() < 4.0, "the time at the row's end")
+      _ => ()
+    }
+  }
+  match hd_drawn(t, p[0].0) {
+    Some(l) => debug_assert(l.y > by + bh, "the menu opens under the bell (`bottom start`): \{l.y} vs \{by}")
+    None => ()
+  }
+  let _ = bx
+  t.tap_text(p[1].0)
+  t.run_shown(400.0)
+  debug_assert(hd_shows(t, msg("home_review_snoozed_toast", args=[("time", p[1].0 + " " + p[1].1)])), "said with its label and time")
+  comma_app_state::set_local_offset(fn(_ms : Int64) { 0 })
+  t.dispose()
+}
+
+// (the burst's pieces drawn now: shapes in its tones, seen)
+fn hd_confetti(t : ui::Tester) -> Int {
+  let c = comma_ui::colors()
+  let tones = [c.utility_blue_300, c.utility_pink_300, c.utility_warning_300, c.utility_success_300, c.utility_purple_300, c.utility_orange_300]
+  let rgb : Array[Int64] = []
+  for x in tones {
+    rgb.push(x & 0xFFFFFF00L)
+  }
+  let mut n = 0
+  for d in t.drawn() {
+    if d.alpha <= 0.0 {
+      continue
+    }
+    for sh in d.shapes {
+      let ink = if (sh.fill & 0xFFL) != 0L { sh.fill } else { sh.stroke }
+      if (ink & 0xFFL) != 0L && rgb.contains(ink & 0xFFFFFF00L) {
+        n += 1
+      }
+    }
+  }
+  n
+}
+
+// --- P2-407: leaving, gliding, celebrating -------------------------------------------------------------------------
+
+test "to decide: a card done leaves a fading copy over 180ms while the card under it glides up within 220ms; the last one cleared celebrates once" {
+  ui::set_reduced_motion(Some(false))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = hd_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c1", "text-list@1", [
+    hd_row("r-a", "First thing", "https://mail.google.com/mail/u/0/#inbox/a"),
+    hd_row("r-b", "Second thing", "https://mail.google.com/mail/u/0/#inbox/b"),
+    hd_row("r-c", "Third thing", "https://mail.google.com/mail/u/0/#inbox/c"),
+  ])])))
+  t.run_shown(600.0)
+  let y_of = fn(w : String) { match hd_drawn(t, w) { Some(d) => d.y; None => -1.0 } }
+  let alpha_of = fn(w : String) { match hd_drawn(t, w) { Some(d) => d.alpha; None => 0.0 } }
+  let second_y = y_of("Second thing")
+  let third_y = y_of("Third thing")
+  let marks = t.all(view::Role::Button, label="Mark as done")
+  let (x, y, w, h) = marks[1].rect
+  t.tap(x + w / 2.0, y + h / 2.0)
+  t.run_shown(60.0)
+  let a60 = alpha_of("Second thing")
+  let y60 = y_of("Third thing")
+  t.run_shown(60.0)
+  let a120 = alpha_of("Second thing")
+  debug_assert(a60 > 0.0 && a60 < 1.0 && a120 < a60, "the copy fades where it stood: \{a60} then \{a120}")
+  t.run_shown(120.0)
+  debug_assert(alpha_of("Second thing") == 0.0, "gone by 180ms")
+  // (where it rests: the place the second had, moved by the settled note now over the feed as all of the feed is)
+  let rest_y = y_of("Third thing")
+  debug_assert(rest_y < third_y && (y60 - rest_y).abs() > 1.0 && (y60 - third_y).abs() > 1.0, "the card under it on its way at 60ms: \{y60} from \{third_y} to \{rest_y}")
+  t.run_shown(200.0)
+  debug_assert(y_of("Third thing") == rest_y && (rest_y - second_y) < 80.0, "in its place by 220ms: \{rest_y} (the second's was \{second_y})")
+  // (the rest cleared by hand: one burst of paper over the rail)
+  let pieces = fn() { hd_confetti(t) }
+  for _i in 0..<2 {
+    let left = t.all(view::Role::Button, label="Mark as done")
+    let (x2, y2, w2, h2) = left[0].rect
+    t.tap(x2 + w2 / 2.0, y2 + h2 / 2.0)
+    t.run_shown(300.0)
+  }
+  debug_assert(hd_shows(t, msg("home_deck_cleared_title")), "cleared")
+  t.run_shown(300.0)
+  debug_assert(pieces() > 10, "the burst: \{pieces()} pieces")
+  t.run_shown(3200.0)
+  debug_assert(pieces() == 0, "once, then it rests")
+  // (back on Home: no burst for a deck that opens cleared)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  t.run_shown(300.0)
+  debug_assert(hd_shows(t, msg("home_deck_cleared_title")) && pieces() == 0, "no burst coming back")
+  t.dispose()
+  // (motion reduced: the card gone at once, no burst)
+  ui::set_reduced_motion(Some(true))
+  let m2 = comma_app_state::AppModel::new(tasks=[])
+  let t2 = hd_page(m2)
+  m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("reducedMotion", "true"))))
+  t2.run_shown(100.0)
+  m2.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c1", "text-list@1", [hd_row("r-a", "First thing", "https://mail.google.com/mail/u/0/#inbox/a")])])))
+  t2.run_shown(400.0)
+  let only = t2.all(view::Role::Button, label="Mark as done")
+  let (x3, y3, w3, h3) = only[0].rect
+  t2.tap(x3 + w3 / 2.0, y3 + h3 / 2.0)
+  t2.run_shown(20.0)
+  debug_assert(match hd_drawn(t2, "First thing") { Some(d) => d.alpha == 0.0; None => true }, "gone at once")
+  t2.run_shown(300.0)
+  debug_assert(hd_shows(t2, msg("home_deck_cleared_title")) && hd_confetti(t2) == 0, "cleared without a burst")
+  m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("reducedMotion", "false"))))
+  t2.run_shown(50.0)
+  t2.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "to decide: the burst's throw is the same every time (mulberry32 seeded with its pieces), as RoutinesCleared.tsx draws it" {
+  let a = routine_confetti()
+  let b = routine_confetti()
+  debug_assert(a == b && a.length() == 44, "44 pieces, the same: \{a.length()}")
+  // (what RoutinesCleared.tsx's `routineConfetti()` gives for its first and last pieces)
+  let first = a[0]
+  let last = a[43]
+  debug_assert(first.side == -1.0 && first.kind == 0 && a[1].kind == 1 && a[3].kind == 2 && last.side == 1.0 && last.kind == 1, "poppers and kinds")
+  let near = fn(x : Double, y : Double) { (x - y).abs() < 0.000000001 }
+  debug_assert(near(first.delay, 68.40551656205207) && near(first.flight, 2036.7322309873998) && near(first.spin, -0.41652206387370827) && near(first.flip, 1.0075095446780324) && near(first.flip_at, 0.1828813219908625), "the first piece: \{first.delay} \{first.flight} \{first.spin}")
+  debug_assert(near(last.delay, 21.82052792981267) && near(last.flight, 2116.112171858549) && near(last.spin, 0.474171856045723) && last.flip == 0.0 && near(last.flip_at, 0.06582646071910858), "the last piece: \{last.delay} \{last.flight} \{last.spin}")
+  // (where a piece is: at its popper as it leaves, up and across as it is thrown, fading after 62% of its flight)
+  let (x0, y0, _r0, _f0, o0) = confetti_at(first, 0.0, 400.0, 300.0)
+  let (x1, y1, _r1, _f1, o1) = confetti_at(first, 0.3, 400.0, 300.0)
+  let (_x2, _y2, _r2, _f2, o2) = confetti_at(first, 0.9, 400.0, 300.0)
+  debug_assert(x0 == 0.0 && y0 == 300.0 && o0 == 1.0, "at its popper")
+  debug_assert(x1 > 0.0 && y1 < 300.0 && o1 == 1.0, "thrown up and across")
+  debug_assert(o2 > 0.0 && o2 < 0.3, "fading near its end: \{o2}")
+}

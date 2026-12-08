@@ -1,0 +1,350 @@
+/* ==========================================================================
+   Persistent Floating Router Chat
+   A 44px circular launcher and, beside it in the same corner, the floating
+   Router window (420x620 compact / 740x860 expanded). The two are siblings.
+
+   Performance contract:
+   - The window has a fixed size. Opening and closing animate only `opacity`
+     and `transform`, which the compositor runs without layout or paint.
+   - Expand and restore switch the size at once, like the Right Sidebar.
+   - No `backdrop-filter` or `filter`: they repaint the blurred region on
+     every frame of the motion.
+   - `contain: layout style paint` keeps the conversation's layout and paint
+     inside the window.
+   - The launcher has no hover motion.
+   ========================================================================== */
+
+/* When the Right Sidebar is open beside a route-level chat (Tasks Inbox detail,
+   Task route, Inbox), reserve trailing clearance in the composer zone so the
+   send/voice action never sits beneath the bottom-right Floating Router FAB
+   (16px inset + 44px FAB + 12px breathing room = 72px). The floating Router's
+   own conversation sits inside the floating layer and keeps symmetric padding. */
+.comma-content-split[data-chat-sidebar-open="true"]
+  .comma-route-outlet[data-floating-router="true"]
+  .comma-chat-route:not([data-variant="floating"]):not(.comma-router-floating-layer *)
+  .comma-chat-composer-zone {
+  padding-inline-end: calc(
+    var(--spacing-xl) + var(--router-fab-size, 44px) + var(--spacing-lg)
+  );
+}
+
+.comma-router-floating-layer {
+  --router-open-ease: var(--motion-easing-surface-smooth-out);
+  --router-open-duration: var(--motion-duration-spatial-move);
+  --router-close-duration: var(--motion-duration-state-change);
+  --router-fab-size: 44px;
+  --router-fab-radius: 22px;
+  --router-edge-inset: var(--spacing-xl);
+  /* Percentages resolve against this absolutely positioned layer, so no
+     size container query is needed. */
+  --router-compact-width: min(420px, calc(100% - var(--router-edge-inset) * 2));
+  --router-compact-height: min(620px, calc(100% - var(--router-edge-inset) * 2));
+  --router-expanded-width: min(740px, calc(100% - var(--router-edge-inset) * 2));
+  --router-expanded-height: min(860px, calc(100% - var(--router-edge-inset) * 2));
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  pointer-events: none;
+  -webkit-app-region: no-drag;
+}
+
+/* Launcher: a quiet, fixed 44px circle. Only its colors change on hover. */
+.comma-router-trigger-host {
+  position: absolute;
+  right: var(--router-edge-inset);
+  bottom: var(--router-edge-inset);
+  z-index: 1;
+  width: var(--router-fab-size);
+  height: var(--router-fab-size);
+  pointer-events: auto;
+  opacity: 1;
+  transition: opacity var(--router-open-duration) var(--router-open-ease);
+}
+
+.comma-router-trigger-host[data-open="true"] {
+  opacity: 0;
+  pointer-events: none;
+  transition-duration: var(--router-close-duration);
+}
+
+.comma-router-trigger {
+  position: relative;
+  display: inline-flex;
+  width: 100%;
+  height: 100%;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: var(--border-width-default) solid var(--color-border-primary);
+  border-radius: var(--router-fab-radius);
+  background: var(--color-bg-popup-primary);
+  box-shadow:
+    var(--shadow-lg),
+    0 1px 2px 0 color-mix(in srgb, var(--color-text-primary) 6%, transparent);
+  color: var(--color-text-primary);
+  cursor: pointer;
+  outline: none;
+}
+
+:where(.dark, [data-theme="Dark mode"]) .comma-router-trigger {
+  background: var(--color-bg-popup-secondary);
+  box-shadow: var(--shadow-xl);
+}
+
+.comma-router-trigger[data-focus-visible] {
+  box-shadow: var(--shadow-focus-gray-shadow-sm), var(--shadow-lg);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-router-trigger[data-hovered] {
+    border-color: color-mix(
+      in srgb,
+      var(--color-text-primary) 18%,
+      var(--color-border-primary)
+    );
+  }
+}
+
+.comma-router-fab-glyph {
+  display: inline-flex;
+  width: 24px;
+  height: 24px;
+  align-items: center;
+  justify-content: center;
+}
+
+/* iOS RouterBadgeOverlay-style numeric capsule perched on the top-trailing
+   rim: 18px tall, brand fill, white tabular digits (capped at 99+). */
+.comma-router-fab-badge {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  display: inline-flex;
+  min-width: 18px;
+  height: 18px;
+  align-items: center;
+  justify-content: center;
+  padding: 0 5px;
+  border-radius: var(--radius-full);
+  background: var(--color-bg-brand-solid);
+  box-shadow:
+    0 0 0 2px var(--color-main-panel-bg),
+    var(--shadow-xs);
+  color: var(--color-text-white);
+  font-size: 11px;
+  font-weight: var(--font-weight-semibold);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--router-close-duration) ease-out;
+}
+
+.comma-router-fab-badge[data-visible="true"] {
+  opacity: 1;
+}
+
+/* Window: fixed size, own compositor layer, contained layout and paint. */
+.comma-router-shell {
+  position: absolute;
+  right: var(--router-edge-inset);
+  bottom: var(--router-edge-inset);
+  z-index: 2;
+  width: var(--router-compact-width);
+  height: var(--router-compact-height);
+  overflow: hidden;
+  border: var(--border-width-default) solid var(--color-border-primary);
+  border-radius: var(--radius-2xl);
+  background: var(--color-main-panel-bg);
+  box-shadow: var(--shadow-2xl);
+  color: var(--color-text-primary);
+  contain: layout style paint;
+  pointer-events: none;
+  transform-origin: bottom right;
+  opacity: 0;
+  transform: translate3d(0, 8px, 0) scale(0.98);
+  will-change: opacity, transform;
+  transition:
+    opacity var(--router-close-duration) ease-out,
+    transform var(--router-close-duration) ease-out;
+}
+
+:where(.dark, [data-theme="Dark mode"]) .comma-router-shell {
+  box-shadow: var(--shadow-3xl);
+}
+
+.comma-router-shell[data-open="true"] {
+  pointer-events: auto;
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition:
+    opacity var(--router-open-duration) var(--router-open-ease),
+    transform var(--router-open-duration) var(--router-open-ease);
+}
+
+.comma-router-shell[data-expanded="true"] {
+  width: var(--router-expanded-width);
+  height: var(--router-expanded-height);
+}
+
+.comma-router-window-stage {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* Compact editorial header inside the mini-window */
+.comma-router-popover-header {
+  display: flex;
+  height: 44px;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-md);
+  padding: 0 var(--spacing-md) 0 var(--spacing-lg);
+  box-shadow: inset 0 calc(-1 * var(--border-width-0-5)) 0 0 var(--color-border-primary);
+  background: var(--color-main-panel-bg);
+}
+
+.comma-router-popover-identity {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--spacing-sm);
+}
+
+.comma-router-popover-mark {
+  display: inline-flex;
+  width: 18px;
+  height: 18px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-text-primary);
+}
+
+.comma-router-popover-title {
+  overflow: hidden;
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--text-sm--line-height);
+  letter-spacing: var(--text-sm--letter-spacing);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-router-popover-controls {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--spacing-xxs);
+}
+
+.comma-router-header-btn {
+  display: inline-flex;
+  width: 28px;
+  height: 28px;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+  outline: none;
+  transform: scale(1);
+  transition:
+    transform 140ms var(--router-ease-out),
+    background-color 140ms ease,
+    color 140ms ease;
+}
+
+.comma-router-header-btn:focus-visible {
+  box-shadow: var(--shadow-focus-gray-shadow-xs);
+  color: var(--color-text-primary);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-router-header-btn:hover {
+    background: var(--color-bg-secondary-hover);
+    color: var(--color-text-primary);
+  }
+}
+
+.comma-router-header-btn:active,
+.comma-router-header-btn[data-pressed] {
+  transform: scale(0.94);
+  transition-duration: 90ms;
+}
+
+/* Body: hosts the live ConversationView cleanly inside the floating container */
+.comma-router-popover-body {
+  display: flex;
+  min-height: 0;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.comma-router-popover-body > .comma-chat-route[data-variant="home"] {
+  display: flex;
+  min-height: 0;
+  min-width: 0;
+  flex: 1;
+  width: 100%;
+}
+
+.comma-router-popover-body .comma-home-layout {
+  grid-template-columns: minmax(0, 1fr);
+  padding-inline: 0;
+}
+
+.comma-router-popover-body .comma-home-chat {
+  grid-column: 1;
+  width: 100%;
+}
+
+.comma-router-popover-body .comma-chat-column,
+.comma-router-popover-body .comma-chat-composer-frame {
+  max-width: none;
+  --comma-chat-avatar-gutter: var(--spacing-none);
+}
+
+.comma-router-popover-body .comma-chat-thread {
+  --comma-chat-thread-top-inset: 16px;
+  padding: 16px var(--spacing-xl) 0;
+}
+
+.comma-router-popover-body .comma-chat-reply-thread-content {
+  padding-inline: var(--spacing-xl);
+}
+
+.comma-router-popover-body .comma-chat-composer-zone {
+  padding: var(--spacing-md) var(--spacing-xl) var(--spacing-lg);
+}
+
+/* Reduced motion (OS preference and Comma's in-app setting): fade only. */
+@media (prefers-reduced-motion: reduce) {
+  .comma-router-shell,
+  .comma-router-shell[data-open="true"] {
+    transform: none;
+  }
+
+  .comma-router-header-btn:active,
+  .comma-router-header-btn[data-pressed] {
+    transform: none;
+  }
+}
+
+:root[data-comma-reduced-motion="true"] .comma-router-shell,
+:root[data-comma-reduced-motion="true"] .comma-router-header-btn:active,
+:root[data-comma-reduced-motion="true"] .comma-router-header-btn[data-pressed] {
+  transform: none;
+}

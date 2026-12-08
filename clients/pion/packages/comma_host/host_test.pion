@@ -109,21 +109,24 @@ test "drops: files let go on the window attach within bounds; signed out they ar
   t.hold_files(Some((40.0, 40.0)))
   t.frame(ms=16.0)
   let held = signals::untracked(fn() { hosts[0].held.get() })
+  let told = signals::untracked(fn() { b.model.files_held.get() })
   t.drop_files(40.0, 40.0, [("photo.jpg", bytes_of(10)), ("album/", Bytes::new(0)), ("huge.mov", Bytes::new(ATTACH_FILE_MAX + 1))])
   for _i in 0..<4 {
     t.frame(ms=40.0)
   }
   let names = attached(b)
   let refused = hosts[0].refused
+  let let_go = signals::untracked(fn() { b.model.files_held.get() })
   b.sign_out()
   for _i in 0..<4 {
     t.frame(ms=40.0)
   }
   let composing = hosts[0].composing()
   t.dispose()
-  debug_assert(held, "files held over the window are said")
+  debug_assert(held && told == Some((40.0, 40.0)), "files held over the window are said, and where to the model")
   debug_assert(names == ["photo.jpg"], "the file attached, the folder's own entry left out: " + names.join(","))
   debug_assert(refused == 1, "the file past 10 MB said in a notice")
+  debug_assert(let_go == None, "let go: held no more")
   debug_assert(!composing, "signed out, nothing takes a drop")
 }
 
@@ -187,10 +190,9 @@ fn shown_ticket(p : SitePermissions) -> Int {
   }
 }
 
-// (a tab registered at `url`; its request for kinds)
+// (tab `tab`'s request for kinds, its page at `url`)
 fn ask(p : SitePermissions, tab : Int, url : String, kinds : Array[String], main_frame~ : Bool = true, from~ : String = "") -> SiteDecision {
-  p.register(tab, url)
-  p.request(tab, main_frame, if from == "" { url } else { from }, kinds)
+  p.request(tab, url, main_frame, if from == "" { url } else { from }, kinds)
 }
 
 test "site permissions: asks before allowing and keeps independent choices for the exact origin (browser-site-permissions)" {
@@ -228,35 +230,50 @@ test "site permissions: Block is kept, a dismissal stays Ask, the system's denia
   debug_assert(p.answer(t3, SiteChoice::Allow) == [(t3, false)] && denied == [["microphone", "camera"]], "allowed by the person, denied by the system")
 }
 
-test "site permissions: HTTP, a frame, another origin, an unknown kind and an unmanaged tab are refused without an ask" {
+test "site permissions: HTTP, a frame of another origin, no kind and an unknown one are refused without an ask" {
   let p = SitePermissions::new()
   debug_assert(ask(p, 1, "http://meet.google.com/", ["audio"]) is SiteDecision::Denied(_), "not HTTPS")
-  debug_assert(ask(p, 2, "https://meet.google.com/", ["audio"], main_frame=false) is SiteDecision::Denied(_), "a frame inside the page")
-  debug_assert(ask(p, 3, "https://meet.google.com/", ["audio"], from="https://other.example/") is SiteDecision::Denied(_), "another origin")
   debug_assert(ask(p, 4, "https://meet.google.com/", []) is SiteDecision::Denied(_) && ask(p, 5, "https://meet.google.com/", ["midi"]) is SiteDecision::Denied(_), "no kind, or an unmanaged one")
-  debug_assert(p.request(999, true, "https://meet.google.com/", ["audio"]) is SiteDecision::Denied(_), "a tab the browser does not manage")
+  // (a frame of another origin: refused whatever the page or its own site is allowed)
+  p.change("https://meet.google.com", "microphone", SiteChoice::Allow)
+  p.change("https://other.example", "microphone", SiteChoice::Allow)
+  debug_assert(ask(p, 3, "https://meet.google.com/", ["audio"], main_frame=false, from="https://other.example/") is SiteDecision::Denied(_), "another origin's frame")
+  debug_assert(ask(p, 3, "http://meet.google.com/", ["audio"], main_frame=false, from="https://meet.google.com/") is SiteDecision::Denied(_), "a frame in a page not over HTTPS")
   debug_assert(p.waiting() == 0, "nothing was asked")
+  // (a host that cannot say which frame asks: the page's own origin is the page's)
+  debug_assert(ask(p, 3, "https://meet.google.com/abc", ["audio"], main_frame=false, from="https://meet.google.com") == SiteDecision::Granted, "the page's own origin")
 }
 
-test "site permissions: a reload, navigation or close refuses its ask and the late Allow is not kept" {
-  for action in ["reload", "navigate", "close"] {
-    let p = SitePermissions::new()
-    let url = "https://meet.google.com/abc"
-    let t = match ask(p, 1, url, ["audio"]) { SiteDecision::Asking(t) => t; _ => -1 }
-    let gone = if action == "close" { p.closed(1) } else { p.navigated(1, if action == "reload" { url } else { "https://other.example/" }) }
-    debug_assert(gone == [t], action + ": the ask refused")
-    debug_assert(p.answer(t, SiteChoice::Allow) == [], action + ": the late answer decides nothing")
-    debug_assert(p.choices_for("https://meet.google.com").microphone == SiteChoice::Ask, action + ": no stale Allow kept")
-  }
+test "site permissions: an ask withdrawn is gone and the late Allow is not kept" {
+  let p = SitePermissions::new()
+  let t = match ask(p, 1, "https://meet.google.com/abc", ["audio"]) { SiteDecision::Asking(t) => t; _ => -1 }
+  p.withdraw(t)
+  debug_assert(p.waiting() == 0 && p.answer(t, SiteChoice::Allow) == [], "the late answer decides nothing")
+  debug_assert(p.choices_for("https://meet.google.com").microphone == SiteChoice::Ask, "no stale Allow kept")
 }
 
-test "site permissions: asks take turns, one per tab, at most 32, and a reset outranks an answer made before it" {
+test "site permissions: an answer is for the kinds not chosen yet; one allowed before stays allowed" {
+  let p = SitePermissions::new()
+  p.change("https://meet.google.com", "microphone", SiteChoice::Allow)
+  let t = match ask(p, 1, "https://meet.google.com/", ["audio", "video"]) { SiteDecision::Asking(t) => t; _ => -1 }
+  debug_assert(p.undecided("https://meet.google.com", ["microphone", "camera"]) == ["camera"], "the camera alone is asked for")
+  debug_assert(p.answer(t, SiteChoice::Block) == [(t, false)], "refused")
+  debug_assert(p.choices_for("https://meet.google.com") == SiteChoices::{ microphone: SiteChoice::Allow, camera: SiteChoice::Block }, "only the camera blocked")
+}
+
+test "site permissions: asks take turns, at most 32, those an answer decides go with it, and a reset outranks an answer made before it" {
   let p = SitePermissions::new()
   let first = match ask(p, 1, "https://meet.google.com/", ["audio"]) { SiteDecision::Asking(t) => t; _ => -1 }
+  let camera = match ask(p, 1, "https://meet.google.com/", ["video"]) { SiteDecision::Asking(t) => t; _ => -1 }
+  let again = match ask(p, 1, "https://meet.google.com/", ["audio"]) { SiteDecision::Asking(t) => t; _ => -1 }
   let second = match ask(p, 2, "https://second.example/", ["audio"]) { SiteDecision::Asking(t) => t; _ => -1 }
-  debug_assert(shown_ticket(p) == first, "one shown at a time, the oldest")
-  debug_assert(p.request(1, true, "https://meet.google.com/", ["audio"]) is SiteDecision::Denied(_), "one waiting per tab")
-  debug_assert(p.answer(first, SiteChoice::Allow) == [(first, true)] && shown_ticket(p) == second, "the next is shown after")
+  debug_assert(shown_ticket(p) == first && p.waiting() == 4, "one shown at a time, the oldest; a tab may wait on several")
+  debug_assert(p.answer(first, SiteChoice::Allow) == [(first, true), (again, true)] && shown_ticket(p) == camera, "the same kind asked again goes with it, the camera is shown next")
+  debug_assert(p.answer(camera, SiteChoice::Ask) == [(camera, false)] && shown_ticket(p) == second, "then the other tab's")
+  // (a dismissal refuses what the same page asked again meanwhile, and nothing else)
+  let same = match ask(p, 2, "https://second.example/", ["audio", "video"]) { SiteDecision::Asking(t) => t; _ => -1 }
+  let other_tab = match ask(p, 3, "https://second.example/", ["audio"]) { SiteDecision::Asking(t) => t; _ => -1 }
+  debug_assert(p.answer(second, SiteChoice::Ask) == [(second, false), (same, false)] && shown_ticket(p) == other_tab, "not asked again and again")
   let q = SitePermissions::new()
   for i in 0..<32 {
     let _ = ask(q, 100 + i, "https://site-" + i.to_string() + ".example/", ["audio"])
@@ -270,7 +287,6 @@ test "site permissions: asks take turns, one per tab, at most 32, and a reset ou
   r.reset("https://meet.google.com")
   debug_assert(r.answer(t, SiteChoice::Allow) == [(t, false)], "the answer from before the reset refuses")
   debug_assert(r.choices_for("https://meet.google.com") == SiteChoices::{ microphone: SiteChoice::Ask, camera: SiteChoice::Ask }, "both Ask after the reset")
-  debug_assert(r.frame_allow("https://meet.google.com/x") == "", "nothing allowed in the frame")
 }
 
 test "browser: only http and https addresses open; a user name in one or another scheme is refused" {

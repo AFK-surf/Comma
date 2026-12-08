@@ -133,4 +133,69 @@ describe("useMarkHomeRouterRead", () => {
       { group: "grp_empty", messageId: "msg_first" },
     ]);
   });
+
+  it("ignores interactions outside its own surfaceRef so typing in a Task chat does not mark Router read", async () => {
+    const core = createScriptedCore();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+
+    const routerSurface = document.createElement("div");
+    routerSurface.className = "comma-chat-route";
+    const taskSurface = document.createElement("div");
+    taskSurface.className = "comma-chat-route";
+    const taskInput = document.createElement("textarea");
+    taskSurface.append(taskInput);
+    document.body.append(routerSurface, taskSurface);
+
+    try {
+      const surfaceRef = { current: routerSurface };
+      const view = renderHook(
+        ({ latestAssistantMessageId }: { latestAssistantMessageId?: string }) =>
+          useMarkHomeRouterRead({
+            enabled: true,
+            groupId: "grp_1",
+            latestAssistantMessageId,
+            surfaceRef,
+          }),
+        {
+          initialProps: { latestAssistantMessageId: "msg_1" },
+          wrapper: ({ children }) => core.wrap(children),
+        }
+      );
+
+      await flush();
+      expect(core.sentTo("notifications.readRouter")).toEqual([
+        { group: "grp_1", messageId: "msg_1" },
+      ]);
+
+      view.rerender({ latestAssistantMessageId: "msg_2" });
+      await flush();
+
+      // Typing/clicking inside the background Task chat must NOT mark Router read.
+      taskInput.focus();
+      act(() => {
+        taskInput.dispatchEvent(
+          new KeyboardEvent("keydown", { bubbles: true, key: "a" })
+        );
+        taskInput.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+        window.dispatchEvent(new Event("focus"));
+      });
+      await flush();
+      expect(core.sentTo("notifications.readRouter")).toEqual([
+        { group: "grp_1", messageId: "msg_1" },
+      ]);
+
+      // Interacting inside the Router surface marks it read.
+      act(() => {
+        routerSurface.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+      });
+      await flush();
+      expect(core.sentTo("notifications.readRouter")).toEqual([
+        { group: "grp_1", messageId: "msg_1" },
+        { group: "grp_1", messageId: "msg_2" },
+      ]);
+    } finally {
+      routerSurface.remove();
+      taskSurface.remove();
+    }
+  });
 });

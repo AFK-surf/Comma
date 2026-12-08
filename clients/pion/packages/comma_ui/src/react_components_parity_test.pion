@@ -368,7 +368,7 @@ test "lightbox: a press on the overlay's margin closes it, and its dialog goes" 
   let t = lightbox_case(open, index, signals::ref_new(-1))
   t.click(view::Role::Button, label="Third")
   t.run_shown(400.0)
-  debug_assert(t.find("Photos  3 / 3") is Some(_), "its place")
+  debug_assert(t.query(view::Role::Status, label="Image 3 of 3: Third") is Some(_), "its place, read out")
   t.tap(8.0, 350.0)
   t.run_shown(400.0)
   debug_assert(!open.get() && t.query(view::Role::Dialog, label="Photos") is None, "closed by the overlay")
@@ -425,7 +425,7 @@ test "selection bar: its count follows the selection while shown, and goes with 
 }
 
 // React: ChatPanelImageGroup.test.tsx:164 "lets a lone image keep its own ratio" (and its preview: no place, no sides)
-test "lightbox: a lone picture shows its title alone, without a place or Previous and Next" {
+test "lightbox: a lone picture, named by its title and read out, without Previous and Next" {
   let open = signals::signal(true)
   let index = signals::signal(0)
   let imgs = [group_image("a", "Only", width=800.0, height=600.0)]
@@ -433,7 +433,7 @@ test "lightbox: a lone picture shows its title alone, without a place or Previou
     lightbox_node(layer, fn() { imgs }, open, index, title="Photo")
   })
   t.run_shown(400.0)
-  debug_assert(t.find("Photo") is Some(_) && t.find("1 / 1") is None, "the title alone")
+  debug_assert(t.query(view::Role::Dialog, label="Photo") is Some(_) && t.query(view::Role::Status, label="Image 1 of 1: Only") is Some(_), "named by its title, the picture read out")
   debug_assert(t.query(view::Role::Button, label="Previous image") is None && t.query(view::Role::Button, label="Next image") is None, "no sides")
   t.key(ui::key_code_right)
   t.run_shown(100.0)

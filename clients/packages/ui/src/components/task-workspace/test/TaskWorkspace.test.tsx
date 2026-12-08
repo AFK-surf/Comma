@@ -1,6 +1,14 @@
 import userEvent from "@testing-library/user-event";
 import { setInteractionModality } from "react-aria/private/interactions/useFocusVisible";
-import { act, render, screen, waitFor, within } from "@comma/test-utils/render";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@comma/test-utils/render";
+import { stubProperty } from "@comma/test-utils/stub-property";
 import { Toaster, toast } from "../../toast";
 import { describe, expect, it, vi } from "vitest";
 import { motionDuration } from "../../../tokens";
@@ -117,6 +125,7 @@ describe("TaskWorkspace", () => {
         <Toaster />
         <TaskWorkspace
           capabilityState="planned"
+          initialView="board"
           onChatWithComma={onChatWithComma}
           onCreateTask={onCreateTask}
         />
@@ -164,9 +173,58 @@ describe("TaskWorkspace", () => {
     expect(screen.queryByRole("button", { name: "Chat with Comma" })).toBeNull();
   });
 
-  it("opens the view panel and switches to the complete status list", async () => {
+  it("defaults to Split view, opens the view panel, and switches between Board and List", async () => {
     const user = userEvent.setup();
     const { container } = render(<TaskWorkspace tasks={[taskFixture()]} />);
+
+    expect(screen.getByTestId("tasks-inbox-view")).toBeInTheDocument();
+    expect(container.querySelectorAll('[data-slot="task-board-column"]')).toHaveLength(
+      0
+    );
+
+    const defaultViewTrigger = screen.getByRole("button", { name: "Board view" });
+    expect(defaultViewTrigger).toHaveAttribute("data-current-view", "inbox");
+    expect(defaultViewTrigger).toHaveClass(
+      "border-primary",
+      "bg-fg-button",
+      "text-markdown-icon-primary",
+      "hover:bg-fg-button",
+      "hover:text-markdown-icon-primary",
+      "data-[pressed]:scale-[var(--motion-scale-tactile-pressed)]",
+      "data-[pressed]:duration-[var(--motion-duration-feedback-in)]"
+    );
+    expect(
+      containsIconGlyph(defaultViewTrigger, <SettingsSliderHorizontalIcon />)
+    ).toBe(true);
+
+    await user.click(defaultViewTrigger);
+
+    const defaultViewPanel = screen.getByRole("dialog", { name: "View" });
+    expect(defaultViewPanel).toHaveClass(
+      "w-72",
+      "rounded-xl",
+      "bg-popup-secondary",
+      "p-sm",
+      "shadow-xs",
+      "ring-1",
+      "ring-primary"
+    );
+    const defaultViewMenu = within(defaultViewPanel).getByRole("menu", {
+      name: "View",
+    });
+    expect(defaultViewMenu).toHaveClass("grid", "grid-cols-4", "gap-sm");
+    expect(
+      within(defaultViewMenu)
+        .getAllByRole("menuitemradio")
+        .map((item) => item.textContent)
+    ).toEqual(["Split", "Board", "List", "Feed"]);
+    expect(
+      within(defaultViewMenu).getByRole("menuitemradio", { name: "Split" })
+    ).toHaveAttribute("aria-checked", "true");
+
+    await user.click(
+      within(defaultViewMenu).getByRole("menuitemradio", { name: "Board" })
+    );
 
     // Only the status the task is actually in gets a column; the three empty
     // ones say nothing the filter does not already say.
@@ -182,31 +240,10 @@ describe("TaskWorkspace", () => {
 
     const viewTrigger = screen.getByRole("button", { name: "List view" });
     expect(viewTrigger).toHaveAttribute("data-current-view", "board");
-    expect(viewTrigger).toHaveClass(
-      "border-primary",
-      "bg-fg-button",
-      "text-markdown-icon-primary",
-      "hover:bg-fg-button",
-      "hover:text-markdown-icon-primary",
-      "data-[pressed]:scale-[var(--motion-scale-tactile-pressed)]",
-      "data-[pressed]:duration-[var(--motion-duration-feedback-in)]"
-    );
-    expect(containsIconGlyph(viewTrigger, <SettingsSliderHorizontalIcon />)).toBe(true);
-
     await user.click(viewTrigger);
 
     const viewPanel = screen.getByRole("dialog", { name: "View" });
-    expect(viewPanel).toHaveClass(
-      "w-56",
-      "rounded-xl",
-      "bg-popup-secondary",
-      "p-sm",
-      "shadow-xs",
-      "ring-1",
-      "ring-primary"
-    );
     const viewMenu = within(viewPanel).getByRole("menu", { name: "View" });
-    expect(viewMenu).toHaveClass("grid", "grid-cols-3", "gap-sm");
     const boardOption = within(viewMenu).getByRole("menuitemradio", {
       name: "Board",
     });
@@ -216,7 +253,11 @@ describe("TaskWorkspace", () => {
     const feedOption = within(viewMenu).getByRole("menuitemradio", {
       name: "Feed",
     });
+    const inboxOption = within(viewMenu).getByRole("menuitemradio", {
+      name: "Split",
+    });
     expect(feedOption).toHaveAttribute("aria-checked", "false");
+    expect(inboxOption).toHaveAttribute("aria-checked", "false");
     expect(boardOption).toHaveAttribute("aria-checked", "true");
     expect(boardOption.firstElementChild).toHaveClass(
       "min-h-[var(--spacing-7xl)]",
@@ -304,7 +345,7 @@ describe("TaskWorkspace", () => {
     expect(screen.queryByRole("dialog", { name: "Status" })).toBeNull();
     expect(screen.queryByRole("menu", { name: "Filter tasks" })).toBeNull();
 
-    await user.click(screen.getByRole("button", { name: "List view" }));
+    await user.click(screen.getByRole("button", { name: "Board view" }));
     expect(screen.getByRole("dialog", { name: "View" })).toBeVisible();
 
     await user.click(document.body);
@@ -375,7 +416,7 @@ describe("TaskWorkspace", () => {
       />
     );
 
-    await user.click(screen.getByRole("button", { name: "List view" }));
+    await user.click(screen.getByRole("button", { name: "Board view" }));
     await user.click(screen.getByRole("menuitemradio", { name: "List" }));
 
     const row = within(screen.getByTestId("tasks-list")).getByRole("button", {
@@ -399,6 +440,7 @@ describe("TaskWorkspace", () => {
     const onOpenTask = vi.fn();
     render(
       <TaskWorkspace
+        initialView="board"
         onAskComma={onAskComma}
         onOpenTask={onOpenTask}
         tasks={[
@@ -457,7 +499,7 @@ describe("TaskWorkspace", () => {
         ]}
       />
     );
-    await user.click(screen.getByRole("button", { name: "List view" }));
+    await user.click(screen.getByRole("button", { name: "Board view" }));
     await user.click(screen.getByRole("menuitemradio", { name: "List" }));
 
     await user.click(screen.getByRole("checkbox", { name: "Select Task A" }));
@@ -643,6 +685,7 @@ describe("TaskWorkspace", () => {
     const user = userEvent.setup();
     const { container } = render(
       <TaskWorkspace
+        initialView="board"
         tasks={[
           taskFixture(),
           taskFixture({
@@ -1059,6 +1102,208 @@ describe("TaskWorkspace", () => {
     expect(
       container.querySelector('[data-slot="task-workspace-filter-empty-state"]')
     ).not.toBeNull();
+  });
+
+  it("renders a standalone pure-Tasks split Inbox view with inline empty composer, detail selection, and sequence paging context", async () => {
+    const user = userEvent.setup();
+    const onOpenTask = vi.fn();
+    const onViewChange = vi.fn();
+    const tasks = [
+      taskFixture({
+        id: "task_1",
+        conversationId: "cnv_task_1",
+        title: "Audit API latency",
+        latestAgentText: "Collecting p95 traces",
+        updatedAt: 1_700_000_200,
+      }),
+      taskFixture({
+        id: "task_2",
+        conversationId: "cnv_task_2",
+        title: "Ship release notes",
+        statusBucket: "needs_review",
+        latestAgentText: "Draft ready for sign-off",
+        updatedAt: 1_700_000_100,
+      }),
+    ];
+
+    const onCreateTask = vi.fn();
+    render(
+      <TaskWorkspace
+        initialView="board"
+        onCreateTask={onCreateTask}
+        onOpenTask={onOpenTask}
+        onViewChange={onViewChange}
+        renderInboxDetail={(task, context) => (
+          <div data-testid={`custom-inbox-detail-${task.id}`}>
+            <span>Detail: {task.title}</span>
+            <button
+              onClick={() => context.onSelectTask(context.orderedTasks[1])}
+              type="button"
+            >
+              Next task
+            </button>
+          </div>
+        )}
+        renderInboxEmpty={() => (
+          <div data-testid="inline-composer">
+            <textarea aria-label="Inline prompt" />
+          </div>
+        )}
+        tasks={tasks}
+      />
+    );
+
+    expect(screen.getByRole("button", { name: "New task" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "List view" }));
+    await user.click(screen.getByRole("menuitemradio", { name: "Split" }));
+    expect(onViewChange).toHaveBeenCalledWith("inbox");
+    // The Inbox keeps the toolbar's New task.
+    expect(screen.getByRole("button", { name: "New task" })).toBeEnabled();
+
+    // Unselected state renders the Task rail on the left and the inline composer centered on the right.
+    expect(screen.getByTestId("tasks-inbox-view")).toBeInTheDocument();
+    expect(screen.getByTestId("inline-composer")).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("tasks-inbox-rail")).getAllByTestId("tasks-inbox-row")
+    ).toHaveLength(2);
+
+    // Clicking a Task row opens its detail pane inline without leaving /tasks.
+    await user.click(
+      within(screen.getByTestId("tasks-inbox-rail")).getByRole("button", {
+        name: "Audit API latency",
+      })
+    );
+    expect(onOpenTask).not.toHaveBeenCalled();
+    expect(screen.getByTestId("custom-inbox-detail-task_1")).toBeInTheDocument();
+    expect(screen.queryByTestId("inline-composer")).toBeNull();
+
+    // Sequence callback advances to the next task right inside Inbox view.
+    await user.click(screen.getByRole("button", { name: "Next task" }));
+    expect(screen.getByTestId("custom-inbox-detail-task_2")).toBeInTheDocument();
+
+    // New task lets go of the Task and shows the inline New task panel on the
+    // right, with no dialog, and puts the cursor in its prompt.
+    await user.click(screen.getByRole("button", { name: "New task" }));
+    expect(onCreateTask).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("custom-inbox-detail-task_2")).toBeNull();
+    expect(screen.getByTestId("inline-composer")).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Inline prompt" })).toHaveFocus();
+  });
+
+  it("keeps the split Inbox rail and centered inline composer when the workspace has no tasks", () => {
+    render(
+      <TaskWorkspace
+        initialView="inbox"
+        renderInboxEmpty={() => (
+          <div data-testid="inline-composer">Inline New Task Composer</div>
+        )}
+        tasks={[]}
+      />
+    );
+
+    expect(screen.getByTestId("tasks-inbox-view")).toBeInTheDocument();
+    expect(screen.getByTestId("tasks-inbox-rail")).toHaveTextContent("No tasks");
+    expect(screen.getByTestId("inline-composer")).toBeInTheDocument();
+  });
+
+  it("shows an Inbox row's badges only where the caller gives some", () => {
+    render(
+      <TaskWorkspace
+        initialView="inbox"
+        renderInboxRowBadges={(task) =>
+          task.id === "task_1" ? <span data-testid="row-faces">faces</span> : null
+        }
+        tasks={[
+          taskFixture({ id: "task_1", title: "Shared plan" }),
+          taskFixture({
+            conversationId: "cnv_task_2",
+            id: "task_2",
+            title: "Solo work",
+          }),
+        ]}
+      />
+    );
+
+    const rail = screen.getByTestId("tasks-inbox-rail");
+    expect(
+      within(within(rail).getByRole("button", { name: "Shared plan" })).getByTestId(
+        "row-faces"
+      )
+    ).toBeInTheDocument();
+    expect(
+      within(rail)
+        .getByRole("button", { name: "Solo work" })
+        .querySelector('[data-slot="task-list-item-badges"]')
+    ).toBeNull();
+  });
+
+  it("reveals Split rail row actions on hover without reserving trailing space and supports rail resizing", () => {
+    localStorage.removeItem("comma.tasksInboxRailWidth");
+    stubProperty(window, "innerWidth", { value: 1200 });
+    render(
+      <TaskWorkspace
+        initialView="inbox"
+        tasks={[
+          taskFixture({
+            archiveAction: { run: vi.fn(async () => undefined) },
+            id: "task_1",
+            title: "Ship layout polish",
+            updatedAt: 1_700_000_200,
+          }),
+        ]}
+      />
+    );
+
+    const rail = screen.getByTestId("tasks-inbox-rail");
+    const row = within(rail).getByTestId("tasks-inbox-row");
+    const wrapper = row.parentElement!;
+    // Split rail rows use the hover-replacing sidebar-item overlay (no reserved trailing column).
+    expect(wrapper).toHaveAttribute("data-task-sidebar-action", "");
+    expect(wrapper).not.toHaveAttribute("data-task-list-action");
+    expect(wrapper.querySelector(".comma-task-sidebar-action")).not.toBeNull();
+
+    // Default width is 312px; dragging the divider resizes and persists; clicking resets.
+    expect(rail.style.width).toBe("312px");
+    const handle = screen.getByTestId("tasks-inbox-rail-resize");
+    fireEvent.pointerDown(handle, { button: 0, clientX: 312, pointerId: 1 });
+    fireEvent.pointerMove(handle, { clientX: 412, pointerId: 1 });
+    expect(rail.style.width).toBe("412px");
+    fireEvent.pointerUp(handle, { clientX: 412, pointerId: 1 });
+    expect(localStorage.getItem("comma.tasksInboxRailWidth")).toBe("412");
+
+    // Keyboard stepping works both narrower (down to 240px) and wider; Enter resets.
+    fireEvent.keyDown(handle, { key: "ArrowLeft" });
+    expect(rail.style.width).toBe("396px");
+    fireEvent.keyDown(handle, { key: "Enter" });
+    expect(rail.style.width).toBe("312px");
+    localStorage.removeItem("comma.tasksInboxRailWidth");
+    expect(localStorage.getItem("comma.tasksInboxRailWidth")).toBeNull();
+
+    // Narrowing below default down to 240px is supported.
+    fireEvent.pointerDown(handle, { button: 0, clientX: 312, pointerId: 2 });
+    fireEvent.pointerMove(handle, { clientX: 200, pointerId: 2 });
+    fireEvent.pointerUp(handle, { clientX: 200, pointerId: 2 });
+    expect(rail.style.width).toBe("240px");
+    localStorage.removeItem("comma.tasksInboxRailWidth");
+  });
+
+  it("keeps New task in the empty Inbox toolbar and the board's dialog elsewhere", async () => {
+    const user = userEvent.setup();
+    const onCreateTask = vi.fn();
+    render(
+      <TaskWorkspace
+        initialView="inbox"
+        onCreateTask={onCreateTask}
+        renderInboxEmpty={() => <textarea aria-label="Inline prompt" />}
+        tasks={[]}
+      />
+    );
+
+    // Already on the inline panel: New task focuses its prompt.
+    await user.click(screen.getByRole("button", { name: "New task" }));
+    expect(onCreateTask).not.toHaveBeenCalled();
+    expect(screen.getByRole("textbox", { name: "Inline prompt" })).toHaveFocus();
   });
 });
 

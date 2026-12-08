@@ -35,8 +35,16 @@ const harness = vi.hoisted(() => ({
   homeConversationTarget: undefined as
     | { conversationId: string; groupId: string; workspaceId: string }
     | undefined,
+  activeWorkspace: undefined as
+    | { status: "ready"; workspace?: { id: string; kind?: "standard" | "team" } }
+    | undefined,
   rememberHomeConversationTarget: vi.fn(),
   useWorkspaceChat: vi.fn(),
+}));
+
+vi.mock("../../activeWorkspace", () => ({
+  useActiveWorkspace: (enabled = true) =>
+    enabled ? harness.activeWorkspace : undefined,
 }));
 
 vi.mock("../ChatProvider", () => ({
@@ -55,11 +63,14 @@ vi.mock("../useWorkspaceChat", () => ({
 
 const routeProbe = () => <div data-testid="route-probe" />;
 
-async function renderBootstrapAt(initialEntry: string) {
+async function renderBootstrapAt(
+  initialEntry: string,
+  { standDownOnHome = false }: { standDownOnHome?: boolean } = {}
+) {
   const rootRoute = createRootRoute({
     component: () => (
       <>
-        <HomeConversationTargetBootstrap />
+        <HomeConversationTargetBootstrap standDownOnHome={standDownOnHome} />
         <Outlet />
       </>
     ),
@@ -92,6 +103,7 @@ describe("HomeConversationTargetBootstrap", () => {
   beforeEach(() => {
     harness.chatState = { status: "loading" };
     harness.homeConversationTarget = undefined;
+    harness.activeWorkspace = undefined;
     harness.rememberHomeConversationTarget.mockReset();
     harness.useWorkspaceChat.mockReset();
   });
@@ -110,12 +122,84 @@ describe("HomeConversationTargetBootstrap", () => {
     expect(harness.rememberHomeConversationTarget).not.toHaveBeenCalled();
   });
 
+  it("resolves on Home by default so the collapsed floating Router receives live unread and status updates", async () => {
+    harness.chatState = {
+      conversation: {
+        group_id: "grp_home",
+        id: "cnv_home",
+        kind: "user_chat",
+        status: "active",
+        title: "Home",
+      },
+      groupId: "grp_home",
+      status: "ready",
+      workspaceId: "wsp_home",
+    };
+
+    await renderBootstrapAt("/");
+
+    expect(harness.useWorkspaceChat).toHaveBeenCalledWith({ activateWorkspace: false });
+    expect(harness.rememberHomeConversationTarget).toHaveBeenCalledWith(
+      "wsp_home",
+      "grp_home",
+      "cnv_home",
+      harness.chatState.conversation
+    );
+  });
+
+  it("re-resolves when switching from a personal workspace to a team workspace while Router stays closed", async () => {
+    harness.homeConversationTarget = {
+      conversationId: "cnv_personal",
+      groupId: "grp_personal",
+      workspaceId: "wsp_personal",
+    };
+    harness.activeWorkspace = {
+      status: "ready",
+      workspace: { id: "wsp_team", kind: "team" },
+    };
+    harness.chatState = {
+      conversation: {
+        group_id: "grp_team",
+        id: "cnv_team",
+        kind: "user_chat",
+        status: "active",
+        title: "Team",
+      },
+      groupId: "grp_team",
+      status: "ready",
+      workspaceId: "wsp_team",
+    };
+
+    await renderBootstrapAt("/");
+
+    expect(harness.useWorkspaceChat).toHaveBeenCalledWith({ activateWorkspace: false });
+    expect(harness.rememberHomeConversationTarget).toHaveBeenCalledWith(
+      "wsp_team",
+      "grp_team",
+      "cnv_team",
+      harness.chatState.conversation
+    );
+  });
+
+  it("stands down on an explicit Home ?workspace= deep link", async () => {
+    await renderBootstrapAt("/?workspace=wsp_team");
+
+    expect(harness.useWorkspaceChat).not.toHaveBeenCalled();
+    expect(harness.rememberHomeConversationTarget).not.toHaveBeenCalled();
+  });
+
   it.each([
-    { name: "stands down while Home is on screen", path: "/", remembered: undefined },
+    {
+      name: "stands down while embedded Home owns resolution (guest session)",
+      path: "/",
+      remembered: undefined,
+      standDownOnHome: true,
+    },
     {
       name: "stands down under the Settings overlay",
       path: "/settings",
       remembered: undefined,
+      standDownOnHome: false,
     },
     {
       name: "stands down once a target is already remembered",
@@ -125,11 +209,12 @@ describe("HomeConversationTargetBootstrap", () => {
         groupId: "grp_test",
         workspaceId: "wsp_kept",
       },
+      standDownOnHome: false,
     },
-  ])("$name", async ({ path, remembered }) => {
+  ])("$name", async ({ path, remembered, standDownOnHome }) => {
     if (remembered) harness.homeConversationTarget = remembered;
 
-    await renderBootstrapAt(path);
+    await renderBootstrapAt(path, { standDownOnHome });
 
     expect(harness.useWorkspaceChat).not.toHaveBeenCalled();
     expect(harness.rememberHomeConversationTarget).not.toHaveBeenCalled();

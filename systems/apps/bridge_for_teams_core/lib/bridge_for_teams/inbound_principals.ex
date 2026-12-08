@@ -51,6 +51,11 @@ defmodule BridgeForTeams.InboundPrincipals do
   every connect answered. A connect list or connect record that cannot be
   read, or a Salix call that fails, writes nothing and is retried.
 
+  Each run also writes its outcome as `inbound_sync` on the Group, for the
+  Data policy page: each department rule's count and status (`ok`, `failed`,
+  `truncated`), the emails no directory named, and whether the 500 bound cut
+  the leads or owners. A run with the same outcome writes nothing.
+
   `authorize_sender/2` is the rule for work a CFT member sends to a Swarm from
   Comma (Team Workspace messages and Task Requests): while the Swarm's
   whitelist is on, only an Organization owner or a holder of an explicit grant
@@ -79,6 +84,7 @@ defmodule BridgeForTeams.InboundPrincipals do
   # `Salix.Control.Groups` refuses more.
   @max_keys 500
   @max_department_keys 2_000
+  @default_department_refresh_ms 15 * 60_000
 
   @doc "The outbox op `sync/1` applies."
   @spec op() :: String.t()
@@ -134,7 +140,12 @@ defmodule BridgeForTeams.InboundPrincipals do
       %ReconcileOutbox{} ->
         payload = row.payload || %{}
         gen = if is_integer(payload["gen"]), do: payload["gen"], else: 0
-        payload = payload |> Map.delete("last_tried_at_ms") |> Map.put("gen", gen + 1)
+
+        payload =
+          payload
+          |> Map.delete("last_tried_at_ms")
+          |> Map.delete("not_before_ms")
+          |> Map.put("gen", gen + 1)
 
         row
         |> ReconcileOutbox.changeset(%{attempts: 0, payload: payload})
@@ -231,9 +242,15 @@ defmodule BridgeForTeams.InboundPrincipals do
          inputs = with_strict(inputs, project, overview),
          {:ok, overview} <- write_governance(project, tenant_id, overview, inputs),
          connects = lark_suite_connects(overview),
-         {:ok, lead_keys, lead_failed} <- keys(tenant_id, group_id, connects, inputs.leads),
+         {:ok, lead_keys, lead_failed, lead_stats} <-
+           keys(tenant_id, group_id, connects, inputs.leads),
          {:ok, attrs, failed} <-
-           attrs(project, tenant_id, group_id, connects, overview, inputs, lead_keys, lead_failed),
+           attrs(project, tenant_id, group_id, connects, overview, inputs, {
+             lead_keys,
+             lead_failed,
+             lead_stats
+           }),
+         :ok <- verify_department_rules_current(project, tenant_id, group_id, overview, attrs),
          {:ok, outcome} <-
            if(unchanged?(overview, attrs),
              do: {:ok, :unchanged},
@@ -247,6 +264,9 @@ defmodule BridgeForTeams.InboundPrincipals do
 
         failed != [] ->
           {:error, {:transient, {:connects_unread, Enum.uniq(failed)}}}
+
+        project.kind == "standard" and department_rules(overview) != [] ->
+          {:ok, {:reschedule, department_refresh_interval_ms()}}
 
         true ->
           {:ok, outcome}
@@ -265,31 +285,44 @@ defmodule BridgeForTeams.InboundPrincipals do
          connects,
          _overview,
          inputs,
-         leads,
-         failed
+         {leads, failed, lead_stats}
        ) do
-    with {:ok, owner_keys, owner_failed} <- keys(tenant_id, group_id, connects, inputs.owners) do
+    with {:ok, owner_keys, owner_failed, owner_stats} <-
+           keys(tenant_id, group_id, connects, inputs.owners) do
       {:ok,
        %{
          "lead_principals" => leads,
-         "inbound_whitelist" => %{"restricted" => true, "members" => owner_keys}
+         "inbound_whitelist" => %{"restricted" => true, "members" => owner_keys},
+         "inbound_sync" => inbound_sync([lead_stats, owner_stats], [])
        }, failed ++ owner_failed}
     end
   end
 
-  defp attrs(_project, tenant_id, group_id, connects, overview, inputs, leads, failed) do
+  defp attrs(_project, tenant_id, group_id, connects, overview, inputs, {leads, failed, stats}) do
     rules = department_rules(overview)
     existing_dept_keys = List.wrap(overview["department_principals"]) |> Enum.filter(&is_binary/1)
 
-    {dept_attrs, dept_failed} =
+    {dept_attrs, dept_failed, dept_status} =
       resolve_department_principals(tenant_id, group_id, connects, rules, existing_dept_keys)
 
     attrs =
-      %{"lead_principals" => leads}
+      %{"lead_principals" => leads, "inbound_sync" => inbound_sync([stats], dept_status)}
       |> Map.merge(dept_attrs)
       |> put_strict(inputs)
 
     {:ok, attrs, failed ++ dept_failed}
+  end
+
+  # What the Data policy page shows of this run (`inbound_sync` on the
+  # Group): each department rule's count and status, and how many leads or
+  # owners no directory named or the 500 bound cut.
+  defp inbound_sync(stats, departments) do
+    %{
+      "synced_at" => SystemsClock.system_time(:millisecond),
+      "unresolved" => stats |> Enum.map(& &1.unresolved) |> Enum.sum(),
+      "truncated" => Enum.any?(stats, & &1.truncated),
+      "departments" => departments
+    }
   end
 
   defp department_rules(overview) do
@@ -299,53 +332,148 @@ defmodule BridgeForTeams.InboundPrincipals do
     end
   end
 
-  # Expands configured Feishu/Lark department rules into `department_principals`.
-  # If a connect's directory fails transiently, its previous `department_principals`
-  # entries are preserved (never wiped out) while the outbox row retries.
-  defp resolve_department_principals(_tenant_id, _group_id, _connects, [], []), do: {%{}, []}
+  # Re-reads the Group's department rules before writing `department_principals`
+  # so a slower concurrent sync never overwrites a newer rule change.
+  defp verify_department_rules_current(
+         %Project{kind: "standard"},
+         tenant_id,
+         group_id,
+         overview,
+         attrs
+       ) do
+    if Map.has_key?(attrs, "department_principals") do
+      expected = department_rules(overview)
+
+      case Client.call_optional(:memory_writers_overview, [tenant_id, group_id]) do
+        {:ok, latest} ->
+          if department_rules(latest) == expected,
+            do: :ok,
+            else: {:error, {:transient, :department_rules_changed}}
+
+        {:error, reason} ->
+          {:error, {:transient, reason}}
+      end
+    else
+      :ok
+    end
+  end
+
+  defp verify_department_rules_current(_project, _tenant_id, _group_id, _overview, _attrs),
+    do: :ok
+
+  defp department_refresh_interval_ms do
+    :bridge_for_teams_core
+    |> SystemsRuntime.get_env(__MODULE__, [])
+    |> Keyword.get(:department_refresh_interval_ms, @default_department_refresh_ms)
+  end
+
+  # Expands configured Feishu/Lark department rules into `department_principals`,
+  # one directory read per rule, so each rule has its own count and status.
+  # If a rule's directory read fails transiently, its connect's previous
+  # `department_principals` entries are preserved (never wiped out) while the
+  # outbox row retries.
+  defp resolve_department_principals(_tenant_id, _group_id, _connects, [], []),
+    do: {%{}, [], []}
 
   defp resolve_department_principals(_tenant_id, _group_id, _connects, [], _existing),
-    do: {%{"department_principals" => []}, []}
+    do: {%{"department_principals" => []}, [], []}
 
   defp resolve_department_principals(tenant_id, group_id, connects, rules, existing) do
     active = MapSet.new(connects)
     existing_by_connect = group_keys_by_connect(existing)
 
-    {keys, failed} =
-      rules
-      |> Enum.filter(&MapSet.member?(active, &1["connect_id"]))
-      |> Enum.group_by(& &1["connect_id"])
-      |> Enum.reduce({[], []}, fn {connect_id, connect_rules}, {acc_keys, acc_failed} ->
-        case Client.call_optional(:data_policy_department_members, [
-               tenant_id,
-               group_id,
-               connect_id,
-               connect_rules
-             ]) do
-          {:ok, open_ids} when is_list(open_ids) ->
-            resolved =
-              for open_id <- open_ids,
-                  is_binary(open_id) and open_id != "" and not String.contains?(open_id, "|"),
-                  do: "provider_user|#{connect_id}|#{open_id}"
-
-            {resolved ++ acc_keys, acc_failed}
-
-          {:error, :not_implemented} ->
-            {Map.get(existing_by_connect, connect_id, []) ++ acc_keys, acc_failed}
-
-          {:error, reason} ->
-            Logger.warning("inbound_principals_department_sync_failed",
-              connect_id: connect_id,
-              reason: inspect(reason)
-            )
-
-            {Map.get(existing_by_connect, connect_id, []) ++ acc_keys, [connect_id | acc_failed]}
-        end
+    results =
+      Enum.map(rules, fn rule ->
+        if MapSet.member?(active, rule["connect_id"]),
+          do: {rule, department_keys(tenant_id, group_id, rule)},
+          else: {rule, {:error, :connect_not_found}}
       end)
 
-    compiled = keys |> Enum.uniq() |> Enum.sort() |> Enum.take(@max_department_keys)
-    {%{"department_principals" => compiled}, Enum.uniq(failed)}
+    # A connect with a rule that failed keeps what it had.
+    preserved =
+      for {%{"connect_id" => connect_id}, {:error, reason}} <- results,
+          MapSet.member?(active, connect_id),
+          uniq: true,
+          do: {connect_id, reason}
+
+    failed =
+      for {connect_id, reason} <- preserved,
+          reason != :not_implemented,
+          uniq: true,
+          do: connect_id
+
+    keys =
+      Enum.flat_map(results, fn
+        {_rule, {:ok, keys}} -> keys
+        _failed -> []
+      end) ++
+        Enum.flat_map(preserved, fn {connect_id, _reason} ->
+          Map.get(existing_by_connect, connect_id, [])
+        end)
+
+    all = keys |> Enum.uniq() |> Enum.sort()
+    kept = Enum.take(all, @max_department_keys)
+    cut = MapSet.new(Enum.drop(all, @max_department_keys))
+
+    if MapSet.size(cut) > 0,
+      do:
+        Logger.warning("inbound_principals_department_truncated",
+          count: length(all),
+          max: @max_department_keys
+        )
+
+    status =
+      Enum.map(results, fn {rule, result} ->
+        %{"connect_id" => rule["connect_id"], "department_id" => rule["department_id"]}
+        |> Map.merge(department_status(result, cut))
+      end)
+
+    {%{"department_principals" => kept}, failed, status}
   end
+
+  defp department_keys(tenant_id, group_id, rule) do
+    connect_id = rule["connect_id"]
+
+    case Client.call_optional(:data_policy_department_members, [
+           tenant_id,
+           group_id,
+           connect_id,
+           [rule]
+         ]) do
+      {:ok, open_ids} when is_list(open_ids) ->
+        keys =
+          for open_id <- open_ids,
+              is_binary(open_id) and open_id != "" and not String.contains?(open_id, "|"),
+              uniq: true,
+              do: "provider_user|#{connect_id}|#{open_id}"
+
+        {:ok, keys}
+
+      {:error, :not_implemented} = error ->
+        error
+
+      {:error, reason} = error ->
+        Logger.warning("inbound_principals_department_sync_failed",
+          connect_id: connect_id,
+          reason: inspect(reason)
+        )
+
+        error
+    end
+  end
+
+  defp department_status({:ok, keys}, cut) do
+    status = if Enum.any?(keys, &MapSet.member?(cut, &1)), do: "truncated", else: "ok"
+    %{"count" => length(keys), "status" => status, "reason" => ""}
+  end
+
+  defp department_status({:error, reason}, _cut),
+    do: %{"count" => 0, "status" => "failed", "reason" => reason_text(reason)}
+
+  defp reason_text(reason) when is_atom(reason), do: Atom.to_string(reason)
+  defp reason_text(reason) when is_binary(reason), do: String.slice(reason, 0, 50)
+  defp reason_text({reason, _detail}) when is_atom(reason), do: Atom.to_string(reason)
+  defp reason_text(_reason), do: "unavailable"
 
   defp group_keys_by_connect(keys) do
     Enum.group_by(keys, fn key ->
@@ -408,6 +536,12 @@ defmodule BridgeForTeams.InboundPrincipals do
 
       {"lead_user_ids", ids} ->
         Enum.sort(overview["lead_user_ids"] || []) == ids
+
+      # When it ran is not a change: a run that found the same outcome
+      # writes nothing.
+      {"inbound_sync", sync} ->
+        Map.delete(overview["inbound_sync"] || %{}, "synced_at") ==
+          Map.delete(sync, "synced_at")
 
       {"strict_governance", strict} ->
         overview["strict_governance"] == true == strict
@@ -515,18 +649,26 @@ defmodule BridgeForTeams.InboundPrincipals do
   # the role is gone at once, and a person not read this time comes back on
   # the retry. A connect record or a Salix call that failed is no directory
   # answer: the whole run fails and writes nothing.
+  # `stats` counts the emails no connect's directory named (each connect
+  # apart) and says whether the 500 bound cut the list.
   defp keys(tenant_id, group_id, connects, emails) do
     connects
-    |> Enum.reduce_while({:ok, [], []}, fn connect_id, {:ok, keys, failed} ->
+    |> Enum.reduce_while({:ok, [], [], 0}, fn connect_id, {:ok, keys, failed, unresolved} ->
       case connect_keys(tenant_id, group_id, connect_id, emails) do
-        {:ok, resolved} -> {:cont, {:ok, resolved ++ keys, failed}}
-        {:partial, resolved} -> {:cont, {:ok, resolved ++ keys, [connect_id | failed]}}
-        {:error, _reason} = error -> {:halt, error}
+        {:ok, resolved, missing} ->
+          {:cont, {:ok, resolved ++ keys, failed, unresolved + missing}}
+
+        {:partial, resolved, missing} ->
+          {:cont, {:ok, resolved ++ keys, [connect_id | failed], unresolved + missing}}
+
+        {:error, _reason} = error ->
+          {:halt, error}
       end
     end)
     |> case do
-      {:ok, keys, failed} ->
-        {:ok, keys |> Enum.uniq() |> Enum.sort() |> bounded(), Enum.reverse(failed)}
+      {:ok, keys, failed, unresolved} ->
+        {kept, truncated} = keys |> Enum.uniq() |> Enum.sort() |> bounded()
+        {:ok, kept, Enum.reverse(failed), %{unresolved: unresolved, truncated: truncated}}
 
       error ->
         error
@@ -534,7 +676,7 @@ defmodule BridgeForTeams.InboundPrincipals do
   end
 
   defp connect_keys(tenant_id, group_id, connect_id, emails) do
-    Enum.reduce_while(emails, {:ok, []}, fn email, {status, acc} ->
+    Enum.reduce_while(emails, {:ok, [], 0}, fn email, {status, acc, missing} ->
       case Client.call_optional(:data_policy_people, [tenant_id, group_id, connect_id, email]) do
         {:ok, people} when is_list(people) ->
           case open_ids(people) do
@@ -544,16 +686,17 @@ defmodule BridgeForTeams.InboundPrincipals do
                 connect_id: connect_id
               )
 
-              {:cont, {status, acc}}
+              {:cont, {status, acc, missing + 1}}
 
             open_ids ->
-              {:cont, {status, Enum.map(open_ids, &"provider_user|#{connect_id}|#{&1}") ++ acc}}
+              {:cont,
+               {status, Enum.map(open_ids, &"provider_user|#{connect_id}|#{&1}") ++ acc, missing}}
           end
 
         # The connect is gone or disabled: it admits nobody, so it needs no
         # key. A record that could not be read is an error, not this.
         {:error, :connect_not_found} ->
-          {:halt, {:ok, []}}
+          {:halt, {:ok, [], 0}}
 
         {:error, :invalid_query} ->
           Logger.warning("bft_inbound_principal_unresolved",
@@ -561,12 +704,12 @@ defmodule BridgeForTeams.InboundPrincipals do
             connect_id: connect_id
           )
 
-          {:cont, {status, acc}}
+          {:cont, {status, acc, missing + 1}}
 
         # The directory did not answer for this email (a failed read or a
         # walk that stopped): the others still count.
         {:error, :directory_incomplete} ->
-          {:cont, {:partial, acc}}
+          {:cont, {:partial, acc, missing}}
 
         {:error, reason} ->
           {:halt, {:error, reason}}
@@ -582,10 +725,10 @@ defmodule BridgeForTeams.InboundPrincipals do
 
   defp bounded(keys) when length(keys) > @max_keys do
     Logger.warning("bft_inbound_principals_truncated", count: length(keys), max: @max_keys)
-    Enum.take(keys, @max_keys)
+    {Enum.take(keys, @max_keys), true}
   end
 
-  defp bounded(keys), do: keys
+  defp bounded(keys), do: {keys, false}
 
   @doc """
   Whether `user_id` may send work to the Swarm from Comma (Team Workspace

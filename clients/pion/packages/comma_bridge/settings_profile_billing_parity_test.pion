@@ -1,0 +1,123 @@
+// Settings › Profile and Settings › Usage & billing through the bridge over the demo core (useUsageBillingCategory.tsx,
+// AppSettingsRoute.tsx, EmailChangeDialog.tsx, AccountDeletionDialog.tsx): the window back reads the balance only on
+// Usage & billing, a plan change is quoted then confirmed (its payment page opened, no checkout), the renewal cancels,
+// the email change and the deletion start over when their dialog opens again, a picture picked opens the crop, and
+// an account switched to is said.
+
+import "comma_app"
+import "comma_app_state"
+
+fn pb_bytes(xs : Array[Int]) -> Bytes {
+  let b = Bytes::new(xs.length())
+  for i, x in xs {
+    b[i] = x.to_byte()
+  }
+  b
+}
+
+fn pb_do(r : Run, c : comma_app_state::SettingsCmd) -> Unit {
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(c)))
+  r.b.sync()
+}
+
+fn pb_dialog(r : Run, d : comma_app_state::SettingsDialog) -> Unit {
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(d)))
+  r.b.sync()
+}
+
+test "billing bridge: the window back reads the summary again on Usage & billing only (P2-358)" {
+  let r = signed_in()
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::UsageBilling))
+  r.b.sync()
+  let summaries = asked(r, "GET", "/v1/comma/workspaces/ws_demo/billing/summary")
+  let plans = asked(r, "GET", "/v1/comma/billing/plans")
+  debug_assert(summaries >= 1, "read as it opened")
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Refocused))
+  r.b.sync()
+  debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_demo/billing/summary") == summaries + 1 && asked(r, "GET", "/v1/comma/billing/plans") == plans, "the summary once more, the plans not")
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Profile))
+  r.b.sync()
+  let now = asked(r, "GET", "/v1/comma/workspaces/ws_demo/billing/summary")
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Refocused))
+  r.b.sync()
+  debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_demo/billing/summary") == now, "elsewhere nothing is read")
+}
+
+test "billing bridge: the allowance, a plan change quoted then confirmed, the renewal cancelled (P1-270, P2-064)" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::UsageBilling))
+  r.b.sync()
+  let bill = m.settings_feed.get().billing.unwrap_or(comma_app_state::billing_view_none)
+  debug_assert(bill.allowance == Some((64, 20000L)) && bill.sub_expires_ms > 0L && bill.non_llm_expires_ms > 0L, "64% of 20,000 left, the ends known")
+  debug_assert(match bill.active { Some(p) => p.key == "pro-monthly"; None => false }, "the active plan")
+  let packs : Array[comma_app_state::BillingPlanRow] = []
+  for p in m.settings_feed.get().plans {
+    if p.mode == "payment" {
+      packs.push(p)
+    }
+  }
+  debug_assert(packs.length() == 1 && packs[0].amount_minor == 1000L, "the credit pack")
+  pb_do(r, comma_app_state::SettingsCmd::PreviewChange("max-monthly"))
+  match m.settings_feed.get().quote {
+    Some(q) => debug_assert(q.plan == "max-monthly" && q.effect == "upgrade" && q.amount_minor == 8000L, "quoted")
+    None => debug_assert(false, "no quote")
+  }
+  debug_assert(asked(r, "POST", "/v1/comma/workspaces/ws_demo/billing/subscription/change") == 0, "nothing changed yet")
+  pb_do(r, comma_app_state::SettingsCmd::ConfirmChange)
+  debug_assert(r.opened.contains("https://billing.example.com/pay") && m.settings_feed.get().quote is None, "the payment page opened, the quote gone")
+  debug_assert(asked(r, "POST", "/v1/comma/workspaces/ws_demo/billing/checkout") == 0, "no checkout")
+  let reads = asked(r, "GET", "/v1/comma/workspaces/ws_demo/billing/summary")
+  pb_do(r, comma_app_state::SettingsCmd::CancelRenewal)
+  debug_assert(asked(r, "POST", "/v1/comma/workspaces/ws_demo/billing/subscription/cancel") == 1, "the renewal cancelled")
+  debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_demo/billing/summary") > reads, "read again")
+  r.b.sync()
+  debug_assert(m.settings_feed.get().billing.unwrap_or(comma_app_state::billing_view_none).cancelled, "shown cancelled")
+}
+
+test "profile bridge: the email change and the deletion start over when their dialog opens again (P2-125, P2-126)" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Profile))
+  pb_dialog(r, comma_app_state::SettingsDialog::ChangeEmail)
+  pb_do(r, comma_app_state::SettingsCmd::RequestEmailCode)
+  pb_do(r, comma_app_state::SettingsCmd::EmailHeldCode("123456"))
+  debug_assert(m.settings_feed.get().email_step == 2, "the new address asked")
+  pb_dialog(r, comma_app_state::SettingsDialog::NoDialog)
+  pb_dialog(r, comma_app_state::SettingsDialog::ChangeEmail)
+  debug_assert(m.settings_feed.get().email_step == 0, "intro again")
+  pb_dialog(r, comma_app_state::SettingsDialog::DeleteAccount)
+  pb_do(r, comma_app_state::SettingsCmd::RequestDeletionCode)
+  debug_assert(m.settings_feed.get().deletion_sent, "the code sent")
+  pb_dialog(r, comma_app_state::SettingsDialog::NoDialog)
+  pb_dialog(r, comma_app_state::SettingsDialog::DeleteAccount)
+  debug_assert(!m.settings_feed.get().deletion_sent, "the first step again")
+}
+
+test "profile bridge: a picture picked opens the crop; another file is refused; a picture sent becomes the avatar (P1-153)" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.picked(comma_app_state::PickFor::PickAvatar, [("notes.txt", "hello".to_bytes())])
+  debug_assert(m.avatar_refused.get() && m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "not a picture: refused")
+  let png = pb_bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13])
+  r.b.picked(comma_app_state::PickFor::PickAvatar, [("me.png", png)])
+  debug_assert(!m.avatar_refused.get() && m.settings_dialog.get() == comma_app_state::SettingsDialog::CropAvatar("me.png", png), "the crop opens over it")
+  pb_do(r, comma_app_state::SettingsCmd::UploadAvatar(pb_bytes([0xFF, 0xD8, 0xFF, 0xE0, 0x6A]), "image/jpeg", "me.jpg"))
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "the crop closes")
+  debug_assert(asked(r, "PUT", "/v1/comma/me/avatar") == 1 && m.settings_feed.get().avatar_id != "" && m.settings_feed.get().avatar_pending is None, "sent; the avatar the server answered")
+}
+
+test "profile bridge: an account added is signed out for the next; the same account again is not kept twice; a failed switch is said (P1-154)" {
+  let r = signed_in()
+  let m = r.b.model
+  pb_do(r, comma_app_state::SettingsCmd::AddAccount)
+  debug_assert(m.login.get() != comma_app_state::LoginStage::SignedIn, "signed out for the next sign-in")
+  // (the demo signs in as the same account again: its kept copy is retired, not listed beside it)
+  r.b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  r.b.act(comma_app_state::AppAction::SubmitEmail)
+  r.b.act(comma_app_state::AppAction::TypeCode("424242"))
+  r.b.sync()
+  debug_assert(m.login.get() == comma_app_state::LoginStage::SignedIn && m.settings_feed.get().other_accounts.length() == 0, "signed in, nobody else kept")
+  pb_do(r, comma_app_state::SettingsCmd::SwitchAccount("u_nobody"))
+  debug_assert(match m.ui.notice.get() { Some(n) => n.title == comma_app::msg("settings_switch_account_failed"); None => false }, "the failed switch said")
+}

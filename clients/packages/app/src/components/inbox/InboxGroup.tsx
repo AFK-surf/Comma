@@ -1,5 +1,5 @@
 import { uiClock } from "@comma/ui/clock";
-import { memo, useRef } from "react";
+import { createContext, memo, useContext, useRef } from "react";
 import { Link } from "@tanstack/react-router";
 import {
   formatDate,
@@ -26,6 +26,12 @@ import {
   useInboxItemMenu,
   type InboxItemMenuAction,
 } from "./InboxItemMenu";
+
+/**
+ * Where a Task's row opens it: beside the Inbox rail on the Inbox page, or the Task's own page from the Notifications
+ * popover, which has no detail pane of its own.
+ */
+export const InboxRowDestinationContext = createContext<"inbox" | "task">("inbox");
 
 export type InboxGroupModel<T extends { updatedAt: number } = ProductInboxItem> = {
   items: T[];
@@ -77,6 +83,7 @@ export const InboxRow = memo(function InboxRow({
   const moreButtonRef = useRef<HTMLButtonElement | null>(null);
   const menu = useInboxItemMenu();
   const openTasksFilter = useOpenTasksFilter();
+  const destination = useContext(InboxRowDestinationContext);
   // Every Inbox row is a Task, so it draws the same status glyph as Properties.
   const statusBucket = taskStatusBucket(status, { loopState: loop?.state });
   const relativeTime = formatCompactRelative(updatedAt, locale);
@@ -104,7 +111,11 @@ export const InboxRow = memo(function InboxRow({
           workspaceId,
         }}
         ref={rowRef}
-        to="/inbox/$workspaceId/$groupId/$conversationId"
+        to={
+          destination === "task"
+            ? "/tasks/$workspaceId/$groupId/$conversationId"
+            : "/inbox/$workspaceId/$groupId/$conversationId"
+        }
       >
         <TaskListItem
           badges={

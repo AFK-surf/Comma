@@ -1,0 +1,109 @@
+// The Tasks filter's narrowing (task_filter.pion) as TasksRoute.tsx visibleTasks and useTaskDateFilter.tsx narrow:
+// statuses and the other sections let through by choice, every choice let through narrowing nothing; labels by the
+// catalog's ids with No label; requests by sender; Loop types and rules; created and updated dates on the calendar;
+// what a Task's details may end it in and run it on.
+
+fn tf_task(id : String, state : TaskState, updated : Int64) -> TaskItem {
+  TaskItem::{ id, title: "Task " + id, state, assignee: "", priority: 0, updated_ms: updated, report: "" }
+}
+
+fn tf_meta(id : String) -> TaskMeta {
+  TaskMeta::{ id, activity: "active", labels: [], origin: "", pull: None, repeats: None, together: [], together_count: 0, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" }
+}
+
+fn tf_ids(ts : Array[TaskItem]) -> String {
+  let b = StringBuilder::new()
+  for t in ts {
+    if b.to_string() != "" {
+      b.write_string(",")
+    }
+    b.write_string(t.id)
+  }
+  b.to_string()
+}
+
+// (2030-03-31T12:00:00Z)
+let tf_now : Int64 = 1901188800000L
+
+test "tasks filter: several statuses at once; every status chosen again narrows nothing" {
+  let tasks = [tf_task("a", TaskState::InProgress, 1L), tf_task("b", TaskState::NeedsReview, 1L), tf_task("c", TaskState::Done, 1L), tf_task("d", TaskState::Cancelled, 1L)]
+  let all : Array[String] = []
+  for s in task_states() {
+    all.push(s.id())
+  }
+  let one = task_choice_toggled(None, all, "done")
+  let two = task_choice_toggled(one, all, "cancelled")
+  let c = task_facets_none.put(task_by_status, two)
+  debug_assert(tf_ids(tasks_let_through(tasks, [], [], c, tf_now)) == "a,b", "Done and Cancelled let go: in progress and in review stay")
+  debug_assert(task_choice_toggled(task_choice_toggled(two, all, "done"), all, "cancelled") is None, "chosen back: no narrowing")
+  // (a status link narrows where the filter says nothing of statuses, and gives way to it)
+  debug_assert(tf_ids(tasks_let_through(tasks, [], [], task_facets_none, tf_now, status=Some(["needs_review"]))) == "b", "the link's status")
+  debug_assert(tf_ids(tasks_let_through(tasks, [], [], c, tf_now, status=Some(["needs_review"]))) == "a,b", "the filter's own statuses over the link's")
+}
+
+test "tasks filter: labels by the catalog's ids, No label for a Task with none it knows; requests by who sent them" {
+  let tasks = [tf_task("a", TaskState::InProgress, 1L), tf_task("b", TaskState::InProgress, 1L), tf_task("c", TaskState::InProgress, 1L), tf_task("d", TaskState::InProgress, 1L)]
+  let metas = [
+    TaskMeta::{ ..tf_meta("a"), labels: ["l1"], origin: "task_request", requested_by: "Alice", requested_by_id: "u_alice" },
+    TaskMeta::{ ..tf_meta("b"), labels: ["gone"], origin: "task_request", requested_by: "Bob" },
+    TaskMeta::{ ..tf_meta("c"), labels: ["l2", "l1"], origin: "slack" },
+  ]
+  let known = ["l1", "l2"]
+  debug_assert(tf_ids(tasks_let_through(tasks, metas, known, task_facets_only(task_by_label, "l1"), tf_now)) == "a,c", "Bug: the Tasks carrying it")
+  debug_assert(tf_ids(tasks_let_through(tasks, metas, known, task_facets_only(task_by_label, task_no_label), tf_now)) == "b", "No label: a deleted label is none; a Task saying nothing passes no section")
+  let counts = task_section_counts(tasks, metas, known, task_by_label)
+  debug_assert(counts == [("l1", 2), (task_no_label, 1), ("l2", 1)], "counted per label")
+  debug_assert(tf_ids(tasks_let_through(tasks, metas, known, task_facets_only(task_by_request, "from:u_alice"), tf_now)) == "a", "Alice's request alone")
+  debug_assert(tf_ids(tasks_let_through(tasks, metas, known, task_facets_only(task_by_request, "from:name:Bob"), tf_now)) == "b", "a sender without an id by name")
+  debug_assert(tf_ids(tasks_let_through(tasks, metas, known, task_facets_only(task_by_request, task_not_request), tf_now)) == "c", "not from a request")
+}
+
+test "tasks filter: Loop types and rules; where a Task was asked for and from what client" {
+  let tasks = [tf_task("a", TaskState::Loops, 1L), tf_task("b", TaskState::Loops, 1L), tf_task("c", TaskState::InProgress, 1L)]
+  let cron = TaskLoop::{ state: "active", reason: "", cadence: LoopCadence::Cron("0  9 * * *", "Asia/Shanghai"), next_run_ms: 0L }
+  let events = TaskLoop::{ state: "paused", reason: "waiting", cadence: LoopCadence::Events("push to main"), next_run_ms: 0L }
+  let metas = [
+    TaskMeta::{ ..tf_meta("a"), repeats: Some(cron), origin: "comma", client_platform: "macos" },
+    TaskMeta::{ ..tf_meta("b"), repeats: Some(events), origin: "slack", runs_on: Some("") },
+    TaskMeta::{ ..tf_meta("c") },
+  ]
+  debug_assert(tf_ids(tasks_let_through(tasks, metas, [], task_facets_only(task_by_schedule, "scheduled"), tf_now)) == "a", "scheduled")
+  debug_assert(tf_ids(tasks_let_through(tasks, metas, [], task_facets_only(task_by_schedule, "not_scheduled"), tf_now)) == "c", "no Loop")
+  let rule = task_loop_rule_key(cron)
+  debug_assert(rule == "cron:0 9 * * *@Asia/Shanghai" && rule == task_loop_rule_key(TaskLoop::{ ..cron, cadence: LoopCadence::Cron("0 9 * * *", "Asia/Shanghai") }), "one rule however spaced: " + rule)
+  debug_assert(task_loop_rule_key(TaskLoop::{ ..cron, state: "ended" }) == "", "an ended Loop has no rule")
+  debug_assert(tf_ids(tasks_let_through(tasks, metas, [], task_facets_only(task_by_loop_rule, rule), tf_now)) == "a", "the rule")
+  debug_assert(tf_ids(tasks_let_through(tasks, metas, [], task_facets_only(task_by_platform, "monoid"), tf_now)) == "b", "a Task a Monoid station runs is Monoid's too")
+  debug_assert(tf_ids(tasks_let_through(tasks, metas, [], task_facets_only(task_by_platform, "slack"), tf_now)) == "b", "and its own origin's")
+  debug_assert(tf_ids(tasks_let_through(tasks, metas, [], task_facets_only(task_by_client_platform, "macos"), tf_now)) == "a", "asked from a Mac")
+}
+
+test "tasks filter: a month back on the calendar (31 March to 28 February), created and updated apart" {
+  // (UTC on this machine's clock)
+  set_local_offset(fn(_ms : Int64) { 0 })
+  let feb28 = 1898510400000L
+  debug_assert(task_date_window_start("1m", tf_now) == feb28, "a month before 31 March: 28 February, the same moment: \{task_date_window_start("1m", tf_now)}")
+  debug_assert(task_date_window_start("1d", tf_now) == tf_now - 86400000L, "a day")
+  debug_assert(task_date_window_start("1y", tf_now) == 1869652800000L, "a year: 31 March the year before")
+  // (made 40 days ago, changed today)
+  let t = tf_task("a", TaskState::InProgress, tf_now - 3600000L)
+  let meta = TaskMeta::{ ..tf_meta("a"), created_ms: tf_now - 40L * 86400000L }
+  debug_assert(tasks_let_through([t], [meta], [], task_facets_none.put_date("created", "1m"), tf_now).length() == 0, "created more than a month ago: out")
+  debug_assert(tasks_let_through([t], [meta], [], task_facets_none.put_date("updated", "1m"), tf_now).length() == 1, "updated today: in")
+  debug_assert(task_date_counts([t], [meta], "created", tf_now) == [("1d", 0), ("3d", 0), ("1w", 0), ("1m", 0), ("3m", 1), ("6m", 1), ("1y", 1)], "each window's count")
+  debug_assert(task_facets_none.put_date("created", "1m").put_date("created", "") == task_facets_none, "All tasks: the date no longer narrows")
+}
+
+test "task details: Done and Cancelled for a Task in progress or in review; what a switch may choose; why it was refused" {
+  debug_assert(task_status_targets(TaskState::InProgress) == [(TaskState::Done, "completed"), (TaskState::Cancelled, "cancelled")], "in progress: both")
+  debug_assert(task_status_targets(TaskState::Done) == [], "done: none")
+  let models = [NewTaskModel::{ id: "", name: "Comma", vendor: "comma", family: "", explicit: false, default: true }, NewTaskModel::{ id: "claude-sonnet", name: "Claude Sonnet", vendor: "anthropic", family: "", explicit: false, default: false }]
+  let devices = [NewTaskDevice::{ id: "dev_1", name: "Mac Studio", own_station: "", stations: [] }]
+  let os = task_run_options(models, devices, None)
+  debug_assert(os.length() == 3 && os[0].pick.model_kind == "" && os[1].pick == TaskRunPick::{ place: "salix", device_id: "", model_kind: "catalog", model: "claude-sonnet", provider: "" } && os[2].pick.device_id == "dev_1", "the cloud's models, then each device")
+  let sandbox = TaskRunView::{ place: "sandbox", device_id: "", place_name: "", sandbox_state: "running", repo: "", model_kind: "", model_name: "", model_provider: "", vendor: "" }
+  debug_assert(task_run_options(models, devices, Some(sandbox)).length() == 0, "a sandbox Task stays where it is")
+  debug_assert(task_run_refusal_key("device_offline", "") == ("task_run_refused_offline", ""), "offline")
+  debug_assert(task_run_refusal_key("quota", "Out of credits") == ("task_run_refused", "Out of credits"), "the server's words")
+  debug_assert(task_run_refusal_key("failed", "") == ("task_run_failed", ""), "no reason")
+}

@@ -240,6 +240,97 @@ defmodule Comma.AccountDeletion do
     end
   end
 
+  @doc """
+  Read-only preflight eligibility check using the exact guards enforced by
+  `delete_now/2` and `schedule/2`. Fails closed with a `"billing_unavailable"`
+  or `"bft_subsystem_unavailable"` blocker if a required store cannot answer.
+  """
+  @spec preflight(String.t()) :: {:ok, map()} | {:error, :not_found}
+  def preflight(user_id) when is_binary(user_id) do
+    case Repository.get_user(user_id) do
+      {:error, :not_found} ->
+        {:error, :not_found}
+
+      {:ok, %User{} = user} ->
+        blockers =
+          []
+          |> maybe_add_user_blocker(user)
+          |> maybe_add_subscription_blocker(user)
+          |> maybe_add_sole_owner_blocker(user)
+
+        {:ok,
+         %{
+           "user_status" => user.status,
+           "user_kind" => user.kind,
+           "deletion_scheduled_at" =>
+             if(user.deletion_scheduled_at,
+               do: DateTime.to_iso8601(user.deletion_scheduled_at),
+               else: nil
+             ),
+           "eligible_for_immediate_deletion" => blockers == [],
+           "blockers" => blockers
+         }}
+    end
+  end
+
+  def preflight(_user_id), do: {:error, :not_found}
+
+  defp maybe_add_user_blocker(blockers, %User{kind: "registered", status: "active"}),
+    do: blockers
+
+  defp maybe_add_user_blocker(blockers, %User{kind: kind, status: status}) do
+    code =
+      cond do
+        kind != "registered" -> "not_registered_user"
+        status == "deleted" -> "already_deleted"
+        true -> "user_not_active"
+      end
+
+    blockers ++ [%{"code" => code}]
+  end
+
+  defp maybe_add_subscription_blocker(blockers, %User{status: "active", id: user_id}) do
+    case safe_no_renewing_subscription(user_id) do
+      :ok -> blockers
+      {:error, :subscription_active} -> blockers ++ [%{"code" => "subscription_active"}]
+      {:error, :billing_unavailable} -> blockers ++ [%{"code" => "billing_unavailable"}]
+    end
+  end
+
+  defp maybe_add_subscription_blocker(blockers, _user), do: blockers
+
+  defp maybe_add_sole_owner_blocker(blockers, %User{status: "active", id: user_id}) do
+    case no_sole_owned_org(user_id) do
+      :ok ->
+        blockers
+
+      {:error, :sole_owner_must_transfer, orgs} ->
+        formatted =
+          Enum.map(orgs, fn org ->
+            %{"id" => org.org_id, "name" => org.org_name, "slug" => org.org_slug}
+          end)
+
+        blockers ++ [%{"code" => "sole_owner_must_transfer", "orgs" => formatted}]
+
+      {:error, :bft_subsystem_unavailable} ->
+        blockers ++ [%{"code" => "bft_subsystem_unavailable"}]
+    end
+  end
+
+  defp maybe_add_sole_owner_blocker(blockers, _user), do: blockers
+
+  defp safe_no_renewing_subscription(user_id) do
+    if SystemsRuntime.Proc.whereis(BillingCore.Repo) != nil do
+      no_renewing_subscription(user_id)
+    else
+      {:error, :billing_unavailable}
+    end
+  rescue
+    _exception -> {:error, :billing_unavailable}
+  catch
+    :exit, _reason -> {:error, :billing_unavailable}
+  end
+
   @doc "Whether an account with this email was deleted before."
   def deleted_email?(email) when is_binary(email) do
     case email_hash(email) do

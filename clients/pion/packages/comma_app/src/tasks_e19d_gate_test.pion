@@ -1,0 +1,434 @@
+// Gate tests for Wave E-19D Tasks items:
+// - P2-067: Always-On banner expiry date in local timezone + zh/en localization + workspace release
+// - P2-073: Collaborative task 16px overlapping avatar stack + HoverCard live member subscription (`invited -> active/left`)
+// - P2-251: Always-On renew dialog (0/0 seats, credit cap/remaining warnings, pinned target, stays open on error, closes on success)
+// - P1-7 / P2-395: Board/List `scrolls_window` virtualization, node identity, and 120-card long-board drag reorder
+// - P2-413: Intermediate-frame sampling for title rename, progress row update, and column displacement
+// - Dim 3 R4: Tasks › List background aligned to main_panel_bg
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn e19d_task(id : String, title : String, state : comma_app_state::TaskState, at : Int64) -> comma_app_state::TaskItem {
+  comma_app_state::TaskItem::{ id, title, state, assignee: "p-lin", priority: 1, updated_ms: at, report: "" }
+}
+
+fn e19d_words(t : ui::Tester) -> Array[String] {
+  let out : Array[String] = []
+  for d in t.drawn() {
+    if d.words != "" && d.alpha > 0.5 {
+      out.push(d.words)
+    }
+  }
+  out
+}
+
+fn e19d_has(t : ui::Tester, needle : String) -> Bool {
+  for w in e19d_words(t) {
+    if w.contains(needle) {
+      return true
+    }
+  }
+  false
+}
+
+fn e19d_word_rect(t : ui::Tester, needle : String) -> Option[(Double, Double, Double, Double)] {
+  for d in t.drawn() {
+    if d.words.contains(needle) && d.alpha > 0.05 {
+      return Some((d.x, d.y, d.w, d.h))
+    }
+  }
+  None
+}
+
+fn e19d_word_alpha(t : ui::Tester, needle : String) -> Double {
+  let mut best = 0.0
+  for d in t.drawn() {
+    if d.words.contains(needle) && d.alpha > best {
+      best = d.alpha
+    }
+  }
+  best
+}
+
+test "P2-067: Always-On banner formats expiry in local timezone for both en and zh and stops via workspace release" {
+  // 2030-01-08T20:00:00Z is Jan 9 in UTC+8 (Shanghai), never UTC literal Jan 8.
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None),
+    tasks=[e19d_task("t-1", "Build", comma_app_state::TaskState::InProgress, 1783121400000L)],
+  )
+  let fx = effects_of(m)
+  let t = page(m)
+  t.set_utc_offset(480)
+  set_locale(comma_i18n::Locale::En)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(
+    comma_app_state::MoreFeed::KeepaliveRead(Some(comma_app_state::Keepalive::{
+      task: "t-1",
+      task_ids: ["t-1", "t-2"],
+      active: true,
+      until: "2030-01-08T20:00:00Z",
+      eligible: true,
+      quota: Some((2, 1)),
+      cap_credits: None,
+      remaining_credits: None,
+      busy: false,
+      renew_seq: 0,
+    })),
+  )))
+  t.run_shown(120.0)
+  debug_assert(e19d_has(t, "Jan 9"), "UTC+8 rolls 2030-01-08T20:00:00Z to Jan 9 in en")
+  debug_assert(!e19d_has(t, "Jan 8"), "must not show UTC literal Jan 8 under UTC+8")
+
+  // Switch to zh-CN: must show localized Chinese month/day (1月9日), no English month.
+  set_locale(comma_i18n::Locale::ZhCn)
+  t.run_shown(120.0)
+  debug_assert(e19d_has(t, "1月9日"), "zh-CN shows 1月9日")
+  debug_assert(!e19d_has(t, "Jan"), "zh-CN must not show English month")
+
+  // Stop keepalive on the workspace banner emits ReleaseWorkspaceKeepalive (not single-task EndKeepalive).
+  set_locale(comma_i18n::Locale::En)
+  t.run_shown(60.0)
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_stop"))
+  t.run_shown(60.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::ReleaseWorkspaceKeepalive), "Stop button emits ReleaseWorkspaceKeepalive")
+
+  comma_app_state::set_local_offset(fn(_ms : Int64) { 0 })
+  t.dispose()
+}
+
+test "P2-251: Always-On renew dialog shows 0/0 seats, credit warnings, pins target, stays open on error, closes on success" {
+  // Now: 2030-01-01T00:00:00Z; current lease ends 2030-01-11T00:00:00Z (10 days ahead).
+  let now_ms = comma_app_state::iso_ms("2030-01-01T00:00:00Z")
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None),
+    tasks=[e19d_task("t-1", "Always-On Job", comma_app_state::TaskState::InProgress, now_ms)],
+  )
+  m.clock.set(now_ms)
+  let fx = effects_of(m)
+  let t = page(m)
+  t.set_utc_offset(0)
+  set_locale(comma_i18n::Locale::En)
+  let initial_ka = comma_app_state::Keepalive::{
+    task: "t-1",
+    task_ids: ["t-1", "t-2"],
+    active: true,
+    until: "2030-01-11T00:00:00Z",
+    eligible: true,
+    quota: Some((0, 0)),
+    cap_credits: Some(50000000L),
+    remaining_credits: Some(10000000L),
+    busy: false,
+    renew_seq: 0,
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(
+    comma_app_state::MoreFeed::KeepaliveRead(Some(initial_ka)),
+  )))
+  t.run_shown(120.0)
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_renew"))
+  t.run_shown(120.0)
+  // Default 7 days: $20.03, 0/0 seats MUST be shown (not hidden), credit remaining ($10.00), cap warning ($50 < $85.82),
+  // remaining-low warning ($20.03 > $10.00), current expiry Jan 11, projected expiry Jan 8 -> shortens!
+  debug_assert(e19d_has(t, "20.03"), "7-day cost estimate shown")
+  debug_assert(e19d_has(t, "0/0") || e19d_has(t, "0 / 0"), "0/0 seat usage shown distinctly from absent quota")
+  debug_assert(e19d_has(t, "10.00"), "member remaining credits shown")
+  debug_assert(e19d_has(t, "Jan 11"), "current expiry shown")
+  debug_assert(e19d_has(t, "Jan 8"), "projected new expiry shown")
+  debug_assert(t.query(view::Role::Alert) is Some(_), "warnings shown")
+
+  // While the dialog is open on t-1 (Jan 11 expiry), simulate a live keepalive feed update
+  // changing the banner's active expiry to Jan 3 (2 days ahead) while t-1 is still in task_ids:
+  // the dialog MUST keep t-1's pinned Jan 11 expiry and shorten warning!
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(
+    comma_app_state::MoreFeed::KeepaliveRead(Some(comma_app_state::Keepalive::{ ..initial_ka, task: "t-2", task_ids: ["t-2", "t-1"], until: "2030-01-03T00:00:00Z" })),
+  )))
+  t.run_shown(80.0)
+  debug_assert(e19d_has(t, "Jan 11"), "pinned current expiry Jan 11 stays consistent when live feed changes")
+  debug_assert(e19d_has(t, "t-1"), "pinned target t-1 stays consistent when live feed changes")
+
+  // Switch to 30 days ($85.82): confirm submits SetKeepalive("t-1", 30) and does NOT immediately close dialog.
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_days_other", args=[("days", "30")]))
+  t.run_shown(80.0)
+  debug_assert(e19d_has(t, "85.82"), "30-day cost estimate shown")
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_confirm_renew"))
+  t.run_shown(80.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::SetKeepalive("t-1", 30)), "confirm submits pinned target t-1 with 30 days")
+  debug_assert(t.query(view::Role::Button, label=msg("sandbox_keepalive_confirm_renew")) is Some(_), "dialog stays open while awaiting SetKeepalive settlement")
+
+  // Simulate SetKeepalive failure (keepalive refreshed with renew_seq still 0): dialog MUST stay open with 30 days intact.
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(
+    comma_app_state::MoreFeed::KeepaliveRead(Some(comma_app_state::Keepalive::{ ..initial_ka, busy: false, renew_seq: 0 })),
+  )))
+  t.run_shown(80.0)
+  debug_assert(t.query(view::Role::Button, label=msg("sandbox_keepalive_confirm_renew")) is Some(_), "dialog stays open on renew failure")
+  debug_assert(e19d_has(t, "85.82"), "selected 30-day duration preserved on renew failure")
+
+  // Simulate SetKeepalive success (`renew_seq` advances to 1): dialog closes!
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(
+    comma_app_state::MoreFeed::KeepaliveRead(Some(comma_app_state::Keepalive::{ ..initial_ka, until: "2030-01-31T00:00:00Z", busy: false, renew_seq: 1 })),
+  )))
+  t.run_shown(120.0)
+  debug_assert(t.query(view::Role::Button, label=msg("sandbox_keepalive_confirm_renew")) is None, "dialog closes after SetKeepalive succeeds")
+  t.dispose()
+}
+
+test "P2-073: collaborative task card renders 16px overlapping avatars and HoverCard subscribes live to invited -> active/left" {
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None),
+    tasks=[e19d_task("t-collab", "Design Review", comma_app_state::TaskState::InProgress, 1783121400000L)],
+  )
+  let fx = effects_of(m)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(
+    comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{
+      ..comma_app_state::team_none,
+      members: [
+        comma_app_state::TeamMemberRow::{ ..comma_app_state::team_member_none, id: "u-ann", name: "Ann Lee", email: "ann@example.com" },
+        comma_app_state::TeamMemberRow::{ ..comma_app_state::team_member_none, id: "u-bo", name: "Bo Chen", email: "bo@example.com" },
+        comma_app_state::TeamMemberRow::{ ..comma_app_state::team_member_none, id: "u-cy", name: "Cy Park", email: "cy@example.com" },
+        comma_app_state::TeamMemberRow::{ ..comma_app_state::team_member_none, id: "u-da", name: "Da Kim", email: "da@example.com" },
+      ],
+    }),
+  )))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(
+    comma_app_state::MoreFeed::TaskMeta([comma_app_state::TaskMeta::{
+      id: "t-collab",
+      activity: "",
+      labels: [],
+      origin: "",
+      pull: None,
+      repeats: None,
+      together: ["u-ann", "u-bo", "u-cy", "u-da"],
+      together_count: 4,
+      runs_on: None,
+      requested_by: "",
+      requested_by_id: "",
+      created_ms: 0L,
+      client_platform: "",
+    }]),
+  )))
+  let t = page(m)
+  t.run_shown(120.0)
+  debug_assert(e19d_has(t, "+1"), "4 members renders +1 overflow badge beside 3 avatars")
+  let stack = t.query(view::Role::Group, label=msg("people_together_with", args=[("names", "Ann Lee, Bo Chen, Cy Park, Da Kim")]))
+  debug_assert(stack is Some(_), "avatar stack has accessible together label")
+  match stack {
+    Some(n) => {
+      let r = n.rect
+      t.move_to(r.0 + r.2 * 0.5, r.1 + r.3 * 0.5)
+      t.run_shown(360.0)
+      debug_assert(asked_more(fx, comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::WatchPeople("t-collab", true))), "hovering avatar stack subscribes to live task people")
+      debug_assert(e19d_has(t, "Ann Lee") && e19d_has(t, "Da Kim"), "hover card shows full member list")
+
+      // Feed live task people with Bo invited: HoverCard reactively shows Invited badge.
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(
+        comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::People([
+          comma_app_state::TaskPeople::{
+            task: "t-collab",
+            role: "host",
+            membership: "",
+            people: [
+              comma_app_state::TaskPerson::{ id: "u-ann", name: "Ann Lee", email: "ann@example.com", seat: "", at_sign: false, guest: false, role: "active" },
+              comma_app_state::TaskPerson::{ id: "u-bo", name: "Bo Chen", email: "bo@example.com", seat: "", at_sign: false, guest: false, role: "invited" },
+              comma_app_state::TaskPerson::{ id: "u-cy", name: "Cy Park", email: "cy@example.com", seat: "", at_sign: false, guest: false, role: "active" },
+              comma_app_state::TaskPerson::{ id: "u-da", name: "Da Kim", email: "da@example.com", seat: "", at_sign: false, guest: false, role: "active" },
+            ],
+            open: true,
+            limit: 8,
+            count: 4,
+          },
+        ])),
+      )))
+      t.run_shown(80.0)
+      debug_assert(e19d_has(t, msg("collab_guest_member_placeholder_invited")), "invited status shown reactively inside open HoverCard")
+
+      // Transition Bo -> active and Da -> left: Invited badge clears and Da disappears live.
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(
+        comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::People([
+          comma_app_state::TaskPeople::{
+            task: "t-collab",
+            role: "host",
+            membership: "",
+            people: [
+              comma_app_state::TaskPerson::{ id: "u-ann", name: "Ann Lee", email: "ann@example.com", seat: "", at_sign: false, guest: false, role: "active" },
+              comma_app_state::TaskPerson::{ id: "u-bo", name: "Bo Chen", email: "bo@example.com", seat: "", at_sign: false, guest: false, role: "active" },
+              comma_app_state::TaskPerson::{ id: "u-cy", name: "Cy Park", email: "cy@example.com", seat: "", at_sign: false, guest: false, role: "active" },
+              comma_app_state::TaskPerson::{ id: "u-da", name: "Da Kim", email: "da@example.com", seat: "", at_sign: false, guest: false, role: "left" },
+            ],
+            open: true,
+            limit: 8,
+            count: 3,
+          },
+        ])),
+      )))
+      t.run_shown(80.0)
+      debug_assert(!e19d_has(t, msg("collab_guest_member_placeholder_invited")), "invited badge clears when member becomes active")
+      debug_assert(!e19d_has(t, "Da Kim"), "member who left disappears live from HoverCard")
+
+      // Move pointer away: HoverCard closes and releases subscription.
+      t.move_to(2.0, 2.0)
+      t.run_shown(220.0)
+      debug_assert(asked_more(fx, comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::WatchPeople("t-collab", false))), "closing HoverCard releases task people subscription")
+    }
+    None => ()
+  }
+  t.dispose()
+}
+
+test "Dim 3 R4: Tasks List background aligns to main_panel_bg" {
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None),
+    tasks=[e19d_task("t-1", "Check panel bg", comma_app_state::TaskState::InProgress, 1783121400000L)],
+  )
+  let t = page(m)
+  t.run_shown(100.0)
+  let mut saw_panel = false
+  for d in t.drawn() {
+    if d.ground == comma_ui::colors().main_panel_bg && d.w > 400.0 && d.h > 300.0 {
+      saw_panel = true
+    }
+  }
+  debug_assert(saw_panel, "Tasks List surface draws main_panel_bg")
+  t.dispose()
+}
+
+test "P1-7 & P2-395: 120-card board virtualizes, preserves node identity, and drags card 0 to position 1 accurately" {
+  let many : Array[comma_app_state::TaskItem] = []
+  for i in 0..<120 {
+    many.push(e19d_task("t-\{i}", "Task #\{i}", comma_app_state::TaskState::InProgress, 1783121400000L - i.to_int64() * 1000L))
+  }
+  // 1) Board column virtualization + node identity + long-column drag reorder
+  let mb = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None),
+    tasks=many.copy(),
+  )
+  let fx = effects_of(mb)
+  let tb = page(mb)
+  tb.run_shown(120.0)
+  let mut mounted_cards = 0
+  for i in 0..<120 {
+    if tb.query(view::Role::Button, label="Task #\{i}") is Some(_) {
+      mounted_cards += 1
+    }
+  }
+  debug_assert(mounted_cards > 0 && mounted_cards < 40, "board column virtualized (mounted=\{mounted_cards} << 120)")
+  let before_1 = tb.get(view::Role::Button, label="Task #1").id
+  let before_0 = tb.get(view::Role::Button, label="Task #0").id
+
+  // Update only Task #0's title: Task #1's node identity AND Task #0's card button identity must stay intact.
+  let updated = many.copy()
+  updated[0] = e19d_task("t-0", "Task #0 Renamed", comma_app_state::TaskState::InProgress, 1783121400000L)
+  mb.act(comma_app_state::AppAction::TasksLoaded(updated))
+  tb.run_shown(120.0)
+  let after_1 = tb.get(view::Role::Button, label="Task #1").id
+  let after_0 = tb.get(view::Role::Button, label="Task #0 Renamed").id
+  debug_assert(before_1 == after_1, "board sibling card node identity preserved on single-task update")
+  debug_assert(before_0 == after_0, "board updated card node identity preserved on title rename")
+
+  // Drag card 0 ("Task #0 Renamed") at top of 120-card column down past card 1 ("Task #1") midpoint -> global index 1 (NOT 119!).
+  let r0 = tb.get(view::Role::Button, label="Task #0 Renamed").rect
+  let r1 = tb.get(view::Role::Button, label="Task #1").rect
+  tb.drag(r0.0 + r0.2 * 0.5, r0.1 + r0.3 * 0.5, r1.0 + r1.2 * 0.5, r1.1 + r1.3 * 0.75)
+  tb.run_shown(120.0)
+  let mut saved_ids : Array[String] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::SetTaskOrder(b, ids)) if b == "in_progress" => saved_ids = ids
+      _ => ()
+    }
+  }
+  debug_assert(saved_ids.length() == 120 && saved_ids[0] == "t-1" && saved_ids[1] == "t-0" && saved_ids[2] == "t-2", "120-card drag places t-0 at global index 1, not 119 (got len=\{saved_ids.length()})")
+  tb.dispose()
+
+  // 2) List virtualization + node identity
+  let ml = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None),
+    tasks=many.copy(),
+  )
+  let tl = page(ml)
+  tl.run_shown(120.0)
+  let mut mounted_rows = 0
+  for i in 0..<120 {
+    if tl.query(view::Role::Button, label="Task #\{i}") is Some(_) {
+      mounted_rows += 1
+    }
+  }
+  debug_assert(mounted_rows > 0 && mounted_rows < 50, "list virtualized (mounted=\{mounted_rows} << 120)")
+  let lbefore_1 = tl.get(view::Role::Button, label="Task #1").id
+  let lbefore_0 = tl.get(view::Role::Button, label="Task #0").id
+  let lupdated = many.copy()
+  lupdated[0] = e19d_task("t-0", "List Task #0 Renamed", comma_app_state::TaskState::InProgress, 1783121400000L)
+  ml.act(comma_app_state::AppAction::TasksLoaded(lupdated))
+  tl.run_shown(120.0)
+  let lafter_1 = tl.get(view::Role::Button, label="Task #1").id
+  let lafter_0 = tl.get(view::Role::Button, label="List Task #0 Renamed").id
+  debug_assert(lbefore_1 == lafter_1, "list sibling row node identity preserved on single-task update")
+  debug_assert(lbefore_0 == lafter_0, "list updated row node identity preserved on title rename")
+  tl.dispose()
+}
+
+test "P2-413: board card rename, progress row update, and column displacement sample intermediate frames" {
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None),
+    tasks=[
+      e19d_task("t-a", "Alpha", comma_app_state::TaskState::InProgress, 1783121400000L),
+      e19d_task("t-b", "Beta", comma_app_state::TaskState::InProgress, 1783121300000L),
+      e19d_task("t-c", "Gamma", comma_app_state::TaskState::Done, 1783121200000L),
+    ],
+  )
+  let t = page(m)
+  t.run_shown(120.0)
+  let beta_before = e19d_word_rect(t, "Beta")
+  let gamma_before = e19d_word_rect(t, "Gamma")
+  debug_assert(beta_before is Some(_) && gamma_before is Some(_), "initial card positions measured")
+
+  // 1) Title rename (TitleSwap) + strict intermediate frame opacity sampling
+  m.act(comma_app_state::AppAction::TasksLoaded([
+    e19d_task("t-a", "Alpha Refined", comma_app_state::TaskState::InProgress, 1783121400000L),
+    e19d_task("t-b", "Beta", comma_app_state::TaskState::InProgress, 1783121300000L),
+    e19d_task("t-c", "Gamma", comma_app_state::TaskState::Done, 1783121200000L),
+  ]))
+  t.run_shown(24.0)
+  let mid_alpha = e19d_word_alpha(t, "Alpha Refined")
+  t.run_shown(200.0)
+  let settled_alpha = e19d_word_alpha(t, "Alpha Refined")
+  debug_assert(mid_alpha > 0.0 && mid_alpha < 0.99 && settled_alpha >= 0.99, "renamed title strictly cross-fades through intermediate opacity and settles to 1.0")
+
+  // 2) Progress step update slides in and updates live on the card
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(
+    comma_app_state::MoreFeed::TaskSteps([("t-a", "Running unit tests")]),
+  )))
+  t.run_shown(140.0)
+  debug_assert(e19d_has(t, "Running unit tests"), "progress row rendered on active card")
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(
+    comma_app_state::MoreFeed::TaskSteps([("t-a", "Building release")]),
+  )))
+  t.run_shown(140.0)
+  debug_assert(e19d_has(t, "Building release"), "progress row updates live text on active card")
+
+  // 3) Move t-a from InProgress -> Done: sample strict intermediate displacement of Beta (slides up) and Gamma (slides down)
+  m.act(comma_app_state::AppAction::TasksLoaded([
+    e19d_task("t-a", "Alpha Refined", comma_app_state::TaskState::Done, 1783121500000L),
+    e19d_task("t-b", "Beta", comma_app_state::TaskState::InProgress, 1783121300000L),
+    e19d_task("t-c", "Gamma", comma_app_state::TaskState::Done, 1783121200000L),
+  ]))
+  t.run_shown(32.0)
+  let beta_mid = e19d_word_rect(t, "Beta")
+  t.run_shown(240.0)
+  let beta_after = e19d_word_rect(t, "Beta")
+  let gamma_after = e19d_word_rect(t, "Gamma")
+  match (beta_before, beta_mid, beta_after) {
+    (Some(b0), Some(bm), Some(b1)) => {
+      debug_assert(b1.1 < b0.1, "Beta displaced upward after Alpha left InProgress")
+      debug_assert(bm.1 < b0.1 && bm.1 > b1.1, "Beta intermediate frame is strictly between start and end Y")
+    }
+    _ => debug_assert(false, "Beta positions present across frames")
+  }
+  match (gamma_before, gamma_after) {
+    (Some(g0), Some(g1)) => debug_assert(g1.1 > g0.1, "Gamma displaced downward after Alpha entered Done")
+    _ => debug_assert(false, "Gamma positions present across frames")
+  }
+  debug_assert(e19d_has(t, "Alpha Refined") && e19d_has(t, "Beta") && e19d_has(t, "Gamma"), "all cards present after column displacement")
+  t.dispose()
+}

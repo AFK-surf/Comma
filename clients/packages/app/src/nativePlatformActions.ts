@@ -98,33 +98,42 @@ export async function openNativePlatformExternalUrl(url: string): Promise<void> 
 
 /**
  * Opens an external URL produced asynchronously from a user gesture without
- * letting browser popup blocking swallow the destination.
+ * letting browser popup blocking swallow the destination. When `optional` is
+ * true, `resolveUrl` may return `undefined` (for example a flow that finishes
+ * in-app instead of opening a browser tab): any pre-opened window is closed,
+ * and a blocked popup only fails if a URL was actually needed.
  */
 export async function openNativePlatformExternalUrlFromUserAction(
-  resolveUrl: () => Promise<string>
+  resolveUrl: () => Promise<string | undefined>,
+  options?: { optional?: boolean }
 ): Promise<Window | undefined> {
   const bridge = getNativeBridge();
   if (bridge.platform === "electron") {
-    await bridge.shell.openExternal({ url: await resolveUrl() });
+    const url = await resolveUrl();
+    if (!url || openMiniAppRunLink(url)) return;
+    await bridge.shell.openExternal({ url });
     return;
   }
 
   const popup = window.open("about:blank", "_blank");
-  if (!popup) {
+  if (!popup && !options?.optional) {
     throw new Error("The checkout window was blocked by the browser.");
   }
-  popup.opener = null;
+  if (popup) popup.opener = null;
 
   try {
     const url = await resolveUrl();
-    if (openMiniAppRunLink(url)) {
-      popup.close();
+    if (!url || openMiniAppRunLink(url)) {
+      popup?.close();
       return;
+    }
+    if (!popup) {
+      throw new Error("The authorization window was blocked by the browser.");
     }
     popup.location.href = url;
     return popup;
   } catch (error) {
-    popup.close();
+    popup?.close();
     throw error;
   }
 }

@@ -38,6 +38,33 @@
   padding-inline-end: calc(var(--spacing-lg) + var(--spacing-2xl) + var(--spacing-md));
 }
 
+/* A compact split-pane rail row's More button (TaskArchiveMenu overlay="sidebar-item").
+
+   Matches the Notifications list: no trailing space is reserved for the button,
+   so the title, time and subtitle use the full rail width. On hover, focus or
+   while the menu is open, the timestamp fades out and the 20px button takes
+   its spot on the title line. */
+.comma-task-sidebar-action {
+  position: absolute;
+  top: var(--spacing-md);
+  right: var(--spacing-lg);
+  display: inline-flex;
+}
+
+[data-task-sidebar-action] [data-slot="task-list-item-tail"] {
+  transition: opacity 50ms ease;
+}
+
+[data-task-sidebar-action]:is(:hover, :focus-within, [data-menu-open="true"])
+  [data-slot="task-list-item-tail"] {
+  opacity: 0;
+}
+
+[data-task-sidebar-action]:is(:hover, [data-menu-open="true"])
+  [data-slot="task-list-item"] {
+  background-color: var(--color-sidebar-bg-item);
+}
+
 /* A running Task's progress line (TaskProgressText).
 
    Both lines share one grid cell. A new line rises in from below while the

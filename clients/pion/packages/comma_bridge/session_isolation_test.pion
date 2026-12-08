@@ -144,14 +144,16 @@ test "workspace switch: resets workspace-scoped bridge caches and reloads Drive 
 
 test "auth error key mapping, CAPTCHA in-view vs external browser, and cancel flow" {
   // Localized auth error mapping (operation-error-message.test.ts).
-  debug_assert(auth_error_key("invalid_code") == "auth_verification_code_invalid", "invalid_code")
-  debug_assert(auth_error_key("invalid_challenge") == "auth_verification_code_invalid", "invalid_challenge")
-  debug_assert(auth_error_key("challenge_expired") == "auth_verification_code_expired", "challenge_expired")
-  debug_assert(auth_error_key("verification_code_expired") == "auth_verification_code_expired", "verification_code_expired")
-  debug_assert(auth_error_key("network_unavailable") == "auth_network_unavailable", "network_unavailable")
-  debug_assert(auth_error_key("rate_limited") == "auth_rate_limited", "rate limit")
-  debug_assert(auth_error_key("provider_unavailable") == "auth_temporarily_unavailable", "provider_unavailable")
-  debug_assert(auth_error_key("unknown_xyz") == "auth_sign_in_failed", "fallback")
+  debug_assert(auth_error_key("invalid_code", false) == "auth_verification_code_invalid", "invalid_code")
+  debug_assert(auth_error_key("invalid_challenge", false) == "auth_verification_code_invalid", "invalid_challenge")
+  debug_assert(auth_error_key("challenge_expired", false) == "auth_verification_code_expired", "challenge_expired")
+  debug_assert(auth_error_key("verification_code_expired", false) == "auth_verification_code_expired", "verification_code_expired")
+  debug_assert(auth_error_key("network_unavailable", false) == "auth_network_unavailable", "network_unavailable")
+  debug_assert(auth_error_key("rate_limited", false) == "auth_rate_limited", "rate limit")
+  debug_assert(auth_error_key("provider_unavailable", false) == "auth_temporarily_unavailable", "provider_unavailable")
+  debug_assert(auth_error_key("unknown_xyz", false) == "auth_sign_in_failed", "fallback")
+  debug_assert(auth_error_key("conflict", false) == "auth_attempt_stale", "conflict: another sign-in or a sign-out holds the session")
+  debug_assert(auth_error_key("unsupported", false) == "auth_desktop_unsupported" && auth_error_key("unsupported", true) == "auth_browser_unsupported", "unsupported")
 
   // CAPTCHA in external browser vs native web view + user cancellation -> AnswerCaptcha(id, None).
   for in_view in [false, true] {

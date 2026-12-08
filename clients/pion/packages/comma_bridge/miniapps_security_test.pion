@@ -39,7 +39,7 @@ test "mini apps security: init filters capabilities & grants by host_runs, injec
   debug_assert(r.b.mini_app_init("unknown-key", true, fn(_c : String) { true }) == "", "unknown key empty")
 }
 
-test "mini apps bounds: invalid/oversized invoke rejected before storing; concurrent prompts serialized" {
+test "mini apps bounds: invalid/oversized invoke rejected before storing; concurrent prompts asked in turn" {
   let r = signed_in()
   let key = mini_run_standup(r)
 
@@ -61,20 +61,25 @@ test "mini apps bounds: invalid/oversized invoke rejected before storing; concur
   let _ = mini_call(r, key, "ok-1", "viewer", "{}")
   debug_assert(r.b.mini.calls.length() == 0, "answered call removed from calls map")
 
-  // Prompt serialization: while a grant prompt awaits, a second NeedsGrant prompt is immediately refused `denied`
-  // and purged from r.calls (P1-2); answering the first prompt still succeeds and leaves r.calls empty.
+  // Prompt queue (P2-294): while a grant prompt awaits, a second waits its turn (MiniAppFrame's `ask` chain), asked once
+  // the first is answered; both calls answered, r.calls empty.
   r.b.mini_app_invoke(key, "p1", "notify", "{\"title\":\"First\"}")
   let a1 = r.b.mini_app_take(key)
   debug_assert(a1.length() == 0 && r.b.mini_app_prompt().is_some() && r.b.mini.calls.length() == 1, "first prompt waiting")
   r.b.mini_app_invoke(key, "p2", "notify", "{\"title\":\"Second\"}")
-  let _ = r.b.mini_app_take(key)
   let held = r.b.mini_app_take(key)
-  debug_assert(held.length() == 1 && held[0].0 == "p2" && held[0].1.get_str("code") == Some("denied"), "second concurrent NeedsGrant prompt immediately refused")
-  debug_assert(r.b.mini.calls.length() == 1, "concurrently refused NeedsGrant removed from r.calls")
+  debug_assert(held.length() == 0 && r.b.mini.queue.length() == 1 && r.b.mini.calls.length() == 2, "the second waits its turn, not refused")
   r.b.mini_app_answer_prompt(true)
   let done1 = r.b.mini_app_take(key)
   debug_assert(done1.length() == 1 && done1[0].0 == "p1" && done1[0].1.get_str("status") == Some("host"), "first grant prompt completed cleanly")
-  debug_assert(r.b.mini.calls.length() == 0, "r.calls empty after answering first grant")
+  match r.b.mini_app_prompt() {
+    Some(p) => debug_assert(p.call == "p2", "the second asked now")
+    None => debug_assert(false, "the second not asked")
+  }
+  r.b.mini_app_answer_prompt(true)
+  let done2 = r.b.mini_app_take(key)
+  debug_assert(done2.length() == 1 && done2[0].0 == "p2" && done2[0].1.get_str("status") == Some("host"), "second completed too")
+  debug_assert(r.b.mini.calls.length() == 0 && r.b.mini_app_prompt().is_none(), "r.calls empty after answering both")
 
   // Denying a NeedsGrant prompt via mini_app_answer_prompt(false) also purges r.calls (P1-2).
   let r2 = signed_in()

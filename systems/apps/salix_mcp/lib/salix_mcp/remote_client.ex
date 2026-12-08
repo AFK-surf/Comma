@@ -172,7 +172,7 @@ defmodule SalixMCP.RemoteClient do
     %{
       "protocolVersion" => @protocol_version,
       "capabilities" => %{"roots" => %{"listChanged" => true}},
-      "clientInfo" => %{"name" => "salix", "version" => "0.1.0"}
+      "clientInfo" => %{"name" => "Salix", "version" => "0.1.0"}
     }
   end
 

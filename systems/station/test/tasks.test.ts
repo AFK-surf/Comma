@@ -809,6 +809,7 @@ test("a turn that fails in a Task kept on Salix says so in the Task", async () =
   assert.equal(posted.length, 1, "the failed turn was not told in the Task");
   assert.equal(posted[0].session, session);
   assert.match(posted[0].text, /cannot run as root/);
+  assert.equal(posted[0].turn_failed, "exited", "the host is not told which way the turn failed");
   await b.close();
 });
 

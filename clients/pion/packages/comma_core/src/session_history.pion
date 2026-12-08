@@ -1,0 +1,292 @@
+// Worker Session History paging merge (O(1) Map dedup, P2-393) and live SSE stream
+// (`/v1/comma/groups/:g/conversations/:c/participants/:p/history/events`, P2-346).
+//
+// Bounds (matching `clients/packages/core/src/history.ts`):
+// - At most 1 live SSE stream open at a time (for the currently viewed history).
+// - Stream closes immediately on `ClearSessionHistory` (tab closed) or sign-out/account switch.
+// - Reconnect backoff: 1s, 2s, 4s, 8s, then 10s (reset to 1s once any valid frame arrives).
+
+let HISTORY_RETRY_MS : FixedArray[Int64] = [1000L, 2000L, 4000L, 8000L, 10000L]
+
+fn history_is_decimal_seq(id : String) -> Bool {
+  let n = id.length()
+  if n == 0 || n > 20 {
+    return false
+  }
+  for i in 0..<n {
+    let c = id.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return false
+    }
+  }
+  true
+}
+
+fn history_order_key(id : String) -> String {
+  if !history_is_decimal_seq(id) {
+    return id
+  }
+  let sb = StringBuilder::new()
+  for _ in 0..<(32 - id.length()) {
+    sb.write_char('0')
+  }
+  sb.write_string(id)
+  sb.to_string()
+}
+
+///|
+/// Order two session history record ids (decimal sequence numbers numerically, ULIDs lexicographically).
+pub fn compare_history_ids(a : String, b : String) -> Int {
+  let ka = history_order_key(a)
+  let kb = history_order_key(b)
+  if ka < kb { -1 } else if ka > kb { 1 } else { 0 }
+}
+
+fn core_mergesort[T](arr : Array[T], cmp : (T, T) -> Int) -> Array[T] {
+  let n = arr.length()
+  if n <= 1 {
+    return arr.copy()
+  }
+  let mid = n / 2
+  let left : Array[T] = []
+  let right : Array[T] = []
+  for i in 0..<mid { left.push(arr[i]) }
+  for i in mid..<n { right.push(arr[i]) }
+  let sl = core_mergesort(left, cmp)
+  let sr = core_mergesort(right, cmp)
+  let out : Array[T] = []
+  let mut i = 0
+  let mut j = 0
+  while i < sl.length() && j < sr.length() {
+    if cmp(sl[i], sr[j]) <= 0 {
+      out.push(sl[i])
+      i = i + 1
+    } else {
+      out.push(sr[j])
+      j = j + 1
+    }
+  }
+  while i < sl.length() { out.push(sl[i]); i = i + 1 }
+  while j < sr.length() { out.push(sr[j]); j = j + 1 }
+  out
+}
+
+///|
+/// Merge `incoming` into `current` with O(1) `Map` deduplication (newer `incoming` replaces matching id),
+/// returned oldest-first by `compare_history_ids`.
+pub fn merge_history_records(
+  current : Array[comma_protocol::HistoryRecord],
+  incoming : Array[comma_protocol::HistoryRecord],
+) -> Array[comma_protocol::HistoryRecord] {
+  let by_id : Map[String, comma_protocol::HistoryRecord] = Map::new()
+  for rec in current {
+    by_id.set(rec.id, rec)
+  }
+  for rec in incoming {
+    by_id.set(rec.id, rec)
+  }
+  let merged : Array[comma_protocol::HistoryRecord] = []
+  for k in by_id.keys() {
+    match by_id.get(k) {
+      Some(rec) => merged.push(rec)
+      None => ()
+    }
+  }
+  core_mergesort(merged, fn(a, b) { compare_history_ids(a.id, b.id) })
+}
+
+fn Core::close_history_stream(self : Core) -> Unit {
+  let x = self.chatx
+  match x.history_stream_id {
+    Some(id) => self.emit(Effect::CloseStream(id))
+    None => ()
+  }
+  x.history_stream_id = None
+  x.history_reader = comma_protocol::SseReader::new()
+  match x.history_timer {
+    Some(t) => self.cancel_timer(t)
+    None => ()
+  }
+  x.history_timer = None
+}
+
+fn Core::open_history_stream(self : Core) -> Unit {
+  let x = self.chatx
+  if x.history_stream_id.is_some() {
+    return
+  }
+  let h = match x.history {
+    Some(v) => v
+    None => return
+  }
+  let path = comma_protocol::session_history_events_path(h.group, h.conversation, h.participant, x.history_checkpoint)
+  match self.open_stream(path) {
+    Some(id) => {
+      x.history_stream_id = Some(id)
+      x.history_reader = comma_protocol::SseReader::new()
+      let status = if x.history_retry == 0 { "connecting" } else { "reconnecting" }
+      x.history = Some(SessionHistoryCoreView::{ ..h, stream_status: status })
+      self.bump_chatx()
+    }
+    None => ()
+  }
+}
+
+fn Core::clear_session_history(self : Core) -> Unit {
+  let x = self.chatx
+  x.history_gen = x.history_gen + 1
+  x.history_stream_gen = x.history_stream_gen + 1
+  self.close_history_stream()
+  x.history_retry = 0
+  x.history_checkpoint = None
+  x.history_ledger_head = None
+  x.history_pending_recent = []
+  if x.history.is_some() {
+    x.history = None
+    self.bump_chatx()
+  }
+}
+
+fn Core::schedule_history_reconnect(self : Core) -> Unit {
+  let x = self.chatx
+  if x.history.is_none() || self.lease().is_none() {
+    return
+  }
+  match x.history_timer {
+    Some(t) => self.cancel_timer(t)
+    None => ()
+  }
+  let idx = if x.history_retry < HISTORY_RETRY_MS.length() { x.history_retry } else { HISTORY_RETRY_MS.length() - 1 }
+  x.history_retry = x.history_retry + 1
+  x.history_timer = Some(self.set_timer(Timer::HistoryReconnect(self.lease_gen(), x.history_stream_gen), HISTORY_RETRY_MS[idx]))
+  match x.history {
+    Some(h) => {
+      x.history = Some(SessionHistoryCoreView::{ ..h, stream_status: "reconnecting" })
+      self.bump_chatx()
+    }
+    None => ()
+  }
+}
+
+fn Core::on_history_reconnect(self : Core, gen : Int, sgen : Int) -> Unit {
+  let x = self.chatx
+  x.history_timer = None
+  if gen != self.lease_gen() || sgen != x.history_stream_gen || x.history.is_none() {
+    return
+  }
+  self.open_history_stream()
+}
+
+fn Core::on_history_stream_opened(self : Core, id : Int, status : Int, body : Bytes) -> Unit {
+  let x = self.chatx
+  if x.history_stream_id != Some(id) {
+    return
+  }
+  if status < 200 || status >= 300 {
+    let parsed = comma_protocol::parse_body(body)
+    self.close_history_stream()
+    match comma_protocol::session_refusal(status, parsed) {
+      comma_protocol::SessionRefusal::Unauthorized => self.product_unauthorized()
+      comma_protocol::SessionRefusal::SessionChanged => self.product_session_changed()
+      comma_protocol::SessionRefusal::NotSession =>
+        if status == 403 {
+          match x.history {
+            Some(h) => {
+              x.history = Some(SessionHistoryCoreView::{ ..h, stream_status: "closed", error: "forbidden" })
+              self.bump_chatx()
+            }
+            None => ()
+          }
+        } else {
+          self.schedule_history_reconnect()
+        }
+    }
+  }
+}
+
+fn Core::on_history_stream_chunk(self : Core, id : Int, bytes : Bytes) -> Unit {
+  let x = self.chatx
+  if x.history_stream_id != Some(id) {
+    return
+  }
+  let events : Array[comma_protocol::SseEvent] = []
+  let res = x.history_reader.feed(bytes, fn(e : comma_protocol::SseEvent) { events.push(e) }, fn(_i : String) { () })
+  match res {
+    Err(_) => {
+      self.close_history_stream()
+      self.schedule_history_reconnect()
+      return
+    }
+    Ok(_) => ()
+  }
+  for ev in events {
+    if ev.event.unwrap_or("message") != "history" {
+      continue
+    }
+    match comma_protocol::decode_history_frame(ev.value, "$") {
+      Ok(frame) => {
+        let h = match x.history {
+          Some(v) if v.conversation == frame.conversation_id && v.participant == frame.participant_id => v
+          _ => continue
+        }
+        x.history_retry = 0
+        if frame.phase == "checkpoint" {
+          x.history_checkpoint = frame.checkpoint
+        }
+        let incoming = if frame.phase == "update" {
+          frame.records
+        } else {
+          match x.history_ledger_head {
+            Some(head) => {
+              let newer : Array[comma_protocol::HistoryRecord] = []
+              for rec in frame.records {
+                if compare_history_ids(rec.id, head) > 0 {
+                  newer.push(rec)
+                }
+              }
+              newer
+            }
+            None => {
+              if frame.records.length() > 0 {
+                x.history_pending_recent = merge_history_records(x.history_pending_recent, frame.records)
+              }
+              []
+            }
+          }
+        }
+        let next_records = if incoming.length() > 0 {
+          merge_history_records(h.records, incoming)
+        } else {
+          h.records
+        }
+        let clock_offset_ms = if h.stream_status == "live" {
+          h.clock_offset_ms
+        } else {
+          frame.server_time_ms - self.now
+        }
+        x.history = Some(SessionHistoryCoreView::{
+          ..h,
+          records: next_records,
+          live_records: frame.live_records,
+          clock_offset_ms,
+          stream_status: "live",
+        })
+        self.bump_chatx()
+      }
+      Err(_) => ()
+    }
+  }
+}
+
+fn Core::on_history_stream_ended(self : Core, id : Int, reason : Option[String]) -> Unit {
+  let x = self.chatx
+  if x.history_stream_id != Some(id) {
+    return
+  }
+  x.history_stream_id = None
+  x.history_reader.finish()
+  let _ = reason
+  if x.history.is_some() && self.lease().is_some() {
+    self.schedule_history_reconnect()
+  }
+}

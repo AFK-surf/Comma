@@ -272,12 +272,12 @@ test "toast: all 4 intents, stacking, close button, dismiss_all and reactive in-
   t.dispose()
 
   // Reactive in-place toast_look update (description appears and intent updates dynamically)
-  let said = signals::signal(ToastSaid::{ id: 1, title: "Syncing", description: "", intent: Intent::Info })
+  let said = signals::signal(toast_said(1, "Syncing"))
   let t2 = case(fn(p : view::View) {
     toast_look(p, fn() { said.get() }, fn() { () }, fn(_v : view::View) { () })
   })
   debug_assert(t2.find("Syncing") is Some(_) && t2.find("Complete") is None, "initial toast without description")
-  said.set(ToastSaid::{ id: 1, title: "Synced", description: "Complete", intent: Intent::Success })
+  said.set(toast_said(1, "Synced", description="Complete", intent=Intent::Success))
   t2.run_shown(200.0)
   debug_assert(t2.find("Synced") is Some(_) && t2.find("Complete") is Some(_), "reactive toast_look renders newly added description")
   t2.dispose()

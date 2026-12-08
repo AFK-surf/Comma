@@ -61,9 +61,10 @@ fn asked_download(fx : Array[comma_app_state::Effect], id : String) -> Bool {
   false
 }
 
-// React: DriveRoute.test.tsx (DriveSelectionBar's Ask Comma Agent: the entries put to Home's composer)
-test "drive: Ask Comma Agent takes the checked files to Home's composer; clearing the bar unchecks select all" {
-  let (m, _fx, t) = dp_drive()
+// React: DriveRoute.test.tsx (DriveSelectionBar's Ask Comma Agent: the files attached to Home's composer,
+// `lease.channel.attachFiles`)
+test "drive: Ask Comma Agent attaches the checked files to Home's composer; clearing the bar unchecks select all" {
+  let (m, fx, t) = dp_drive()
   t.click(view::Role::Checkbox, label=msg("drive_select_all"))
   t.run_shown(300.0)
   t.click(view::Role::Button, label=msg("drive_clear_selection"))
@@ -73,11 +74,9 @@ test "drive: Ask Comma Agent takes the checked files to Home's composer; clearin
   t.run_shown(300.0)
   t.click(view::Role::Button, label=msg("drive_ask_comma_agent"))
   t.run_shown(300.0)
-  let words = match t.query(view::Role::TextField, label=msg("chat_composer_placeholder")) {
-    Some(f) => f.value + m.ui.draft.get().1
-    None => m.ui.draft.get().1
-  }
-  debug_assert(m.route.get() == comma_app_state::Route::Home && words.contains("@smoke-brief.md") && words.contains("@greet.ts"), "on Home with the files: \{words}")
+  // (old: "@smoke-brief.md @greet.ts" written into the draft; now each file read and attached, the draft untouched)
+  let attached = fn(id : String) { fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::AttachDriveFile("home", id, if id == "f-brief" { "smoke-brief.md" } else { "greet.ts" }))) }
+  debug_assert(m.route.get() == comma_app_state::Route::Home && attached("f-brief") && attached("f-greet") && m.ui.draft.get().1 == "", "on Home with the files attached")
   t.dispose()
 }
 
@@ -221,8 +220,8 @@ test "plugins: each MCP server says its state; Sign in for one waiting, Reconnec
 
 // React: PluginsRoute.test.tsx:1510 "adds a server by its address …" (Connect waits for a URL) and :1535 "keeps the
 // form and says why when a server cannot be added"
-test "plugins: Add MCP server labels its fields, Connect waits for a URL, an address not http(s) is refused, Cancel closes" {
-  let (_m, fx, t) = plugins_at("plugins_mcps")
+test "plugins: Add MCP server waits for a URL, stays while it is asked, keeps what was typed with the server's refusal" {
+  let (m, fx, t) = plugins_at("plugins_mcps")
   t.click(view::Role::Button, label=msg("plugins_mcp_add"))
   t.run_shown(400.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("plugins_mcp_add")) is Some(_), "the dialog")
@@ -232,31 +231,46 @@ test "plugins: Add MCP server labels its fields, Connect waits for a URL, an add
   t.type_text("   ")
   t.run_shown(100.0)
   debug_assert(t.get(view::Role::Button, label=msg("plugins_mcp_connect")).disabled, "blank: still disabled")
-  t.type_text("mcp.example.com")
+  t.type_text("https://bad/mcp")
   t.run_shown(100.0)
   debug_assert(!t.get(view::Role::Button, label=msg("plugins_mcp_connect")).disabled, "typed: enabled")
   t.click(view::Role::Button, label=msg("plugins_mcp_connect"))
   t.run_shown(300.0)
-  debug_assert(shows(t, msg("plugins_mcp_error_invalid_url")), "refused, said: \{joined(drawn_words(t))}")
-  debug_assert(t.query(view::Role::Dialog, label=msg("plugins_mcp_add")) is Some(_), "the form kept")
-  let mut added = false
-  for e in fx {
-    match e {
-      comma_app_state::Effect::More(comma_app_state::MoreCmd::AddMcp(_, _)) => added = true
-      _ => ()
-    }
+  // (the server judges the address; until it answers the dialog waits, its fields and Cancel disabled)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::AddMcp("https://bad/mcp", "")), "asked")
+  debug_assert(t.query(view::Role::Dialog, label=msg("plugins_mcp_add")) is Some(_), "still open while asked")
+  debug_assert(t.get(view::Role::Button, label=msg("plugins_mcp_connecting")).disabled, "Connecting…")
+  debug_assert(t.get(view::Role::TextField, label=msg("plugins_mcp_url")).disabled && t.get(view::Role::TextField, label=msg("plugins_mcp_name")).disabled, "its fields wait")
+  debug_assert(t.get(view::Role::Button, label=msg("plugins_personal_source_cancel")).disabled, "Cancel waits")
+  more_fed(m, comma_app_state::MoreFeed::McpAdded("mcp_server_unreachable"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("plugins_mcp_add")) is Some(_), "refused: the form kept")
+  debug_assert(t.query(view::Role::Alert, label=msg("plugins_mcp_error_unreachable")) is Some(_), "and why: \{joined(drawn_words(t))}")
+  debug_assert(t.get(view::Role::TextField, label=msg("plugins_mcp_url")).value == "   https://bad/mcp", "what was typed kept")
+  // (each code its own words; one the dialog does not know is the other error)
+  for c in [("invalid_mcp_url", "plugins_mcp_error_invalid_url"), ("mcp_server_exists", "plugins_mcp_error_exists"), ("mcp_server_authorization_unavailable", "plugins_mcp_error_authorization_unavailable"), ("plugins_unavailable", "plugins_mcp_error_other")] {
+    debug_assert(mcp_add_failure_words(c.0) == msg(c.1), c.0)
   }
-  debug_assert(!added, "nothing asked of the core")
   t.click(view::Role::Button, label=msg("plugins_personal_source_cancel"))
   t.run_shown(400.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("plugins_mcp_add")) is None, "Cancel closes it")
+  // (opened again: nothing said of the add before)
+  t.click(view::Role::Button, label=msg("plugins_mcp_add"))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Alert, label=msg("plugins_mcp_error_unreachable")) is None, "no refusal of before")
+  // (added: it closes)
+  t.click(view::Role::Button, label=msg("plugins_mcp_connect"))
+  t.run_shown(200.0)
+  more_fed(m, comma_app_state::MoreFeed::McpAdded(""))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("plugins_mcp_add")) is None, "added: closed")
   t.dispose()
 }
 
 fn dp_inbox(rows : Array[comma_app_state::TaskItem], unread : Array[String]) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
   let now = comma_app_state::fixture_now_ms
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), clock=now)
-  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows, unread, has_more: false, loading_more: false }))
+  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows, unread, has_more: false, loading_more: false, more_error: "" }))
   let fx = effects_of(m)
   let t = page(m)
   t.run_shown(400.0)
@@ -379,7 +393,7 @@ test "drive: a folder opened lists its own entries, and select all checks those 
 // React: PluginsRoute.test.tsx:1138 "lists, categorizes, and searches workspace skills" (a search matching none says so)
 test "plugins: a Skills search matching nothing says no skill matches" {
   let (m, _fx, t) = plugins_at("plugins_skills")
-  more_fed(m, comma_app_state::MoreFeed::Skills([comma_app_state::SkillRow::{ id: "s1", name: "Standup", description: "Write the daily standup" }], false))
+  more_fed(m, comma_app_state::MoreFeed::SkillCatalog([comma_app_state::SkillCatalogRow::{ id: "s1", name: "Standup", description: "Write the daily standup", source: "custom" }], comma_app_state::SkillsStatus::SkillsReady))
   t.run_shown(300.0)
   t.act(view::Role::TextField, view::Action::SetText("zzz"), label=msg("plugins_skills_search"))
   t.run_shown(300.0)
@@ -391,11 +405,24 @@ test "plugins: a Skills search matching nothing says no skill matches" {
 }
 
 // React: PluginsRoute.test.tsx:1593 "filters MCP servers from the MCPs tab search field" (no match: said; none at all: empty)
-test "plugins: the MCPs tab says it has no servers, and that a search matched none" {
-  let (m, _fx, t) = plugins_at("plugins_mcps")
+// and McpServers.tsx:89 (read failed: said)
+test "plugins: the MCPs tab tells reading, a failed read with Retry and no servers apart, and that a search matched none" {
+  let (m, fx, t) = plugins_at("plugins_mcps")
+  // (while they are read, nothing is said of them: not that there are none)
+  more_fed(m, comma_app_state::MoreFeed::McpLoad("loading"))
   m.act(comma_app_state::AppAction::McpServersLoaded([]))
   t.run_shown(300.0)
-  debug_assert(shows(t, msg("plugins_mcp_empty")), "empty: \{joined(drawn_words(t))}")
+  debug_assert(!shows(t, msg("plugins_mcp_empty")) && !shows(t, msg("plugins_mcp_load_failed")), "being read: \{joined(drawn_words(t))}")
+  // (a read that failed says so, with Retry)
+  more_fed(m, comma_app_state::MoreFeed::McpLoad("failed"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("plugins_mcp_load_failed")) && !shows(t, msg("plugins_mcp_empty")), "failed: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("common_retry"))
+  t.run_shown(200.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::ReloadMcp), "read again")
+  more_fed(m, comma_app_state::MoreFeed::McpLoad("ready"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("plugins_mcp_empty")) && !shows(t, msg("plugins_mcp_load_failed")), "read, none: \{joined(drawn_words(t))}")
   m.act(comma_app_state::AppAction::McpServersLoaded([comma_app_state::McpServerItem::{ id: "s1", name: "Docs search", url: "https://mcp.example.com/docs", status: "connected", tools: 2 }]))
   t.run_shown(300.0)
   t.act(view::Role::TextField, view::Action::SetText("wiki"), label=msg("plugins_mcp_search"))

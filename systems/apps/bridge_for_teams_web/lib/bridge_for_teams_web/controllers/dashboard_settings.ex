@@ -345,6 +345,7 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
         |> Enum.uniq_by(& &1["key"])
         |> Enum.map(source),
       "allowed_models" => Enum.map(allowed, source),
+      "pay_per_use_fallback" => org.pay_per_use_fallback == true,
       "default_router_model" => router && source.(router),
       "default_task_model" => task && source.(task),
       "default_options" => %{
@@ -391,9 +392,11 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
   defp sourced(option, served) do
     {served_by, plans, key_sources} =
       case option["choice"] do
+        # A pay-per-use choice runs on a subscription first, then on a key.
         %{"kind" => "catalog", "model" => id, "allow_paid" => true} ->
           case served[id] do
             %{"key_sources" => [_ | _] = sources} -> {"api_key", [], sources}
+            %{"served_by" => "subscription"} = model -> {"subscription", model["plans"], []}
             _none -> {nil, [], []}
           end
 
@@ -431,7 +434,9 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
   Save the allowed models, the default Router model and the org default Task
   model, each a model choice
   (`BridgeForTeams.Models`). An absent field keeps its current value; `[]`
-  allows every model and `null` follows the platform model. Salix checks each
+  allows every model and `null` follows the platform model.
+  `pay_per_use_fallback` says whether a used-up subscription hands over to
+  pay-per-use keys for a model both serve. Salix checks each
   choice; an allowed choice that Salix refuses (for example a retired model)
   is dropped, so a list of only retired models allows every model. While
   the org has a platform Router, `default_router_model` is ignored and keeps
@@ -442,7 +447,8 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
     platform_router = Models.platform_router(org)
     params = if platform_router, do: Map.delete(params, "default_router_model"), else: params
 
-    with {:ok, allowed} <- allowed_models(params, org, catalog_result),
+    with {:ok, fallback} <- pay_per_use_fallback(params, org),
+         {:ok, allowed} <- allowed_models(params, org, catalog_result),
          {:ok, router} <- default_model(params, org, "router", catalog_result),
          {:ok, task} <- default_model(params, org, "task", catalog_result),
          :ok <-
@@ -456,7 +462,8 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
       attrs = %{
         "allowed_models" => allowed,
         "default_router_model" => router,
-        "default_task_model" => task
+        "default_task_model" => task,
+        "pay_per_use_fallback" => fallback
       }
 
       case Orgs.update_org(org, attrs, audit_opts(user)) do
@@ -471,6 +478,14 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
         {:error, _reason} ->
           write_failed(gettext("Couldn't save the model settings."))
       end
+    end
+  end
+
+  defp pay_per_use_fallback(params, org) do
+    case Map.fetch(params, "pay_per_use_fallback") do
+      :error -> {:ok, org.pay_per_use_fallback == true}
+      {:ok, value} when is_boolean(value) -> {:ok, value}
+      {:ok, _other} -> invalid_model_settings()
     end
   end
 

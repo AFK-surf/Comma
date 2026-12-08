@@ -9,6 +9,7 @@ import {
 } from "@tanstack/react-router";
 import { Suspense, lazy, useEffect, useMemo, useState } from "react";
 import { useCommaClientSettings } from "./components/commaClientSettings";
+import { readFloatingLayoutEnabled } from "./components/home/floatingLayoutPreference";
 import { captureCommaPageView } from "./analytics/client";
 import {
   CommaAuthenticatedLayout,
@@ -281,6 +282,11 @@ const peopleRoute = createRoute({
   getParentRoute: () => shellRoute,
   path: "people",
   component: PeopleRoute,
+  staticData: {
+    // The people rail is fixed, so the person beside it is what a widening sidebar would otherwise eat into.
+    commaPrimaryContentMinWidth:
+      commaInboxConversationRailWidth + commaDefaultPrimaryContentMinWidth,
+  },
   // `with`: the user ids of a new Task together to start, as a done Task's "same people" hands them over;
   // `together`: a new Task together with no one chosen yet, as the New task window opens it;
   // `person`: one person's page, as Inbox opens someone who joined.
@@ -517,7 +523,13 @@ export function CommaApp() {
     adoptImClaimLinkLocation(window.location, window.history);
     // Apply the saved view once, only for an ordinary launch. Do not downgrade "people"
     // before workspaces finish loading, because People is always enabled in team workspaces.
-    const launchView = settings.defaultHomeView;
+    // When the floating layout flag is on, Notifications is a rail popover rather than a
+    // launch page, so a legacy saved "inbox" starts on Home (matching Settings › General)
+    // while explicit `#/inbox` deep links continue to work.
+    const launchView =
+      settings.defaultHomeView === "inbox" && readFloatingLayoutEnabled()
+        ? "home"
+        : settings.defaultHomeView;
     if (["", "#", "#/"].includes(window.location.hash) && launchView !== "home") {
       window.history.replaceState(
         window.history.state,

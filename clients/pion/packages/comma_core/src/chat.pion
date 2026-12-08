@@ -34,6 +34,7 @@ fn new_chat(group : String, conv : String) -> ChatState {
     reply_to: None,
     reply_for: Map::new(),
     participant_status: None,
+    activity: None,
   }
 }
 
@@ -218,9 +219,25 @@ fn Core::keep_chat(self : Core, c : ChatState) -> Unit {
 }
 
 fn Core::open_chat(self : Core, group : String, conv : String) -> Unit {
+  // (a Task of no Group of the account's own waits for its memberships, which say its route: task_work.pion)
+  if !self.hold_open(group, conv) {
+    self.open_chat_now(group, conv)
+  }
+}
+
+fn Core::open_chat_now(self : Core, group : String, conv : String) -> Unit {
   let c = self.chat(group, conv)
   c.open = true
   c.stopped = false
+  // Station-hosted Tasks (`station:<id>:<thread>`) have no Salix conversation on the server:
+  // never issue a Salix messages GET or SSE stream for the synthetic ID (`station-tasks.ts:259`).
+  if comma_protocol::is_station_hosted_task_id(conv) {
+    c.loading = false
+    c.history_known = true
+    c.error = None
+    self.ver_chats = self.ver_chats + 1
+    return
+  }
   self.ver_chats = self.ver_chats + 1
   if !c.loading {
     self.request_history(c, false)
@@ -276,12 +293,15 @@ fn newest_seq(c : ChatState) -> Option[Int64] {
 }
 
 fn Core::request_history(self : Core, c : ChatState, older : Bool) -> Unit {
+  if comma_protocol::is_station_hosted_task_id(c.conversation_id) {
+    return
+  }
   let before = if older { oldest_seq(c) } else { None }
   if older && before.is_none() {
     return
   }
   let gen = self.lease_gen()
-  let path = comma_protocol::messages_path(c.group_id, c.conversation_id, HISTORY_PAGE, before, None)
+  let path = self.chat_path(c.group_id, c.conversation_id, comma_protocol::messages_path(c.group_id, c.conversation_id, HISTORY_PAGE, before, None))
   match self.api_request("GET", path, None, Pending::Messages(gen, c.conversation_id, older)) {
     Some(_) => {
       if older {
@@ -383,6 +403,7 @@ fn Core::on_messages(self : Core, conv : String, older : Bool, v : json::Json) -
     Err(e) => c.error = Some("bad_response: " + e.to_string())
   }
   self.ver_chats = self.ver_chats + 1
+  self.member_read(c)
 }
 
 fn Core::on_messages_error(self : Core, conv : String, older : Bool, e : comma_protocol::ApiError) -> Unit {
@@ -496,13 +517,18 @@ fn Core::send(self : Core, conv : String) -> Unit {
 }
 
 fn Core::post_send(self : Core, c : ChatState, crid : String, text : String) -> Unit {
+  if comma_protocol::is_station_hosted_task_id(c.conversation_id) {
+    self.set_send_status(c, crid, SendStatus::Failed("station_mesh_unavailable"))
+    self.ver_chats = self.ver_chats + 1
+    return
+  }
   let gen = self.lease_gen()
   // A card's answer goes as its `question_answer` (cards.pion), under the same request id each time.
   let body = match self.live.card_answers.get(crid) {
     Some(a) => comma_protocol::send_question_answer_body(text, a, self.info.timezone)
     None => comma_protocol::send_text_body(text, crid, c.reply_for.get(crid), self.info.timezone, skills=self.mentioned_skills(text))
   }
-  match self.api_request("POST", comma_protocol::send_message_path(c.group_id, c.conversation_id), Some(body), Pending::SendMsg(gen, c.conversation_id, crid)) {
+  match self.api_request("POST", self.chat_path(c.group_id, c.conversation_id, comma_protocol::send_message_path(c.group_id, c.conversation_id)), Some(body), Pending::SendMsg(gen, c.conversation_id, crid)) {
     Some(_) => ()
     None => self.set_send_status(c, crid, SendStatus::Failed("signed_out"))
   }
@@ -581,9 +607,51 @@ fn Core::on_sent(self : Core, conv : String, crid : String, v : json::Json) -> U
   }
 }
 
-fn Core::on_send_error(self : Core, conv : String, crid : String, e : comma_protocol::ApiError) -> Unit {
+// A send's failure as its notice says it (conversationChannel.ts `sendErrorDetail` / `sendFailureAction`): a billing
+// refusal `billing_unavailable:<reason>:<exhaustion scope>`, else the error's code (a control-plane value the notice
+// does not show as words).
+fn Core::on_send_error(self : Core, conv : String, crid : String, e : comma_protocol::ApiError, refusal : String) -> Unit {
+  let why = if refusal != "" { refusal } else { e.code }
   match self.chats.get(conv) {
-    Some(c) => self.set_send_status(c, crid, SendStatus::Failed(e.code))
+    Some(c) => self.set_send_status(c, crid, SendStatus::Failed(why))
+    None => ()
+  }
+}
+
+// (a refused send's billing reason, read from its body: "" where it is no billing refusal)
+fn send_refusal(r : HttpResult) -> String {
+  match r {
+    HttpResult::Answered(status, _, body) if status < 200 || status >= 300 =>
+      match comma_protocol::parse_body(body) {
+        Some(b) if b.get_str("error") == Some("billing_unavailable") =>
+          "billing_unavailable:" + b.get_str("reason").unwrap_or("") + ":" + b.get_str("exhaustion_scope").unwrap_or("")
+        _ => ""
+      }
+    _ => ""
+  }
+}
+
+// A failed send left behind (FailedDeliveryNotice's Discard, conversationChannel.ts `discard`): it leaves the thread and
+// what the device kept of it; one still sending or taken stays.
+fn Core::discard_send(self : Core, conv : String, crid : String) -> Unit {
+  match self.chats.get(conv) {
+    Some(c) => {
+      let kept : Array[PendingSend] = []
+      let mut gone = false
+      for s in c.sends {
+        match s.status {
+          SendStatus::Failed(_) if s.client_request_id == crid => gone = true
+          _ => kept.push(s)
+        }
+      }
+      if gone {
+        c.sends.clear()
+        c.sends.extend(kept)
+        c.reply_for.remove(crid)
+        self.keep_sends(c)
+        self.ver_chats = self.ver_chats + 1
+      }
+    }
     None => ()
   }
 }
@@ -591,10 +659,10 @@ fn Core::on_send_error(self : Core, conv : String, crid : String, e : comma_prot
 // --- The event stream ----------------------------------------------------------------------------------------------
 
 fn Core::open_chat_stream(self : Core, c : ChatState) -> Unit {
-  if c.stream_id.is_some() || c.stopped || !c.open {
+  if c.stream_id.is_some() || c.stopped || !c.open || comma_protocol::is_station_hosted_task_id(c.conversation_id) {
     return
   }
-  let path = comma_protocol::conversation_events_path(c.group_id, c.conversation_id, newest_seq(c))
+  let path = self.chat_path(c.group_id, c.conversation_id, comma_protocol::conversation_events_path(c.group_id, c.conversation_id, newest_seq(c)))
   match self.open_stream(path) {
     Some(id) => {
       c.incarnation = c.incarnation + 1
@@ -679,6 +747,8 @@ fn Core::on_stream_opened(self : Core, id : Int, status : Int, body : Bytes) -> 
       } else {
         self.tasks.retry = 0
       }
+    } else if self.chatx.history_stream_id == Some(id) {
+      self.on_history_stream_opened(id, status, body)
     } else {
       self.on_requests_stream_opened(id, status, body)
     }
@@ -695,6 +765,8 @@ fn Core::on_stream_chunk(self : Core, id : Int, bytes : Bytes) -> Unit {
     None =>
     if self.tasks.stream_id == Some(id) {
       self.on_tasks_stream_chunk(bytes)
+    } else if self.chatx.history_stream_id == Some(id) {
+      self.on_history_stream_chunk(id, bytes)
     } else {
       self.on_requests_stream_chunk(id, bytes)
     }
@@ -736,6 +808,8 @@ fn Core::on_stream_ended(self : Core, id : Int, reason : Option[String]) -> Unit
       } else {
         self.tasks_stream_failed()
       }
+    } else if self.chatx.history_stream_id == Some(id) {
+      self.on_history_stream_ended(id, reason)
     } else {
       self.on_requests_stream_ended(id, reason)
     }
@@ -780,6 +854,11 @@ fn Core::on_chat_chunk(self : Core, c : ChatState, id : Int, bytes : Bytes) -> U
     // A restart inside this batch makes the rest of it an old incarnation's.
     if c.incarnation != inc || c.stream_id != Some(id) {
       break
+    }
+    // (a member's stream says only that the Task changed: what is new of it is read)
+    if self.joined_task(c.group_id, c.conversation_id) {
+      self.member_changed(c)
+      continue
     }
     match comma_protocol::decode_conversation_event(e.value, "$") {
       Ok(ev) => self.handle_chat_event(c, ev, e.event.unwrap_or("message"))
@@ -827,8 +906,26 @@ fn Core::handle_chat_event(self : Core, c : ChatState, ev : comma_protocol::Conv
   }
   if is_ev("message_created") {
     if ev.role == Some("assistant") {
-      // The reply landed: a fresh snapshot brings its canonical message.
+      // The reply landed: a fresh snapshot brings its canonical message, and the round's frame is done (a failed one
+      // stays: the reply's failure is its only word).
+      match c.activity {
+        Some(a) if a.status != "failed" => c.activity = None
+        _ => ()
+      }
       self.restart_chat_stream(c)
+    }
+    return
+  }
+  if is_ev("activity") {
+    match ev.activity {
+      // (the round's idle frame ends its own presentation, a failure frame before it kept: applyActivity)
+      Some(a) if a.status == "idle" =>
+        match c.activity {
+          Some(cur) if cur.response_key == a.response_key && cur.status != "failed" => c.activity = None
+          _ => ()
+        }
+      Some(a) => if ev.conversation_id.unwrap_or(c.conversation_id) == c.conversation_id { c.activity = Some(a) }
+      None => ()
     }
     return
   }

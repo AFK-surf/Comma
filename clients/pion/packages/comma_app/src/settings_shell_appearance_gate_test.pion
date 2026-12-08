@@ -173,6 +173,8 @@ test "P1-060: Theme Studio's pad: H dragged across turns the hue by its share of
       nearest = n
     }
   }
+  // (motion reduced: it is placed under the press at once, its size's own way aside)
+  t.set_reduce_motion(true)
   t.tap(tx, ty)
   t.run_shown(300.0)
   let (nx, ny) = ssa_center(ssa_node(t, view::Role::Slider, nearest))

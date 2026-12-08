@@ -15,6 +15,11 @@
 pub let new_task_thread : String = "new-task"
 
 ///|
+/// The isolated attachments' thread of the Tasks Split inline New task composer's files
+/// (useTaskAttachments.ts:58: each form instance owns an independent empty attachment list).
+pub let split_new_task_thread : String = "__split_new_task__"
+
+///|
 /// A model a cloud Task can run on (`CloudTaskModel`): a catalog model's id ("" Comma's built-in one), its name, its
 /// maker and line, whether the built-in one is named when sent (a Team Workspace's), and whether it is the Workspace's
 /// own choice.
@@ -61,11 +66,13 @@ pub fn new_task_preview(text : String, limit~ : Int = new_task_preview_chars) ->
 }
 
 ///|
-/// A place as newTaskChoice.ts keeps it: `salix` (Comma's cloud), `stillfail:<device>\t<station>`, or
-/// `sandbox:<owner>/<name>[@<base>]` (`sandbox:` a repository not named yet).
+/// A place as newTaskChoice.ts keeps it: `salix` (Comma's cloud), `stillfail:<device>\t<station>`,
+/// `sandbox:<owner>/<name>[@<base>]` (`sandbox:` a repository not named yet), or `station:<id>` (a Comma Station of
+/// the account's).
 pub fn new_task_place_code(t : NewTaskTarget) -> String {
   match t {
     NewTaskTarget::TargetCloud => "salix"
+    NewTaskTarget::TargetComputer(id) => "station:" + id
     NewTaskTarget::TargetStation(d, s) => "stillfail:" + d + "\t" + s
     NewTaskTarget::TargetRepo(o, n, b) => if o == "" { "sandbox:" } else if b == "" { "sandbox:" + o + "/" + n } else { "sandbox:" + o + "/" + n + "@" + b }
   }
@@ -76,6 +83,10 @@ pub fn new_task_place_code(t : NewTaskTarget) -> String {
 pub fn new_task_place_of(code : String) -> Option[NewTaskTarget] {
   if code == "salix" {
     return Some(NewTaskTarget::TargetCloud)
+  }
+  if code.starts_with("station:") {
+    let id = code.slice(8, code.length())
+    return if id == "" { None } else { Some(NewTaskTarget::TargetComputer(id)) }
   }
   if code.starts_with("stillfail:") {
     let rest = code.slice(10, code.length())
@@ -126,18 +137,18 @@ pub fn AppModel::new_task_model_now(self : AppModel) -> Option[NewTaskModel] {
   if models.length() == 0 {
     return None
   }
-  match self.new_task.get() {
-    Some(d) =>
-      match d.model {
-        Some(id) => {
-          for x in models {
-            if x.id == id {
-              return Some(x)
-            }
-          }
+  let chosen = match self.new_task.get() {
+    Some(d) => d.model
+    None => self.split.inline_model.get()
+  }
+  match chosen {
+    Some(id) => {
+      for x in models {
+        if x.id == id {
+          return Some(x)
         }
-        None => ()
       }
+    }
     None => ()
   }
   Some(models[0])
@@ -156,6 +167,32 @@ pub fn AppModel::new_task_files(self : AppModel) -> (Array[(String, String)], Bo
     }
   }
   (out, waiting)
+}
+
+///|
+/// The Tasks Split inline composer's files: (name, path in the workspace's files) for those uploaded, and whether any
+/// is still uploading or failed.
+pub fn AppModel::split_new_task_files(self : AppModel) -> (Array[(String, String)], Bool) {
+  let out : Array[(String, String)] = []
+  let mut waiting = false
+  for it in self.pasted_for(split_new_task_thread).items {
+    match it.status {
+      AttachmentStatus::Uploaded(p) => out.push((it.name, p))
+      _ => waiting = true
+    }
+  }
+  (out, waiting)
+}
+
+// (the Tasks Split inline composer's files let go: each taken off its thread, the host told)
+fn AppModel::let_go_split_new_task_files(self : AppModel) -> Array[Effect] {
+  let out : Array[Effect] = []
+  for it in signals::untracked(fn() { self.pasted_for(split_new_task_thread) }).items {
+    for e in self.apply(AppAction::More(MoreAct::Do(MoreCmd::RemoveAttachment(it.key)))) {
+      out.push(e)
+    }
+  }
+  out
 }
 
 // (the window's files let go: each taken off its thread, the host told)
@@ -196,7 +233,7 @@ fn AppModel::submit_new_task(self : AppModel) -> Array[Effect] {
   let words = d.text.trim(" ").to_string()
   // (a request goes with its words alone, to the recipient chosen)
   if d.asking {
-    if words == "" || d.recipient == "" {
+    if words == "" || d.recipient == "" || self.target_full(d.recipient) {
       return none
     }
     self.new_task.set(Some(NewTaskDraft::{ ..d, stage: NewTaskStage::NewTaskStarting }))
@@ -237,6 +274,8 @@ fn AppModel::submit_new_task(self : AppModel) -> Array[Effect] {
         None => [Effect::StartTask(d.key, sent)]
       }
     }
+    // (a Comma Station is reached over the device mesh, which this app has not: nothing is asked, Create waits)
+    NewTaskTarget::TargetComputer(_) => none
     t => {
       self.new_task.set(Some(NewTaskDraft::{ ..d, stage: NewTaskStage::NewTaskStarting }))
       [Effect::StartTaskAt(d.key, sent, t)]
@@ -247,6 +286,10 @@ fn AppModel::submit_new_task(self : AppModel) -> Array[Effect] {
 // The Task (or the request) asked for under `key` made: `conv` its conversation (a request's id).
 fn AppModel::new_task_made(self : AppModel, key : String, conv : String) -> Array[Effect] {
   let none : Array[Effect] = []
+  match self.split_new_task_made(key, "", conv) {
+    Some(fx) => return fx
+    None => ()
+  }
   match signals::untracked(fn() { self.new_task.get() }) {
     Some(d) =>
       if d.key == key {
@@ -289,7 +332,10 @@ fn AppModel::new_task_made(self : AppModel, key : String, conv : String) -> Arra
 
 // (a Task made: its toast with Open, the page asked from staying where it is)
 fn AppModel::say_made(self : AppModel, key : String, text : String, conv : String) -> Unit {
-  let view = signals::untracked(fn() { self.tasks_view.get() })
+  let view = match signals::untracked(fn() { self.route.get() }) {
+    Route::Tasks(v, _, _) => v
+    _ => signals::untracked(fn() { self.tasks_view.get() })
+  }
   self.say("", said="station_task_created", detail=new_task_preview(text), tone=NoticeTone::NoticeDone, actions=[("chat_task_open", AppAction::Navigate(Route::Tasks(view, None, Some(conv))))], key=new_task_toast_key(key))
 }
 
@@ -297,6 +343,9 @@ fn AppModel::say_made(self : AppModel, key : String, text : String, conv : Strin
 // says it with Retry and Edit.
 fn AppModel::new_task_refused(self : AppModel, key : String, why : String) -> Array[Effect] {
   let none : Array[Effect] = []
+  if self.split_new_task_refused(key, why) {
+    return none
+  }
   match signals::untracked(fn() { self.new_task.get() }) {
     Some(d) =>
       if d.key == key {
@@ -377,7 +426,14 @@ fn AppModel::new_task_act(self : AppModel, a : AppAction) -> Array[Effect] {
           } else {
             none
           }
-        None => none
+        None =>
+          if signals::untracked(fn() { self.split.inline_stage.get() }) != NewTaskStage::NewTaskStarting {
+            self.split.inline_model.set(Some(id))
+            self.split.inline_stage.set(NewTaskStage::NewTaskEditing)
+            [Effect::KeepNewTaskChoice(new_task_place_code(signals::untracked(fn() { self.split.inline_target.get() })), new_task_model_code(Some(id)))]
+          } else {
+            none
+          }
       }
     AppAction::NewTaskModelsLoaded(xs) => {
       if signals::untracked(fn() { self.new_task_models.get() }) != xs {
@@ -408,7 +464,30 @@ fn AppModel::new_task_act(self : AppModel, a : AppAction) -> Array[Effect] {
           } else {
             none
           }
-        None => none
+        None =>
+          if signals::untracked(fn() { self.split.inline_stage.get() }) != NewTaskStage::NewTaskStarting {
+            let devices = signals::untracked(fn() { self.new_task_devices.get() })
+            let target = match new_task_place_of(place) {
+              Some(NewTaskTarget::TargetStation(dev, st)) => {
+                let mut known = devices.length() == 0
+                for x in devices {
+                  if x.id == dev {
+                    known = true
+                  }
+                }
+                if known { Some(NewTaskTarget::TargetStation(dev, st)) } else { None }
+              }
+              t => t
+            }
+            match target {
+              Some(t) => self.split.inline_target.set(t)
+              None => ()
+            }
+            self.split.inline_model.set(new_task_model_of(model))
+            none
+          } else {
+            none
+          }
       }
     AppAction::NewTaskRetry(key) => {
       let next : Array[NewTaskPending] = []
@@ -457,4 +536,16 @@ fn AppModel::new_task_act(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     _ => none
   }
+}
+
+///|
+/// Whether the request target `grant` takes no request now (its daily or waiting limit reached): the window's Send
+/// waits until another is chosen (NewStationTaskDialog.tsx `canSend`).
+pub fn AppModel::target_full(self : AppModel, grant : String) -> Bool {
+  for t in self.settings_feed.get().targets {
+    if t.grant == grant {
+      return t.full
+    }
+  }
+  false
 }

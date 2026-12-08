@@ -1,0 +1,78 @@
+// A message sent while its file uploads (Wave E-18D P2-092, conversationChannel.ts `enqueueSend`): it stands in Home's
+// chat at once, nothing is posted while the file is on its way, and once it is in the one message goes, naming the file.
+// Old behavior: the composer refused to send ("Wait for the attachments to upload").
+
+import "comma_app_state"
+import "comma_core"
+import "signals"
+
+// (the demo app signed in, its uploads and the held message left for the test: the demo answers nothing of them)
+fn queued_run() -> Run {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let cmds : Array[String] = []
+  let opened : Array[String] = []
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      cmds.push(cmd_name(c))
+      match c {
+        comma_core::CoreCmd::UploadGroupFile(_, _, _) | comma_core::CoreCmd::SendAfterUploads(_, _, _) => {
+          app.host.cmd(c)
+          let _ = app.signals.apply(app.host.core)
+        }
+        _ => app.dispatch(c)
+      }
+    },
+    open_url: fn(u : String) { opened.push(u) },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  Run::{ app, b, cmds, opened }
+}
+
+fn message_posts(r : Run) -> Array[String] {
+  let out : Array[String] = []
+  for s in r.app.host.sent {
+    if s.req.method == "POST" && s.req.path.contains("/messages?") {
+      out.push(s.req.body.unwrap_or(""))
+    }
+  }
+  out
+}
+
+test "queued send: shown at once, one request with the file once it is in" {
+  let r = queued_run()
+  let m = r.b.model
+  attach_do(r, comma_app_state::MoreCmd::Attach("home", [("paste-1", "notes.txt", "NOTES".to_bytes())], true))
+  let before = message_posts(r).length()
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::QueueSend("home", "see these", [("notes.txt", "paste-1")])))
+  let _ = r.app.signals.apply(r.app.host.core)
+  r.b.sync()
+  let mut shown = false
+  for msg_ in signals::untracked(fn() { m.chat.get() }) {
+    for p in msg_.parts {
+      match p {
+        comma_app_state::Part::Said(w) => if w.contains("see these") { shown = true }
+        _ => ()
+      }
+    }
+  }
+  debug_assert(shown, "in Home's chat while its file uploads")
+  debug_assert(message_posts(r).length() == before, "nothing posted yet")
+  attach_answer(r, 201, "{\"path\":\"/uploads/notes.txt\",\"name\":\"notes.txt\",\"size\":5}")
+  r.b.sync()
+  let posts = message_posts(r)
+  debug_assert(posts.length() == before + 1, "one request: \{posts.length() - before}")
+  let body = posts[posts.length() - 1]
+  debug_assert(body.contains("see these") && body.contains("Attached files in your workspace:") && body.contains("/uploads/notes.txt"), "naming the file: \{body}")
+  r.app.settle()
+  r.b.sync()
+  debug_assert(message_posts(r).length() == before + 1, "sent once")
+}

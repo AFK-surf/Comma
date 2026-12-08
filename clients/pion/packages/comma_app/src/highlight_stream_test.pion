@@ -1,0 +1,81 @@
+// Code streaming in: at every chunk its lines are token for token those of all of it lexed at once, in every language and
+// wherever a chunk ends (within a comment, a string over lines, a template's hole); a chunk lexes the last lines alone.
+
+fn hst_said(xs : Array[Array[(String, Tok)]]) -> String {
+  let sb = StringBuilder()
+  for l in xs {
+    for r in l {
+      sb.write_string("[" + r.0 + "]")
+    }
+    sb.write_string("\n")
+  }
+  sb.to_string()
+}
+
+fn hst_follows(label : String, code : String, lang : Lang, step : Int) -> Unit {
+  let h = Highlighter::new()
+  let mut at = 0
+  while at < code.length() {
+    at = if at + step < code.length() { at + step } else { code.length() }
+    let part = code.slice(0, at)
+    let got = h.lines(part, lang)
+    let want = highlight(part, lang)
+    debug_assert(got == want, "\{label}: at \{at} by \{step}:\n\{part}\n--- streamed\n\{hst_said(got)}--- whole\n\{hst_said(want)}")
+  }
+}
+
+let hst_pieces : Array[String] = [
+  "const a: Map<string, number> = f(1.5e3);\n", "/* a block\n", " still it */ x\n", "*/\n", "// line\n", "# hash\n", "\"\"\"doc\n", "\"\"\"\n", "'''\n", "\"open\n", "\"a\\\n", "\"k\" : 1,\n", "\"k\"\n", ": 2\n",
+  "`t ${a +\n", " b} t`\n", "`\n", "${\n", "}\n", "'\n", "'a\n", "'a'\n", "'\\n'\n", "fn f<'a>(x: &'a str) {\n", "foo\n", "(x)\n", "key:\n", "name \n", "-v --x=1 | cat\n", "git -C . log; ls\n", "${HOME\n", "$x\n",
+  "defmodule A.B do\n", ":ok? @doc\n", "nil!\n", "\n", "  \t", "\\", "'", "\"", "/", "*", "中文 é\n", "return", " ", "obj.prop\n", "a ? b : c\n", "0x1F .5\n",
+]
+
+test "code streaming in: at every chunk its tokens are the whole code's, in every language" {
+  let mut seed = 23
+  let next = fn(n : Int) -> Int {
+    seed = (seed * 1103515 + 12345) & 0x3FFFFFFF
+    (seed >> 8) % n
+  }
+  for lang in [Lang::Ts, Lang::Rust, Lang::Python, Lang::Elixir, Lang::Pion, Lang::Json, Lang::Bash, Lang::Text] {
+    for i in 0..<120 {
+      let sb = StringBuilder()
+      for _ in 0..<(4 + next(16)) {
+        sb.write_string(hst_pieces[next(hst_pieces.length())])
+      }
+      hst_follows("source \{i}", sb.to_string(), lang, 1 + next(7))
+    }
+  }
+}
+
+test "code streaming in: a comment, a string and a template over lines, each chunk a byte" {
+  hst_follows("ts", "a;\n/* one\n * two `x` \"\n */ b;\nconst s = `x ${f({a: 1})\n}\n y`;\nz\n", Lang::Ts, 1)
+  hst_follows("py", "x = 1\n\"\"\"a 'b'\n# no comment\n\"\"\"\ny = '''q\n'''\nz\n", Lang::Python, 1)
+  hst_follows("rs", "let c = '\n';\nfn f<'a>() {}\n/* x\n*/\n", Lang::Rust, 1)
+  hst_follows("sh", "-x\n-y\n a -z\n", Lang::Bash, 1)
+}
+
+test "code streaming in: another language, or code written over, is lexed anew" {
+  let h = Highlighter::new()
+  for x in [("a\n# b\nc", Lang::Python), ("a\n# b\nc\nd", Lang::Ts), ("a\n// b\nc", Lang::Ts), ("", Lang::Ts), ("x\ny\nz", Lang::Rust)] {
+    debug_assert(h.lines(x.0, x.1) == highlight(x.0, x.1), x.0)
+  }
+}
+
+test "a chunk at the foot of a 70 KB code block lexes its last line alone; lines given out before stay as they were" {
+  let sb = StringBuilder()
+  for i in 0..<1200 {
+    sb.write_string("  const step\{i} = xs.map((x) => x + \{i}); // the step's own\n")
+  }
+  let mut code = sb.to_string()
+  let h = Highlighter::new()
+  let first = h.lines(code, Lang::Ts)
+  let kept = hst_said(first)
+  let before = h.read
+  for k in 0..<60 {
+    code = code + (if k % 6 == 5 { " end;\n" } else { " word\{k}" })
+    let _ = h.lines(code, Lang::Ts)
+  }
+  debug_assert(h.read - before < 60 * 120, "60 chunks lexed \{h.read - before} bytes")
+  debug_assert(hst_said(first) == kept, "what a view holds is not written to")
+  debug_assert(h.lines(code, Lang::Ts) == highlight(code, Lang::Ts), "the same in the end")
+}

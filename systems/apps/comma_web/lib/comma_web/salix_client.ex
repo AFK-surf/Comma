@@ -1012,6 +1012,11 @@ defmodule CommaWeb.SalixClient do
 
   def record_tenant_erasure_failure(_tenant_id, _reason), do: :ok
 
+  @impl true
+  def run_clickhouse_tenant_purge_batch do
+    SalixAnalytics.TenantPurge.run_batch()
+  end
+
   defp archive_group_agents(tenant_id, group_id, cursor)
        when is_binary(tenant_id) and is_binary(group_id) do
     case SalixStore.AgentPGStore.page_configs(

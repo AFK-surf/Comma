@@ -65,63 +65,289 @@ defmodule BridgeForTeams.MemoryWriters do
 
   def set_inbound_whitelist(org, user_id, project_id, restricted, members, opts)
       when is_boolean(restricted) and is_list(members) and is_list(opts) do
-    with {:ok, tenant_id, project} <- project_scope(org, user_id, project_id),
-         :ok <- whitelist_editable(project),
-         {:ok, overview} <- client().memory_writers_overview(tenant_id, project.salix_group_id),
-         {:ok, deny_external} <- resolve_deny_external(opts, overview),
-         connects = MapSet.new(overview["connects"] || [], & &1["connect_id"]),
-         lark_connects = lark_suite_connect_ids(overview["connects"] || []),
-         {:ok, departments} <- resolve_departments(opts, overview, lark_connects),
-         {:ok, keys} <- writer_keys(members, connects) do
-      # A Swarm from before the whitelist has never had its leads written, and
-      # changing department rules must recompile `department_principals`.
-      if restricted or Keyword.has_key?(opts, :departments) or departments != [],
-        do: sync_leads(project)
+    changes =
+      %{"restricted" => restricted, "members" => members}
+      |> then(fn acc ->
+        case Keyword.fetch(opts, :deny_external) do
+          {:ok, value} -> Map.put(acc, "deny_external", value)
+          :error -> acc
+        end
+      end)
+      |> then(fn acc ->
+        case Keyword.fetch(opts, :departments) do
+          {:ok, value} -> Map.put(acc, "departments", value)
+          :error -> acc
+        end
+      end)
 
-      payload =
-        %{"restricted" => restricted, "members" => keys}
-        |> then(&if(deny_external, do: Map.put(&1, "deny_external", true), else: &1))
-        |> then(&if(departments == [], do: &1, else: Map.put(&1, "departments", departments)))
-
-      client().update_group(project.salix_group_id, tenant_id, %{
-        "inbound_whitelist" => payload
-      })
-    end
+    patch_inbound_whitelist(org, user_id, project_id, changes, Keyword.take(opts, [:actor_label]))
   end
 
   def set_inbound_whitelist(_org, _user_id, _project_id, _restricted, _members, _opts),
     do: {:error, :invalid_principal}
 
-  defp resolve_deny_external(opts, overview) do
-    case Keyword.fetch(opts, :deny_external) do
-      :error ->
-        {:ok, get_in(overview, ["inbound_whitelist", "deny_external"]) == true}
+  @doc """
+  Atomically patches one or more fields of a `"standard"` project's inbound
+  whitelist (`restricted`, `deny_external`, `members`, `departments`,
+  `add_member`, `remove_member`, `add_department`, `remove_department`),
+  preserving untouched fields so concurrent admin edits and whitelist-card
+  approvals do not overwrite each other. Enqueues `InboundPrincipals` sync
+  strictly *after* the Group write succeeds and records the audit trail via
+  `BridgeForTeams.InboundAccessAudit`.
+  """
+  @spec patch_inbound_whitelist(
+          Organization.t() | String.t(),
+          Ecto.UUID.t(),
+          String.t(),
+          map(),
+          keyword()
+        ) :: result()
+  def patch_inbound_whitelist(org, user_id, project_id, changes, opts \\ [])
 
-      {:ok, value} when is_boolean(value) ->
-        {:ok, value}
+  def patch_inbound_whitelist(org, user_id, project_id, changes, opts)
+      when is_map(changes) and is_list(opts) do
+    with {:ok, tenant_id, project} <- project_scope(org, user_id, project_id),
+         :ok <- whitelist_editable(project),
+         {:ok, overview} <- client().memory_writers_overview(tenant_id, project.salix_group_id),
+         connects = MapSet.new(overview["connects"] || [], & &1["connect_id"]),
+         lark_connects = lark_suite_connect_ids(overview["connects"] || []),
+         {:ok, patch} <- build_whitelist_patch(changes, connects, lark_connects),
+         {:ok, updated} <-
+           write_whitelist_patch(project.salix_group_id, tenant_id, overview, patch) do
+      before_wl =
+        case overview["inbound_whitelist"] do
+          %{} = map -> map
+          _ -> %{}
+        end
 
-      {:ok, _invalid} ->
-        {:error, {:bad_request, "inbound_whitelist.deny_external must be a boolean"}}
+      after_wl =
+        case updated do
+          %{"inbound_whitelist" => %{} = map} -> map
+          _ -> projected_whitelist(before_wl, patch)
+        end
+
+      BridgeForTeams.InboundAccessAudit.policy_changed(
+        project,
+        %{user_id: user_id, label: Keyword.get(opts, :actor_label)},
+        before_wl,
+        after_wl
+      )
+
+      if should_sync_inbound_principals?(overview, patch) do
+        sync_leads(project)
+      end
+
+      {:ok, updated}
     end
   end
 
-  defp resolve_departments(opts, overview, lark_connects) do
-    case Keyword.fetch(opts, :departments) do
-      :error ->
-        existing =
-          case get_in(overview, ["inbound_whitelist", "departments"]) do
-            list when is_list(list) -> Enum.filter(list, &is_map/1)
-            _other -> []
-          end
+  def patch_inbound_whitelist(_org, _user_id, _project_id, _changes, _opts),
+    do: {:error, :invalid_principal}
 
-        {:ok, existing}
+  defp build_whitelist_patch(changes, connects, lark_connects) when map_size(changes) > 0 do
+    allowed =
+      ~w(restricted deny_external members add_member remove_member departments add_department remove_department)
 
-      {:ok, list} when is_list(list) ->
-        department_rules(list, lark_connects)
-
-      {:ok, _invalid} ->
-        {:error, {:bad_request, "inbound_whitelist.departments must be a list"}}
+    if Map.keys(changes) -- allowed != [] do
+      {:error, {:bad_request, "unknown inbound_whitelist fields"}}
+    else
+      Enum.reduce_while(changes, {:ok, %{}}, fn {key, value}, {:ok, acc} ->
+        case validate_patch_entry(key, value, connects, lark_connects) do
+          {:ok, normalized} -> {:cont, {:ok, Map.put(acc, key, normalized)}}
+          {:error, _reason} = error -> {:halt, error}
+        end
+      end)
     end
+  end
+
+  defp build_whitelist_patch(_empty, _connects, _lark_connects),
+    do: {:error, :invalid_principal}
+
+  defp validate_patch_entry("restricted", value, _connects, _lark) when is_boolean(value),
+    do: {:ok, value}
+
+  defp validate_patch_entry("restricted", _value, _connects, _lark),
+    do: {:error, :invalid_principal}
+
+  defp validate_patch_entry("deny_external", value, _connects, _lark) when is_boolean(value),
+    do: {:ok, value}
+
+  defp validate_patch_entry("deny_external", _value, _connects, _lark),
+    do: {:error, {:bad_request, "inbound_whitelist.deny_external must be a boolean"}}
+
+  defp validate_patch_entry("members", value, connects, _lark) when is_list(value),
+    do: writer_keys(value, connects)
+
+  defp validate_patch_entry("members", _value, _connects, _lark),
+    do: {:error, :invalid_principal}
+
+  defp validate_patch_entry("add_member", value, connects, _lark) when is_map(value) do
+    case writer_keys([value], connects) do
+      {:ok, [key]} -> {:ok, key}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp validate_patch_entry("add_member", _value, _connects, _lark),
+    do: {:error, :invalid_principal}
+
+  defp validate_patch_entry("remove_member", %{} = value, _connects, _lark) do
+    # Allow removing a member even if their connect was disconnected.
+    with {:ok, connect_id} <- present(value["connect_id"], :invalid_principal),
+         {:ok, member_id} <- present(value["id"], :invalid_principal),
+         false <- String.contains?(connect_id <> member_id, "|") do
+      {:ok, "provider_user|#{connect_id}|#{member_id}"}
+    else
+      _ -> {:error, :invalid_principal}
+    end
+  end
+
+  defp validate_patch_entry("remove_member", _value, _connects, _lark),
+    do: {:error, :invalid_principal}
+
+  defp validate_patch_entry("departments", value, _connects, lark) when is_list(value),
+    do: department_rules(value, lark)
+
+  defp validate_patch_entry("departments", _value, _connects, _lark),
+    do: {:error, {:bad_request, "inbound_whitelist.departments must be a list"}}
+
+  defp validate_patch_entry("add_department", value, _connects, lark) when is_map(value) do
+    case department_rules([value], lark) do
+      {:ok, [rule]} -> {:ok, rule}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp validate_patch_entry("add_department", _value, _connects, _lark),
+    do: {:error, {:bad_request, "invalid inbound_whitelist.add_department entry"}}
+
+  defp validate_patch_entry("remove_department", %{} = value, _connects, _lark) do
+    # Allow removing a department rule even if its connect was disconnected.
+    with {:ok, connect_id} <- present(value["connect_id"], :invalid_department_rule),
+         {:ok, department_id} <- present(value["department_id"], :invalid_department_rule) do
+      {:ok, %{"connect_id" => connect_id, "department_id" => department_id}}
+    else
+      _ -> {:error, {:bad_request, "invalid inbound_whitelist.remove_department entry"}}
+    end
+  end
+
+  defp validate_patch_entry("remove_department", _value, _connects, _lark),
+    do: {:error, {:bad_request, "invalid inbound_whitelist.remove_department entry"}}
+
+  defp write_whitelist_patch(group_id, tenant_id, overview, patch) do
+    case Client.call_optional(:patch_group_inbound_whitelist, [group_id, tenant_id, patch]) do
+      {:ok, result} ->
+        {:ok, result}
+
+      :ok ->
+        {:ok, :updated}
+
+      {:error, reason} when reason in [:unsupported, :not_implemented, :undef] ->
+        fallback_update_whitelist(group_id, tenant_id, overview, patch)
+
+      {:error, {:error, :undef}} ->
+        fallback_update_whitelist(group_id, tenant_id, overview, patch)
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  defp fallback_update_whitelist(group_id, tenant_id, overview, patch) do
+    current =
+      case overview["inbound_whitelist"] do
+        %{} = map -> map
+        _ -> %{}
+      end
+
+    old_depts =
+      if is_list(current["departments"]),
+        do: Enum.filter(current["departments"], &is_map/1),
+        else: []
+
+    payload = projected_whitelist(current, patch)
+    departments = Map.get(payload, "departments", [])
+    attrs = %{"inbound_whitelist" => payload}
+
+    attrs =
+      if departments == [] and old_depts != [],
+        do: Map.put(attrs, "department_principals", []),
+        else: attrs
+
+    case client().update_group(group_id, tenant_id, attrs) do
+      {:ok, result} -> {:ok, result}
+      :ok -> {:ok, :updated}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp projected_whitelist(current, patch) do
+    restricted = Map.get(patch, "restricted", current["restricted"] == true)
+    deny_external = Map.get(patch, "deny_external", current["deny_external"] == true)
+    old_members = List.wrap(current["members"])
+
+    old_depts =
+      if is_list(current["departments"]),
+        do: Enum.filter(current["departments"], &is_map/1),
+        else: []
+
+    members =
+      cond do
+        Map.has_key?(patch, "members") ->
+          patch["members"]
+
+        Map.has_key?(patch, "add_member") ->
+          Enum.uniq(old_members ++ [patch["add_member"]])
+
+        Map.has_key?(patch, "remove_member") ->
+          Enum.reject(old_members, &(&1 == patch["remove_member"]))
+
+        true ->
+          old_members
+      end
+
+    departments =
+      cond do
+        Map.has_key?(patch, "departments") ->
+          patch["departments"]
+
+        Map.has_key?(patch, "add_department") ->
+          rule = patch["add_department"]
+          key = {rule["connect_id"], rule["department_id"]}
+          Enum.reject(old_depts, &({&1["connect_id"], &1["department_id"]} == key)) ++ [rule]
+
+        Map.has_key?(patch, "remove_department") ->
+          ref = patch["remove_department"]
+
+          Enum.reject(
+            old_depts,
+            &(&1["connect_id"] == ref["connect_id"] and
+                &1["department_id"] == ref["department_id"])
+          )
+
+        true ->
+          old_depts
+      end
+
+    %{"restricted" => restricted, "members" => members}
+    |> then(&if(deny_external, do: Map.put(&1, "deny_external", true), else: &1))
+    |> then(&if(departments == [], do: &1, else: Map.put(&1, "departments", departments)))
+  end
+
+  defp should_sync_inbound_principals?(overview, patch) do
+    restricted_after =
+      Map.get(patch, "restricted", get_in(overview, ["inbound_whitelist", "restricted"]) == true)
+
+    dept_touched? =
+      Enum.any?(~w(departments add_department remove_department), &Map.has_key?(patch, &1))
+
+    existing_depts? =
+      case get_in(overview, ["inbound_whitelist", "departments"]) do
+        [_ | _] -> true
+        _ -> false
+      end
+
+    restricted_after or dept_touched? or existing_depts?
   end
 
   defp department_rules(list, lark_connects) do
@@ -166,6 +392,38 @@ defmodule BridgeForTeams.MemoryWriters do
         is_binary(id) and id != "" and provider in ["feishu", "lark"],
         into: MapSet.new(),
         do: id
+  end
+
+  @doc """
+  The Swarm's recent refused or only observed Feishu and Lark events,
+  metadata only (`SalixIM.LarkSuiteInboundBlocks`). Only an Organization
+  owner or admin who is the Swarm's admin may read them; anyone else gets
+  `{:error, :project_not_found}`.
+  """
+  @spec recent_blocks(Organization.t() | String.t(), Ecto.UUID.t(), String.t()) :: result()
+  def recent_blocks(org, user_id, project_id),
+    do: owner_read(org, user_id, project_id, :data_policy_recent_blocks)
+
+  @doc """
+  The Swarm's whitelist requests still waiting for a lead, with their grade
+  (`SalixIM.LarkSuiteWhitelistRequests.pending/1`), for the same readers as
+  `recent_blocks/3`.
+  """
+  @spec pending_requests(Organization.t() | String.t(), Ecto.UUID.t(), String.t()) :: result()
+  def pending_requests(org, user_id, project_id),
+    do: owner_read(org, user_id, project_id, :data_policy_pending_requests)
+
+  # A read only an Organization owner or admin who is the Swarm's admin makes.
+  defp owner_read(org, user_id, project_id, call) do
+    with {:ok, tenant_id, project} <- project_scope(org, user_id, project_id),
+         {:ok, role} when role in ["owner", "admin"] <-
+           Memberships.org_role(project.org_id, user_id) do
+      Client.call_optional(call, [tenant_id, project.salix_group_id])
+    else
+      {:ok, _role} -> {:error, :project_not_found}
+      {:error, :not_found} -> {:error, :project_not_found}
+      {:error, _reason} = error -> error
+    end
   end
 
   @doc """

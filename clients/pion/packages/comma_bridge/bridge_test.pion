@@ -3,6 +3,7 @@
 // what the core holds comes back into the model. Home's Router chat, the Inbox, the cards in a chat, Drive and
 // Plugins. No network, no window.
 
+import "comma_app"
 import "comma_app_state"
 import "comma_core"
 import "comma_protocol"
@@ -37,6 +38,7 @@ fn cmd_name(c : comma_core::CoreCmd) -> String {
     comma_core::CoreCmd::UnwatchRequests(_, _) => "UnwatchRequests"
     comma_core::CoreCmd::SubmitRequest(_, _, _, _) => "SubmitRequest"
     comma_core::CoreCmd::DeclineRequest(_, _, _) => "DeclineRequest"
+    comma_core::CoreCmd::ShareRequestLocation(_, _, _, _, _, _) => "ShareRequestLocation"
     comma_core::CoreCmd::DecideRequest(_, _, _, _) => "DecideRequest"
     comma_core::CoreCmd::LoadDynamicUi(_, _, _, _) => "LoadDynamicUi"
     comma_core::CoreCmd::OpenDrive => "OpenDrive"
@@ -44,8 +46,7 @@ fn cmd_name(c : comma_core::CoreCmd) -> String {
     comma_core::CoreCmd::ReadDriveFile(_) => "ReadDriveFile"
     comma_core::CoreCmd::OpenPlugins => "OpenPlugins"
     comma_core::CoreCmd::SetPluginEnabled(_, _) => "SetPluginEnabled"
-    comma_core::CoreCmd::DisconnectWeChat => "DisconnectWeChat"
-    comma_core::CoreCmd::DisconnectSignal(_) => "DisconnectSignal"
+    comma_core::CoreCmd::Connector(comma_core::ConnectorCmd::DisconnectWeChat) => "DisconnectWeChat"
     comma_core::CoreCmd::OpenTask(_) => "OpenTask"
     comma_core::CoreCmd::CloseChat(_) => "CloseChat"
     comma_core::CoreCmd::StartTask(_, _) => "StartTask"
@@ -144,7 +145,7 @@ test "Home: the Router chat opens at Home, a message sent there goes to it and i
   debug_assert(m.route.get() == comma_app_state::Route::Home, "signed in at Home")
   debug_assert(sent(r, "OpenHomeChat") == 1, "the Router chat opened once")
   debug_assert(r.app.host.core.home_chat().status == "ready", "resolved: " + r.app.host.core.home_chat().status)
-  r.b.act(comma_app_state::AppAction::Send("plan my week"))
+  r.b.act(comma_app_state::AppAction::SendTo("home", "plan my week"))
   debug_assert(sent(r, "SendHomeMessage") == 1, "sent as Home's message, not a task's")
   debug_assert(asked(r, "POST", "/v1/comma/groups/g_demo/conversations/r-demo/messages") == 1, "the server got it")
   debug_assert(said(m.chat.get(), "plan my week"), "the person's words in Home's thread")
@@ -229,13 +230,29 @@ test "Cards: a chat's question card, generated UI and Agent request show in it; 
     _ => debug_assert(false, "answered by the server's message")
   }
   debug_assert(m.card_state(question).answer == comma_app_state::CardAnswer::Picked("h2"), "the model holds it")
-  // The request allowed: a decision, once.
-  r.b.act(comma_app_state::AppAction::CardPick("rq:rq-linear", "allow"))
-  r.b.act(comma_app_state::AppAction::CardSubmit(request))
-  debug_assert(sent(r, "DecideRequest") == 1, "decided")
-  debug_assert(asked(r, "POST", "/v1/comma/groups/g_demo/conversations/t-trip/requests/rq-linear/decision") == 1, "the server got the decision")
-  debug_assert(r.app.host.core.chat_cards("t-trip").requests[0].status == "completed", "completed")
-  debug_assert(m.card_state(request).answer == comma_app_state::CardAnswer::Picked("allow"), "the card answered")
+  // The Agent's request to add a plugin: its card under the Agent's turn. Add is the Plugins page's install of it (a
+  // real install, no decision sent in its place); declined, the server is told once and the card is its receipt.
+  let ask = match request {
+    comma_app_state::Card::Agent(a) => a
+    _ => {
+      debug_assert(false, "an Agent request's card")
+      return
+    }
+  }
+  debug_assert(ask.kind == comma_app_state::AskKind::AskPlugin("linear", "ws_demo") && ask.status == "pending" && ask.name == "Linear", "what it asks, as the server said it")
+  r.b.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskInstall(ask)))
+  debug_assert(sent(r, "SetPluginEnabled") == 1 && sent(r, "DecideRequest") == 0, "the plugin's install asked of the core, no decision in its place")
+  // (the demo's Linear is added already: the server has nothing to install. One not added is installed:
+  // requests_parity_gate_test.pion)
+  r.b.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskDecline(ask)))
+  debug_assert(sent(r, "DeclineRequest") == 1, "declined once")
+  debug_assert(asked(r, "POST", "/v1/comma/groups/g_demo/conversations/t-trip/requests/rq-linear/decline") == 1, "the server got the decline")
+  debug_assert(r.app.host.core.chat_cards("t-trip").requests[0].status == "cancelled", "cancelled")
+  // (the Agent answered after the message the request came from: the receipt sits in that reply)
+  match card_in(m.thread_messages("t-trip"), "rq:rq-linear") {
+    Some(comma_app_state::Card::Agent(after)) => debug_assert(after.status == "cancelled" && after.outcome == "declined" && after.end(0L) == comma_app_state::AskEnd::AskCancelled, "the card is the server's ending (cancelled: AgentRequestCard reads `declined` only of a completed request)")
+    _ => debug_assert(false, "its receipt in the reply that owns it")
+  }
   // Leaving the chat lets its requests go.
   r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
   debug_assert(sent(r, "UnwatchRequests") == unwatched + 1, "no longer followed")
@@ -288,7 +305,7 @@ test "Surfaces: an attachment sent through the core and named in the message; a 
     comma_app_state::AttachStage::Attached(p) => debug_assert(p == "/uploads/demo-plan.txt", "its path: " + p)
     _ => debug_assert(false, "uploaded")
   }
-  r.b.act(comma_app_state::AppAction::Send("Read this"))
+  r.b.act(comma_app_state::AppAction::SendTo("home", "Read this"))
   debug_assert(sent(r, "SendHomeMessage") >= 1 && m.ui.attachments.get().length() == 0, "sent with the message")
   // (a save: read through the core, handed to the host's Downloads)
   let saved : Array[String] = []
@@ -364,7 +381,9 @@ test "in the window, what the pages change with no effect still reaches the core
   t.frame()
   m.act(comma_app_state::AppAction::PreviewFile(Some("synch:comma-drive:greet.ts")))
   t.frame()
-  debug_assert(sent(r, "ReadDriveFile") == 1, "the code file read")
+  // (old: the one ReadDriveFile sent; the pictures in sight now read their thumbnails too, so the code file's own read
+  // is looked for in the core)
+  debug_assert(r.app.host.core.drive_read("synch:comma-drive:greet.ts") is Some(_), "the code file read")
   m.act(comma_app_state::AppAction::LoadMoreInbox)
   t.frame()
   debug_assert(sent(r, "LoadMoreInbox") == 1, "the next page asked")
@@ -567,6 +586,7 @@ test "thread_of omits internal Thinking/ToolUse blocks like React and skips Tool
     history_known: true,
     reply_to: None,
     participant_status: None,
+    activity: None,
   }
   let msgs = thread_of(Some(chat))
   debug_assert(msgs.length() == 1, "ToolResult-only message does not emit an empty bubble: \{msgs.length()}")
@@ -737,4 +757,235 @@ test "Chat polish bridge: filters system/context messages, decodes Home workspac
   debug_assert(host.respond("GET", "/v1/comma/groups/g_p/uploads/0123456789abcdefghijkl-spec.md", 200, "# Spec\nHello"), "workspace file bytes served")
   settle()
   debug_assert(saved.length() == 1 && saved[0].0 == "spec.md" && saved[0].1 == 12, "DownloadChatFile saved file bytes via SurfaceFx.save")
+}
+
+test "auditR2Ack same latest is retried after offline ACK and renewed Router focus" {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let path = "/v1/comma/groups/g_demo/router-notifications"
+  let attempts = signals::ref_new(0)
+  let ports0 = app.ports(fn(_u : String) { () }, comma_app_state::Platform::Linux, false)
+  let b = Bridge::new(BridgePorts::{ ..ports0, dispatch: fn(c : comma_core::CoreCmd) {
+    match c {
+      comma_core::CoreCmd::MarkHomeRead => {
+        attempts.v = attempts.v + 1
+        app.host.cmd(c)
+        let status = if attempts.v == 1 { 503 } else { 200 }
+        let body = if status == 503 { "{\"error\":{\"code\":\"unavailable\"}}" } else { "{\"conversation_id\":\"r-demo\",\"unread_count\":0,\"latest_message_id\":\"m-test\",\"latest_seq\":1}" }
+        debug_assert(app.host.respond("POST", path + "/read", status, body), "Router ACK dispatched to expected group")
+        app.settle()
+      }
+      _ => app.dispatch(c)
+    }
+  } })
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  app.host.cmd(comma_core::CoreCmd::RefreshRouterUnread)
+  debug_assert(app.host.respond("GET", path, 200, "{\"conversation_id\":\"r-demo\",\"unread_count\":1,\"latest_message_id\":\"m-test\",\"latest_seq\":1}"), "installed one unread")
+  app.settle()
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
+  debug_assert(b.model.router_open() && attempts.v == 1 && app.host.core.home_chat().unread_count == 1L, "first acknowledgement failed while open")
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TryPluginInChat("focus fixture")))
+  b.sync()
+  debug_assert(attempts.v >= 2 && app.host.core.home_chat().unread_count == 0L, "UNCHANGED_LATEST_ACK_NOT_RETRIED")
+}
+
+test "auditR2Identity unresolved workspace cannot retain a ready Router target from prior workspace" {
+  let r = signed_in()
+  let h = r.app.host
+  let before = h.core.home_chat()
+  debug_assert(before.status == "ready" && before.workspace_id == h.core.current_workspace(), "fixture begins with a known matching target")
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws-fixture-pending")))
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
+  let after = h.core.home_chat()
+  debug_assert(r.b.model.router_open() && h.core.current_workspace() == Some("ws-fixture-pending"), "pending workspace selected")
+  debug_assert(after.status != "ready" || after.workspace_id == h.core.current_workspace(), "READY_TARGET_IS_PRIOR_WORKSPACE")
+}
+
+test "auditR3Delta newly arrived reminder remains unread without further interaction" {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let path = "/v1/comma/groups/g_demo/router-notifications"
+  let attempts = signals::ref_new(0)
+  let ports0 = app.ports(fn(_u : String) { () }, comma_app_state::Platform::Linux, false)
+  let b = Bridge::new(BridgePorts::{ ..ports0, dispatch: fn(c : comma_core::CoreCmd) {
+    match c {
+      comma_core::CoreCmd::MarkHomeRead => {
+        attempts.v = attempts.v + 1
+        app.host.cmd(c)
+        let status = if attempts.v == 1 { 503 } else { 200 }
+        let body = if status == 503 { "{\"error\":{\"code\":\"unavailable\"}}" } else { "{\"conversation_id\":\"r-demo\",\"unread_count\":0,\"latest_message_id\":\"m-test\",\"latest_seq\":1}" }
+        debug_assert(app.host.respond("POST", path + "/read", status, body), "Router ACK dispatched to expected group")
+        app.settle()
+      }
+      _ => app.dispatch(c)
+    }
+  } })
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
+  debug_assert(b.model.router_open(), "opened Router before arrival")
+  let before = attempts.v
+  app.host.cmd(comma_core::CoreCmd::RefreshRouterUnread)
+  debug_assert(app.host.respond("GET", path, 200, "{\"conversation_id\":\"r-demo\",\"unread_count\":1,\"latest_message_id\":\"m-test\",\"latest_seq\":1}"), "installed one unread")
+  app.settle()
+  b.sync()
+  debug_assert(attempts.v == before, "UNATTENDED_ACK_DISPATCHED")
+}
+
+test "auditR3Delta prior Router is no longer an open chat after switching" {
+  let r = signed_in()
+  let h = r.app.host
+  let before = h.core.home_chat()
+  debug_assert(before.status == "ready" && before.workspace_id == h.core.current_workspace(), "fixture begins with a known matching target")
+  let old = before.conversation_id.unwrap_or("")
+  debug_assert(old != "" && h.core.open_chats().contains(old), "prior Router is open")
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws-fixture-pending")))
+  debug_assert(!h.core.open_chats().contains(old), "PREVIOUS_ROUTER_STILL_OPEN")
+}
+
+test "actualR4 interaction in open Router acknowledges one reminder" {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let path = "/v1/comma/groups/g_demo/router-notifications"
+  let attempts = signals::ref_new(0)
+  let ports0 = app.ports(fn(_u : String) { () }, comma_app_state::Platform::Linux, false)
+  let b = Bridge::new(BridgePorts::{ ..ports0, dispatch: fn(c : comma_core::CoreCmd) {
+    match c {
+      comma_core::CoreCmd::MarkHomeRead => {
+        attempts.v = attempts.v + 1
+        app.host.cmd(c)
+        let status = 200
+        let body = if status == 503 { "{\"error\":{\"code\":\"unavailable\"}}" } else { "{\"conversation_id\":\"r-demo\",\"unread_count\":0,\"latest_message_id\":\"m-test\",\"latest_seq\":1}" }
+        debug_assert(app.host.respond("POST", path + "/read", status, body), "Router ACK dispatched to expected group")
+        app.settle()
+      }
+      _ => app.dispatch(c)
+    }
+  } })
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
+  debug_assert(b.model.router_open(), "opened Router before arrival")
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b); install_keys(root, b) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(450.0)
+  let before = attempts.v
+  app.host.cmd(comma_core::CoreCmd::RefreshRouterUnread)
+  debug_assert(app.host.respond("GET", path, 200, "{\"conversation_id\":\"r-demo\",\"unread_count\":1,\"latest_message_id\":\"m-test\",\"latest_seq\":1}"), "installed one unread")
+  app.settle()
+  b.sync()
+  debug_assert(attempts.v == before, "UNATTENDED_ACK_DISPATCHED")
+  let (x, y, w, h) = match t.query(view::Role::Group, label=comma_app::msg("router_floating_title")) { Some(n) => n.rect; None => (0.0, 0.0, 0.0, 0.0) }
+  debug_assert(w > 0.0 && h > 0.0, "real Router mounted")
+  t.tap(x + w / 2.0, y + h - 42.0)
+  t.type_text("audit draft")
+  t.run_shown(450.0)
+  b.sync()
+  debug_assert(b.model.draft_for("home") == "audit draft", "Router accepted input")
+  debug_assert(attempts.v == before + 1 && app.host.core.home_chat().unread_count == 0L, "ROUTER_INPUT_DID_NOT_ACK")
+  t.dispose()
+}
+
+test "audit6877 selecting Split task subscribes to history" {
+  let r = signed_in()
+  let m = r.b.model
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, None, None)))
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  t.tap_text("冒烟任务")
+  t.run_shown(300.0)
+  r.b.sync()
+  debug_assert(m.split.selected.get() == Some("t-smoke"), "fixture selection")
+  debug_assert(r.app.host.core.open_chats().contains("t-smoke"), "SELECTED_TASK_STREAM_NOT_OPEN")
+  // Clearing selection releases subscription
+  m.act(comma_app_state::AppAction::TasksSplit(comma_app_state::TasksSplitAct::Select(None)))
+  r.b.sync()
+  debug_assert(!r.app.host.core.open_chats().contains("t-smoke"), "DESELECTED_TASK_STREAM_NOT_CLOSED")
+  t.dispose()
+}
+
+test "audit6877 real inline success opens created detail" {
+  let r = signed_in()
+  let m = r.b.model
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, None, None)))
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  t.click(view::Role::TextField, label=comma_app::msg("station_task_first_message"))
+  t.type_text("inline fixture")
+  t.click(view::Role::Button, label=comma_app::msg("station_task_create"))
+  t.run_shown(300.0)
+  r.b.sync()
+  debug_assert(asked(r, "POST", "/v1/comma/workspaces/ws_demo/tasks") == 1, "one fake POST")
+  debug_assert(m.split.selected.get() == Some("t-new"), "INLINE_CREATED_DETAIL_NEVER_SELECTED")
+  match m.split.pending_created.get() {
+    Some(p) => debug_assert(p.conversation_id == "t-new" && p.group_id != "" && p.workspace_id != "", "pending_created preserves real group/workspace")
+    None => debug_assert(false, "pending_created must be populated")
+  }
+  t.dispose()
+}
+
+test "audit6877 full task detail opens stream control" {
+  let r = signed_in()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke"))))
+  r.b.sync()
+  debug_assert(r.app.host.core.open_chats().contains("t-smoke"), "full page opens fixture conversation")
+}
+
+test "task_status_bucket_matches_protocol" {
+  let cases : Array[String] = [
+    "archived",
+    "cancelled",
+    "canceled",
+    "failed",
+    "error",
+    "errored",
+    "timed_out",
+    "timeout",
+    "closed",
+    "completed",
+    "done",
+    "success",
+    "succeeded",
+    "terminal",
+    "escalated",
+    "needs_review",
+    "ready_for_review",
+    "review",
+    "waiting_for_review",
+    "waiting",
+    "waiting_review",
+    "in_progress",
+    "running",
+    "active",
+    "pending",
+    "",
+    "   ",
+    " Completed ",
+    "\tARCHIVED\n",
+    "  READY_FOR_REVIEW  ",
+    " FAILED ",
+    " Error\r\n",
+    " Waiting_For_Review ",
+    "  UNKNOWN_STATUS  ",
+  ]
+  for s in cases {
+    let app_id = comma_app_state::task_status_bucket_id(s)
+    let proto_id = comma_protocol::task_status_bucket(s, None).name()
+    debug_assert(app_id == proto_id, "bucket mismatch for '" + s + "': app=" + app_id + " proto=" + proto_id)
+    let expected_state = match proto_id {
+      "cancelled" => comma_app_state::TaskState::Cancelled
+      "done" => comma_app_state::TaskState::Done
+      "needs_review" => comma_app_state::TaskState::NeedsReview
+      _ => comma_app_state::TaskState::InProgress
+    }
+    debug_assert(comma_app_state::task_status_bucket_state(s) == expected_state, "bucket state mismatch for '" + s + "'")
+    let person_state = if proto_id == "archived" { comma_app_state::TaskState::Done } else { expected_state }
+    debug_assert(comma_app_state::status_bucket(s) == person_state, "person status_bucket mismatch for '" + s + "'")
+  }
 }

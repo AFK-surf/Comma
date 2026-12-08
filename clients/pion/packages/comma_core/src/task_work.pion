@@ -1,0 +1,1184 @@
+// What a Task's details and the sidebar's tabs ask of the server, over comma_protocol's task_work.pion:
+// - a coding Task's changes, pull request, terminal and screen (core coding.ts, coding-pull-requests.ts): the branch's
+//   whole changes kept for every surface of the Task (CodingSession.tsx `rememberedChanges`) beside the ones of the
+//   commit a Changes tab shows; its pull request as the last read or request learned it, one change of it at a time;
+// - a Task together's folder with the snapshots in it, imported, refreshed, removed, and a sandbox's change to one
+//   reviewed and opened as a pull request (task-files.ts, repo-snapshots.ts, doc-imports.ts);
+// - the Tasks together the account joined (collaborations.ts): their conversation is read and written through the
+//   member's route, never the host's Group's;
+// - a Task's file put in the workspace's files for another message (chat/http.ts `storeConversationFile`);
+// - an email's or a still.fail chat's preview (link-previews.ts).
+//
+// What a person asked ends as a `WorkDone`, told once (a toast, a dialog's refusal).
+//
+// Bounds: one read in flight per Task and scope, folder, link and workspace's memberships; the changes and pull requests
+// of the latest 16 Tasks, the folders of the latest 4, 64 links; a watched pull request's status read every 30 s while
+// it settles and not once it has; a folder reads the metadata of at most 20 snapshots of each kind, a document's again
+// only where its file's size changed or this client wrote it; the latest 32 ends told.
+
+import "comma_protocol"
+import "json"
+
+///|
+/// What the Task's details and the sidebar's tabs ask of the core. A Task is its conversation's id; the workspace is
+/// the current one.
+pub enum TaskWorkCmd {
+  // The Task read as its page reads it (its run with it: the stream says only what changes).
+  ReadTask(String)
+  // Its branch's changes: the whole ("" ), what is not committed (`uncommitted`), or one commit's (its sha).
+  ReadChanges(String, String)
+  // Its pull request's status followed while a surface shows it.
+  WatchPull(String, Bool)
+  // Made of the branch (a draft), edited (its title "" left, its description None left; marked ready), merged (the one
+  // confirmed, by its number, at the head shown then).
+  OpenPull(String, Bool)
+  UpdatePull(String, String, Option[String], Bool)
+  MergePull(String, Int64, String)
+  // Its terminal's address and its screen's device, asked for at the press.
+  OpenTerminal(String)
+  OpenScreen(String)
+  // A Task together's folder, and what is imported into it: (task, owner, repo, ref), (task, slug), (task, link).
+  ReadFolder(String)
+  ImportRepo(String, String, String, String)
+  RemoveRepo(String, String)
+  ImportDoc(String, String)
+  RemoveDoc(String, String)
+  // A sandbox's change against a snapshot: (task, slug, base commit, change, its deleted list); opened: with the
+  // proposal reviewed, the new branch, title and description.
+  PreviewChange(String, String, String, String, String)
+  OpenChange(String, String, String, String, String, String, String, String, String)
+  // The Tasks together the account joined in the workspace; one left (its membership).
+  ReadMemberships
+  LeaveTask(String)
+  // A Task's file for a message: (key, task, message, index).
+  StoreFile(String, String, String, Int)
+  // A link's preview (its address, the source it comes from, read again though kept).
+  ReadLink(String, String, Bool)
+}
+
+enum WorkReq {
+  // (task)
+  Task(String)
+  // (task, scope, ticket)
+  Changes(String, String, Int)
+  Pull(String, Int)
+  PullOpen(String, Bool)
+  // (task, marked ready)
+  PullUpdate(String, Bool)
+  PullMerge(String)
+  Terminal(String)
+  Screen(String)
+  // (task, the read's number)
+  Folder(String, Int)
+  // (task, the read's number, slug)
+  RepoMeta(String, Int, String)
+  DocHead(String, Int, String)
+  // (op, task, key)
+  Asked(String, String, String)
+  // (the preview's number: an answer to an older one is dropped)
+  Preview(Int)
+  // (workspace)
+  Memberships(String, Int)
+  Left(String)
+  Stored(String)
+  // (its key)
+  Link(String)
+}
+
+///|
+/// The end of something a person asked: its number, what it was (`pull_open`, `pull_update`, `pull_ready`, `pull_merge`,
+/// `terminal`, `screen`, `repo_import`, `repo_remove`, `doc_import`, `doc_remove`, `change_preview`, `change_open`,
+/// `leave`, `store_file`), its Task, what of it (a slug, a file's key), whether it was done, the server's code and
+/// status where not (0 none), and what the answer says of it (`url`, `number`, `path`, `name`, `branch`, `message`,
+/// `scope`, `limit_files`, `limit_bytes`).
+#derive(Eq, Debug)
+pub struct WorkDone {
+  pub serial : Int
+  pub op : String
+  pub task : String
+  pub key : String
+  pub ok : Bool
+  pub code : String
+  pub status : Int
+  pub says : Array[(String, String)]
+}
+
+///|
+/// A coding Task's work as its surfaces show it: the branch's whole changes as last read (None never), whether the last
+/// read of them failed, one under way; the changes of the scope last read beside it, the scope whose read failed ("-"
+/// none) and the one gone from the branch ("" none); its pull request (`pull_known` once any read answered), and
+/// whether a request about it is on its way.
+#derive(Eq, Debug)
+pub struct CodingWork {
+  pub changes : Option[comma_protocol::CodingChanges]
+  pub failed : Bool
+  pub scoped : Option[(String, comma_protocol::CodingChanges)]
+  pub scope_failed : String
+  pub scope_gone : String
+  pub pull_known : Bool
+  pub pull : Option[comma_protocol::CodingPull]
+  pub busy : Bool
+  // (the Task's terminal or screen asked for)
+  pub opening : String
+}
+
+///|
+/// No work read.
+pub let coding_work_none : CodingWork = CodingWork::{ changes: None, failed: false, scoped: None, scope_failed: "-", scope_gone: "", pull_known: false, pull: None, busy: false, opening: "" }
+
+///|
+/// A Task together's folder: whether it was read, the last read failed, its files with the snapshots taken out, the
+/// snapshots, the sandbox changes to them (with their deleted list, "" none), whether they can be imported here (a Team
+/// Workspace's), whether the account hosts the Task, and the slugs being refreshed or removed.
+#derive(Eq, Debug)
+pub struct TaskFolder {
+  pub read : Bool
+  pub failed : Bool
+  pub files : Array[comma_protocol::FolderFile]
+  pub repos : Array[comma_protocol::RepoSnapshot]
+  pub docs : Array[comma_protocol::DocSnapshot]
+  pub changes : Array[(String, String)]
+  pub team : Bool
+  pub host : Bool
+  pub busy : Array[String]
+}
+
+///|
+/// A sandbox's change to a snapshot as the server diffs it, for its review: the Task, the snapshot and the change it is
+/// of, being read, read, or refused (the server's code, status and words).
+#derive(Eq, Debug)
+pub struct ChangePreview {
+  pub task : String
+  pub slug : String
+  pub changes : String
+  pub loading : Bool
+  pub read : Option[comma_protocol::SnapshotPrPreview]
+  pub code : String
+  pub status : Int
+  pub says : Array[(String, String)]
+}
+
+///|
+/// A link's preview: being read, read, or none (it previews as nothing a tab shows, or could not be read).
+#derive(Eq, Debug)
+pub enum LinkTabState {
+  LinkReading
+  LinkReady(comma_protocol::LinkTabPreview)
+  LinkMissing
+}
+
+struct FolderState {
+  mut read : Bool
+  mut failed : Bool
+  mut reading : Bool
+  mut again : Bool
+  mut serial : Int
+  mut files : Array[comma_protocol::FolderFile]
+  // The snapshots' metadata as read, by their file's path (None: it does not read); a document's with its file's size
+  // then.
+  repos : Map[String, Option[comma_protocol::RepoSnapshot]]
+  docs : Map[String, (Int64, comma_protocol::DocSnapshot)]
+  // The metadata reads the folder read last waits on, and the files it listed.
+  mut waits : Int
+  mut next : Array[comma_protocol::FolderFile]
+  mut busy : Array[String]
+}
+
+struct PullTrack {
+  mut ticket : Int
+  mut watched : Bool
+  mut reading : Bool
+  mut polling : Bool
+}
+
+struct TaskWorkState {
+  mut account : String
+  mut workspace : String
+  coding : Map[String, CodingWork]
+  mut coding_kept : Array[String]
+  tracks : Map[String, PullTrack]
+  // The changes reads on their way (`task\u{0}scope`).
+  reads : Map[String, Bool]
+  tasks_reading : Map[String, Bool]
+  mut tickets : Int
+  folders : Map[String, FolderState]
+  mut folders_kept : Array[String]
+  mut preview : Option[ChangePreview]
+  mut previews : Int
+  mut joined : Option[Array[comma_protocol::Membership]]
+  mut joined_reading : Bool
+  mut joined_gen : Int
+  // The Tasks joined that changed while they were read.
+  changed : Map[String, Bool]
+  // The conversations opened before the memberships were known: (group, conversation).
+  mut held : Array[(String, String)]
+  links : Map[String, LinkTabState]
+  links_reading : Map[String, Bool]
+  mut links_kept : Array[String]
+  mut done : Array[WorkDone]
+  mut serial : Int
+  mut ver : Int
+}
+
+fn new_task_work() -> TaskWorkState {
+  TaskWorkState::{
+    account: "",
+    workspace: "",
+    coding: Map::new(),
+    coding_kept: [],
+    tracks: Map::new(),
+    reads: Map::new(),
+    tasks_reading: Map::new(),
+    tickets: 0,
+    folders: Map::new(),
+    folders_kept: [],
+    preview: None,
+    previews: 0,
+    joined: None,
+    joined_reading: false,
+    joined_gen: 0,
+    changed: Map::new(),
+    held: [],
+    links: Map::new(),
+    links_reading: Map::new(),
+    links_kept: [],
+    done: [],
+    serial: 0,
+    ver: 0,
+  }
+}
+
+let WORK_TASKS_KEPT : Int = 16
+
+let WORK_FOLDERS_KEPT : Int = 4
+
+let WORK_LINKS_KEPT : Int = 64
+
+let WORK_DONE_KEPT : Int = 32
+
+///|
+/// How often a watched pull request that settles is read (coding-pull-requests.ts `WATCH_EVERY_MS`).
+pub let PULL_WATCH_MS : Int64 = 30000L
+
+pub fn Core::version_task_work(self : Core) -> Int {
+  self.work.ver
+}
+
+fn Core::bump_work(self : Core) -> Unit {
+  self.work.ver = self.work.ver + 1
+}
+
+fn Core::forget_task_work(self : Core) -> Unit {
+  let ver = self.work.ver
+  let serial = self.work.serial
+  self.work = new_task_work()
+  self.work.ver = ver + 1
+  self.work.serial = serial
+}
+
+// (another account or workspace: nothing of the one before is kept)
+fn Core::work_follow(self : Core) -> Unit {
+  let ws = self.current_workspace.unwrap_or("")
+  if self.work.account != self.account_key || self.work.workspace != ws {
+    let held = self.work.held
+    self.forget_task_work()
+    self.work.account = self.account_key
+    self.work.workspace = ws
+    self.work.held = held
+  }
+}
+
+// The latest `most` keys with `key` last; those dropped are let go by `drop`.
+fn kept_keys(keys : Array[String], key : String, most : Int, drop : (String) -> Unit) -> Array[String] {
+  let out : Array[String] = []
+  for k in keys {
+    if k != key {
+      out.push(k)
+    }
+  }
+  out.push(key)
+  let over = out.length() - most
+  let left : Array[String] = []
+  for i, k in out {
+    if i < over {
+      drop(k)
+    } else {
+      left.push(k)
+    }
+  }
+  left
+}
+
+// --- What it knows -------------------------------------------------------------------------------------------------
+
+///|
+/// Task `task`'s coding work as known (`coding_work_none` where nothing was read).
+pub fn Core::coding_work(self : Core, task : String) -> CodingWork {
+  self.work.coding.get(task).unwrap_or(coding_work_none)
+}
+
+///|
+/// The Tasks whose coding work is known.
+pub fn Core::coding_work_tasks(self : Core) -> Array[String] {
+  self.work.coding_kept
+}
+
+///|
+/// The Tasks together the account joined in the workspace (None not read yet).
+pub fn Core::memberships(self : Core) -> Option[Array[comma_protocol::Membership]] {
+  if self.work.workspace == self.current_workspace.unwrap_or("") { self.work.joined } else { None }
+}
+
+///|
+/// The active membership that makes `task` one the account joined.
+pub fn Core::membership_of(self : Core, task : String) -> Option[comma_protocol::Membership] {
+  match self.memberships() {
+    Some(ms) => {
+      for m in ms {
+        if m.task == task && m.status == "active" {
+          return Some(m)
+        }
+      }
+      None
+    }
+    None => None
+  }
+}
+
+///|
+/// Whether `task` is a Task together, and the account's part in it: `host`, `member`, or "" for any other Task
+/// (TaskMembers.tsx `useTogetherRole`).
+pub fn Core::together_role(self : Core, task : String) -> String {
+  if self.membership_of(task).is_some() {
+    return "member"
+  }
+  match self.listed_task(task) {
+    Some(t) => if t.together.length() > 0 { "host" } else { "" }
+    None => ""
+  }
+}
+
+// (the group a Task is in: the list's, a membership's, or the open conversation's; "" not known)
+fn Core::work_group(self : Core, task : String) -> String {
+  match self.listed_task(task) {
+    Some(t) => return t.group_id
+    None => ()
+  }
+  match self.membership_of(task) {
+    Some(m) => return m.group
+    None => ()
+  }
+  match self.chats.get(task) {
+    Some(c) => c.group_id
+    None => ""
+  }
+}
+
+///|
+/// The account's id.
+pub fn Core::user_id(self : Core) -> String {
+  match self.snapshot.phase {
+    comma_protocol::SessionPhase::SignedIn(p, _) => p.user_id
+    _ => ""
+  }
+}
+
+///|
+/// Task `task`'s folder (None: not a Task together, or not asked for).
+pub fn Core::task_folder(self : Core, task : String) -> Option[TaskFolder] {
+  let f = match self.work.folders.get(task) { Some(f) => f; None => return None }
+  let team = self.workspace_kind(self.work.workspace) == "team"
+  let host = self.together_role(task) == "host"
+  if !team {
+    return Some(TaskFolder::{ read: f.read, failed: f.failed, files: f.files, repos: [], docs: [], changes: [], team, host, busy: [] })
+  }
+  let repos : Array[comma_protocol::RepoSnapshot] = []
+  let docs : Array[comma_protocol::DocSnapshot] = []
+  let shown : Array[String] = []
+  for x in f.files {
+    match comma_protocol::repo_snapshot_file(task, x.path) {
+      Some((slug, true)) =>
+        match f.repos.get(x.path) {
+          Some(Some(s)) => {
+            repos.push(comma_protocol::RepoSnapshot::{ ..s, file: x })
+            shown.push(slug)
+          }
+          _ => ()
+        }
+      _ => ()
+    }
+  }
+  let files : Array[comma_protocol::FolderFile] = []
+  for x in f.files {
+    match comma_protocol::repo_snapshot_file(task, x.path) {
+      Some((slug, _)) => if shown.contains(slug) { continue }
+      None => ()
+    }
+    match f.docs.get(x.path) {
+      Some((_, d)) => {
+        docs.push(comma_protocol::DocSnapshot::{ ..d, file: x })
+        continue
+      }
+      None => ()
+    }
+    files.push(x)
+  }
+  Some(TaskFolder::{ read: f.read, failed: f.failed, files, repos, docs, changes: comma_protocol::repo_snapshot_changes(task, files), team, host, busy: f.busy })
+}
+
+///|
+/// The review asked for last.
+pub fn Core::change_preview(self : Core) -> Option[ChangePreview] {
+  self.work.preview
+}
+
+///|
+/// A link's preview (None never asked).
+pub fn Core::link_tab(self : Core, href : String, source : String) -> Option[LinkTabState] {
+  self.work.links.get(link_key(href, source))
+}
+
+///|
+/// The ends told after number `serial`, oldest first.
+pub fn Core::work_done_since(self : Core, serial : Int) -> Array[WorkDone] {
+  let out : Array[WorkDone] = []
+  for d in self.work.done {
+    if d.serial > serial {
+      out.push(d)
+    }
+  }
+  out
+}
+
+fn link_key(href : String, source : String) -> String {
+  source + " " + href.trim(" \n\t").to_string()
+}
+
+// --- Asking --------------------------------------------------------------------------------------------------------
+
+fn Core::work_request(self : Core, method : String, path : String, body : Option[json::Json], req : WorkReq, timeout~ : Int64 = comma_protocol::REQUEST_TIMEOUT_MS, extra~ : Array[(String, String)] = []) -> Bool {
+  let lease = match self.lease() {
+    Some(l) => l
+    None => return false
+  }
+  let id = self.fresh_id()
+  let headers = self.base_headers()
+  for h in extra {
+    headers.push(h)
+  }
+  let b = match body {
+    Some(j) => {
+      headers.push(("content-type", "application/json"))
+      Some(comma_protocol::encode(j))
+    }
+    None => None
+  }
+  self.pending.set(id, Pending::Work(self.lease_gen(), req))
+  let t = self.set_timer(Timer::RequestTimeout(id), timeout)
+  self.timeouts.set(id, t)
+  self.emit(Effect::Http(id, HttpRequest::{ method, path, headers, body: b, lease: Some(lease), credential: None }, timeout))
+  true
+}
+
+fn Core::put_coding(self : Core, task : String, f : (CodingWork) -> CodingWork) -> Unit {
+  let before = self.coding_work(task)
+  let next = f(before)
+  self.work.coding_kept = kept_keys(self.work.coding_kept, task, WORK_TASKS_KEPT, fn(k) {
+    self.work.coding.remove(k)
+  })
+  if next != before || !self.work.coding.contains(task) {
+    self.work.coding.set(task, next)
+    self.bump_work()
+  }
+}
+
+fn Core::pull_track(self : Core, task : String) -> PullTrack {
+  match self.work.tracks.get(task) {
+    Some(t) => t
+    None => {
+      let t = PullTrack::{ ticket: 0, watched: false, reading: false, polling: false }
+      self.work.tracks.set(task, t)
+      t
+    }
+  }
+}
+
+fn Core::work_ticket(self : Core) -> Int {
+  self.work.tickets = self.work.tickets + 1
+  self.work.tickets
+}
+
+// What a read that took `ticket` learned of the Task's pull request: kept unless a read that started later answered
+// first (coding-pull-requests.ts `learn`).
+fn Core::learn_pull(self : Core, task : String, ticket : Int, pull : Option[comma_protocol::CodingPull]) -> Unit {
+  let t = self.pull_track(task)
+  if self.coding_work(task).pull_known && t.ticket > ticket {
+    return
+  }
+  t.ticket = ticket
+  self.put_coding(task, fn(w) { CodingWork::{ ..w, pull_known: true, pull } })
+  self.poll_pull(task)
+}
+
+fn Core::read_pull(self : Core, task : String) -> Unit {
+  let t = self.pull_track(task)
+  if t.reading {
+    return
+  }
+  let ticket = self.work_ticket()
+  t.reading = self.work_request("GET", comma_protocol::coding_pull_path(self.work.workspace, task), None, WorkReq::Pull(task, ticket))
+}
+
+// While the Task is watched and its pull request settles, its status is read every 30 s.
+fn Core::poll_pull(self : Core, task : String) -> Unit {
+  let t = self.pull_track(task)
+  if !t.watched || t.polling || !comma_protocol::pull_settling(self.coding_work(task).pull) {
+    return
+  }
+  t.polling = true
+  let _ = self.set_timer(Timer::PullWatch(self.lease_gen(), task), PULL_WATCH_MS)
+}
+
+fn Core::on_pull_watch(self : Core, gen : Int, task : String) -> Unit {
+  if gen != self.lease_gen() || self.work.account != self.account_key {
+    return
+  }
+  let t = self.pull_track(task)
+  t.polling = false
+  if t.watched && comma_protocol::pull_settling(self.coding_work(task).pull) {
+    // (a read that fails leaves what is known; the next comes on time)
+    self.read_pull(task)
+    self.poll_pull(task)
+  }
+}
+
+fn Core::work_done(self : Core, op : String, task : String, key : String, ok : Bool, code~ : String = "", status~ : Int = 0, says~ : Array[(String, String)] = []) -> Unit {
+  self.work.serial = self.work.serial + 1
+  self.work.done.push(WorkDone::{ serial: self.work.serial, op, task, key, ok, code, status, says })
+  if self.work.done.length() > WORK_DONE_KEPT {
+    let keep : Array[WorkDone] = []
+    let over = self.work.done.length() - WORK_DONE_KEPT
+    for i, d in self.work.done {
+      if i >= over {
+        keep.push(d)
+      }
+    }
+    self.work.done = keep
+  }
+  self.bump_work()
+}
+
+// A request about the Task's pull request, one at a time (`act`); one asked meanwhile is not sent.
+fn Core::pull_act(self : Core, task : String, method : String, path : String, body : json::Json, req : WorkReq) -> Unit {
+  if self.coding_work(task).busy {
+    return
+  }
+  // (the station may push first: `task.pull_request` takes up to 60 s)
+  if self.work_request(method, path, Some(body), req, timeout=comma_protocol::SNAPSHOT_TIMEOUT_MS) {
+    self.put_coding(task, fn(w) { CodingWork::{ ..w, busy: true } })
+  }
+}
+
+fn Core::folder_of(self : Core, task : String) -> FolderState {
+  self.work.folders_kept = kept_keys(self.work.folders_kept, task, WORK_FOLDERS_KEPT, fn(k) {
+    self.work.folders.remove(k)
+  })
+  match self.work.folders.get(task) {
+    Some(f) => f
+    None => {
+      let f = FolderState::{ read: false, failed: false, reading: false, again: false, serial: 0, files: [], repos: Map::new(), docs: Map::new(), waits: 0, next: [], busy: [] }
+      self.work.folders.set(task, f)
+      f
+    }
+  }
+}
+
+fn Core::read_folder(self : Core, task : String) -> Unit {
+  let group = self.work_group(task)
+  if group == "" || self.together_role(task) == "" {
+    return
+  }
+  let f = self.folder_of(task)
+  if f.reading {
+    f.again = true
+    return
+  }
+  f.serial = f.serial + 1
+  f.again = false
+  f.reading = self.work_request("GET", comma_protocol::task_folder_path(group, task), None, WorkReq::Folder(task, f.serial))
+  self.bump_work()
+}
+
+// The folder as listed, its snapshots' metadata read where not known at that size; shown once all answered.
+fn Core::took_folder(self : Core, task : String, files : Array[comma_protocol::FolderFile]) -> Unit {
+  let f = self.folder_of(task)
+  let group = self.work_group(task)
+  f.next = files
+  f.waits = 0
+  if self.workspace_kind(self.work.workspace) == "team" {
+    let mut repos = 0
+    let mut docs = 0
+    for x in files {
+      match comma_protocol::repo_snapshot_file(task, x.path) {
+        Some((slug, true)) => {
+          let mut meta : Option[comma_protocol::FolderFile] = None
+          for y in files {
+            if comma_protocol::repo_snapshot_file(task, y.path) == Some((slug, false)) {
+              meta = Some(y)
+            }
+          }
+          match meta {
+            Some(y) =>
+              if repos < comma_protocol::SNAPSHOTS_MAX {
+                repos += 1
+                if self.work_request("GET", comma_protocol::task_folder_file_path(group, task, y.path), None, WorkReq::RepoMeta(task, f.serial, slug)) {
+                  f.waits = f.waits + 1
+                }
+              }
+            None => f.repos.remove(x.path)
+          }
+        }
+        _ => ()
+      }
+      let slug = comma_protocol::doc_snapshot_slug(x.path)
+      if slug != "" && docs < comma_protocol::SNAPSHOTS_MAX {
+        docs += 1
+        let known = match f.docs.get(x.path) { Some((size, _)) => size == x.size; None => false }
+        // (its front matter only, from its first bytes)
+        if !known && self.work_request("GET", comma_protocol::task_folder_file_path(group, task, x.path), None, WorkReq::DocHead(task, f.serial, slug), extra=[("range", comma_protocol::range_header(0L, comma_protocol::DOC_HEADER_BYTES.to_int64()))]) {
+          f.waits = f.waits + 1
+        }
+      }
+    }
+  }
+  self.folder_settled(task)
+}
+
+fn Core::folder_settled(self : Core, task : String) -> Unit {
+  let f = self.folder_of(task)
+  if f.waits > 0 {
+    return
+  }
+  f.files = f.next
+  f.read = true
+  f.failed = false
+  f.reading = false
+  self.bump_work()
+  if f.again {
+    self.read_folder(task)
+  }
+}
+
+fn Core::folder_busy(self : Core, task : String, slug : String, on : Bool) -> Unit {
+  let f = self.folder_of(task)
+  let next : Array[String] = []
+  for s in f.busy {
+    if s != slug {
+      next.push(s)
+    }
+  }
+  if on {
+    next.push(slug)
+  }
+  f.busy = next
+  self.bump_work()
+}
+
+// Something asked of the Task's folder: its slug busy until it answered (`key`: what the end names).
+fn Core::folder_ask(self : Core, op : String, task : String, key : String, method : String, path : String, body : Option[json::Json], timeout : Int64) -> Unit {
+  if self.work_request(method, path, body, WorkReq::Asked(op, task, key), timeout~) {
+    self.folder_busy(task, key, true)
+  }
+}
+
+fn Core::read_memberships(self : Core, force~ : Bool = false) -> Unit {
+  if (!force && self.work.joined_reading) || self.work.workspace == "" {
+    return
+  }
+  self.work.joined_gen = self.work.joined_gen + 1
+  let gen = self.work.joined_gen
+  self.work.joined_reading = self.work_request("GET", comma_protocol::collaborations_of_path(self.work.workspace), None, WorkReq::Memberships(self.work.workspace, gen))
+}
+
+///|
+/// Whether the account has joined Task `conv` of `group` as a member: its conversation goes through the member's route.
+pub fn Core::joined_task(self : Core, group : String, conv : String) -> Bool {
+  match self.membership_of(conv) {
+    Some(m) => m.group == group
+    None => false
+  }
+}
+
+///|
+/// Whether conversation `conv` is open (followed), or waits to be.
+pub fn Core::chat_open(self : Core, conv : String) -> Bool {
+  for h in self.work.held {
+    if h.1 == conv {
+      return true
+    }
+  }
+  match self.chats.get(conv) {
+    Some(c) => c.open
+    None => false
+  }
+}
+
+// The path a conversation's request goes to: the member's route for a Task the account joined.
+fn Core::chat_path(self : Core, group : String, conv : String, path : String) -> String {
+  if self.joined_task(group, conv) { comma_protocol::as_member_path(path, group, conv) } else { path }
+}
+
+// A Task the account joined changed: what is new of it is read, once more after a read under way.
+fn Core::member_changed(self : Core, c : ChatState) -> Unit {
+  if c.loading {
+    self.work.changed.set(c.conversation_id, true)
+  } else {
+    self.request_history(c, false)
+  }
+}
+
+// (a read of `c` ended: one it was asked for meanwhile)
+fn Core::member_read(self : Core, c : ChatState) -> Unit {
+  if self.work.changed.contains(c.conversation_id) {
+    self.work.changed.remove(c.conversation_id)
+    self.request_history(c, false)
+  }
+}
+
+// Whether opening `conv` waits for the memberships (`membershipsKnown`): a Task of a Group that is no workspace's own,
+// nor one the list has, is read by the route they say. It opens once they answered, read or not.
+fn Core::hold_open(self : Core, group : String, conv : String) -> Bool {
+  if comma_protocol::is_station_hosted_task_id(conv) || self.own_group(group) || self.listed_task(conv).is_some() {
+    return false
+  }
+  self.work_follow()
+  if self.work.joined.is_some() || self.work.workspace == "" {
+    return false
+  }
+  self.read_memberships()
+  if !self.work.joined_reading {
+    return false
+  }
+  if !self.work.held.contains((group, conv)) {
+    self.work.held.push((group, conv))
+  }
+  true
+}
+
+fn Core::on_task_work_cmd(self : Core, cmd : TaskWorkCmd) -> Unit {
+  self.work_follow()
+  let ws = self.work.workspace
+  if ws == "" {
+    return
+  }
+  match cmd {
+    TaskWorkCmd::ReadTask(task) => {
+      // (a Task of the account's own list: a member reads only the conversation)
+      let group = match self.listed_task(task) { Some(t) => t.group_id; None => "" }
+      if group != "" && !self.work.tasks_reading.contains(task) && self.work_request("GET", comma_protocol::task_read_path(group, task), None, WorkReq::Task(task)) {
+        self.work.tasks_reading.set(task, true)
+      }
+      if self.work.joined is None {
+        self.read_memberships()
+      }
+    }
+    TaskWorkCmd::ReadChanges(task, of) => {
+      let key = task + "\u{0}" + of
+      if !self.work.reads.contains(key) {
+        let ticket = self.work_ticket()
+        if self.work_request("GET", comma_protocol::coding_changes_path(ws, task, of), None, WorkReq::Changes(task, of, ticket), timeout=comma_protocol::SNAPSHOT_TIMEOUT_MS) {
+          self.work.reads.set(key, true)
+        }
+      }
+      self.put_coding(task, fn(w) { CodingWork::{ ..w, scope_gone: "" } })
+    }
+    TaskWorkCmd::WatchPull(task, on) => {
+      self.pull_track(task).watched = on
+      if on {
+        self.poll_pull(task)
+      }
+    }
+    TaskWorkCmd::OpenPull(task, draft) => self.pull_act(task, "POST", comma_protocol::coding_pull_path(ws, task), comma_protocol::coding_open_body(draft), WorkReq::PullOpen(task, draft))
+    TaskWorkCmd::UpdatePull(task, title, body, ready) => self.pull_act(task, "PATCH", comma_protocol::coding_pull_path(ws, task), comma_protocol::coding_update_body(title, body, ready), WorkReq::PullUpdate(task, ready))
+    TaskWorkCmd::MergePull(task, number, head) =>
+      if number > 0L && comma_protocol::is_commit_sha(head) {
+        self.pull_act(task, "POST", comma_protocol::coding_merge_path(ws, task), comma_protocol::coding_merge_body(number, head), WorkReq::PullMerge(task))
+      }
+    TaskWorkCmd::OpenTerminal(task) =>
+      if self.coding_work(task).opening == "" && self.work_request("POST", comma_protocol::coding_terminal_path(ws, task), Some(comma_protocol::jobj([])), WorkReq::Terminal(task)) {
+        self.put_coding(task, fn(w) { CodingWork::{ ..w, opening: "terminal" } })
+      }
+    TaskWorkCmd::OpenScreen(task) =>
+      if self.coding_work(task).opening == "" && self.work_request("POST", comma_protocol::coding_screen_path(ws, task), Some(comma_protocol::jobj([])), WorkReq::Screen(task)) {
+        self.put_coding(task, fn(w) { CodingWork::{ ..w, opening: "screen" } })
+      }
+    TaskWorkCmd::ReadFolder(task) => self.read_folder(task)
+    TaskWorkCmd::ImportRepo(task, owner, repo, reference) => {
+      let group = self.work_group(task)
+      if group != "" && owner != "" && repo != "" && reference != "" {
+        self.folder_ask("repo_import", task, owner + "__" + repo, "POST", comma_protocol::repo_snapshots_path(group, task), Some(comma_protocol::repo_snapshot_body(owner, repo, reference)), comma_protocol::SNAPSHOT_TIMEOUT_MS)
+      }
+    }
+    TaskWorkCmd::RemoveRepo(task, slug) => self.folder_ask("repo_remove", task, slug, "DELETE", comma_protocol::repo_snapshot_path(self.work_group(task), task, slug), None, comma_protocol::REQUEST_TIMEOUT_MS)
+    TaskWorkCmd::ImportDoc(task, url) => {
+      // (a document imported again is one refreshed: its slug busy while it is)
+      let mut key = url.trim(" \n\t").to_string()
+      for d in (match self.task_folder(task) { Some(f) => f.docs; None => [] }) {
+        if d.source_url == key {
+          key = d.slug
+          break
+        }
+      }
+      self.folder_ask("doc_import", task, key, "POST", comma_protocol::doc_imports_path(self.work_group(task), task), Some(comma_protocol::doc_import_body(url.trim(" \n\t").to_string())), comma_protocol::REQUEST_TIMEOUT_MS)
+    }
+    TaskWorkCmd::RemoveDoc(task, slug) => self.folder_ask("doc_remove", task, slug, "DELETE", comma_protocol::doc_import_path(self.work_group(task), task, slug), None, comma_protocol::REQUEST_TIMEOUT_MS)
+    TaskWorkCmd::PreviewChange(task, slug, base, changes, deleted) => {
+      self.work.previews = self.work.previews + 1
+      let sent = self.work_request("POST", comma_protocol::snapshot_preview_path(self.work_group(task), task, slug), Some(comma_protocol::snapshot_preview_body((changes, deleted), base)), WorkReq::Preview(self.work.previews), timeout=comma_protocol::SNAPSHOT_TIMEOUT_MS)
+      self.work.preview = Some(ChangePreview::{ task, slug, changes, loading: sent, read: None, code: if sent { "" } else { "signed_out" }, status: 0, says: [] })
+      self.bump_work()
+    }
+    TaskWorkCmd::OpenChange(task, slug, base, changes, deleted, proposal, branch, title, body) => {
+      let _ = self.work_request("POST", comma_protocol::snapshot_pull_path(self.work_group(task), task, slug), Some(comma_protocol::snapshot_pull_body((changes, deleted), base, proposal, branch, title, body)), WorkReq::Asked("change_open", task, slug), timeout=comma_protocol::SNAPSHOT_TIMEOUT_MS)
+    }
+    TaskWorkCmd::ReadMemberships => self.read_memberships()
+    TaskWorkCmd::LeaveTask(id) =>
+      match comma_protocol::collaboration_answer_path(id, "leave") {
+        Some(p) => { let _ = self.work_request("POST", p, Some(comma_protocol::jobj([])), WorkReq::Left(id)) }
+        None => ()
+      }
+    TaskWorkCmd::StoreFile(key, task, message, index) => {
+      let group = self.work_group(task)
+      if group == "" || !self.work_request("POST", comma_protocol::workspace_file_path(group, task, message, index), Some(comma_protocol::jobj([])), WorkReq::Stored(key)) {
+        self.work_done("store_file", task, key, false, code="signed_out")
+      }
+    }
+    TaskWorkCmd::ReadLink(href, source, again) => {
+      let key = link_key(href, source)
+      if self.work.links_reading.contains(key) || (!again && (match self.work.links.get(key) { Some(LinkTabState::LinkReady(_)) => true; _ => false })) {
+        return
+      }
+      if self.work_request("GET", comma_protocol::link_preview_path(ws, href.trim(" \n\t").to_string(), source), None, WorkReq::Link(key)) {
+        self.work.links_reading.set(key, true)
+        self.work.links_kept = kept_keys(self.work.links_kept, key, WORK_LINKS_KEPT, fn(k) { self.work.links.remove(k) })
+        match self.work.links.get(key) {
+          Some(LinkTabState::LinkReady(_)) => ()
+          _ => self.work.links.set(key, LinkTabState::LinkReading)
+        }
+        self.bump_work()
+      }
+    }
+  }
+}
+
+// --- Answered ------------------------------------------------------------------------------------------------------
+
+// (what a refusal's body says beside its code, as text)
+fn refusal_says(r : HttpResult) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  match r {
+    HttpResult::Answered(_, _, body) =>
+      match comma_protocol::parse_body(body) {
+        Some(v) => {
+          for k in ["branch", "message", "scope", "limit_files", "limit_bytes"] {
+            match v.get_str(k) {
+              Some(s) => out.push((k, s))
+              None =>
+                match v.get_i64(k) {
+                  Some(n) => out.push((k, n.to_string()))
+                  None => ()
+                }
+            }
+          }
+        }
+        None => ()
+      }
+    HttpResult::Failed(_) => ()
+  }
+  out
+}
+
+fn Core::on_work_http(self : Core, gen : Int, req : WorkReq, r : HttpResult, timed_out : Bool) -> Unit {
+  if gen != self.lease_gen() || self.work.account != self.account_key {
+    return
+  }
+  let refused = fn(op : String, task : String, key : String, e : comma_protocol::ApiError) {
+    self.work_done(op, task, key, false, code=e.code, status=e.status.unwrap_or(0), says=refusal_says(r))
+  }
+  let done = fn(ok : (json::Json) -> Unit, fail : (comma_protocol::ApiError) -> Unit) { self.on_product(gen, r, timed_out, ok, fail) }
+  let bad = comma_protocol::ApiError::{ code: "bad_response", message: "bad_response", status: None }
+  match req {
+    WorkReq::Task(task) => {
+      self.work.tasks_reading.remove(task)
+      done(fn(v : json::Json) { self.took_task_answer(task, v) }, fn(_e : comma_protocol::ApiError) { () })
+    }
+    WorkReq::Changes(task, of, ticket) => {
+      self.work.reads.remove(task + "\u{0}" + of)
+      let fail = fn(e : comma_protocol::ApiError) {
+        self.put_coding(task, fn(w) {
+          if of == "" {
+            CodingWork::{ ..w, failed: true }
+          } else if e.code == "not_found" {
+            // (the commit is no longer the branch's: amended or rebased away)
+            CodingWork::{ ..w, scope_gone: of }
+          } else {
+            CodingWork::{ ..w, scope_failed: of }
+          }
+        })
+      }
+      done(fn(v : json::Json) {
+        match comma_protocol::decode_coding_changes(v, "$") {
+          Ok(c) => {
+            if of == "" {
+              self.put_coding(task, fn(w) { CodingWork::{ ..w, changes: Some(c), failed: false } })
+              self.learn_pull(task, ticket, c.pull)
+            } else {
+              let mut there = of == "uncommitted" && c.uncommitted
+              for k in c.commits {
+                if k.sha == of {
+                  there = true
+                }
+              }
+              self.put_coding(task, fn(w) { CodingWork::{ ..w, scoped: Some((of, c)), scope_failed: "-", scope_gone: if there { "" } else { of } } })
+            }
+          }
+          Err(_) => fail(bad)
+        }
+      }, fail)
+    }
+    WorkReq::Pull(task, ticket) => {
+      self.pull_track(task).reading = false
+      done(fn(v : json::Json) {
+        match comma_protocol::decode_pull_answer(v, "$") {
+          Ok(p) => self.learn_pull(task, ticket, p)
+          Err(_) => ()
+        }
+      }, fn(_e : comma_protocol::ApiError) { () })
+    }
+    WorkReq::PullOpen(task, draft) => {
+      self.put_coding(task, fn(w) { CodingWork::{ ..w, busy: false } })
+      let fail = fn(e : comma_protocol::ApiError) { refused("pull_open", task, "", e) }
+      done(fn(v : json::Json) {
+        match comma_protocol::decode_opened_pull(v, "$", draft) {
+          Ok(p) => {
+            self.learn_pull(task, self.work_ticket(), Some(p))
+            self.work_done("pull_open", task, "", true, says=[("url", p.url), ("number", p.number.to_string())])
+            self.read_pull(task)
+          }
+          Err(_) => fail(bad)
+        }
+      }, fail)
+    }
+    WorkReq::PullUpdate(task, ready) => {
+      self.put_coding(task, fn(w) { CodingWork::{ ..w, busy: false } })
+      let op = if ready { "pull_ready" } else { "pull_update" }
+      let fail = fn(e : comma_protocol::ApiError) { refused(op, task, "", e) }
+      done(fn(v : json::Json) {
+        match comma_protocol::decode_pull_answer(v, "$") {
+          Ok(p) => {
+            self.learn_pull(task, self.work_ticket(), p)
+            self.work_done(op, task, "", true)
+          }
+          Err(_) => fail(bad)
+        }
+      }, fail)
+    }
+    WorkReq::PullMerge(task) => {
+      self.put_coding(task, fn(w) { CodingWork::{ ..w, busy: false } })
+      let fail = fn(e : comma_protocol::ApiError) { refused("pull_merge", task, "", e) }
+      done(fn(v : json::Json) {
+        match (v.get_str("method"), comma_protocol::decode_pull_answer(v, "$")) {
+          (Some(_), Ok(p)) => {
+            self.learn_pull(task, self.work_ticket(), p)
+            self.work_done("pull_merge", task, "", true)
+          }
+          _ => fail(bad)
+        }
+      }, fail)
+    }
+    WorkReq::Terminal(task) => {
+      self.put_coding(task, fn(w) { CodingWork::{ ..w, opening: "" } })
+      let fail = fn(e : comma_protocol::ApiError) { refused("terminal", task, "", e) }
+      done(fn(v : json::Json) {
+        match v.get_str("url") {
+          Some(u) if u.starts_with("https://") || u.starts_with("http://") => self.work_done("terminal", task, "", true, says=[("url", u)])
+          _ => fail(bad)
+        }
+      }, fail)
+    }
+    WorkReq::Screen(task) => {
+      self.put_coding(task, fn(w) { CodingWork::{ ..w, opening: "" } })
+      let fail = fn(e : comma_protocol::ApiError) { refused("screen", task, "", e) }
+      done(fn(v : json::Json) {
+        match v.get_str("device_id") {
+          Some(d) if d != "" && d.length() <= 256 => self.work_done("screen", task, "", true, says=[("device", d)])
+          _ => fail(bad)
+        }
+      }, fail)
+    }
+    WorkReq::Folder(task, serial) => {
+      let f = self.folder_of(task)
+      if f.serial != serial {
+        return
+      }
+      let fail = fn(_e : comma_protocol::ApiError) {
+        // (a failed read keeps the files already shown)
+        f.failed = true
+        f.reading = false
+        self.bump_work()
+      }
+      done(fn(v : json::Json) {
+        match comma_protocol::decode_task_folder(v, "$") {
+          Ok(files) => self.took_folder(task, files)
+          Err(_) => fail(bad)
+        }
+      }, fail)
+    }
+    WorkReq::RepoMeta(task, serial, slug) => {
+      let f = self.folder_of(task)
+      if f.serial != serial {
+        return
+      }
+      f.waits = f.waits - 1
+      for x in f.next {
+        if comma_protocol::repo_snapshot_file(task, x.path) == Some((slug, true)) {
+          f.repos.set(x.path, match r {
+            HttpResult::Answered(status, _, body) =>
+              if status >= 200 && status < 300 && body.length() <= comma_protocol::SNAPSHOT_METADATA_BYTES {
+                match comma_protocol::parse_body(body) {
+                  Some(v) => comma_protocol::read_repo_snapshot(v, slug, x)
+                  None => None
+                }
+              } else {
+                None
+              }
+            HttpResult::Failed(_) => None
+          })
+        }
+      }
+      self.folder_settled(task)
+    }
+    WorkReq::DocHead(task, serial, slug) => {
+      let f = self.folder_of(task)
+      if f.serial != serial {
+        return
+      }
+      f.waits = f.waits - 1
+      for x in f.next {
+        if comma_protocol::doc_snapshot_slug(x.path) == slug {
+          let head = match r {
+            HttpResult::Answered(status, _, body) => if status >= 200 && status < 300 { body.to_string() } else { "" }
+            HttpResult::Failed(_) => ""
+          }
+          let d = comma_protocol::read_doc_snapshot(slug, x, head)
+          // (one that did not answer is read again with the next list)
+          f.docs.set(x.path, (if head == "" { -1L } else { x.size }, d))
+        }
+      }
+      self.folder_settled(task)
+    }
+    WorkReq::Asked(op, task, key) => {
+      if op != "change_open" {
+        self.folder_busy(task, key, false)
+      }
+      done(fn(v : json::Json) {
+        let says : Array[(String, String)] = []
+        if op == "change_open" {
+          match comma_protocol::decode_snapshot_pull(v, "$") {
+            Ok((url, number)) => {
+              says.push(("url", url))
+              says.push(("number", number.to_string()))
+            }
+            Err(_) => {
+              refused(op, task, key, bad)
+              return
+            }
+          }
+        }
+        if op == "doc_import" || op == "doc_remove" {
+          // (written or removed: its front matter is read again, whatever its size)
+          let f = self.folder_of(task)
+          let path = v.get_str("path").unwrap_or("")
+          for p in f.docs.keys() {
+            if p == path || comma_protocol::doc_snapshot_slug(p) == key {
+              f.docs.remove(p)
+            }
+          }
+        }
+        self.work_done(op, task, key, true, says~)
+      }, fn(e : comma_protocol::ApiError) { refused(op, task, key, e) })
+      self.read_folder(task)
+    }
+    WorkReq::Preview(n) => {
+      if n != self.work.previews {
+        return
+      }
+      let p = match self.work.preview { Some(p) => p; None => return }
+      let fail = fn(e : comma_protocol::ApiError) { self.work.preview = Some(ChangePreview::{ ..p, loading: false, code: e.code, status: e.status.unwrap_or(0), says: refusal_says(r) }) }
+      done(fn(v : json::Json) {
+        match comma_protocol::decode_snapshot_preview(v, "$") {
+          Ok(x) => self.work.preview = Some(ChangePreview::{ ..p, loading: false, read: Some(x) })
+          Err(_) => fail(bad)
+        }
+      }, fail)
+      self.bump_work()
+    }
+    WorkReq::Memberships(ws, gen) => {
+      if ws != self.work.workspace || gen != self.work.joined_gen {
+        return
+      }
+      self.work.joined_reading = false
+      done(fn(v : json::Json) {
+        match comma_protocol::decode_memberships(v, "$") {
+          Ok(ms) => self.work.joined = Some(ms)
+          Err(_) => ()
+        }
+      }, fn(_e : comma_protocol::ApiError) { () })
+      // (what waited on it opens now, by the route they say; a failed read opens it by its Group's)
+      let held = self.work.held
+      self.work.held = []
+      for h in held {
+        self.open_chat_now(h.0, h.1)
+      }
+      self.bump_work()
+    }
+    WorkReq::Left(id) => {
+      let task = match self.work.joined {
+        Some(ms) => {
+          let mut t = ""
+          for m in ms {
+            if m.id == id {
+              t = m.task
+            }
+          }
+          t
+        }
+        None => ""
+      }
+      done(fn(_v : json::Json) {
+        self.close_chat(task)
+        self.work_done("leave", task, id, true)
+      }, fn(e : comma_protocol::ApiError) { refused("leave", task, id, e) })
+      self.read_memberships()
+    }
+    WorkReq::Stored(key) => {
+      let fail = fn(e : comma_protocol::ApiError) { refused("store_file", "", key, e) }
+      done(fn(v : json::Json) {
+        match (v.get_str("path"), v.get_str("name")) {
+          (Some(p), Some(n)) => self.work_done("store_file", "", key, true, says=[("path", p), ("name", n)])
+          _ => fail(bad)
+        }
+      }, fail)
+    }
+    WorkReq::Link(key) => {
+      self.work.links_reading.remove(key)
+      done(fn(v : json::Json) {
+        self.work.links.set(key, match comma_protocol::decode_link_tab(v, "$") {
+          Ok(Some(p)) => LinkTabState::LinkReady(p)
+          _ => LinkTabState::LinkMissing
+        })
+      }, fn(_e : comma_protocol::ApiError) { self.work.links.set(key, LinkTabState::LinkMissing) })
+      self.bump_work()
+    }
+  }
+}

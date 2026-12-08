@@ -1,0 +1,314 @@
+// Settings › Channels held to React's hooks (useWeChatIntegration, useSignalIntegration, useIMessageIntegration,
+// useLineIntegration, useLinearIntegration, AppSettingsRoute's Telegram), each test naming the audit's items: what each
+// card says and offers in each state, and what each press asks of the core.
+
+import "comma_app_state"
+import "comma_ui"
+import "qrcode"
+import "ui"
+import "view"
+
+fn cg_row(id : String, st : comma_app_state::ChannelState) -> comma_app_state::ChannelRow {
+  comma_app_state::ChannelRow::{ ..comma_app_state::channel_row_new(id), state: st }
+}
+
+// (Channels open in a window of its own model)
+fn cg_opened(team~ : Bool = false) -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
+  let m = comma_app_state::AppModel::new()
+  let fx = effects_of(m)
+  if team {
+    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(sa_team_feed())))
+  }
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Channels))
+  let t = page(m)
+  t.run_shown(800.0)
+  (m, t, fx)
+}
+
+// (the core's answer, as the bridge gives it: nobody's act)
+fn cg_feed(m : comma_app_state::AppModel, t : ui::Tester, rows : Array[comma_app_state::ChannelRow]) -> Unit {
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(sa_channels(rows))))
+  t.run_shown(400.0)
+}
+
+// (the card of `title`: its group)
+fn cg_card(t : ui::Tester, title : String) -> ui::SemNode {
+  t.get(view::Role::Group, label=title)
+}
+
+fn cg_press(t : ui::Tester, card : String, label : String) -> Unit {
+  // (as a screen reader presses it: a card past the dialog's foot too)
+  t.act(view::Role::Button, view::Action::Activate, label~, within=cg_card(t, card))
+  t.run_shown(400.0)
+}
+
+// (how many `c` were asked)
+fn cg_asked(fx : Array[comma_app_state::Effect], c : comma_app_state::MoreCmd) -> Int {
+  let mut n = 0
+  for e in fx {
+    if e == comma_app_state::Effect::More(c) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+test "channels P2-348, P2-351: nothing read is loading with Connect shut; iMessage and LINE show only once the server has them" {
+  let (m, t, _fx) = cg_opened()
+  for title in ["settings_telegram", "settings_wechat", "settings_signal", "settings_linear"] {
+    let b = t.query(view::Role::Button, label=msg("settings_telegram_connect"), disabled=true, within=cg_card(t, msg(title)))
+    debug_assert(b is Some(_), "Connect shut: " + title)
+  }
+  debug_assert(shows(t, msg("settings_telegram_loading")), "said as loading")
+  debug_assert(t.query(view::Role::Group, label=msg("settings_imessage")) is None && t.query(view::Role::Group, label=msg("settings_line")) is None, "neither card")
+  cg_feed(m, t, [cg_row("imessage", comma_app_state::ChannelState::ChannelOff), cg_row("line", comma_app_state::ChannelState::ChannelOff)])
+  debug_assert(t.query(view::Role::Group, label=msg("settings_imessage")) is Some(_) && t.query(view::Role::Group, label=msg("settings_line")) is Some(_), "both cards")
+  t.dispose()
+}
+
+test "channels P1-139, P2-060, P2-061: Telegram's Manage opens a menu that asks nothing; Reconnect asks first; its bot is the bot's" {
+  let (m, t, fx) = cg_opened()
+  let tg = msg("settings_telegram")
+  let on = comma_app_state::ChannelRow::{ ..cg_row("telegram", comma_app_state::ChannelState::ChannelLinked), linked: true, who: "@lin", detail: "comma_bot", url: "https://t.me/comma_bot" }
+  cg_feed(m, t, [on])
+  debug_assert(shows(t, "@lin") && shows(t, msg("settings_telegram_private_chat_note")) && !shows(t, msg("settings_telegram_setup_note")), "its account and the connected note")
+  cg_press(t, tg, msg("settings_telegram_manage"))
+  debug_assert(cg_asked(fx, comma_app_state::MoreCmd::DisconnectTelegram) == 0, "opening it asks nothing")
+  let menu = t.get(view::Role::Menu, label=tg + " " + msg("settings_telegram_manage")).rect
+  let trigger = t.get(view::Role::Button, label=msg("settings_telegram_manage"), within=cg_card(t, tg)).rect
+  let off = menu.0 + menu.2 - (trigger.0 + trigger.2)
+  debug_assert(off < 1.0 && off > -1.0, "its end at the button's: \{off}")
+  debug_assert(t.query(view::Role::MenuItem, label=msg("settings_telegram_disconnect")) is Some(_), "Disconnect in the menu")
+  t.act(view::Role::MenuItem, view::Action::Activate, label=msg("settings_telegram_reconnect"))
+  t.run_shown(500.0)
+  debug_assert(shows(t, msg("settings_telegram_replace_title")) && cg_asked(fx, comma_app_state::MoreCmd::ConnectTelegram) == 0, "asked first")
+  t.click(view::Role::Button, label=msg("settings_telegram_reconnect"), within=t.get(view::Role::Dialog, label=msg("settings_telegram_replace_title")))
+  t.run_shown(500.0)
+  debug_assert(cg_asked(fx, comma_app_state::MoreCmd::ConnectTelegram) == 1, "then reconnects")
+  // (its sign-in under way: the bot stays the bot's, opened at its own page)
+  cg_feed(m, t, [comma_app_state::ChannelRow::{ ..on, state: comma_app_state::ChannelState::ChannelPending, attempt: true, linked: false, who: "" }])
+  debug_assert(shows(t, "@comma_bot") && shows(t, msg("settings_telegram_setup_note")), "the bot, and how to begin")
+  cg_press(t, tg, "@comma_bot")
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl("https://t.me/comma_bot"))), "its own page")
+  cg_press(t, tg, msg("settings_telegram_cancel_connect"))
+  debug_assert(cg_asked(fx, comma_app_state::MoreCmd::CancelTelegram) == 1, "cancelled")
+  t.dispose()
+}
+
+test "channels P1-257, P2-058, P2-349: failures, a dead link and a wait each in their words and colour" {
+  let a = comma_app_state::ChannelState::ChannelAttention
+  let row = fn(id : String, issue : String) { comma_app_state::ChannelRow::{ ..cg_row(id, a), issue } }
+  debug_assert(channel_subtitle(row("telegram", "failed"), false, false) == msg("settings_telegram_action_failed"), "telegram")
+  debug_assert(channel_subtitle(row("line", "failed"), false, false) == msg("settings_line_failed"), "line")
+  debug_assert(channel_subtitle(row("linear", "revoked"), false, false) == msg("settings_linear_revoked"), "linear")
+  for id in ["telegram", "line", "imessage", "wechat"] {
+    let r = comma_app_state::ChannelRow::{ ..row(id, "repair"), linked: true }
+    debug_assert(channel_status(r, false) == (msg("settings_telegram_needs_attention"), comma_ui::Tone::Warning) && channel_subtitle(r, false, false) == msg("settings_telegram_repair_required"), "a dead link: " + id)
+  }
+  debug_assert(channel_status(cg_row("line", comma_app_state::ChannelState::ChannelPending), false).1 == comma_ui::Tone::Blue, "a wait is blue")
+  debug_assert(tone_ink(comma_ui::Tone::Blue) == comma_ui::colors().utility_blue_700, "React's blue")
+  for id in ["wechat", "signal", "imessage", "line"] {
+    debug_assert(channel_control(row(id, "unread"), false) == ChannelControl::Refresh, "a read that failed offers Refresh: " + id)
+  }
+  let (m, t, fx) = cg_opened()
+  cg_feed(m, t, [row("wechat", "unread")])
+  cg_press(t, msg("settings_wechat"), msg("settings_imessage_refresh"))
+  debug_assert(cg_asked(fx, comma_app_state::MoreCmd::RefreshChannel("wechat")) == 1, "read again")
+  t.dispose()
+}
+
+test "channels P1-140, P2-350: LINE's code with its link, its countdown, and another once it is over" {
+  let (m, t, fx) = cg_opened()
+  let now = comma_app_state::fixture_now_ms
+  let url = "https://line.example.com/msg?text=link%20Z9"
+  cg_feed(m, t, [comma_app_state::ChannelRow::{ ..cg_row("line", comma_app_state::ChannelState::ChannelPending), attempt: true, code: "Z9", url, detail: "@comma", expires_ms: now + 5000L }])
+  debug_assert(shows(t, "link Z9") && shows(t, msg("settings_imessage_waiting_reply")), "what to send: \{joined(drawn_words(t))}")
+  debug_assert(t.query(view::Role::Image, label=msg("settings_line_qr_label")) is Some(_), "its QR code")
+  debug_assert(shows(t, msg("settings_imessage_expires_in", args=[("time", "0:05")])), "five seconds")
+  cg_press(t, msg("settings_line"), msg("settings_imessage_copy_code"))
+  debug_assert(t.clipboard() == "link Z9", "copied")
+  cg_press(t, msg("settings_line"), msg("settings_line_open"))
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl(url))), "opened")
+  t.run_shown(1000.0)
+  debug_assert(!shows(t, msg("settings_imessage_expires_in", args=[("time", "0:05")])), "it counts down")
+  t.run_shown(5000.0)
+  debug_assert(shows(t, msg("settings_imessage_code_expired")) && shows(t, msg("settings_telegram_needs_attention")) && !shows(t, "link Z9"), "over: \{joined(drawn_words(t))}")
+  cg_press(t, msg("settings_line"), msg("settings_imessage_new_code"))
+  debug_assert(cg_asked(fx, comma_app_state::MoreCmd::StartLine) == 1, "another")
+  t.dispose()
+}
+
+test "channels P1-146, P1-147: iMessage's line and code; a shared line asks for the account, checked, its refusal under it" {
+  let (m, t, fx) = cg_opened()
+  let im = msg("settings_imessage")
+  let off = cg_row("imessage", comma_app_state::ChannelState::ChannelOff)
+  cg_feed(m, t, [off])
+  cg_press(t, im, msg("settings_telegram_connect"))
+  debug_assert(cg_asked(fx, comma_app_state::MoreCmd::StartIMessage("")) == 1, "a line asked for")
+  cg_feed(m, t, [comma_app_state::ChannelRow::{ ..off, refused: "imessage_handle_required" }])
+  debug_assert(shows(t, msg("settings_imessage_handle_hint")) && !shows(t, msg("settings_imessage_failed")), "the form, no failure")
+  t.act(view::Role::TextField, view::Action::SetText("abc"), label=msg("settings_imessage_handle_label"))
+  t.run_shown(100.0)
+  cg_press(t, im, msg("settings_imessage_get_code"))
+  debug_assert(shows(t, msg("settings_imessage_handle_invalid")) && cg_asked(fx, comma_app_state::MoreCmd::StartIMessage("abc")) == 0, "not an account")
+  t.act(view::Role::TextField, view::Action::SetText("+1 (555) 123-4567"), label=msg("settings_imessage_handle_label"))
+  t.run_shown(100.0)
+  cg_press(t, im, msg("settings_imessage_get_code"))
+  debug_assert(cg_asked(fx, comma_app_state::MoreCmd::StartIMessage("+15551234567")) == 1, "as the server takes it")
+  cg_feed(m, t, [comma_app_state::ChannelRow::{ ..off, refused: "imessage_capacity_reached" }])
+  debug_assert(shows(t, msg("settings_imessage_no_lines")), "its refusal under the field")
+  cg_feed(m, t, [comma_app_state::ChannelRow::{ ..off, state: comma_app_state::ChannelState::ChannelPending, attempt: true, code: "CM-1", detail: "+15550199", sender: "+15551234567", expires_ms: comma_app_state::fixture_now_ms + 600000L }])
+  debug_assert(shows(t, "+15550199") && shows(t, "CM-1") && !shows(t, msg("settings_imessage_handle_hint")), "the line and the code; the form gone")
+  cg_press(t, im, msg("settings_imessage_copy_number"))
+  debug_assert(t.clipboard() == "+15550199", "the line copied")
+  cg_press(t, im, msg("settings_imessage_open_messages"))
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl("sms:+15550199&body=CM-1"))), "Messages opened")
+  t.dispose()
+}
+
+test "channels P1-144, P1-145, P2-352: WeChat's QR code, its pairing code in digits, another code, and Cancel" {
+  let (m, t, fx) = cg_opened()
+  let wc = msg("settings_wechat")
+  cg_feed(m, t, [cg_row("wechat", comma_app_state::ChannelState::ChannelOff)])
+  cg_press(t, wc, msg("settings_telegram_connect"))
+  debug_assert(cg_asked(fx, comma_app_state::MoreCmd::StartWeChat) == 1, "begun")
+  let wait = comma_app_state::ChannelRow::{ ..cg_row("wechat", comma_app_state::ChannelState::ChannelPending), attempt: true, detail: "wait", url: "https://wx.example.com/q/1" }
+  cg_feed(m, t, [wait])
+  let q = t.get(view::Role::Image, label=msg("settings_wechat_qr_label"))
+  debug_assert(q.rect.2 == 192.0 && q.rect.3 == 192.0 && shows(t, msg("settings_wechat_scan")), "192 square")
+  cg_press(t, wc, msg("settings_telegram_cancel_connect"))
+  debug_assert(cg_asked(fx, comma_app_state::MoreCmd::CancelWeChat) == 1, "Cancel cancels")
+  cg_feed(m, t, [comma_app_state::ChannelRow::{ ..wait, detail: "need_verifycode" }])
+  t.act(view::Role::TextField, view::Action::SetText("12a3"), label=msg("settings_wechat_verify_code"))
+  t.run_shown(100.0)
+  cg_press(t, wc, msg("settings_wechat_verify"))
+  debug_assert(cg_asked(fx, comma_app_state::MoreCmd::VerifyWeChat("123")) == 1, "digits alone")
+  cg_feed(m, t, [comma_app_state::ChannelRow::{ ..wait, state: comma_app_state::ChannelState::ChannelAttention, detail: "expired", url: "" }])
+  debug_assert(t.query(view::Role::Image, label=msg("settings_wechat_qr_label")) is None && shows(t, msg("settings_wechat_expired")), "over")
+  cg_press(t, wc, msg("settings_wechat_new_code"))
+  debug_assert(cg_asked(fx, comma_app_state::MoreCmd::StartWeChat) == 2, "another")
+  cg_feed(m, t, [comma_app_state::ChannelRow::{ ..cg_row("wechat", comma_app_state::ChannelState::ChannelLinked), linked: true, who: "wxid_1" }])
+  debug_assert(shows(t, "wxid_1"), "its account")
+  cg_feed(m, t, [comma_app_state::ChannelRow::{ ..cg_row("wechat", comma_app_state::ChannelState::ChannelLinked), linked: true }])
+  debug_assert(!shows(t, msg("settings_wechat_account")), "no account, no line of it")
+  t.dispose()
+}
+
+test "channels P1-142, P1-143, P1-260, P2-059: Signal's new code, its codes and chats each with its own end, and the number's owner" {
+  let (m, t, fx) = cg_opened()
+  let sg = msg("settings_signal")
+  let off = comma_app_state::ChannelRow::{ ..cg_row("signal", comma_app_state::ChannelState::ChannelOff), detail: "+15550111" }
+  cg_feed(m, t, [off])
+  debug_assert(shows(t, msg("settings_signal_number_platform", args=[("number", "+15550111")])), "the platform's number")
+  cg_press(t, sg, msg("settings_telegram_connect"))
+  debug_assert(cg_asked(fx, comma_app_state::MoreCmd::NewSignalCode) == 1, "a code asked for")
+  let chats = [
+    comma_app_state::SignalChat::{ id: "b1", name: "Lin", group: false, bound_ms: comma_app_state::fixture_now_ms, number: "+15550111" },
+    comma_app_state::SignalChat::{ id: "b2", name: "", group: true, bound_ms: 0L, number: "" },
+  ]
+  let many = comma_app_state::ChannelRow::{ ..off, state: comma_app_state::ChannelState::ChannelPending, linked: true, attempt: true, own_number: true, code: "comma connect ABC", sender: "+15550111", chats, claims: [("c1", comma_app_state::fixture_now_ms + 600000L)] }
+  cg_feed(m, t, [many])
+  debug_assert(shows(t, "comma connect ABC") && shows(t, msg("settings_signal_pending_code")) && shows(t, "Lin") && shows(t, msg("settings_signal_chat_group")), "the message, the code and both chats: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, msg("settings_signal_number_own", args=[("number", "+15550111")])), "the workspace's own number")
+  cg_press(t, sg, msg("settings_signal_copy_message"))
+  debug_assert(t.clipboard() == "comma connect ABC", "copied")
+  cg_press(t, sg, msg("settings_signal_cancel_code"))
+  debug_assert(cg_asked(fx, comma_app_state::MoreCmd::CancelSignalCode("c1")) == 1, "a code let go")
+  cg_feed(m, t, [comma_app_state::ChannelRow::{ ..many, code: "", claims: [], state: comma_app_state::ChannelState::ChannelLinked }])
+  debug_assert(t.query(view::Role::Button, label=msg("settings_signal_new_code")) is Some(_), "another chat may connect")
+  cg_press(t, sg, msg("settings_signal_disconnect") + " (Lin)")
+  let ask = fn() { t.get(view::Role::Dialog, label=msg("settings_signal_disconnect_title")) }
+  debug_assert(cg_asked(fx, comma_app_state::MoreCmd::DisconnectSignal("b1")) == 0, "asked first")
+  t.click(view::Role::Button, label=msg("settings_signal_disconnect"), within=ask())
+  t.run_shown(300.0)
+  debug_assert(cg_asked(fx, comma_app_state::MoreCmd::DisconnectSignal("b1")) == 1, "that chat alone")
+  cg_feed(m, t, [comma_app_state::ChannelRow::{ ..many, code: "", claims: [], state: comma_app_state::ChannelState::ChannelLinked, refused: "unavailable" }])
+  debug_assert(shows(t, msg("settings_signal_save_failed")), "refused: it stays, said")
+  cg_feed(m, t, [comma_app_state::ChannelRow::{ ..many, code: "", claims: [], state: comma_app_state::ChannelState::ChannelLinked, chats: [chats[1]] }])
+  t.run_shown(500.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_signal_disconnect_title")) is None && !shows(t, "Lin"), "gone, the question with it")
+  t.dispose()
+}
+
+test "channels P1-141, P1-259, P2-225: Linear's account apart from its organization, its policy, and who may remove Comma" {
+  let (m, t, fx) = cg_opened()
+  let ln = msg("settings_linear")
+  let on = comma_app_state::ChannelRow::{ ..cg_row("linear", comma_app_state::ChannelState::ChannelLinked), linked: true, who: "Lin", org: "Acme", installer: true, detail: "in_review" }
+  cg_feed(m, t, [on])
+  debug_assert(shows(t, "Lin") && shows(t, "Acme") && shows(t, msg("settings_linear_installed_note")) && shows(t, msg("settings_linear_completion_in_review")), "both, its note, its policy")
+  cg_press(t, ln, msg("settings_linear_completion") + ": " + msg("settings_linear_completion_in_review"))
+  t.act(view::Role::MenuItem, view::Action::Activate, label=msg("settings_linear_completion_done"))
+  t.run_shown(400.0)
+  debug_assert(cg_asked(fx, comma_app_state::MoreCmd::SetLinearPolicy("done")) == 1, "the policy written")
+  cg_feed(m, t, [on])
+  cg_press(t, ln, msg("settings_telegram_manage"))
+  t.act(view::Role::MenuItem, view::Action::Activate, label=msg("settings_linear_uninstall"))
+  t.run_shown(500.0)
+  let title = msg("settings_linear_uninstall_title", args=[("organization", "Acme")])
+  debug_assert(shows(t, title) && cg_asked(fx, comma_app_state::MoreCmd::DisconnectLinear(true)) == 0, "asked first")
+  t.click(view::Role::Button, label=msg("settings_linear_uninstall"), within=t.get(view::Role::Dialog, label=title))
+  t.run_shown(500.0)
+  debug_assert(cg_asked(fx, comma_app_state::MoreCmd::DisconnectLinear(true)) == 1, "then removed")
+  // (unlinked, its organization still holding Comma: not connected, and the installer may still remove it)
+  cg_feed(m, t, [comma_app_state::ChannelRow::{ ..cg_row("linear", comma_app_state::ChannelState::ChannelOff), org: "Acme", installer: true }])
+  debug_assert(t.query(view::Role::Button, label=msg("settings_telegram_connect"), within=cg_card(t, ln)) is Some(_) && shows(t, msg("settings_linear_installed_by_you", args=[("organization", "Acme")])), "not connected")
+  t.dispose()
+  // (a Team Workspace's member: Linear alone, and not theirs to remove)
+  let (m2, t2, _fx) = cg_opened(team=true)
+  cg_feed(m2, t2, [on])
+  debug_assert(t2.query(view::Role::Group, label=msg("settings_telegram")) is None, "no personal channel")
+  cg_press(t2, ln, msg("settings_telegram_manage"))
+  debug_assert(t2.query(view::Role::MenuItem, label=msg("settings_linear_uninstall")) is None && t2.query(view::Role::MenuItem, label=msg("settings_telegram_disconnect")) is Some(_), "their own account only")
+  t2.dispose()
+}
+
+test "channels P1-256: Tailscale and Inbound API not read yet are loading, never a failure" {
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::InboundApi)
+  debug_assert(!shows(t, msg("settings_inbound_api_error")), "no failure before an answer")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Channels(comma_app_state::ChannelsFeed::{ ..comma_app_state::channels_none, keys_failed: true }))))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("settings_inbound_api_error")), "said once it failed")
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Tailscale))
+  t.run_shown(500.0)
+  debug_assert(shows(t, msg("settings_telegram_loading")) && !shows(t, msg("settings_tailscale_state_error")), "loading")
+  t.dispose()
+}
+
+test "channels: the QR codes hold what they say, and the account and link are React's" {
+  for value in ["https://wx.example.com/q/1", "sms:+15550199&body=CM-1", "https://line.example.com/msg?text=link%20Z9"] {
+    let held = match qrcode::encode(value, qrcode::EcLevel::M) {
+      Ok(q) => match qrcode::decode(q) { Ok(d) => d.text; Err(_) => "" }
+      Err(_) => ""
+    }
+    debug_assert(held == value, "held: " + held)
+    // (every dark module drawn, none of the light ones: the middle of each looked up in what is drawn)
+    let q = match qrcode::encode(value, qrcode::EcLevel::M) { Ok(q) => q; Err(_) => return debug_assert(false, "encodes") }
+    let rects = qr_rects(value, 192.0, 4, qrcode::EcLevel::M).unwrap_or([])
+    let step = 192.0 / (q.width() + 8).to_double()
+    let mut wrong = 0
+    for y in 0..<q.width() {
+      for x in 0..<q.width() {
+        let (px, py) = ((x.to_double() + 4.5) * step, (y.to_double() + 4.5) * step)
+        let mut inked = false
+        for r in rects {
+          if px > r.x && px < r.x + r.w && py > r.y && py < r.y + r.h {
+            inked = true
+          }
+        }
+        if inked != q.get(x, y) {
+          wrong = wrong + 1
+        }
+      }
+    }
+    debug_assert(wrong == 0, "modules drawn wrong: \{wrong}")
+  }
+  debug_assert(messages_link("+15550199", "A b") == "sms:+15550199&body=A%20b", "the body encoded")
+  debug_assert(remaining_words(600) == "10:00" && remaining_words(65) == "1:05" && remaining_words(0) == "0:00", "m:ss")
+  for h in ["+15551234567", "lin@example.com", "a.b@mail.example.com"] {
+    debug_assert(imessage_handle_ok(h), h)
+  }
+  for h in ["", "abc", "+0555123456", "+1555", "a@b", "a@@example.com", "a b@example.com", "a@.com"] {
+    debug_assert(!imessage_handle_ok(h), "refused: " + h)
+  }
+  debug_assert(imessage_handle(" Lin@Example.com ") == "lin@example.com", "an email in lower case")
+}

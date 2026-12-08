@@ -1,5 +1,6 @@
 import jsQR from "jsqr";
 import { expect } from "../../../e2e/helpers/native-expect";
+import { openFloatingRouter } from "../../../e2e/helpers/floating-router";
 import { electron, electronReportTime, test } from "./electron-test";
 import {
   createCipheriv,
@@ -52,7 +53,7 @@ test(
           testWindow.e2eBrowserVisibility = state.visible;
         });
       });
-      const content = appWindow.getByRole("region", { name: "Content" });
+      const content = await openFloatingRouter(appWindow);
       const composer = content.locator(".comma-chat-composer");
       await composer.getByRole("textbox", { name: "AI prompt" }).fill("Open browser");
       await composer.getByRole("button", { name: "Send" }).click();
@@ -268,7 +269,7 @@ test(
           },
         };
       });
-      const content = appWindow.getByRole("region", { name: "Content" });
+      const content = await openFloatingRouter(appWindow);
       const composer = content.locator(".comma-chat-composer");
       await composer
         .getByRole("textbox", { name: "AI prompt" })
@@ -754,11 +755,11 @@ test(
         (upload) => upload.filename === "inspected-element.png"
       );
       expect(screenshotUpload?.bytes.subarray(1, 4).toString()).toBe("PNG");
-      // The window bar's Recent tasks menu drops over the sidebar, where the
-      // native view composites above every DOM layer. While the menu is open
+      // The window bar's search palette opens over the sidebar, where the
+      // native view composites above every DOM layer. While the palette is open
       // the sidebar hides the live view behind a frame-accurate snapshot, and
-      // hands the view back the moment the menu closes.
-      const recentTasksMenu = appWindow.getByRole("menu", { name: "Recent tasks" });
+      // hands the view back the moment the palette closes.
+      const searchDialog = appWindow.getByRole("dialog", { name: "Search Comma" });
       const browserSnapshot = viewport.locator(".comma-chat-sidebar-browser-snapshot");
       const lastNativeVisibility = () =>
         appWindow.evaluate(
@@ -775,14 +776,12 @@ test(
           },
           { sessionId: productSessionId }
         );
-      await appWindow
-        .getByRole("button", { exact: true, name: "Recent tasks" })
-        .click();
-      await expect(recentTasksMenu).toBeVisible();
+      await appWindow.getByTestId("comma-window-bar-search").click();
+      await expect(searchDialog).toBeVisible();
       await expect(browserSnapshot).toBeVisible();
       await expect.poll(lastNativeVisibility).toBe(false);
       await appWindow.keyboard.press("Escape");
-      await expect(recentTasksMenu).toHaveCount(0);
+      await expect(searchDialog).toHaveCount(0);
       await expect.poll(lastNativeVisibility).toBe(true);
       await expect(browserSnapshot).toHaveCount(0);
       // The toggle is a window-bar control, not a float over the content panel:
@@ -1878,7 +1877,7 @@ importTest(
         userId: apiStub.userId,
       });
       const appWindow = sharedElectron.mainWindow;
-      const content = appWindow.getByRole("region", { name: "Content" });
+      const content = await openFloatingRouter(appWindow);
       const composer = content.locator(".comma-chat-composer");
       await composer.getByRole("textbox", { name: "AI prompt" }).fill("Open browser");
       await composer.getByRole("button", { name: "Send" }).click();
@@ -2052,7 +2051,7 @@ phoneTest(
         userId: apiStub.userId,
       });
       const appWindow = sharedElectron.mainWindow;
-      const content = appWindow.getByRole("region", { name: "Content" });
+      const content = await openFloatingRouter(appWindow);
       const composer = content.locator(".comma-chat-composer");
       await composer.getByRole("textbox", { name: "AI prompt" }).fill("Open browser");
       await composer.getByRole("button", { name: "Send" }).click();

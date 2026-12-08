@@ -15,6 +15,7 @@ import "view"
 fn fs_page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0, finger~ : Bool = false) -> ui::Tester {
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
+  router_in_home(m)
   let t = if finger {
     ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=w, h=h, theme=comma_ui::ui_theme, platform=0, pointing=ui::Pointing::Finger)
   } else {
@@ -89,7 +90,7 @@ test "Onboarding: the intro card in the corner over Home, its tips by Next and t
   debug_assert(fs_shows(t, msg("web_intro_desktop_title")) && fs_has(t, view::Role::Button, msg("web_intro_done")), "a dot goes to its tip; the last says Got it")
   t.click(view::Role::Button, label=msg("web_intro_done"))
   t.run_shown(500.0)
-  debug_assert(!fs_has(t, view::Role::Group, msg("web_intro_label")) && m.pref_on("onboardingCompleted", false), "it ends, recorded on this device")
+  debug_assert(!fs_has(t, view::Role::Group, msg("web_intro_label")) && onboarding_completed(m), "it ends, recorded for this account")
   t.dispose()
 }
 
@@ -177,17 +178,22 @@ test "Team Workspace: its Settings' three groups, the members as the core read t
     can_manage: true,
     member_count: 2,
     seat_limit: 10,
+    seats_purchased: Some(10),
+    seats_occupied: 2,
     members: [
-      comma_app_state::TeamMemberRow::{ id: "u1", name: "Lin", email: "lin@example.com", role: "admin", is_self: true, pending: false, cap_credits: None, monthly_used_credits: None },
-      comma_app_state::TeamMemberRow::{ id: "u2", name: "Kai", email: "kai@example.com", role: "member", is_self: false, pending: true, cap_credits: None, monthly_used_credits: None },
+      comma_app_state::TeamMemberRow::{ ..comma_app_state::team_member_none, id: "u1", name: "Lin", email: "lin@example.com", role: "admin", is_self: true, binding_status: "active" },
+      comma_app_state::TeamMemberRow::{ ..comma_app_state::team_member_none, id: "u2", name: "Kai", email: "kai@example.com", role: "member", pending: true, binding_status: "pending_acceptance" },
     ],
+    page_view: "admin",
+    page_total: 2,
+    page_limit: 20,
   }))
   t.run_shown(300.0)
   debug_assert(fs_shows(t, msg("settings_group_account_general")) && fs_shows(t, msg("settings_group_team_workspace", args=[("name", "Acme")])) && fs_shows(t, msg("settings_group_your_workspace")), "the three groups: \{fs_all(t)}")
   debug_assert(!fs_shows(t, msg("workspace_create_team")), "General holds no team part")
   t.act(view::Role::Button, view::Action::Activate, label=msg("team_settings_members"))
   t.run_shown(300.0)
-  debug_assert(fs_shows(t, "lin@example.com") && fs_shows(t, msg("team_settings_role_admin")) && fs_shows(t, en_zh("Invited", "已邀请")) && fs_shows(t, msg("team_settings_member_seats_fact", args=[("used", "2"), ("total", "10")])), "the members with their roles and the seats as read: \{fs_all(t)}")
+  debug_assert(fs_shows(t, "lin@example.com") && fs_shows(t, msg("team_settings_role_admin")) && fs_shows(t, msg("team_settings_binding_pending")) && fs_shows(t, msg("team_settings_member_seats_fact", args=[("used", "2"), ("total", "10")])), "the members with their roles, who is still invited, and the seats as read: \{fs_all(t)}")
   m.act(comma_app_state::AppAction::CloseSettings)
   // (a personal workspace: no People, Create team workspace… in the account menu, its URL checked, the core asked once)
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::settings_feed_empty)))
@@ -244,7 +250,7 @@ test "The call's and the meeting recorder's bars: as the model has them, their a
   t.click(view::Role::Button, label=msg("ui_meeting_recorder_start"))
   m.act(comma_app_state::AppAction::Clock(1125000L))
   t.run_shown(300.0)
-  debug_assert(fs_asked(fx, comma_app_state::MoreCmd::RecordMeeting) && fs_shows(t, msg("ui_meeting_recorder_recording")) && fs_shows(t, "1:00"), "recording a minute: \{fs_all(t)}")
+  debug_assert(fs_asked(fx, comma_app_state::MoreCmd::RecordMeeting) && fs_shows(t, msg("ui_meeting_recorder_recording")) && fs_shows(t, "01:00"), "recording a minute: \{fs_all(t)}")
   t.click(view::Role::Button, label=msg("ui_meeting_recorder_pause"))
   t.run_shown(200.0)
   debug_assert(fs_shows(t, msg("ui_meeting_recorder_paused")) && fs_asked(fx, comma_app_state::MoreCmd::PauseMeeting(true)), "paused")
@@ -303,7 +309,7 @@ test "Privacy › App Reset where the host has one: confirmed first, then the ho
   t.click(view::Role::Button, label=en_zh("Cancel", "取消"))
   t.run_shown(300.0)
   // (Channels: each channel's state as the core read it; the helpers as the desktop found them)
-  fs_feed(m, comma_app_state::MoreFeed::Channels(comma_app_state::ChannelsFeed::{ ..comma_app_state::channels_none, channels: [comma_app_state::ChannelRow::{ id: "imessage", state: comma_app_state::ChannelState::ChannelLinked, who: "+1 555 0100", code: "", url: "", detail: "" }] }))
+  fs_feed(m, comma_app_state::MoreFeed::Channels(comma_app_state::ChannelsFeed::{ ..comma_app_state::channels_none, channels: [comma_app_state::ChannelRow::{ ..comma_app_state::channel_row_new("imessage"), state: comma_app_state::ChannelState::ChannelLinked, who: "+1 555 0100", linked: true }, comma_app_state::ChannelRow::{ ..comma_app_state::channel_row_new("line"), state: comma_app_state::ChannelState::ChannelOff }] }))
   fs_feed(m, comma_app_state::MoreFeed::Helpers([comma_app_state::HelperRow::{ name: "synch", found: true, reason: "" }, comma_app_state::HelperRow::{ name: "blender", found: false, reason: "Not installed" }]))
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Channels))
   t.run_shown(400.0)
@@ -436,7 +442,7 @@ test "Inbox menus: a row's own at the pointer, and the rail's ··· on every ro
     comma_app_state::TaskItem::{ id, title, state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: now - 60000L, report: "" }
   }
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), clock=now)
-  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows: [row("i1", "Review the deck"), row("i2", "Sign the contract"), row("i3", "Plan the offsite")], unread: ["i1", "i2"], has_more: false, loading_more: false }))
+  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows: [row("i1", "Review the deck"), row("i2", "Sign the contract"), row("i3", "Plan the offsite")], unread: ["i1", "i2"], has_more: false, loading_more: false, more_error: "" }))
   let fx = fs_effects(m)
   let t = fs_page(m)
   ui::words_over_known([("", 4)])
@@ -548,23 +554,28 @@ test "Wave 6: Incoming task requests in Inbox & Settings, and Home Task Dock pop
   let m = comma_app_state::AppModel::new()
   let fx = fs_effects(m)
   let reqs = [
-    comma_app_state::IncomingRequestRow::{ id: "rq-1", sender: "Kai", email: "kai@example.com", title: "Audit release notes", content: "Check changelog", status: "pending", created_ms: 1719990000000L },
-    comma_app_state::IncomingRequestRow::{ id: "rq-2", sender: "Mia", email: "mia@example.com", title: "Old request", content: "Done", status: "accepted", created_ms: 1719990000000L },
+    comma_app_state::IncomingRequestRow::{ id: "rq-1", sender_id: "", task: "", sender: "Kai", email: "kai@example.com", title: "Audit release notes", content: "Check changelog", status: "pending", created_ms: 1719990000000L , decline_reason: "", cft: None},
+    comma_app_state::IncomingRequestRow::{ id: "rq-2", sender_id: "", task: "", sender: "Mia", email: "mia@example.com", title: "Old request", content: "Done", status: "accepted", created_ms: 1719990000000L , decline_reason: "", cft: None},
   ]
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, incoming_requests: Some(reqs) })))
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
   let t = fs_page(m)
-  debug_assert(fs_shows(t, "Audit release notes") && !fs_shows(t, "Old request"), "Inbox rail shows only pending incoming task requests")
-  t.click(view::Role::Button, label=msg("task_requests_accept"))
+  // (before: a waiting request was a pinned card in the rail with Accept and Decline on it. Now it is a row of the
+  // list, as TaskRequestInbox.tsx has it, and opens in the detail pane, whose card creates its Task or declines it)
+  debug_assert(fs_shows(t, "Audit release notes") && !fs_shows(t, "Old request"), "the Inbox lists the request that waits as a row, not one already answered")
+  t.click(view::Role::Button, label="Audit release notes")
+  t.run_shown(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen(comma_app_state::inbox_request_id("rq-1")) && fs_shows(t, "Check changelog"), "the row opens the request with its whole words")
+  t.click(view::Role::Button, label=msg("station_task_create"))
   t.run_shown(200.0)
-  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::AcceptTaskRequest("rq-1"))), "Inbox Accept emits AcceptTaskRequest")
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::AcceptTaskRequestOn("rq-1", comma_app_state::RequestPlace::RequestDefault))), "Create task accepts it where the workspace's default runs it")
   t.click(view::Role::Button, label=msg("task_requests_decline"))
   t.run_shown(200.0)
-  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::DeclineTaskRequest("rq-1", ""))), "Inbox Decline emits DeclineTaskRequest")
-  // Accept/Decline failure surfaces error inside Inbox card.
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::DeclineTaskRequest("rq-1", ""))), "Decline declines it")
+  // A refused answer is said once in a toast (before: inside the pinned card).
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, incoming_requests: Some(reqs), failed: Some(("task_request:rq-1", "server_error")) })))
   t.run_shown(200.0)
-  debug_assert(fs_shows(t, msg("task_requests_failed")), "Inbox surfaces accept/decline failure on the request card")
+  debug_assert(fs_shows(t, msg("task_requests_failed")), "the Inbox says a refused answer")
   // Settings › Task requests shows both pending and accepted rows.
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TaskRequests))
   t.run_shown(300.0)

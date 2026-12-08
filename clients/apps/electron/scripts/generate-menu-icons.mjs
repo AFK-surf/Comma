@@ -8,7 +8,7 @@ import * as icons from "@central-icons-react/round-outlined-radius-2-stroke-2";
 // Reuse the Central glyph names recorded in ui/components/icons/iconRegistry.ts.
 const names = {
   "go-comma-assistant": "IconHomeRoof",
-  "go-inbox": "IconBox2",
+  "go-inbox": "IconBell",
   "go-drive": "IconFolder2",
   "drive-add-folder": "IconFolderAddRight",
   "drive-upload-folder": "IconFolderUpload",

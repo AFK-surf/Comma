@@ -15,7 +15,7 @@ test "Drive journey: live space rename, folder/breadcrumb nav, Grid/List, all 5 
   t.run_shown(300.0)
   // Live DriveLoaded renames space and updates breadcrumb & preview metadata reactively
   let renamed_spaces = [
-    comma_app_state::DriveSpace::{ id: "s-smoke", name: "Renamed Drive Space", remote: true, synced: true },
+    comma_app_state::DriveSpace::{ id: "s-smoke", name: "Renamed Drive Space", remote: true, synced: true, writable: true },
   ]
   let files = m.files.get().copy()
   files.push(comma_app_state::DriveFile::{

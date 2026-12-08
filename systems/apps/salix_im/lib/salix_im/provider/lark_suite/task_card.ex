@@ -215,11 +215,15 @@ defmodule SalixIM.Provider.LarkSuite.TaskCard do
              lifecycle in @lifecycles and is_binary(title) and is_binary(output) do
     if str(payload["blocked_reason"]) == "" do
       with {:ok, refreshed} <- TaskCardProjection.refresh(payload, rec) do
-        desired = TaskCardProjection.advance(refreshed, rec)
+        advanced = TaskCardProjection.advance(refreshed, rec)
+        member? = TaskCardProjection.rollup_member?(advanced)
+
+        # A rollup member's row carries no Loop: only its own card reads it.
+        desired = if member?, do: advanced, else: TaskCardProjection.put_loop(advanced, rec)
 
         action =
           cond do
-            TaskCardProjection.rollup_member?(desired) -> :forward
+            member? -> :forward
             card_message_id == "" -> :post
             render_required?(payload, desired, region) -> :update
             true -> :noop
@@ -410,7 +414,9 @@ defmodule SalixIM.Provider.LarkSuite.TaskCard do
   defp rollup_label("error"), do: TaskCardProjection.status("escalated")
 
   defp render_task(payload, region) do
-    {status, status_label} = TaskCardProjection.status(payload["lifecycle"])
+    {status, status_label} =
+      (payload["lifecycle"] == "active" && TaskCardProjection.loop_status(payload)) ||
+        TaskCardProjection.status(payload["lifecycle"])
 
     MessageRenderer.render_surface(region.renderer, %Surface{
       kind: :task_card,
@@ -419,10 +425,13 @@ defmodule SalixIM.Provider.LarkSuite.TaskCard do
       title: payload["title"],
       subtitle: status_label,
       status: surface_status(status),
-      # The card shows the Task's title, status and model only. The Router
-      # answers the source with the result, so the card does not repeat the
-      # Worker's messages.
-      details: TaskCardProjection.model_line(payload),
+      # The card shows the Task's title, status, Loop and model only. The
+      # Router answers the source with the result, so the card does not
+      # repeat the Worker's messages.
+      details:
+        [TaskCardProjection.loop_line(payload), TaskCardProjection.model_line(payload)]
+        |> Enum.reject(&(&1 == ""))
+        |> Enum.join("\n"),
       output: ""
     })
   end

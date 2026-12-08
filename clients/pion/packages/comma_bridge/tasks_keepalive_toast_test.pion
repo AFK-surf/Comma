@@ -1,0 +1,251 @@
+// P2-067 / P2-251: Workspace-level Always-On keepalive GET & Release, renew/stop toasts,
+// `renew_seq` advancement, and Option quota (`0/0` vs None) + credit fields through comma_bridge.
+
+import "comma_app_state"
+import "comma_core"
+import "signals"
+
+test "P2-067/P2-251: Cold-start workspace keepalive GET, renew/release toasts, and multi-lease release" {
+  let r = signed_in()
+  let m = r.b.model
+  // Cold-start Tasks without opening any task conversation must have read workspace keepalive.
+  debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_demo/coding/sandbox/keepalive") >= 1, "cold-start workspace keepalive GET issued without opening a task")
+  match signals::untracked(fn() { m.more.keepalive.get() }) {
+    Some(k) => {
+      debug_assert(!k.active && k.quota == Some((2, 0)) && k.renew_seq == 0, "workspace keepalive hydrated with Option quota")
+    }
+    None => debug_assert(false, "expected workspace keepalive hydrated on cold start")
+  }
+
+  // Renew/enable via single-task PUT emits NoticeDone toast, advances renew_seq, and refreshes workspace keepalive.
+  let reads_before = asked(r, "GET", "/v1/comma/workspaces/ws_demo/coding/sandbox/keepalive")
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetKeepalive("t-smoke", 7))))
+  r.b.sync()
+  let first_serial = match signals::untracked(fn() { m.ui.notice.get() }) {
+    Some(n) => {
+      debug_assert(n.tone == comma_app_state::NoticeTone::NoticeDone, "renew/enable emits NoticeDone toast")
+      n.serial
+    }
+    None => {
+      debug_assert(false, "expected NoticeDone toast after SetKeepalive")
+      -1
+    }
+  }
+  debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_demo/coding/sandbox/keepalive") > reads_before, "workspace keepalive refreshed after SetKeepalive")
+  match signals::untracked(fn() { m.more.keepalive.get() }) {
+    Some(k) => debug_assert(k.renew_seq == 1, "renew_seq incremented on SetKeepalive success")
+    None => debug_assert(false, "expected keepalive state after SetKeepalive")
+  }
+
+  // Workspace-level release sends POST /coding/sandbox/keepalive/release and emits NoticeDone toast.
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReleaseWorkspaceKeepalive)))
+  r.b.sync()
+  debug_assert(asked(r, "POST", "/v1/comma/workspaces/ws_demo/coding/sandbox/keepalive/release") == 1, "workspace release hits POST /coding/sandbox/keepalive/release")
+  match signals::untracked(fn() { m.ui.notice.get() }) {
+    Some(n) => debug_assert(n.tone == comma_app_state::NoticeTone::NoticeDone && n.serial != first_serial, "workspace release emits new NoticeDone toast")
+    None => debug_assert(false, "expected NoticeDone toast after ReleaseWorkspaceKeepalive")
+  }
+  // P1-4: After workspace-level release succeeds, cached single-task keepalive must be cleared so the banner disappears.
+  match signals::untracked(fn() { m.more.keepalive.get() }) {
+    Some(k) => debug_assert(!k.active && k.task_ids.length() == 0, "workspace release clears active keepalive state so banner disappears")
+    None => ()
+  }
+}
+
+test "P2-067/P2-251: Workspace keepalive preserves multi-lease task_ids, 0/0 quota, and credit caps" {
+  let r = signed_in()
+  let h = r.app.host
+  let core = h.core
+  // Dispatch a manual workspace keepalive read and feed a multi-lease 0/0 quota + credit response.
+  h.cmd(comma_core::CoreCmd::ReadWorkspaceKeepalive("ws_multi"))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_multi/coding/sandbox/keepalive", 200, "{\"active\":true,\"until\":\"2030-01-12T00:00:00Z\",\"task_count\":2,\"task_ids\":[\"t-a\",\"t-b\"],\"eligible\":true,\"quota\":{\"limit\":0,\"occupied\":0},\"member_cap_credits\":50000000,\"member_remaining_credits\":12500000}"), "multi-lease workspace keepalive answered")
+  match core.workspace_keepalive("ws_multi") {
+    Some(wk) => {
+      debug_assert(wk.active && wk.task_count == 2 && wk.task_ids == ["t-a", "t-b"], "multi-lease task_ids preserved")
+      match wk.quota {
+        Some(q) => debug_assert(q.limit == 0L && q.occupied == 0L, "0/0 quota preserved distinctly from None")
+        None => debug_assert(false, "expected Some(0/0) quota")
+      }
+      debug_assert(wk.member_cap_credits == Some(50000000L) && wk.member_remaining_credits == Some(12500000L), "member cap & remaining credits preserved")
+    }
+    None => debug_assert(false, "expected workspace_keepalive for ws_multi")
+  }
+
+  // Releasing workspace keepalive releases all leases in one POST.
+  h.cmd(comma_core::CoreCmd::ReleaseWorkspaceKeepalive("ws_multi"))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_multi/coding/sandbox/keepalive/release", 200, "{\"active\":false,\"until\":null,\"task_count\":0,\"task_ids\":[],\"eligible\":true,\"quota\":{\"limit\":0,\"occupied\":0},\"released\":2}"), "multi-lease release answered")
+  match core.workspace_keepalive("ws_multi") {
+    Some(wk) => debug_assert(!wk.active && wk.task_ids.length() == 0, "all workspace leases cleared on release")
+    None => debug_assert(false, "expected cleared workspace_keepalive after release")
+  }
+}
+
+test "P1-2: ReleaseWorkspaceKeepalive invalidates in-flight stale workspace & single-task GETs, while a subsequent Renew still re-enables" {
+  let (host, b, settle) = signed_in_fake()
+  let m = b.model
+  // Trigger both a workspace-level keepalive GET and a single-task keepalive GET, capturing their request ids.
+  host.cmd(comma_core::CoreCmd::ReadWorkspaceKeepalive("ws_personal"))
+  host.cmd(comma_core::CoreCmd::Team(comma_core::TeamCmd::ReadTaskKeepalive("ws_personal", "t-1")))
+  let mut req_ws_stale = 0
+  let mut req_task_stale = 0
+  for req in host.waiting() {
+    if req.req.method == "GET" && req.req.path == "/v1/comma/workspaces/ws_personal/coding/sandbox/keepalive" {
+      req_ws_stale = req.id
+    }
+    if req.req.method == "GET" && req.req.path == "/v1/comma/workspaces/ws_personal/coding/tasks/t-1/keepalive" {
+      req_task_stale = req.id
+    }
+  }
+  debug_assert(req_ws_stale != 0 && req_task_stale != 0, "both in-flight keepalive GETs captured")
+
+  // Release workspace keepalive and answer with active=false.
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReleaseWorkspaceKeepalive)))
+  debug_assert(host.respond("POST", "/v1/comma/workspaces/ws_personal/coding/sandbox/keepalive/release", 200, "{\"active\":false,\"until\":null,\"task_count\":0,\"task_ids\":[],\"eligible\":true,\"quota\":{\"limit\":2,\"occupied\":0},\"released\":1}"), "release POST answered")
+  settle()
+  match signals::untracked(fn() { m.more.keepalive.get() }) {
+    Some(k) => debug_assert(!k.active && k.task_ids.length() == 0, "banner off after release")
+    None => ()
+  }
+
+  // Deliver the stale workspace GET and stale single-task GET AFTER release returned active:false:
+  // both carry old keepalive_gen and MUST be dropped so banner stays off!
+  host.answer_id(req_ws_stale, 200, [], "{\"active\":true,\"until\":\"2030-01-12T00:00:00Z\",\"task_count\":1,\"task_ids\":[\"t-1\"],\"eligible\":true,\"quota\":{\"limit\":2,\"occupied\":1}}".to_bytes())
+  host.answer_id(req_task_stale, 200, [], "{\"active\":true,\"until\":\"2030-01-12T00:00:00Z\",\"eligible\":true,\"quota\":{\"limit\":2,\"occupied\":1}}".to_bytes())
+  settle()
+  match signals::untracked(fn() { m.more.keepalive.get() }) {
+    Some(k) => debug_assert(!k.active && k.task_ids.length() == 0, "stale in-flight workspace & task GETs dropped after release")
+    None => ()
+  }
+
+  // A subsequent real Renew still re-enables the banner cleanly.
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetKeepalive("t-1", 7))))
+  debug_assert(host.respond("PUT", "/v1/comma/workspaces/ws_personal/coding/tasks/t-1/keepalive", 200, "{\"until\":\"2030-01-19T00:00:00Z\",\"quota\":{\"limit\":2,\"occupied\":1}}"), "renew PUT answered")
+  settle()
+  let mut fresh_reads = 0
+  while host.respond("GET", "/v1/comma/workspaces/ws_personal/coding/sandbox/keepalive", 200, "{\"active\":true,\"until\":\"2030-01-19T00:00:00Z\",\"task_count\":1,\"task_ids\":[\"t-1\"],\"eligible\":true,\"quota\":{\"limit\":2,\"occupied\":1}}") {
+    fresh_reads = fresh_reads + 1
+  }
+  debug_assert(fresh_reads >= 1, "post-Renew workspace keepalive GET answered")
+  settle()
+  match signals::untracked(fn() { m.more.keepalive.get() }) {
+    Some(k) => debug_assert(k.active && k.until == "2030-01-19T00:00:00Z", "fresh Renew after release re-enables keepalive banner")
+    None => debug_assert(false, "expected active keepalive after fresh Renew")
+  }
+}
+
+test "P1-1: Bridge route open, right sidebar, status, labels, Send and RetrySend emit zero Salix requests or streams for station task id" {
+  let (host, b, settle) = signed_in_fake()
+  let _ = host.respond("GET", "/v1/comma/groups/g_p/conversations?archive=include", 200, "{\"data\":[]}")
+  let _ = host.stream_accept("/v1/comma/groups/g_p/conversations/events", 200, "")
+  let _ = host.respond("GET", "/v1/comma/groups/g_p/station-tasks", 200, "{\"tasks\":[{\"station_id\":\"mac-mini-1\",\"device_id\":\"dev_mac_1\",\"thread\":\"42\",\"task\":null,\"title\":\"Local Mac build\",\"status\":\"active\",\"created_by\":\"u_sd\",\"created_at\":100,\"last_activity_at\":500,\"runtime\":\"claude\",\"model\":\"sonnet\",\"labels\":[\"lbl_1\"],\"url\":null,\"rev\":3}]}")
+  settle()
+
+  // Open station task through real Bridge routes (Tasks board/list right-pane + direct Chat route + WatchRequests)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("station:mac-mini-1:42"))))
+  settle()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, Some("station:mac-mini-1:42"))))
+  settle()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("station:mac-mini-1:42")))
+  host.cmd(comma_core::CoreCmd::WatchRequests("g_p", "station:mac-mini-1:42"))
+  settle()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetTaskStatus("station:mac-mini-1:42", "completed"))))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetTaskLabels("station:mac-mini-1:42", ["lbl_2"]))))
+  b.act(comma_app_state::AppAction::SendTo("station:mac-mini-1:42", "hello station"))
+  settle()
+  // Also retry the failed send through CoreCmd::RetrySend
+  match host.core.chat_view("station:mac-mini-1:42") {
+    Some(cv) => {
+      for row in cv.rows {
+        match row {
+          comma_core::ChatRow::Outgoing(ps) => host.cmd(comma_core::CoreCmd::RetrySend("station:mac-mini-1:42", ps.client_request_id))
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  settle()
+
+  // Assert ZERO HTTP requests AND ZERO SSE streams touch `/conversations/station:` or `/conversations/station%3A`
+  for req in host.sent {
+    let p = req.req.path
+    debug_assert(!p.contains("/conversations/station:") && !p.contains("/conversations/station%3A") && !p.contains("/conversations/station%3a"), "unexpected Salix HTTP/stream path for station id: " + p)
+  }
+  debug_assert(!host.stream_open("/v1/comma/groups/g_p/conversations/station:"), "no raw station SSE stream opened")
+  debug_assert(!host.stream_open("/v1/comma/groups/g_p/conversations/station%3A"), "no encoded station SSE stream opened")
+}
+
+test "P1-2b: per-workspace keepalive_gen isolates ws_A release from ws_B in-flight GETs" {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_ka\",\"expires_in\":600}")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_ka\",\"token\":\"t-ka\",\"user\":{\"id\":\"u_ka\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_ka\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_a\",\"id\":\"ws_a\",\"name\":\"WS A\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"WS B\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  settle()
+
+  // 1) In ws_a, click Stop -> release POST is in-flight
+  host.cmd(comma_core::CoreCmd::ReleaseWorkspaceKeepalive("ws_a"))
+  let req_a_release = match host.find("POST", "/v1/comma/workspaces/ws_a/coding/sandbox/keepalive/release") {
+    Some(r) => r.id
+    None => { debug_assert(false, "ws_a release POST pending"); 0 }
+  }
+
+  // 2) Switch to ws_b while ws_a release is still in-flight; start ws_b workspace & task keepalive GETs
+  host.cmd(comma_core::CoreCmd::SelectWorkspace("ws_b"))
+  settle()
+  host.cmd(comma_core::CoreCmd::ReadWorkspaceKeepalive("ws_b"))
+  host.cmd(comma_core::CoreCmd::Team(comma_core::TeamCmd::ReadTaskKeepalive("ws_b", "t-b")))
+  let mut req_b_ws = 0
+  let mut req_b_task = 0
+  for req in host.waiting() {
+    if req.req.method == "GET" && req.req.path == "/v1/comma/workspaces/ws_b/coding/sandbox/keepalive" {
+      req_b_ws = req.id
+    }
+    if req.req.method == "GET" && req.req.path == "/v1/comma/workspaces/ws_b/coding/tasks/t-b/keepalive" {
+      req_b_task = req.id
+    }
+  }
+  debug_assert(req_b_ws != 0 && req_b_task != 0, "ws_b keepalive GETs pending")
+
+  // 3) ws_a release returns active=false FIRST (must bump ONLY ws_a's gen, NOT ws_b's!)
+  host.answer_id(req_a_release, 200, [], "{\"active\":false,\"until\":null,\"task_count\":0,\"task_ids\":[],\"eligible\":true,\"quota\":{\"limit\":2,\"occupied\":0},\"released\":1}".to_bytes())
+  settle()
+
+  // 4) ws_b's in-flight GETs return active=true AFTER ws_a release settled
+  host.answer_id(req_b_ws, 200, [], "{\"active\":true,\"until\":\"2030-01-20T00:00:00Z\",\"task_count\":1,\"task_ids\":[\"t-b\"],\"eligible\":true,\"quota\":{\"limit\":2,\"occupied\":1}}".to_bytes())
+  host.answer_id(req_b_task, 200, [], "{\"active\":true,\"until\":\"2030-01-20T00:00:00Z\",\"eligible\":true,\"quota\":{\"limit\":2,\"occupied\":1}}".to_bytes())
+  settle()
+
+  // Assert ws_a stays inactive while ws_b cleanly receives active=true and projects the banner!
+  match host.core.workspace_keepalive("ws_a") {
+    Some(wk) => debug_assert(!wk.active && wk.task_ids.length() == 0, "ws_a remains inactive")
+    None => debug_assert(false, "ws_a release recorded")
+  }
+  match signals::untracked(fn() { b.model.more.keepalive.get() }) {
+    Some(k) => debug_assert(k.active && k.until == "2030-01-20T00:00:00Z" && k.task_ids == ["t-b"], "ws_b active banner preserved despite ws_a release completing first")
+    None => debug_assert(false, "expected ws_b active keepalive banner")
+  }
+}

@@ -12,6 +12,7 @@ fn mention_home() -> comma_app_state::AppModel {
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
     ..comma_app_state::settings_feed_empty,
     models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, place: "", reply_style: "", profiles: [comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p1", name: "Work", source: "anthropic", models: ["claude-opus-4"] }] }),
+    people: Some([comma_app_state::PersonRow::{ id: "u-mia", name: "Mia Chen", email: "mia@example.com", sends: None, receives: "", blocked: false }]),
   })))
   let rows : Array[comma_app_state::MentionRow] = []
   for i in 1..<8 {
@@ -53,7 +54,7 @@ test "`@` menu: Add, Models, People, Tasks, Routines, Plugins, Drive in Composer
   let m = mention_home()
   let picked : Array[String] = []
   let stepped : Array[String] = []
-  let secs = composer_sections(m, "home", ("@", ""), "", fn(w : String) { picked.push(w) }, fn(w : String) { picked.push(w) }, fn(l : String) { stepped.push(l) })
+  let secs = composer_sections(m, "home", ("@", ""), "", fn(_l : String, w : String, _d : String) { picked.push(w) }, fn(w : String) { picked.push(w) }, fn(l : String) { stepped.push(l) })
   let titles = section_titles(secs)
   let want = [msg("chat_menu_add_group"), msg("chat_menu_models_group"), msg("nav_people"), msg("chat_menu_tasks_group"), msg("chat_menu_routines_group"), msg("chat_plugin_menu_group"), msg("nav_drive")]
   debug_assert(titles == want, "the groups in order (old behavior: Add, Models, People, Tasks, Drive, no Routines or Plugins): \{titles.join(" | ")}")
@@ -62,16 +63,16 @@ test "`@` menu: Add, Models, People, Tasks, Routines, Plugins, Drive in Composer
   debug_assert(tasks[5].steps, "View more steps in")
   (tasks[5].press)()
   debug_assert(stepped == ["@tasks"], "into the whole list")
-  let all = composer_sections(m, "home", ("@", ""), "@tasks", fn(_w : String) { () }, fn(_w : String) { () }, fn(_l : String) { () })
+  let all = composer_sections(m, "home", ("@", ""), "@tasks", fn(_l : String, _w : String, _d : String) { () }, fn(_w : String) { () }, fn(_l : String) { () })
   debug_assert(all.length() == 1 && all[0].1.length() == 7, "every Task behind View more")
-  let narrowed = composer_sections(m, "home", ("@", "task 7"), "@tasks", fn(_w : String) { () }, fn(_w : String) { () }, fn(_l : String) { () })
+  let narrowed = composer_sections(m, "home", ("@", "task 7"), "@tasks", fn(_l : String, _w : String, _d : String) { () }, fn(_w : String) { () }, fn(_l : String) { () })
   debug_assert(entry_labels(narrowed[0].1) == ["Task 7"], "the words search all of them")
   // (picks as the Agent reads them)
   (tasks[0].press)()
   (secs[4].1[0].press)()
   debug_assert(picked == ["[Ship v2](comma:task/t-1)", "[Spec](https://x.io/a%28b%29)"], "taskMentionPlainText, linkMentionPlainText: \{picked.join(" | ")}")
   // (a Task's own chat: no models nor people, and the Task itself is not offered)
-  let in_task = section_titles(composer_sections(m, "t-1", ("@", ""), "", fn(_w : String) { () }, fn(_w : String) { () }, fn(_l : String) { () }))
+  let in_task = section_titles(composer_sections(m, "t-1", ("@", ""), "", fn(_l : String, _w : String, _d : String) { () }, fn(_w : String) { () }, fn(_l : String) { () }))
   debug_assert(!in_task.contains(msg("chat_menu_models_group")) && !in_task.contains(msg("nav_people")), "the Router chat's alone: \{in_task.join(" | ")}")
 }
 
@@ -79,7 +80,7 @@ test "`@` menu: a Task together's chat offers Add and its Worker, `@Comma`, alon
   let m = mention_home()
   more_fed(m, comma_app_state::MoreFeed::Together(["t-together"]))
   let picked : Array[String] = []
-  let secs = composer_sections(m, "t-together", ("@", ""), "", fn(w : String) { picked.push(w) }, fn(w : String) { picked.push(w) }, fn(_l : String) { () })
+  let secs = composer_sections(m, "t-together", ("@", ""), "", fn(_l : String, w : String, _d : String) { picked.push(w) }, fn(w : String) { picked.push(w) }, fn(_l : String) { () })
   debug_assert(section_titles(secs) == [msg("chat_menu_add_group"), msg("chat_menu_worker_group")], "Add and Comma alone: \{section_titles(secs).join(" | ")}")
   debug_assert(entry_labels(secs[1].1) == ["Comma"], "its one row")
   (secs[1].1[0].press)()
@@ -123,7 +124,7 @@ test "`@` menu keys: → or Enter on View more steps into all the Tasks, ← and
   t2.run_shown(300.0)
   t2.key(ui::key_enter)
   t2.run_shown(200.0)
-  debug_assert(composer_value(t2) == "Fix [Ship v2](comma:task/t-1) ", "taskMentionPlainText in the words (old behavior: \"Fix @Ship v2 \"): \{composer_value(t2)}")
+  debug_assert(composer_value(t2) == "Fix Ship v2 ", "the Task a token in the words, its title shown (old behavior: its link written out): \{composer_value(t2)}")
   t2.type_text("now")
   t2.key(ui::key_enter)
   t2.run_shown(200.0)
@@ -135,7 +136,7 @@ test "`@` menu: a Drive file is read and attached, its `@…` taken away" {
   let m = mention_home()
   let fx = effects_of(m)
   let picked : Array[String] = []
-  let secs = composer_sections(m, "home", ("@", "plan"), "", fn(w : String) { picked.push(w) }, fn(w : String) { picked.push(w) }, fn(_l : String) { () })
+  let secs = composer_sections(m, "home", ("@", "plan"), "", fn(_l : String, w : String, _d : String) { picked.push(w) }, fn(w : String) { picked.push(w) }, fn(_l : String) { () })
   let drive = secs[secs.length() - 1]
   debug_assert(drive.0 == msg("nav_drive") && drive.1[0].label == "plan.md" && drive.1[drive.1.length() - 1].label == msg("chat_menu_drive_view_more"), "the file, View more after it")
   (drive.1[0].press)()
@@ -154,7 +155,7 @@ test "`/` menu: a skill is written as `/<skill id>`, what the message's `skills`
   t.run_shown(300.0)
   t.click(view::Role::Button, label="Release Notes")
   t.run_shown(200.0)
-  debug_assert(composer_value(t) == "/release-notes ", "its id (old behavior: \"/Release Notes \"): \{composer_value(t)}")
+  debug_assert(composer_value(t) == "Release Notes ", "a token named as the skill (old behavior: \"/release-notes \" written out): \{composer_value(t)}")
   t.dispose()
 }
 

@@ -103,24 +103,24 @@ test "routes: shortcuts navigate, history goes back and forth, Settings sits ove
   let m = AppModel::new()
   let _ = m.dispatch(AppAction::Key(key("KeyG"), 0.0, false))
   let _ = m.dispatch(AppAction::Key(key("KeyT"), 200.0, false))
-  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, None), "G T opens Tasks")
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Inbox, None, None), "G T opens Tasks (Split default with floating layout on)")
   debug_assert(m.route.get().nav() == Some(Nav::Tasks), "lights Tasks")
   let _ = m.dispatch(AppAction::SelectTask(Some("t-smoke")))
-  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, Some("t-smoke")), "a task beside the board")
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Inbox, None, Some("t-smoke")), "a task beside the board")
   let fx = m.dispatch(AppAction::Key(key("Comma", mods="cmd"), 300.0, false))
   debug_assert(fx.length() == 0 && m.settings.get() == Some(SettingsTab::General), "⌘, opens Settings on General")
-  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, Some("t-smoke")), "over the route, which stays")
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Inbox, None, Some("t-smoke")), "over the route, which stays")
   let _ = m.dispatch(AppAction::Key(key("Escape"), 400.0, false))
   debug_assert(m.settings.get() == None, "Escape closes Settings first")
   let _ = m.dispatch(AppAction::Key(key("Escape"), 500.0, false))
-  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, None), "then the open task")
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Inbox, None, None), "then the open task")
   let _ = m.dispatch(AppAction::Back)
-  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, Some("t-smoke")), "back")
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Inbox, None, Some("t-smoke")), "back")
   let _ = m.dispatch(AppAction::Back)
   let _ = m.dispatch(AppAction::Back)
   debug_assert(m.route.get() == Route::Home && !m.can_back(), "back to Home, nothing further")
   let _ = m.dispatch(AppAction::Forward)
-  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, None) && m.can_forward(), "forward")
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Inbox, None, None) && m.can_forward(), "forward")
   let search = m.dispatch(AppAction::Key(key("KeyK", mods="cmd"), 600.0, false))
   debug_assert(search == [Effect::OpenSearch], "⌘K asks the host for the search")
   let _ = m.dispatch(AppAction::Key(key("KeyB", mods="cmd"), 700.0, false))
@@ -213,7 +213,9 @@ test "inbox: rows newest first in day groups, compact times, M and K step and ma
   let m = AppModel::new(route=Route::Place(Nav::Inbox))
   debug_assert(m.unread("t-smoke"), "the review starts unread")
   let _ = m.dispatch(AppAction::Key(key("KeyM"), 0.0, false))
-  debug_assert(m.route.get() == Route::InboxOpen("t-smoke") && !m.unread("t-smoke"), "M opens the first and reads it")
+  debug_assert(m.route.get() == Route::Place(Nav::Inbox) && m.unread("t-smoke"), "M with nothing open does nothing")
+  let _ = m.dispatch(AppAction::InboxStep(1))
+  debug_assert(m.route.get() == Route::InboxOpen("t-smoke") && !m.unread("t-smoke"), "the list's ArrowDown opens the first and reads it")
   let _ = m.dispatch(AppAction::Key(key("KeyM"), 10.0, false))
   debug_assert(m.route.get() == Route::InboxOpen("t-q4") && inbox_position(rows, "t-q4") == (2, 3), "M steps on: 2 / 3")
   let _ = m.dispatch(AppAction::Key(key("KeyK"), 20.0, false))
@@ -467,21 +469,21 @@ test "new task: ⌘N opens the panel, Create asks once under its key, a refusal 
 
 test "deep link LinkTask preserves workspace and group across same-workspace, cross-workspace, and cold sign-in" {
   let ws_list = [
-    WorkspaceRef::{ id: "ws-personal", name: "Personal" },
-    WorkspaceRef::{ id: "ws-team", name: "Acme Team" },
+    WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "" },
+    WorkspaceRef::{ id: "ws-team", name: "Acme Team", kind: "standard", org_name: "", icon_hash: "" },
   ]
   // 1) Same workspace opens route and emits OpenTaskIn(group, task) immediately
   let m = AppModel::new()
   let _ = m.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-personal")))
   let fx1 = m.dispatch(AppAction::OpenLink(AppLink::LinkTask("ws-personal", "g-deep", "t-deep")))
-  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, Some("t-deep")), "same-ws route opened")
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Inbox, None, Some("t-deep")), "same-ws route opened")
   debug_assert(fx1 == [Effect::More(MoreCmd::OpenTaskIn("g-deep", "t-deep"))], "same-ws emits OpenTaskIn")
   // 2) Cross-workspace switches workspace first, then opens route + OpenTaskIn once WorkspacesLoaded matches
   let fx2 = m.dispatch(AppAction::OpenLink(AppLink::LinkTask("ws-team", "g-team", "t-team")))
   debug_assert(fx2 == [Effect::Surface(SurfaceFx::SelectWorkspace("ws-team"))], "cross-ws requests SelectWorkspace")
-  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, Some("t-deep")), "cross-ws waits for workspace switch before navigating")
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Inbox, None, Some("t-deep")), "cross-ws waits for workspace switch before navigating")
   let fx3 = m.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-team")))
-  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, Some("t-team")), "arriving on target workspace opens task route")
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Inbox, None, Some("t-team")), "arriving on target workspace opens task route")
   debug_assert(fx3 == [Effect::More(MoreCmd::OpenTaskIn("g-team", "t-team"))], "arriving on target workspace emits OpenTaskIn")
   // 3) Cold sign-in before WorkspacesLoaded: does not emit premature OpenTaskIn; switches once workspaces arrive
   let cold = AppModel::new(route=Route::Login)

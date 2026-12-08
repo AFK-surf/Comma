@@ -1,0 +1,80 @@
+// The question card's Other words after the card moved the keyboard itself (the arrows between the choices and Other):
+// a press on them has the system's typing at once. Windows' host drops what is typed while it is off.
+// A press on the card's blank room or on a choice lets go of them, as a press beside an <input> does in the browser.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+test "Question card: a press on the Other words takes what is typed, after the arrows or another press took the keyboard away" {
+  let card = screenshots_question(false)
+  let (m, _fx, t) = question_page(card)
+  t.click(view::Role::TextField, label="Other")
+  debug_assert(t.ime().0, "the system's typing is on at the press")
+  // (↑ at the start of the Other words: the card gives the keyboard to the choice above)
+  t.key(ui::key_code_up)
+  debug_assert(!t.ime().0, "a choice takes no typing")
+  t.click(view::Role::TextField, label="Other")
+  debug_assert(t.ime().0, "on again at the press")
+  t.type_text("One")
+  t.click(view::Role::Button, label="Not now")
+  // (long enough not to be a double press, which selects a word)
+  t.run_shown(1000.0)
+  t.click(view::Role::TextField, label="Other")
+  debug_assert(t.ime().0, "and after a press elsewhere")
+  t.type_text(" two")
+  t.run_shown(150.0)
+  let s = m.card_state(card)
+  debug_assert(s.other_on && s.other == "One two", "all of it in the Other words: " + s.other)
+  t.dispose()
+}
+
+// (no field has the keyboard: what is typed goes nowhere, and the Other row's gray ring is gone)
+fn other_let_go(t : ui::Tester) -> Bool {
+  let in_other = match t.focused() {
+    Some(s) => s.role == view::Role::TextField
+    None => false
+  }
+  !t.ime().0 && !in_other
+}
+
+test "Question card: a press on the card's blank room lets go of the Other words; a press on them takes the keyboard again" {
+  let card = screenshots_question(false)
+  let (m, _fx, t) = question_page(card)
+  t.click(view::Role::TextField, label="Other")
+  t.type_text("One")
+  // (the card's own room beside its foot: nothing there takes the press)
+  let (x, y, _w, h) = t.get(view::Role::Group, label="Want me to pull up the screenshots?").rect
+  t.tap(x + 8.0, y + h - 8.0)
+  debug_assert(other_let_go(t), "a press on the card's blank room lets go of the Other words")
+  t.type_text("ghost")
+  t.run_shown(1000.0)
+  debug_assert(m.card_state(card).other == "One", "nothing typed after it reaches the Other words: " + m.card_state(card).other)
+  t.click(view::Role::TextField, label="Other")
+  debug_assert(t.ime().0, "the Other words take the keyboard again at a press")
+  t.type_text(" two")
+  t.run_shown(150.0)
+  let s = m.card_state(card)
+  debug_assert(s.other_on && s.other == "One two", "typing goes on in the Other words: " + s.other)
+  t.dispose()
+}
+
+test "Question card: a press on a choice lets go of the Other words, as a press on a <button> does" {
+  let card = screenshots_question(false)
+  let (m, _fx, t) = question_page(card)
+  t.click(view::Role::TextField, label="Other")
+  t.type_text("One")
+  t.click(view::Role::Button, label="Not now")
+  debug_assert(other_let_go(t), "a press on a choice lets go of the Other words")
+  t.type_text("ghost")
+  t.run_shown(1000.0)
+  let s = m.card_state(card)
+  debug_assert(s.pick == "later" && s.other == "One", "the choice picked, the Other words kept as they were: " + s.pick + " / " + s.other)
+  t.click(view::Role::TextField, label="Other")
+  debug_assert(t.ime().0, "the Other words take the keyboard again at a press")
+  t.type_text(" two")
+  t.run_shown(150.0)
+  let s2 = m.card_state(card)
+  debug_assert(s2.other_on && s2.other == "One two", "typing goes on in the Other words: " + s2.other)
+  t.dispose()
+}

@@ -1,9 +1,9 @@
 // What the desktop keeps and does on this device beside the core, its file system and programs on a thread of its own
 // (the desk worker: `desk_step`), never the render thread:
 //
-// - This device's desktop preferences (`desktop-prefs.json`: keep the computer awake while Tasks run) and the
-//   browser's site permissions (`site-permissions.json`, comma_host's `SitePermissions`), read at start, written as
-//   they change.
+// - This device's desktop preferences (`desktop-prefs.json`: keep the computer awake while Tasks run, the menu bar's or
+//   tray's icon) and the browser's site permissions (`site-permissions.json`, comma_host's `SitePermissions`), read at
+//   start, written as they change.
 // - Keeping the computer awake (`hostapi::keep_awake`, the Electron app's `lid-sleep-guard.ts` in what this host
 //   gives: the system's sleep assertion while the app runs) while a recording runs, or, where the person turned it on
 //   from the menu bar, while a Task is in progress; let go as soon as neither holds, and on quit.
@@ -45,6 +45,8 @@ pub enum DeskCmd {
   Browse(String, String)
   // (the helper's program, its arguments, the method, the params' JSON)
   Rpc(String, ImmArray[String], String, String)
+  // (a sound file, played by the system's player and left to it: nothing waits for it to end)
+  Play(String)
 }
 
 ///|
@@ -55,7 +57,7 @@ pub enum DeskEv {
   Saved(String, Bool)
   // (how many it removed, those it could not)
   ResetDone(Int, ImmArray[String])
-  // (each helper's state's JSON, Synchronicity's daemon's)
+  // (each helper's state's JSON (`helper_json`'s), Synchronicity's daemon's: codes, no words)
   Probed(String, String)
   // (the receivers' JSON, or why it could not look)
   Browsed(Bool, String)
@@ -87,7 +89,8 @@ pub fn remove_tree(w : World, path : String, failed : Array[String]) -> Int {
 }
 
 ///|
-/// The desk worker's step (its own thread, with a `World`).
+/// The desk worker's step (its own thread, with a `World`). What it says is codes and what programs printed, never the
+/// app's words: those read the render thread's signals (`comma_app::locale`), so `DeskHost::heard` makes them there.
 pub fn desk_step(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit) -> Unit {
   match cmd {
     DeskCmd::Load(dir) => {
@@ -139,7 +142,7 @@ pub fn desk_step(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit) -> Unit {
               SynchStatus::SynchUnavailable(t) => comma_protocol::jobj([("status", comma_protocol::jstr("unavailable")), ("said", comma_protocol::jstr(t))])
             })
           }
-          (Helper::Synch, HelperState::Missing(why, guide)) => synch = comma_protocol::encode(comma_protocol::jobj([("status", comma_protocol::jstr("unavailable")), ("said", comma_protocol::jstr(why)), ("guide", comma_protocol::jstr(guide))]))
+          (Helper::Synch, HelperState::Missing(issue)) => synch = comma_protocol::encode(comma_protocol::jobj([("status", comma_protocol::jstr("unavailable")), ("reason", comma_protocol::jstr(issue.code()))]))
           _ => ()
         }
       }
@@ -160,6 +163,10 @@ pub fn desk_step(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit) -> Unit {
       }
       Err(e) => emit(DeskEv::Browsed(false, e))
     }
+    DeskCmd::Play(file) =>
+      if file != "" && fs_exists(w, file) {
+        let _ = proc_exec_capture(w, play_command(desktop_os(), file))
+      }
     DeskCmd::Rpc(program, args, method, params) => {
       let p = match json::parse(params) {
         Ok(v) => v
@@ -187,23 +194,25 @@ fn parent_of_path(p : String) -> String {
 pub struct DeskPrefs {
   // Keep the computer awake while a Task is in progress.
   pub awake_while_working : Bool
+  // Comma's icon in the menu bar (macOS) or the system tray (Windows, Linux): app-preferences.ts `showInMenuBar`.
+  pub in_menu_bar : Bool
 }
 
 ///|
 pub fn default_desk_prefs() -> DeskPrefs {
-  DeskPrefs::{ awake_while_working: false }
+  DeskPrefs::{ awake_while_working: false, in_menu_bar: true }
 }
 
 ///|
 pub fn DeskPrefs::to_json(self : DeskPrefs) -> String {
-  comma_protocol::encode(comma_protocol::jobj([("awakeWhileWorking", json::Json::Bool(self.awake_while_working))]))
+  comma_protocol::encode(comma_protocol::jobj([("awakeWhileWorking", json::Json::Bool(self.awake_while_working)), ("showInMenuBar", json::Json::Bool(self.in_menu_bar))]))
 }
 
 ///|
 /// The preferences read from `text` (to_json's); what is missing or not readable is the default.
 pub fn desk_prefs_of(text : String) -> DeskPrefs {
   match json::parse(text) {
-    Ok(v) => DeskPrefs::{ awake_while_working: v.get_bool("awakeWhileWorking").unwrap_or(false) }
+    Ok(v) => DeskPrefs::{ awake_while_working: v.get_bool("awakeWhileWorking").unwrap_or(false), in_menu_bar: v.get_bool("showInMenuBar").unwrap_or(true) }
     Err(_) => default_desk_prefs()
   }
 }
@@ -286,8 +295,9 @@ pub struct DeskHost {
 
 ///|
 /// The desk for `bridge`, its files in `dir`, its worker `worker` (its loop `desk_step`); `wipe` lets the cache go
-/// (comma_host `NetApp::wipe_store`; nothing for the demo).
-pub fn DeskHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[DeskCmd, DeskEv], dir : String, book : comma_host::WindowBook, wipe~ : () -> Unit = fn() { () }, audio? : AudioHost, awake? : AwakeGuard) -> DeskHost {
+/// (comma_host `NetApp::wipe_store`; nothing for the demo); `prefs` as read before the window, till the worker reads
+/// them.
+pub fn DeskHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[DeskCmd, DeskEv], dir : String, book : comma_host::WindowBook, wipe~ : () -> Unit = fn() { () }, audio? : AudioHost, awake? : AwakeGuard, prefs~ : DeskPrefs = default_desk_prefs()) -> DeskHost {
   let d = DeskHost::{
     bridge,
     worker,
@@ -295,7 +305,7 @@ pub fn DeskHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[DeskCmd,
     book,
     sites: comma_host::SitePermissions::new(),
     awake: match awake { Some(a) => a; None => AwakeGuard::new() },
-    prefs: signals::signal(default_desk_prefs()),
+    prefs: signals::signal(prefs),
     helpers: signals::signal(""),
     synch: signals::signal(""),
     nearby: signals::signal(""),
@@ -372,6 +382,14 @@ pub fn DeskHost::set_awake_while_working(self : DeskHost, on : Bool) -> Unit {
 }
 
 ///|
+/// The menu bar's (tray's) icon shown or not, kept.
+pub fn DeskHost::set_in_menu_bar(self : DeskHost, on : Bool) -> Unit {
+  let p = DeskPrefs::{ ..signals::untracked(fn() { self.prefs.get() }), in_menu_bar: on }
+  self.prefs.set(p)
+  self.save("desktop-prefs.json", p.to_json())
+}
+
+///|
 /// What keeps the computer awake now, given whether a Task is in progress and a recording runs.
 pub fn DeskHost::follow_work(self : DeskHost, tasks_running : Bool, recording : Bool) -> Unit {
   let p = signals::untracked(fn() { self.prefs.get() })
@@ -396,18 +414,50 @@ pub fn DeskHost::reveal_download(self : DeskHost) -> Bool {
 }
 
 ///|
-/// The helpers' JSON (`helper_json`'s array) as the pages' rows: its name, whether it is there, why not.
+/// The helpers' JSON (`helper_json`'s array) as the pages' rows: its name, whether it is there, why not in the app's
+/// language. The render thread's alone (it reads the locale).
 pub fn helper_rows(said : String) -> Array[comma_app_state::HelperRow] {
   let out : Array[comma_app_state::HelperRow] = []
   match json::parse(said) {
     Ok(json::Json::Array(xs)) => {
       for x in xs {
-        out.push(comma_app_state::HelperRow::{ name: x.get_str("helper").unwrap_or(""), found: x.get_str("status").unwrap_or("") == "available", reason: x.get_str("reason").unwrap_or("") })
+        let code = x.get_str("reason").unwrap_or("")
+        let reason = match helper_issue_of(code) {
+          Some(issue) => issue.words()
+          None => code
+        }
+        out.push(comma_app_state::HelperRow::{ name: x.get_str("helper").unwrap_or(""), found: x.get_str("status").unwrap_or("") == "available", reason })
       }
     }
     _ => ()
   }
   out
+}
+
+///|
+/// How `os` plays a sound file (notificationSound.ts's `new Audio(...).play()`), on the desk's thread, never the
+/// window's: afplay on macOS and PulseAudio's paplay (else ALSA's aplay) on Linux, started in the background; on
+/// Windows PowerShell's SoundPlayer, whose sample the desk's thread waits out (a second or two).
+pub fn play_command(os : DesktopOs, file : String) -> Array[String] {
+  match os {
+    DesktopOs::Windows => {
+      // (a PowerShell literal: its quotes doubled)
+      let sb = StringBuilder::new()
+      for i in 0..<file.length() {
+        let ch = file.slice(i, i + 1)
+        sb.write_string(if ch == "'" { "''" } else { ch })
+      }
+      ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", "(New-Object Media.SoundPlayer '" + sb.to_string() + "').PlaySync()"]
+    }
+    DesktopOs::MacOS => ["/bin/sh", "-c", "afplay " + sh_quote(file) + " >/dev/null 2>&1 &"]
+    _ => ["/bin/sh", "-c", "(paplay " + sh_quote(file) + " || aplay -q " + sh_quote(file) + ") >/dev/null 2>&1 &"]
+  }
+}
+
+///|
+/// A sound file played (`play_command`), on the desk's thread.
+pub fn DeskHost::play(self : DeskHost, file : String) -> Unit {
+  let _ = self.worker.send(DeskCmd::Play(file))
 }
 
 ///|
@@ -505,15 +555,24 @@ pub fn take_shared_in(bridge : comma_bridge::Bridge, said : String, file : (Int)
   if files.length() == 0 {
     return 0
   }
-  let m = bridge.model
-  let a = comma_host::admit_files(m.attachments_for(m.thread_now()).length(), files)
-  if a.taken.length() > 0 {
-    bridge.picked(comma_app_state::PickFor::PickAttach, a.taken)
-  }
-  if a.refused.length() > 0 {
-    bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_host::refusal_words(a.refused), "", comma_app_state::NoticeTone::NoticeFailed)))
-  }
+  comma_host::take_files(bridge, files, fn(_any : Bool, refused : Array[comma_host::Refusal]) {
+    if refused.length() > 0 {
+      bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_host::refusal_words(refused), "", comma_app_state::NoticeTone::NoticeFailed)))
+    }
+  })
   files.length()
+}
+
+///|
+/// A request about an area of the PDF `id` (comma_app pdf_pages.pion's reader): sent on the chat open now, the files on its
+/// composer left there.
+pub fn ask_about_pdf(bridge : comma_bridge::Bridge, id : String, a : comma_app::PdfAsk) -> Unit {
+  let m = bridge.model
+  let name = match comma_app_state::find_file(signals::untracked(fn() { m.files.get() }), id) {
+    Some(f) => f.name
+    None => id
+  }
+  bridge.effect(comma_app_state::Effect::SendMessage(m.thread_now(), comma_app::pdf_ask_message(name, a)))
 }
 
 ///|

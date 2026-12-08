@@ -1,0 +1,230 @@
+// The question card's keys (QuestionCard.tsx: a card that comes while the composer has the keyboard, empty, takes it;
+// 1–9 and Enter on its choices, Esc back to the composer, never while the composer is being written in), why a message
+// did not go into a Task together (forwardFailure.ts), and a Task's link in a team workspace (TaskShareButton.tsx: no
+// link read or made) or made in a person's own (copied as it comes).
+
+import "comma_app_state"
+import "signals"
+import "ui"
+import "view"
+
+fn keys_question() -> comma_app_state::Card {
+  comma_app_state::Card::Question("q-keys", "Which report should I send?", [
+    comma_app_state::Choice::{ id: "short", label: "The short one", detail: "", recommended: false },
+    comma_app_state::Choice::{ id: "long", label: "The long one", detail: "", recommended: true },
+    comma_app_state::Choice::{ id: "none", label: "Neither", detail: "", recommended: false },
+  ], comma_app_state::QuestionMeta::{ multi: false, allow_other: true, dismiss: false })
+}
+
+fn keys_msg(card : comma_app_state::Card) -> comma_app_state::Message {
+  comma_app_state::Message::{ id: "m-keys", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown("Two drafts are ready."), comma_app_state::Part::Card(card)] }
+}
+
+fn focused_is(t : ui::Tester, role : view::Role, label : String) -> Bool {
+  match t.focused() {
+    Some(s) => s.role == role && s.label == label
+    None => false
+  }
+}
+
+fn answers_of(fx : Array[comma_app_state::Effect], id : String) -> Array[String] {
+  let out : Array[String] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::AnswerCard(i, pick) => if i == id { out.push(pick) }
+      _ => ()
+    }
+  }
+  out
+}
+
+fn composer_label() -> String {
+  msg("chat_composer_placeholder")
+}
+
+test "Question card keys: a card that comes while the empty composer has the keyboard takes it on its picked choice; Esc gives it back" {
+  let m = comma_app_state::AppModel::new(chat=[], tasks=[])
+  let fx = effects_of(m)
+  let t = page(m, h=1400.0)
+  t.set_a11y(true)
+  t.run_shown(300.0)
+  t.click(view::Role::TextField, label=composer_label())
+  t.run_shown(100.0)
+  debug_assert(focused_is(t, view::Role::TextField, composer_label()), "the composer has the keyboard: " + t.focus_said())
+  let card = keys_question()
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [keys_msg(card)]))
+  t.run_shown(400.0)
+  debug_assert(shows(t, "Which report should I send?"), "the card came")
+  debug_assert(focused_is(t, view::Role::Button, "The long one"), "the card took the keyboard on its recommended choice: " + t.focus_said())
+  // 1 picks the first choice, the keyboard with it; Esc back to the composer; nothing answered
+  t.key(ui::key_of_char('1'))
+  t.run_shown(150.0)
+  debug_assert(m.card_state(card).pick == "short" && focused_is(t, view::Role::Button, "The short one"), "1 picks and moves to the first choice: " + t.focus_said())
+  t.key(ui::key_escape)
+  t.run_shown(150.0)
+  debug_assert(focused_is(t, view::Role::TextField, composer_label()), "Esc: back to the composer: " + t.focus_said())
+  debug_assert(answers_of(fx, "q-keys").length() == 0, "nothing answered")
+  t.dispose()
+}
+
+test "Question card keys: digits and ⌘↵ typed in the composer stay the composer's; Enter on a choice answers with it" {
+  let card = keys_question()
+  let m = comma_app_state::AppModel::new(chat=[keys_msg(card)], tasks=[])
+  let fx = effects_of(m)
+  let t = page(m, h=1400.0)
+  t.set_a11y(true)
+  t.run_shown(300.0)
+  t.click(view::Role::TextField, label=composer_label())
+  t.type_text("3")
+  t.key(ui::key_of_char('3'))
+  t.key(ui::key_enter, mods=ui::mod_cmd)
+  t.run_shown(200.0)
+  debug_assert(m.card_state(card).pick == "long", "the card's pick untouched by the composer's keys")
+  debug_assert(answers_of(fx, "q-keys").length() == 0, "⌘↵ in the composer never answers the card")
+  // on the card: 3 the third choice, then Enter answers with the choice the keyboard is on
+  t.tap_text("The short one")
+  t.run_shown(100.0)
+  t.key(ui::key_of_char('3'))
+  t.run_shown(100.0)
+  debug_assert(m.card_state(card).pick == "none" && focused_is(t, view::Role::Button, "Neither"), "3 the third choice: " + t.focus_said())
+  t.key(ui::key_enter)
+  t.run_shown(300.0)
+  debug_assert(answers_of(fx, "q-keys") == ["none"], "Enter answers once, with it: " + answers_of(fx, "q-keys").length().to_string())
+  debug_assert(shows(t, "Neither") && !shows(t, msg("chat_question_send")), "closed into its receipt")
+  t.dispose()
+}
+
+test "Question card keys: the number after the last choice goes to the Other words; Esc there back to the composer, ↑ at their start to the last choice" {
+  let card = keys_question()
+  let m = comma_app_state::AppModel::new(chat=[keys_msg(card)], tasks=[])
+  let _fx = effects_of(m)
+  let t = page(m, h=1400.0)
+  t.set_a11y(true)
+  t.run_shown(300.0)
+  t.tap_text("The short one")
+  t.run_shown(100.0)
+  t.key(ui::key_of_char('4'))
+  t.run_shown(100.0)
+  debug_assert(focused_is(t, view::Role::TextField, msg("chat_question_other")), "4: the Other words: " + t.focus_said())
+  t.key(ui::key_code_up)
+  t.run_shown(100.0)
+  debug_assert(focused_is(t, view::Role::Button, "Neither") && m.card_state(card).pick == "none", "↑ at their start: the last choice, picked: " + t.focus_said())
+  t.key(ui::key_of_char('4'))
+  t.type_text("Both")
+  t.run_shown(100.0)
+  t.key(ui::key_escape)
+  t.run_shown(150.0)
+  debug_assert(focused_is(t, view::Role::TextField, composer_label()), "Esc from the Other words: the composer: " + t.focus_said())
+  debug_assert(m.card_state(card).other == "Both" && m.card_state(card).answer == comma_app_state::CardAnswer::Open, "the words kept, nothing answered")
+  t.dispose()
+}
+
+test "Send to collaboration: a failed send says why, never the server's code" {
+  debug_assert(forward_failure("failed:task_closed") == msg("collab_forward_failed_closed"), "the Task ended (409 task_closed)")
+  debug_assert(forward_failure("failed:file_too_large") == msg("collab_forward_failed_too_large") && forward_failure("failed:http_413") == msg("collab_forward_failed_too_large"), "too large (413)")
+  debug_assert(forward_failure("failed:forbidden") == msg("collab_forward_failed_forbidden") && forward_failure("failed:http_403") == msg("collab_forward_failed_forbidden"), "forbidden (403)")
+  debug_assert(forward_failure("failed:not_found") == msg("collab_forward_failed_not_found") && forward_failure("failed:http_404") == msg("collab_forward_failed_not_found"), "gone (404)")
+  debug_assert(forward_failure("failed:network") == msg("collab_forward_failed") && forward_failure("failed:collaborations_unavailable") == msg("collab_forward_failed"), "anything else: try again")
+}
+
+test "Send to collaboration: the dialog says a 403's reason and lets another Task be picked" {
+  let (m, fx, t) = task_with([agent_msg("m-fw", "Deploy started.")])
+  open_send_to(m, "m-fw")
+  more_fed(m, comma_app_state::MoreFeed::Targets([
+    comma_app_state::CollabTarget::{ group: "g2", task: "c1", workspace: "ws2", title: "Launch room", people: ["Kai"], members: 1 },
+    comma_app_state::CollabTarget::{ group: "g3", task: "c2", workspace: "ws2", title: "Review room", people: ["Mia"], members: 1 },
+  ]))
+  t.run_shown(300.0)
+  t.tap_text("Launch room")
+  t.run_shown(200.0)
+  let keys : Array[String] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::Forward(_, _, "m-fw", k)) => keys.push(k)
+      _ => ()
+    }
+  }
+  debug_assert(keys.length() == 1, "sent on once")
+  more_fed(m, comma_app_state::MoreFeed::Change(keys[0], "failed:forbidden"))
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("collab_forward_failed_forbidden")) && !shows(t, "forbidden"), "the reason in words: \{joined(drawn_words(t))}")
+  t.tap_text("Review room")
+  t.run_shown(200.0)
+  let mut again = 0
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::Forward("g3", "c2", "m-fw", _)) => again += 1
+      _ => ()
+    }
+  }
+  debug_assert(again == 1, "another Task picked after the failure")
+  reset_chat_dialogs()
+  t.dispose()
+}
+
+test "Share: a team workspace's Task has no public link to read or create" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[])
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })))
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("task_share_button"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("team_workspace_public_link_unavailable")), "why there is no link: \{joined(drawn_words(t))}")
+  debug_assert(t.query(view::Role::Button, label=msg("task_share_create")) is None, "no Create public link")
+  debug_assert(!asked_more(fx, comma_app_state::MoreCmd::ReadShare("t-smoke", "")), "no link read (GET …/share)")
+  reset_chat_dialogs()
+  t.dispose()
+}
+
+test "Share: in a person's own workspace Create public link copies the new link as it comes" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[])
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("task_share_button"))
+  t.run_shown(300.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::ReadShare("t-smoke", "")), "its link read")
+  debug_assert(!shows(t, msg("team_workspace_public_link_unavailable")), "no team note")
+  more_fed(m, comma_app_state::MoreFeed::Share(comma_app_state::ShareRow::{ task: "t-smoke", file: "", state: comma_app_state::LinkState::LinkNone, busy: false }))
+  t.run_shown(200.0)
+  t.click(view::Role::Button, label=msg("task_share_create"))
+  t.run_shown(100.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::PublishShare("t-smoke", "")), "published")
+  more_fed(m, comma_app_state::MoreFeed::Share(comma_app_state::ShareRow::{ task: "t-smoke", file: "", state: comma_app_state::LinkState::LinkShared("https://share.example.com/t/new", 0, false), busy: false }))
+  t.run_shown(300.0)
+  debug_assert(t.clipboard() == "https://share.example.com/t/new", "the new link on the clipboard: " + t.clipboard())
+  debug_assert(t.query(view::Role::Button, label=msg("task_share_copied")) is Some(_), "Copy link says Link copied")
+  // a link read later (no Create pressed) is never copied by itself
+  ui::clipboard_set("")
+  more_fed(m, comma_app_state::MoreFeed::Share(comma_app_state::ShareRow::{ task: "t-smoke", file: "", state: comma_app_state::LinkState::LinkShared("https://share.example.com/t/reset", 0, false), busy: false }))
+  t.run_shown(300.0)
+  debug_assert(t.clipboard() == "", "nothing copied without Create")
+  debug_assert(t.query(view::Role::Button, label=msg("task_share_copy")) is Some(_), "a reset link offers Copy link again")
+  reset_chat_dialogs()
+  t.dispose()
+}
+
+test "Question card keys: ↓ and ↑ move one pick between the choices and on into the Other words" {
+  let card = keys_question()
+  let m = comma_app_state::AppModel::new(chat=[keys_msg(card)], tasks=[])
+  let fx = effects_of(m)
+  let t = page(m, h=1400.0)
+  t.set_a11y(true)
+  t.run_shown(300.0)
+  t.tap_text("The short one")
+  t.run_shown(100.0)
+  t.key(ui::key_code_down)
+  t.run_shown(100.0)
+  debug_assert(m.card_state(card).pick == "long" && focused_is(t, view::Role::Button, "The long one"), "↓: the next choice, picked: " + t.focus_said())
+  t.key(ui::key_code_down)
+  t.key(ui::key_code_down)
+  t.run_shown(100.0)
+  debug_assert(focused_is(t, view::Role::TextField, msg("chat_question_other")) && m.card_state(card).other_on, "↓ past the last: the Other words, chosen: " + t.focus_said())
+  t.key(ui::key_code_up)
+  t.key(ui::key_code_up)
+  t.run_shown(100.0)
+  debug_assert(m.card_state(card).pick == "long" && !m.card_state(card).other_on && focused_is(t, view::Role::Button, "The long one"), "↑ back up: " + t.focus_said())
+  debug_assert(answers_of(fx, "q-keys").length() == 0, "nothing answered")
+  t.dispose()
+}

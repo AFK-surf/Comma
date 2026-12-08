@@ -39,6 +39,29 @@ fn ux_assert_hover_visible(t : ui::Tester, rect : (Double, Double, Double, Doubl
   debug_assert(changed, "hover on `\{name}` at (\{x + w * 0.5}, \{y + h * 0.5}) must change rendered fill/ink/alpha")
 }
 
+fn ux_r(r : (Double, Double, Double, Double)) -> String {
+  "(\{r.0}, \{r.1}, \{r.2}, \{r.3})"
+}
+
+// (the reply lines a test saw, read where their layer is drawn now)
+struct UxLines {
+  lines : Map[String, (view::View, Double, Double, Double, Double)]
+}
+
+fn UxLines::get(self : UxLines, mid : String) -> Option[(Double, Double, Double, Double)] {
+  match self.lines.get(mid) {
+    Some((layer, x0, y0, x1, y1)) => {
+      let (ox, oy, _, _) = layer.rect()
+      Some((ox + x0, oy + y0, ox + x1, oy + y1))
+    }
+    None => None
+  }
+}
+
+fn UxLines::clear(self : UxLines) -> Unit {
+  self.lines.clear()
+}
+
 fn ux_word_rect(t : ui::Tester, needle : String) -> Option[(Double, Double, Double, Double)] {
   for d in t.drawn() {
     if d.words.contains(needle) && d.alpha > 0.5 && d.w > 0.0 && d.h > 0.0 {
@@ -59,36 +82,58 @@ test "UX Gate 1: compact composer leaves visible padding between + button and te
   t.dispose()
 }
 
-test "UX Gate 2: reply connector lines align to bubble left+13 in Home (!sender) and avatar/user-bubble center in Task (sender)" {
-  let captured : Map[String, (Double, Double, Double, Double)] = Map::new()
-  reply_line_probe[0] = Some(fn(mid : String, x0 : Double, y0 : Double, x1 : Double, y1 : Double) {
-    captured.set(mid, (x0, y0, x1, y1))
+test "UX Gate 2: reply lines meet cards and bubbles at left+13 beside Home's Router and faces or the person's bubble in a Task" {
+  // (each line's ends where its layer is drawn now)
+  let lines : Map[String, (view::View, Double, Double, Double, Double)] = Map::new()
+  reply_line_probe[0] = Some(fn(mid : String, layer : view::View, x0 : Double, y0 : Double, x1 : Double, y1 : Double) {
+    lines.set(mid, (layer, x0, y0, x1, y1))
   })
-  // 2a. Home (!sender): assistant bubbles have no gutter avatar, so connector X must anchor at bubble.left + 13
-  // (MessageReplyLines.tsx:101) — never floating in the empty left avatar gutter.
+  let captured = UxLines::{ lines, }
+  // 2a. Home (!sender), as the floating Router chat shows it: an agent's card, the person's reply to it, the Router's
+  // answer to that reply. The answer continues the line from the card (the reply's own hook gives way to it:
+  // messageRelationships.ts), straight down at the card's and the bubble's text inset, from the first frame on.
+  let card = comma_app_state::Card::Request("req-slack", "Send reply on Slack #hippo", "Approve the proposed order", [])
   let msgs_home = [
-    comma_app_state::Message::{ id: "u1", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("First question")] },
-    comma_app_state::Message::{ id: "a1", from: "Comma", at_ms: comma_app_state::fixture_now_ms + 1000L, parts: [comma_app_state::Part::Markdown("First answer from Comma.")] },
-    comma_app_state::Message::{ id: "a2", from: "Comma", at_ms: comma_app_state::fixture_now_ms + 2000L, parts: [comma_app_state::Part::Markdown("Follow-up reply from Comma.")] },
-    comma_app_state::Message::{ id: "u2", from: "", at_ms: comma_app_state::fixture_now_ms + 3000L, parts: [comma_app_state::Part::Said("User reply to follow-up")] },
+    comma_app_state::Message::{ id: "u1", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("Remind me about hippo")] },
+    comma_app_state::Message::{ id: "a1", from: "Comma", at_ms: comma_app_state::fixture_now_ms + 1000L, parts: [comma_app_state::Part::Card(card)] },
+    comma_app_state::Message::{ id: "u2", from: "", at_ms: comma_app_state::fixture_now_ms + 2000L, parts: [comma_app_state::Part::Said("This was handed over")] },
+    comma_app_state::Message::{ id: "a2", from: "Comma", at_ms: comma_app_state::fixture_now_ms + 3000L, parts: [comma_app_state::Part::Markdown("Understood, I will close it.")] },
+    comma_app_state::Message::{ id: "a3", from: "Comma", at_ms: comma_app_state::fixture_now_ms + 4000L, parts: [comma_app_state::Part::Markdown("Anything else on hippo?")] },
+    comma_app_state::Message::{ id: "u3", from: "", at_ms: comma_app_state::fixture_now_ms + 5000L, parts: [comma_app_state::Part::Said("No, thanks")] },
+    comma_app_state::Message::{ id: "a4", from: "Comma", at_ms: comma_app_state::fixture_now_ms + 6000L, parts: [comma_app_state::Part::Markdown("Back to the Slack reply once more.")] },
   ]
   let links_home = [
-    comma_app_state::ReplyLink::{ message: "a2", reply_to: "a1", thread_root: "a1" },
-    comma_app_state::ReplyLink::{ message: "u2", reply_to: "a2", thread_root: "a1" },
+    comma_app_state::ReplyLink::{ message: "u2", reply_to: "a1", thread_root: "a1" },
+    comma_app_state::ReplyLink::{ message: "a2", reply_to: "u2", thread_root: "a1" },
+    comma_app_state::ReplyLink::{ message: "u3", reply_to: "a3", thread_root: "a3" },
+    comma_app_state::ReplyLink::{ message: "a4", reply_to: "a2", thread_root: "a1" },
   ]
   let m_home = comma_app_state::AppModel::new(chat=msgs_home)
   m_home.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies(links_home))))
-  let t_home = page(m_home)
+  let t_home = page(m_home, h=1200.0)
   t_home.run_shown(300.0)
-  let r_a1 = match ux_word_rect(t_home, "First answer from Comma.") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
-  let r_a2 = match ux_word_rect(t_home, "Follow-up reply from Comma.") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
-  let r_u2 = match ux_word_rect(t_home, "User reply to follow-up") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
-  let ep_a2 = match captured.get("a2") { Some(e) => e; None => { debug_assert(false, "Home a2->a1 line drawn"); (0.0, 0.0, 0.0, 0.0) } }
-  let ep_u2 = match captured.get("u2") { Some(e) => e; None => { debug_assert(false, "Home u2->a2 line drawn"); (0.0, 0.0, 0.0, 0.0) } }
-  // Assistant bubble has horizontal padding ~13px, so `bubble.left + 13` aligns with the drawn text's left X (±4px).
-  debug_assert((ep_a2.0 - r_a1.0).abs() <= 4.0 && (ep_a2.2 - r_a2.0).abs() <= 4.0, "Home (!sender) a2->a1 X anchors at bubble.left+13 (line_x=\{ep_a2.0}, text_x=\{r_a1.0})")
-  debug_assert(ep_a2.1 > r_a1.1 + r_a1.3 && ep_a2.3 < r_a2.1, "Home a2->a1 vertical span sits between a1 bottom and a2 top")
-  debug_assert((ep_u2.0 - r_a2.0).abs() <= 4.0 && (ep_u2.3 - (r_u2.1 + r_u2.3 * 0.5)).abs() <= 4.0, "Home u2->a2 drops from a2 bubble.left+13 to u2 bubble vertical center (end_y=\{ep_u2.3}, u2_cy=\{r_u2.1 + r_u2.3 * 0.5})")
+  let r_title = match ux_word_rect(t_home, "Send reply on Slack #hippo") { Some(r) => r; None => { debug_assert(false, "the card drawn"); (0.0, 0.0, 0.0, 0.0) } }
+  // (the card as it is read out: `.comma-agent-card`, its group named by its title)
+  let r_card = t_home.get(view::Role::Group, label="Send reply on Slack #hippo").rect
+  let r_u2 = match ux_word_rect(t_home, "This was handed over") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
+  let r_a2 = match ux_word_rect(t_home, "Understood, I will close it.") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
+  let r_a3 = match ux_word_rect(t_home, "Anything else on hippo?") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
+  let r_u3 = match ux_word_rect(t_home, "No, thanks") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
+  let r_a4 = match ux_word_rect(t_home, "Back to the Slack reply once more.") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
+  debug_assert(r_card.2 > 0.0 && r_card.1 <= r_title.1, "the card round its title \{ux_r(r_title)}")
+  debug_assert(captured.get("u2") is None, "the person's hook gives way to the Router's answer")
+  let ep_a2 = match captured.get("a2") { Some(e) => e; None => { debug_assert(false, "Home a2 line from the card drawn on the first frame"); (0.0, 0.0, 0.0, 0.0) } }
+  debug_assert((ep_a2.0 - (r_card.0 + 13.0)).abs() <= 1.0 && (ep_a2.1 - (r_card.1 + r_card.3 + 8.0)).abs() <= 1.0, "a2's line leaves 8 under the card at its left + 13: \{ux_r(ep_a2)} card \{ux_r(r_card)} a2 \{ux_r(r_a2)} u2 \{ux_r(r_u2)}")
+  debug_assert((ep_a2.2 - ep_a2.0).abs() <= 2.0 && (ep_a2.2 - r_a2.0).abs() <= 4.0, "straight down to a2's bubble at its text inset: \{ux_r(ep_a2)} a2 text \{ux_r(r_a2)}")
+  debug_assert(ep_a2.3 > r_u2.1 + r_u2.3 && ep_a2.3 < r_a2.1, "it ends over a2's bubble, past the person's bubble: \{ux_r(ep_a2)} u2 \{ux_r(r_u2)} a2 \{ux_r(r_a2)}")
+  debug_assert(ep_a2.0 < r_u2.0, "it runs in the agents' column, left of the person's bubble")
+  // (the person's reply alone: a hook from under what it answers, turning into its bubble at its middle)
+  let ep_u3 = match captured.get("u3") { Some(e) => e; None => { debug_assert(false, "Home u3 hook drawn"); (0.0, 0.0, 0.0, 0.0) } }
+  debug_assert((ep_u3.0 - r_a3.0).abs() <= 4.0 && (ep_u3.3 - (r_u3.1 + r_u3.3 * 0.5)).abs() <= 4.0, "u3's hook drops from a3 at its text inset to u3's middle: \{ux_r(ep_u3)} a3 \{ux_r(r_a3)} u3 \{ux_r(r_u3)}")
+  // (a reply whose line would pass an agent's bubble beside the hidden Router: a preview, its line from the preview down)
+  let ep_a4 = match captured.get("a4") { Some(e) => e; None => { debug_assert(false, "Home a4 preview line drawn"); (0.0, 0.0, 0.0, 0.0) } }
+  debug_assert(ep_a4.1 > r_u3.1 + r_u3.3 && ep_a4.3 < r_a4.1 && ep_a4.1 < ep_a4.3, "a4's line runs from its preview down to its bubble: \{ux_r(ep_a4)} a4 \{ux_r(r_a4)}")
+  debug_assert((ep_a4.0 - ep_a4.2).abs() <= 2.0 && (ep_a4.2 - r_a4.0).abs() <= 4.0, "straight, at a4's text inset: \{ux_r(ep_a4)} a4 \{ux_r(r_a4)}")
   t_home.dispose()
   captured.clear()
 
@@ -130,6 +175,69 @@ test "UX Gate 2: reply connector lines align to bubble left+13 in Home (!sender)
   t_task.dispose()
 }
 
+// (the reply lines of one page, read where their layer is drawn: the probe set while it is made and let go after)
+fn ux_lines_of(m : comma_app_state::AppModel, h~ : Double = 1200.0) -> (ui::Tester, UxLines) {
+  let lines : Map[String, (view::View, Double, Double, Double, Double)] = Map::new()
+  reply_line_probe[0] = Some(fn(mid : String, layer : view::View, x0 : Double, y0 : Double, x1 : Double, y1 : Double) {
+    lines.set(mid, (layer, x0, y0, x1, y1))
+  })
+  let t = page(m, h~)
+  t.run_shown(300.0)
+  (t, UxLines::{ lines, })
+}
+
+test "UX Gate 2c: in a Task together an agent's reply to another person's message drops straight from that person's face" {
+  let msgs = [
+    comma_app_state::Message::{ id: "pm1", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("Can someone check the staging build?")] },
+    comma_app_state::Message::{ id: "pa1", from: "Worker", at_ms: comma_app_state::fixture_now_ms + 1000L, parts: [comma_app_state::Part::Markdown("Checked: the staging build is green.")] },
+  ]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", msgs)])
+  let fed = fn(f : comma_app_state::MoreFeed) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f))) }
+  fed(comma_app_state::MoreFeed::ChatSenders([
+    comma_app_state::ChatSender::{ message: "pm1", role: "member", actor: "u-kai", participant: "", name: "", platform: false, root: "pm1" },
+    comma_app_state::ChatSender::{ message: "pa1", role: "worker", actor: "ag-w", participant: "", name: "", platform: false, root: "pm1" },
+  ]))
+  fed(comma_app_state::MoreFeed::ChatReplies([comma_app_state::ReplyLink::{ message: "pa1", reply_to: "pm1", thread_root: "pm1" }]))
+  let (t, lines) = ux_lines_of(m)
+  reply_line_probe[0] = None
+  let r_pm1 = match ux_word_rect(t, "Can someone check the staging build?") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
+  let r_pa1 = match ux_word_rect(t, "Checked: the staging build is green.") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
+  let ep = match lines.get("pa1") { Some(e) => e; None => { debug_assert(false, "pa1's line drawn"); (0.0, 0.0, 0.0, 0.0) } }
+  // (face to face down the gutter: one straight stem, never a hook toward the other person's bubble)
+  debug_assert((ep.0 - ep.2).abs() <= 1.0 && ep.0 < r_pm1.0 - 16.0 && ep.0 < r_pa1.0 - 16.0, "a straight stem in the avatar gutter: \{ux_r(ep)} pm1 \{ux_r(r_pm1)} pa1 \{ux_r(r_pa1)}")
+  debug_assert(ep.1 > r_pm1.1 + r_pm1.3 && ep.1 < r_pm1.1 + r_pm1.3 + 24.0 && ep.3 < r_pa1.1 + r_pa1.3, "from under the person's face down to the reply's: \{ux_r(ep)} pm1 \{ux_r(r_pm1)} pa1 \{ux_r(r_pa1)}")
+  t.dispose()
+}
+
+test "UX Gate 2d: beside Home's Router a code block is what a reply line meets, under it and as a preview's reply" {
+  let msgs = [
+    comma_app_state::Message::{ id: "cu0", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("How do I ship it?")] },
+    comma_app_state::Message::{ id: "ca1", from: "Comma", at_ms: comma_app_state::fixture_now_ms + 1000L, parts: [comma_app_state::Part::Markdown("Run this:\n\n```bash\nmake ship-staging\n```")] },
+    comma_app_state::Message::{ id: "cu1", from: "", at_ms: comma_app_state::fixture_now_ms + 2000L, parts: [comma_app_state::Part::Said("Done, it shipped")] },
+    comma_app_state::Message::{ id: "ca2", from: "Comma", at_ms: comma_app_state::fixture_now_ms + 3000L, parts: [comma_app_state::Part::Markdown("Anything else today?")] },
+    comma_app_state::Message::{ id: "ca3", from: "Comma", at_ms: comma_app_state::fixture_now_ms + 4000L, parts: [comma_app_state::Part::Markdown("```bash\nmake verify-staging\n```")] },
+  ]
+  let links = [
+    comma_app_state::ReplyLink::{ message: "cu1", reply_to: "ca1", thread_root: "ca1" },
+    comma_app_state::ReplyLink::{ message: "ca3", reply_to: "cu0", thread_root: "cu0" },
+  ]
+  let m = comma_app_state::AppModel::new(chat=msgs)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies(links))))
+  let (t, lines) = ux_lines_of(m)
+  reply_line_probe[0] = None
+  let r_code = match ux_word_rect(t, "make ship-staging") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
+  let r_cu1 = match ux_word_rect(t, "Done, it shipped") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
+  let r_ca2 = match ux_word_rect(t, "Anything else today?") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
+  let r_code3 = match ux_word_rect(t, "make verify-staging") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
+  // (the person's reply to a message ending in a code block: its hook leaves from under the code block, not across it)
+  let hook = match lines.get("cu1") { Some(e) => e; None => { debug_assert(false, "cu1's hook drawn"); (0.0, 0.0, 0.0, 0.0) } }
+  debug_assert(hook.1 > r_code.1 + r_code.3 && (hook.3 - (r_cu1.1 + r_cu1.3 * 0.5)).abs() <= 4.0, "the hook starts under the code block and turns into cu1's middle: \{ux_r(hook)} code \{ux_r(r_code)} cu1 \{ux_r(r_cu1)}")
+  // (a reply that is a code block alone, shown as a preview past ca2: its line from the preview down to the block)
+  let pv = match lines.get("ca3") { Some(e) => e; None => { debug_assert(false, "ca3's preview line drawn"); (0.0, 0.0, 0.0, 0.0) } }
+  debug_assert(pv.1 > r_ca2.1 + r_ca2.3 && pv.1 < pv.3 && pv.3 < r_code3.1 && (pv.0 - pv.2).abs() <= 2.0, "from the preview straight down to the code block: \{ux_r(pv)} ca2 \{ux_r(r_ca2)} code \{ux_r(r_code3)}")
+  t.dispose()
+}
+
 test "UX Gate 3: all right sidebars (Chat, Drive, Apps, Home deck) drag-resize and clamp dynamically on narrow viewports" {
   // 3a. Chat Sidebar resize + anchor stability + narrow-viewport dynamic clamping
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
@@ -163,7 +271,7 @@ test "UX Gate 3: all right sidebars (Chat, Drive, Apps, Home deck) drag-resize a
   // Old: Home deck was fixed width; New: this test drags the deck splitter by 90px across live layout frames.
   ui::sizes_across_known([("", 16)])
   th.run_shown(300.0)
-  let deck_sa = th.get(view::Role::ScrollArea, label=en_zh("To decide", "待拍板"))
+  let deck_sa = th.get(view::Role::ScrollArea, label=en_zh("Decisions", "待拍板"))
   let dw0 = deck_sa.rect.2
   // Positive-coordinate 16px splitter occupies the `space_xl` (16px) left gutter directly left of `deck_sa`.
   let dx = deck_sa.rect.0 - comma_tokens::space_md
@@ -173,7 +281,7 @@ test "UX Gate 3: all right sidebars (Chat, Drive, Apps, Home deck) drag-resize a
   debug_assert(th.cursor() == view::Cursor::ResizeX, "Home deck leading gutter shows ResizeX cursor")
   th.drag(dx, dy, dx - 90.0, dy)
   th.run_shown(150.0)
-  let dw1 = th.get(view::Role::ScrollArea, label=en_zh("To decide", "待拍板")).rect.2
+  let dw1 = th.get(view::Role::ScrollArea, label=en_zh("Decisions", "待拍板")).rect.2
   debug_assert(dw1 >= dw0 + 60.0, "Home deck drag widened from \{dw0} to \{dw1}")
   let mut saved_deck_pref_count = 0
   for e in fxh {
@@ -261,8 +369,6 @@ test "UX Gate 5: real pointer hover produces visible fill/ink changes across Hom
   t.run_shown(300.0)
   ux_assert_hover_visible(t, t.get(view::Role::Button, label=msg("settings_toggle_right_sidebar")).rect, "WindowBar PanelRightIcon")
   ux_assert_hover_visible(t, t.get(view::Role::Button, label=msg("ui_ai_add_attachment")).rect, "Composer + button")
-  ux_assert_hover_visible(t, t.get(view::Role::Button, label=en_zh("Mark as done", "标记已处理")).rect, "Home Mark as done")
-  ux_assert_hover_visible(t, t.get(view::Role::Button, label=msg("home_review_task_details")).rect, "Home Details")
   // 5b. Settings sidebar rows
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
   t.run_shown(300.0)
@@ -285,6 +391,11 @@ test "UX Gate 5: real pointer hover produces visible fill/ink changes across Hom
   t.run_shown(300.0)
   ux_assert_hover_visible(t, t.get(view::Role::Button, label=msg("plugins_view_all_installed")).rect, "Plugins View all button")
   t.dispose()
+  // (a Task's card: no part of Home's deck, drawn on its own)
+  let tc = task_cards_page(comma_app_state::AppModel::new())
+  ux_assert_hover_visible(tc, tc.get(view::Role::Button, label=en_zh("Mark as done", "标记已处理")).rect, "Task card Mark as done")
+  ux_assert_hover_visible(tc, tc.get(view::Role::Button, label=msg("home_review_task_details")).rect, "Task card Details")
+  tc.dispose()
 }
 
 test "UX Gate 6: Monoid installed plugin detail renders Stations, Skills, Tool Groups, Personal Sources, and hides Uninstall when locked" {
@@ -298,10 +409,12 @@ test "UX Gate 6: Monoid installed plugin detail renders Stations, Skills, Tool G
     category: "plugins_category_integrations",
     status: comma_app_state::PluginStatus::Connected,
     tools: ["station_exec"],
+    mcp_ids: [],
     skills: ["deploy-check"],
     stations: true,
     tool_groups: true,
     locked: true,
+    credential: "",
   }
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Plugins), plugins=[monoid])
   let fx = effects_of(m)
@@ -327,10 +440,12 @@ test "UX Gate 6: Monoid installed plugin detail renders Stations, Skills, Tool G
     tool_groups_error: "",
     tool_groups_busy: false,
     sources: [
-      comma_app_state::PluginSourceRow::{ connection_id: "conn-1", binding_id: "bind-1", toolkit: "monoid", kind: "managed_oauth", state: "needs_reauthorization", missing_scopes: [] },
+      comma_app_state::PluginSourceRow::{ connection_id: "conn-1", binding_id: "bind-1", toolkit: "monoid", kind: "managed_oauth", state: "needs_reauthorization", selected_account_id: "", account_labels: [], candidates: [], mcp_ids: [], missing_scopes: [] },
     ],
     sources_error: "",
     sources_busy: "",
+    confirmation: None,
+    sources_pending: None,
   }))))
   t.run_shown(300.0)
   debug_assert(shows(t, "Lab Alpha") && shows(t, "via gt1") && shows(t, "3 stations") && shows(t, "Backup Lab") && shows(t, "via mac-0") && shows(t, "Offline"), "PluginStations renders connected and offline workspaces: \{joined(drawn_words(t))}")
@@ -341,7 +456,7 @@ test "UX Gate 6: Monoid installed plugin detail renders Stations, Skills, Tool G
   t.run_shown(150.0)
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::SetPluginToolGroup("monoid", "tg-run", false))), "toggling tool group emits SetPluginToolGroup")
   // Click Reconnect -> emits ReauthorizePluginSource
-  t.click(view::Role::Button, label=msg("plugins_reconnect"))
+  t.click(view::Role::Button, label=msg("plugins_reconnect_named", args=[("name", "Monoid")]))
   t.run_shown(150.0)
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ReauthorizePluginSource("monoid", "conn-1", "bind-1"))), "clicking Reconnect emits ReauthorizePluginSource")
   t.dispose()
@@ -364,7 +479,7 @@ test "UX Gate 7: Home To Decide cards with empty report fetch preview eagerly (f
   }
   let m = comma_app_state::AppModel::new(tasks=tasks)
   let fx = effects_of(m)
-  let t = page(m)
+  let t = task_cards_page(m)
   // Old: Home review cards with empty report rendered zero body height; New: preview state transitions from Loading
   // skeleton to Ready Markdown / Empty / Failed body copy, changing card height as previews arrive.
   ui::sizes_steady_known([("", 6)])

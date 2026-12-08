@@ -261,7 +261,7 @@ export const RightSidebarBrowserToolbar = ({
       {...formProps}
       aria-label={formProps["aria-label"] ?? "Browser navigation"}
       className={cx(
-        "comma-right-sidebar-browser-toolbar relative flex h-10 items-center gap-xl border-b-[0.5px] border-primary bg-main-panel-bg px-lg py-sm",
+        "comma-right-sidebar-browser-toolbar relative flex h-10 items-center gap-xl bg-main-panel-bg px-lg py-sm shadow-[inset_0_-0.5px_0_0_var(--color-border-primary)]",
         className
       )}
       data-loading={loading ? "true" : "false"}

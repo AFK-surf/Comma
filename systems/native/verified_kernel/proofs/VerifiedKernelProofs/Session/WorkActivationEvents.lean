@@ -207,7 +207,7 @@ theorem install_activation_events {state session hwm prompt active candidate che
     (call : Command.installActivation state session (.tuple [list [], hwm, prompt, active])
       candidate checkpoint journal = .ok (result, rest)) : ActivationCommandEvents result := by
   unfold Command.installActivation at call
-  iterate 3 obtain ⟨_, _, _, call⟩ := bind_ok call
+  iterate 2 obtain ⟨_, _, _, call⟩ := bind_ok call
   obtain ⟨activation, _, started, call⟩ := bind_ok call
   have safe := activation_start_result started
   split at call

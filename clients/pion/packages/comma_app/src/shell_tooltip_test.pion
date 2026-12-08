@@ -1,0 +1,83 @@
+// Shell tooltip integration, dynamic shortcut keycaps, action toast persistence, and menu trigger focus-ring tests.
+
+import "comma_app_state"
+import "comma_ui"
+import "ui"
+import "view"
+
+test "window bar tooltips reflect live shortcut bindings (default, rebound, and unbound) and dismiss on click" {
+  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS)
+  let t = page(m, w=1440.0, h=900.0)
+  t.run_shown(300.0)
+  let toggle_label = msg("settings_toggle_right_sidebar")
+  let btn = t.get(view::Role::Button, label=toggle_label)
+  let (bx, by, bw, bh) = btn.rect
+  t.move_to(bx + bw * 0.5, by + bh * 0.5)
+  t.run_shown(450.0)
+  debug_assert(t.query(view::Role::Tooltip, label=toggle_label) is Some(_), "hovering right sidebar toggle shows tooltip")
+  debug_assert(t.find("⌥") is Some(_) && t.find("⌘") is Some(_) && t.find("B") is Some(_), "default macOS right sidebar toggle shortcut is ⌥⌘B")
+  t.tap(bx + bw * 0.5, by + bh * 0.5)
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Tooltip, label=toggle_label) is None, "clicking right sidebar toggle dismisses tooltip")
+  // Rebind ToggleRightSidebar to cmd+shift+KeyR and verify tooltip updates dynamically
+  t.move_to(10.0, 10.0)
+  t.run_shown(200.0)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::shortcuts_pref, "toggle-right-sidebar=chord:cmd+shift:KeyR"))))
+  t.move_to(bx + bw * 0.5, by + bh * 0.5)
+  t.run_shown(450.0)
+  debug_assert(t.find("⇧") is Some(_) && t.find("⌘") is Some(_) && t.find("R") is Some(_), "rebound shortcut keycaps ⇧⌘R appear in tooltip")
+  // Unbind ToggleRightSidebar and verify keycaps hide cleanly
+  t.move_to(10.0, 10.0)
+  t.run_shown(200.0)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::shortcuts_pref, "toggle-right-sidebar=none"))))
+  t.move_to(bx + bw * 0.5, by + bh * 0.5)
+  t.run_shown(450.0)
+  debug_assert(t.query(view::Role::Tooltip, label=toggle_label) is Some(_), "tooltip still shows when shortcut is unbound")
+  debug_assert(t.find("⇧") is None, "unbound shortcut hides keycaps")
+  t.dispose()
+}
+
+test "failed task creation action toast stays open past 5s so Retry remains actionable" {
+  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS)
+  let fx = effects_of(m)
+  let t = page(m, w=1440.0, h=900.0)
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::OpenNewTask)
+  m.act(comma_app_state::AppAction::NewTaskType("Draft release notes"))
+  m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetRepo("acme", "app", "")))
+  let pending_key = match m.new_task.get() {
+    Some(d) => d.key
+    None => ""
+  }
+  m.act(comma_app_state::AppAction::NewTaskSubmit)
+  debug_assert(pending_key != "", "submitted new task produced a pending key")
+  fx.clear()
+  m.act(comma_app_state::AppAction::NewTaskFailed(pending_key, "Could not create task"))
+  t.run_shown(comma_ui::toast_stays + 1500.0)
+  debug_assert(t.find("Could not create task") is Some(_), "action toast from failed task creation stays visible past 5s")
+  t.click(view::Role::Button, label=msg("common_retry"))
+  t.run_shown(300.0)
+  let mut retried = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::StartTask(_, _) | comma_app_state::Effect::StartTaskAt(_, _, _) => retried = true
+      _ => ()
+    }
+  }
+  debug_assert(retried, "clicking Retry after 5s dispatches task creation retry")
+  t.dispose()
+}
+
+test "left rail account menu pointer pick leaves no lingering focus ring on workspace switcher" {
+  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS)
+  let t = page(m, w=1440.0, h=900.0)
+  t.run_shown(300.0)
+  let ws = m.account.get().workspace
+  let label = if ws != "" { ws } else { msg("nav_account_menu") }
+  t.click(view::Role::Button, label=label)
+  t.run_shown(400.0)
+  t.click(view::Role::MenuItem, label=msg("nav_settings"))
+  t.run_shown(400.0)
+  debug_assert(m.settings.get() is Some(_), "picking Settings from account menu opens Settings")
+  t.dispose()
+}

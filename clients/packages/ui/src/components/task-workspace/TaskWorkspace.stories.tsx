@@ -335,6 +335,7 @@ function PersistedOrderPlayground(args: TaskWorkspaceProps) {
 export const PersistedOrder: Story = {
   name: "Persisted order",
   args: {
+    initialView: "board",
     // The Needs Review column holds exactly the two cards the order spec drags.
     tasks: [
       ...storyTasks.filter((task) => task.id !== "task-review"),

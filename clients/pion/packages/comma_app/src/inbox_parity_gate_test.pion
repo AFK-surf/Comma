@@ -1,0 +1,438 @@
+// The Inbox held to the React app (InboxView.tsx, InboxGroup.tsx, InboxFilterMenu.tsx, TaskSequenceNavigator.tsx,
+// useInboxSyncToasts.ts): a row's second line, the open Task's header and find, the filter's sections with counts and
+// what it hides, Loading before the first read, failed reads said, local days, the stepper, Send to collaboration,
+// Unread only's steps, the next page read by itself, and what deleting says.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn ib_row(id : String, title : String, state : comma_app_state::TaskState, ago : Int64, report~ : String = "") -> comma_app_state::TaskItem {
+  comma_app_state::TaskItem::{ id, title, state, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - ago, report }
+}
+
+fn ib_model(rows : Array[comma_app_state::TaskItem], unread : Array[String], has_more~ : Bool = false, threads~ : Array[(String, Array[comma_app_state::Message])] = []) -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), clock=comma_app_state::fixture_now_ms, threads~)
+  ib_feed(m, rows, unread, has_more~)
+  m
+}
+
+fn ib_feed(m : comma_app_state::AppModel, rows : Array[comma_app_state::TaskItem], unread : Array[String], has_more~ : Bool = false, loading_more~ : Bool = false, more_error~ : String = "") -> Unit {
+  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows, unread, has_more, loading_more, more_error }))
+}
+
+fn ib_fed(m : comma_app_state::AppModel, f : comma_app_state::MoreFeed) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f)))
+}
+
+fn ib_meta(id : String, origin : String, requested_by~ : String = "") -> comma_app_state::TaskMeta {
+  comma_app_state::TaskMeta::{ id, activity: "active", labels: [], origin, pull: None, repeats: None, together: [], together_count: 0, runs_on: None, requested_by, requested_by_id: "", created_ms: 0L, client_platform: "" }
+}
+
+fn ib_key(m : comma_app_state::AppModel, code : String, meta~ : Bool = false) -> Unit {
+  m.act(comma_app_state::AppAction::Key(comma_app_state::KeyPress::{ code, meta, control: false, alt: false, shift: false }, 0.0, false))
+}
+
+fn ib_rect(t : ui::Tester, role : view::Role, label : String) -> (Double, Double, Double, Double) {
+  match t.query(role, label~) {
+    Some(n) => n.rect
+    None => (-1.0, -1.0, 0.0, 0.0)
+  }
+}
+
+fn ib_near(a : Double, b : Double, by : Double) -> Bool {
+  (a - b).abs() <= by
+}
+
+fn ib_status(st : comma_app_state::TaskState) -> String {
+  status_of(st).label(locale())
+}
+
+// (the filter's menu open, its `section` row pressed: that section's options beside it)
+fn ib_open_section(t : ui::Tester, section : String) -> Unit {
+  t.click(view::Role::Button, label=msg("inbox_filters_actions"))
+  t.run_shown(300.0)
+  t.click(view::Role::MenuItem, label=section)
+  t.run_shown(400.0)
+}
+
+// (Escape out of a section's options, then out of the filter's menu: a submenu's Escape closes it alone, as an ARIA
+// menu's)
+fn ib_close_menus(t : ui::Tester) -> Unit {
+  t.key(ui::key_escape)
+  t.run_shown(200.0)
+  t.key(ui::key_escape)
+  t.run_shown(300.0)
+}
+
+// InboxView.test.tsx "renders the Agent's latest words under a row's title" (TaskListItem taskListItemSubtitle)
+test "Inbox P1-017: a row with what its Agent last said is two lines, 56 high, the words 12 + 28 in; without, one line 36 high" {
+  let m = ib_model([ib_row("a", "Weekly report", comma_app_state::TaskState::NeedsReview, 60000L, report="已完成三项检查"), ib_row("b", "Nightly run", comma_app_state::TaskState::Done, 120000L)], [])
+  let t = page(m)
+  t.run_shown(400.0)
+  let (rx, _ry, _rw, rh) = ib_rect(t, view::Role::Button, "Weekly report")
+  let (_bx, _by, _bw, bh) = ib_rect(t, view::Role::Button, "Nightly run")
+  let words = t.rect_of("已完成三项检查")
+  debug_assert(words is Some(_), "the second line drawn: \{joined(drawn_words(t))}")
+  match words {
+    Some((x, _, _, _)) => debug_assert(ib_near(x, rx + 12.0 + 28.0, 1.0), "the words at the row's start + 12 + 28: \{x} vs \{rx}")
+    None => ()
+  }
+  debug_assert(ib_near(rh, 56.0, 2.0), "two lines: \{rh}")
+  debug_assert(ib_near(bh, 36.0, 1.0), "one line: \{bh}")
+  t.dispose()
+}
+
+// InboxView.test.tsx "opens a notification in the Task's own conversation view" (ConversationRoute's TaskHeader)
+test "Inbox P1-106: an open notification wears the Task's header (Share, Task details) plus the stepper; Cmd+F finds in it" {
+  let msgs = [said_msg("m1", "deploy the app"), agent_msg("m2", "Deploy started.")]
+  let header = [msg("task_share_button"), msg("task_panel_toggle"), msg("chat_copy_link"), msg("file_preview_document_outline")]
+  let seen = fn(t : ui::Tester) -> Array[String] {
+    let out : Array[String] = []
+    for l in header {
+      if t.query(view::Role::Button, label=l) is Some(_) {
+        out.push(l)
+      }
+    }
+    out
+  }
+  let b = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", msgs)])
+  let tb = page(b)
+  tb.run_shown(400.0)
+  let on_board = seen(tb)
+  tb.dispose()
+  let m = ib_model([ib_row("t-smoke", "Smoke task", comma_app_state::TaskState::NeedsReview, 60000L), ib_row("t-two", "Second", comma_app_state::TaskState::Done, 120000L)], [], threads=[("t-smoke", msgs)])
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_shown(300.0)
+  t.tap_text("Smoke task")
+  t.run_shown(400.0)
+  let in_inbox = seen(t)
+  debug_assert(on_board.contains(msg("task_share_button")) && on_board.contains(msg("task_panel_toggle")), "the board's header: \{joined(on_board)}")
+  debug_assert(in_inbox == on_board, "the same header: \{joined(in_inbox)} vs \{joined(on_board)}")
+  debug_assert(t.query(view::Role::Button, label=msg("task_sequence_next")) is Some(_) && t.query(view::Role::Button, label=msg("task_sequence_previous")) is Some(_), "and the stepper")
+  ib_key(m, "KeyF", meta=true)
+  debug_assert(m.more.search_for.get() == "t-smoke", "Cmd+F opens the find on the open Task")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchType("deploy")))
+  t.run_shown(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::Search("t-smoke", "deploy"))), "searched")
+  ib_fed(m, comma_app_state::MoreFeed::Search(Some(comma_app_state::SearchFeed::{ thread: "t-smoke", query: "deploy", hits: ["m1", "m2"], at: 0, status: "ready" })))
+  t.run_shown(200.0)
+  debug_assert(m.search_hit() == Some("m1") && t.query(view::Role::Button, label=msg("task_find_next")) is Some(_), "the find in the header, at its first match")
+  t.dispose()
+}
+
+// InboxFilterMenu.test.tsx: the sections, several statuses at once, a platform, each option's count
+test "Inbox P1-107: the filter's Status and Platform (and Request) sections; statuses several at once, a platform, counts" {
+  let rows = [
+    ib_row("r1", "Review copy", comma_app_state::TaskState::NeedsReview, 60000L),
+    ib_row("r2", "Shipped build", comma_app_state::TaskState::Done, 120000L),
+    ib_row("r3", "Dropped idea", comma_app_state::TaskState::Cancelled, 180000L),
+    ib_row("r4", "Running job", comma_app_state::TaskState::InProgress, 240000L),
+    ib_row("r5", "Old release", comma_app_state::TaskState::Done, 300000L),
+  ]
+  let m = ib_model(rows, [])
+  ib_fed(m, comma_app_state::MoreFeed::TaskMeta([ib_meta("r1", "slack"), ib_meta("r2", "slack"), ib_meta("r3", ""), ib_meta("r4", ""), ib_meta("r5", "")]))
+  let t = page(m)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("inbox_filters_actions"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("inbox_filter_task_status")) is Some(_) && t.query(view::Role::MenuItem, label=msg("tasks_filter_platform")) is Some(_), "Status and Platform")
+  debug_assert(t.query(view::Role::MenuItem, label=msg("tasks_filter_request")) is None, "no Request without a request")
+  t.key(ui::key_escape)
+  t.run_shown(300.0)
+  ib_open_section(t, msg("inbox_filter_task_status"))
+  debug_assert(t.query(view::Role::MenuItemCheckbox, label=ib_status(comma_app_state::TaskState::Done), checked=view::Check::On) is Some(_), "every status chosen at first")
+  debug_assert(shows(t, count_words("inbox_filter_notification_count", 2)) && shows(t, count_words("inbox_filter_notification_count", 1)), "each with its count: \{joined(drawn_words(t))}")
+  t.click(view::Role::MenuItemCheckbox, label=ib_status(comma_app_state::TaskState::Done))
+  t.run_shown(200.0)
+  t.click(view::Role::MenuItemCheckbox, label=ib_status(comma_app_state::TaskState::Cancelled))
+  t.run_shown(300.0)
+  let shown = fn() -> Array[String] {
+    let out : Array[String] = []
+    for r in m.inbox_shown() {
+      out.push(r.id)
+    }
+    out
+  }
+  debug_assert(shown() == ["r1", "r4"], "Done and Cancelled let go, the menu kept: \{joined(shown())}")
+  debug_assert(t.query(view::Role::Button, label="Shipped build") is None && t.query(view::Role::Button, label="Review copy") is Some(_), "the list behind follows")
+  ib_close_menus(t)
+  m.act(comma_app_state::AppAction::SetInboxFilters(comma_app_state::inbox_unfiltered()))
+  t.run_shown(200.0)
+  ib_open_section(t, msg("tasks_filter_platform"))
+  debug_assert(shows(t, origin_words("slack")) && shows(t, msg("inbox_filter_platform_unspecified")), "Slack and Unspecified: \{joined(drawn_words(t))}")
+  t.click(view::Role::MenuItemCheckbox, label=msg("inbox_filter_platform_unspecified"))
+  t.run_shown(300.0)
+  debug_assert(shown() == ["r1", "r2"], "Slack alone: \{joined(shown())}")
+  ib_close_menus(t)
+  // (a notification of a request: the Request section, its sender by name)
+  ib_fed(m, comma_app_state::MoreFeed::TaskMeta([ib_meta("r1", "task_request", requested_by="Kai"), ib_meta("r2", "slack")]))
+  t.run_shown(200.0)
+  t.click(view::Role::Button, label=msg("inbox_filters_actions"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("tasks_filter_request")) is Some(_), "Request once one came of a request")
+  t.dispose()
+}
+
+// InboxView.test.tsx "shows the filter footer and clears filters" (InboxFilterFooter; the filter button `bg-tertiary`)
+test "Inbox P1-108: a filter that hides every row lights its button, says how many it hides and Clear brings them back" {
+  let rows = [ib_row("d1", "Done one", comma_app_state::TaskState::Done, 60000L), ib_row("d2", "Done two", comma_app_state::TaskState::Done, 120000L)]
+  let m = ib_model(rows, [])
+  let t = page(m)
+  t.run_shown(300.0)
+  let lit = fn() -> Bool {
+    let (x, y, w, h) = ib_rect(t, view::Role::Button, msg("inbox_filters_actions"))
+    let cx = x + w / 2.0
+    let cy = y + h / 2.0
+    for r in t.drawn_rects() {
+      if r.0 <= cx && cx <= r.0 + r.2 && r.1 <= cy && cy <= r.1 + r.3 && r.2 <= 30.0 && r.4 == comma_ui::colors().bg_tertiary {
+        return true
+      }
+    }
+    false
+  }
+  debug_assert(!lit(), "not lit unfiltered")
+  ib_open_section(t, msg("inbox_filter_task_status"))
+  t.click(view::Role::MenuItemCheckbox, label=ib_status(comma_app_state::TaskState::Done))
+  ib_close_menus(t)
+  debug_assert(m.inbox_shown().length() == 0, "none let through")
+  debug_assert(lit(), "the filter button on bg-tertiary")
+  debug_assert(shows(t, count_words("inbox_filter_notification_count", 2) + " " + msg("inbox_hidden_by_filters")), "2 hidden by filters: \{joined(drawn_words(t))}")
+  // (InboxView.tsx:409-424: the footer under a filter, the empty state over the rail as React draws both)
+  debug_assert(shows(t, msg("inbox_empty")), "as React: the empty state too")
+  debug_assert(t.query(view::Role::Menu, label=msg("inbox_filters_actions")) is None, "the menu closed: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("inbox_clear_filters"))
+  t.run_shown(400.0)
+  debug_assert(m.inbox_shown().length() == 2 && shows(t, "Done one"), "cleared: \{joined(drawn_words(t))}")
+  debug_assert(!shows(t, count_words("inbox_filter_notification_count", 2) + " " + msg("inbox_hidden_by_filters")), "no footer")
+  debug_assert(!lit(), "the button no longer lit")
+  t.dispose()
+}
+
+// InboxView.test.tsx:101 "renders loading when the host has not projected a list"
+test "Inbox P1-227: the first read still out says Loading, never the empty state; an empty answer says it is empty" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), tasks=[])
+  ib_fed(m, comma_app_state::MoreFeed::TasksLoad(comma_app_state::TasksLoad::{ loading: true, error: "", more_failed: false }))
+  let t = page(m)
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Status, label=msg("inbox_loading")) is Some(_), "Loading at 0.1 s")
+  debug_assert(!shows(t, msg("inbox_empty")), "no empty state while it reads")
+  t.run_shown(2900.0)
+  debug_assert(t.query(view::Role::Status, label=msg("inbox_loading")) is Some(_) && !shows(t, msg("inbox_empty")), "still reading at 3 s")
+  ib_fed(m, comma_app_state::MoreFeed::TasksLoad(comma_app_state::tasks_load_none))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("inbox_empty")) && t.query(view::Role::Status, label=msg("inbox_loading")) is None, "then empty")
+  t.dispose()
+}
+
+// InboxView.test.tsx:145 "reports sync failures …" and useInboxSyncToasts.ts (inbox-sync-state, inbox-load-more-error)
+test "Inbox P1-230: a failed read is said until a read succeeds; a next page that failed says so with Retry, which reads it again" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), tasks=[])
+  let t = page(m)
+  t.run_shown(200.0)
+  ib_fed(m, comma_app_state::MoreFeed::TasksLoad(comma_app_state::TasksLoad::{ loading: false, error: "http_500", more_failed: false }))
+  t.run_shown(500.0)
+  debug_assert(shows(t, msg("inbox_sync_failed")), "Sync failed: \{joined(drawn_words(t))}")
+  t.run_shown(4500.0)
+  debug_assert(shows(t, msg("inbox_sync_failed")), "it stays")
+  ib_fed(m, comma_app_state::MoreFeed::TasksLoad(comma_app_state::tasks_load_none))
+  t.run_shown(1000.0)
+  debug_assert(!shows(t, msg("inbox_sync_failed")), "gone once a read succeeds")
+  // (the next page)
+  ib_feed(m, [ib_row("p1", "Page one row", comma_app_state::TaskState::Done, 60000L)], [], has_more=true, loading_more=true)
+  t.run_shown(200.0)
+  let before = m.inbox_more.get()
+  ib_feed(m, [ib_row("p1", "Page one row", comma_app_state::TaskState::Done, 60000L)], [], has_more=true, more_error="http_500")
+  t.run_shown(600.0)
+  debug_assert(m.inbox_more.get() == before, "not read again by itself while it failed")
+  debug_assert(t.query(view::Role::Button, label=msg("common_retry")) is Some(_), "a notice with Retry: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("common_retry"))
+  t.run_shown(300.0)
+  debug_assert(m.inbox_more.get() == before + 1, "Retry reads it again: \{m.inbox_more.get()}")
+  t.dispose()
+}
+
+// InboxGroup.tsx groupInboxItems (`setHours(0, 0, 0, 0)`) and formatDate's short month in zh-CN
+test "Inbox P2-041: days are this machine's (UTC+8: 07:00 today is Today), an earlier day reads 12月1日 in Chinese" {
+  let now = 1796608800000L // 2026-12-07 10:00 at UTC+8 (02:00 UTC)
+  let rows = [
+    comma_app_state::TaskItem::{ ..ib_row("t7", "Seven o'clock", comma_app_state::TaskState::Done, 0L), updated_ms: 1796598000000L }, // 07:00 local, 23:00 UTC the day before
+    comma_app_state::TaskItem::{ ..ib_row("t1", "December first", comma_app_state::TaskState::Done, 0L), updated_ms: 1796097600000L }, // 2026-12-01 12:00 local
+  ]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), clock=now)
+  ib_feed(m, rows, [])
+  let t = page(m)
+  t.set_utc_offset(480)
+  set_locale(comma_i18n::Locale::ZhCn)
+  t.run_shown(300.0)
+  let groups = comma_app_state::inbox_groups(rows, now, zh=true)
+  debug_assert(groups.length() == 2 && groups[0].0 == comma_app_state::InboxDay::Today && groups[1].0 == comma_app_state::InboxDay::On("12月1日"), "Today, 12月1日")
+  debug_assert(shows(t, msg("inbox_today")) && shows(t, "12月1日"), "drawn so: \{joined(drawn_words(t))}")
+  t.set_utc_offset(0)
+  t.dispose()
+  comma_app_state::set_local_offset(fn(_ms : Int64) { 0 })
+  set_locale(comma_i18n::Locale::En)
+}
+
+// TaskSequenceNavigator.test.tsx: hidden for one, off at the ends, its tooltip with the key
+test "Inbox P2-042: one notification shows no stepper; at the last, next is off and M does nothing; its tooltip says M" {
+  let one = ib_model([ib_row("o1", "Only one", comma_app_state::TaskState::Done, 60000L)], [])
+  let t1 = page(one)
+  t1.run_shown(300.0)
+  t1.tap_text("Only one")
+  t1.run_shown(400.0)
+  debug_assert(one.route.get() == comma_app_state::Route::InboxOpen("o1") && t1.query(view::Role::Button, label=msg("task_sequence_next")) is None, "no 1 / 1 stepper")
+  t1.dispose()
+  let m = ib_model([ib_row("s1", "First", comma_app_state::TaskState::Done, 60000L), ib_row("s2", "Second", comma_app_state::TaskState::Done, 120000L), ib_row("s3", "Third", comma_app_state::TaskState::Done, 180000L)], [])
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_shown(300.0)
+  t.tap_text("Third")
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("task_sequence_next"), disabled=true) is Some(_), "next off at the last")
+  debug_assert(t.query(view::Role::Button, label=msg("task_sequence_previous"), disabled=false) is Some(_), "previous on")
+  let n = fx.length()
+  t.click(view::Role::Button, label=msg("task_sequence_next"))
+  ib_key(m, "KeyM")
+  t.run_shown(200.0)
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("s3") && fx.length() == n, "nothing done at the end")
+  let (x, y, w, h) = ib_rect(t, view::Role::Button, msg("task_sequence_previous"))
+  t.move_to(x + w / 2.0, y + h / 2.0)
+  t.run_shown(500.0)
+  debug_assert(t.query(view::Role::Tooltip, label=msg("task_sequence_previous")) is Some(_) && shows(t, "K"), "its tooltip with K: \{joined(drawn_words(t))}")
+  // (a step that is off shows no tooltip, as React Aria's: from the one before, next is on)
+  t.click(view::Role::Button, label=msg("task_sequence_previous"))
+  t.run_shown(300.0)
+  t.move_to(0.0, 0.0)
+  t.run_shown(300.0)
+  let (nx, ny, nw, nh) = ib_rect(t, view::Role::Button, msg("task_sequence_next"))
+  t.move_to(nx + nw / 2.0, ny + nh / 2.0)
+  t.run_shown(500.0)
+  debug_assert(t.query(view::Role::Tooltip, label=msg("task_sequence_next")) is Some(_) && shows(t, "M"), "next's tooltip with M: \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+// InboxView.test.tsx: a message's menu in the Inbox's conversation (chatMessageContextMenu, ForwardToCollaborationDialog)
+test "Inbox P2-116: a right press on an Agent message in the Inbox offers Send to collaboration, its dialog lists them, Escape closes it" {
+  let m = ib_model([ib_row("t-smoke", "Smoke task", comma_app_state::TaskState::NeedsReview, 60000L)], [], threads=[("t-smoke", [agent_msg("m2", "Deploy started.")])])
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_shown(300.0)
+  t.tap_text("Smoke task")
+  t.run_shown(400.0)
+  let (x, y) = drawn_at(t, "Deploy started.")
+  t.right_click(x + 4.0, y + 4.0)
+  t.run_shown(300.0)
+  t.click(view::Role::MenuItem, label=msg("chat_forward_collaboration"))
+  t.run_shown(400.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ForwardTargets)), "the collaborations read")
+  ib_fed(m, comma_app_state::MoreFeed::Targets([comma_app_state::CollabTarget::{ group: "g2", task: "c1", workspace: "ws2", title: "Launch room", people: ["Kai"], members: 1 }]))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("collab_forward_title")) is Some(_) && shows(t, "Launch room"), "the dialog with its Tasks: \{joined(drawn_words(t))}")
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("collab_forward_title")) is None, "Escape closes it")
+  t.dispose()
+}
+
+// TaskSequenceNavigator (`shown` rows only, nothing without an open row) under Unread only
+test "Inbox P2-117: under Unread only M steps over read rows; with nothing open M leaves the route alone" {
+  let m = ib_model([ib_row("u1", "Unread first", comma_app_state::TaskState::Done, 60000L), ib_row("u2", "Read second", comma_app_state::TaskState::Done, 120000L), ib_row("u3", "Unread third", comma_app_state::TaskState::Done, 180000L)], ["u1", "u3"])
+  m.act(comma_app_state::AppAction::SetInboxUnreadOnly(true))
+  let t = page(m)
+  t.run_shown(300.0)
+  ib_key(m, "KeyM")
+  t.run_shown(200.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "nothing open: M does nothing")
+  t.tap_text("Unread first")
+  t.run_shown(300.0)
+  ib_key(m, "KeyM")
+  t.run_shown(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("u3"), "M to the next unread")
+  t.dispose()
+}
+
+// ScrollAreaLoadMore (`quiet`, rootMargin 100%) under InboxView: a filter's empty first page reads on, bounded
+test "Inbox P2-322: a filter no first-page row passes reads the next page by itself; unfiltered, the list's end coming near reads it" {
+  let page1 : Array[comma_app_state::TaskItem] = []
+  for i in 0..<50 {
+    page1.push(ib_row("d\{i}", "Done row \{i}", comma_app_state::TaskState::Done, 60000L * (i + 1).to_int64()))
+  }
+  let m = ib_model(page1, [], has_more=true)
+  let t = page(m)
+  t.run_shown(400.0)
+  debug_assert(m.inbox_more.get() == 0, "the list's end far: nothing read")
+  m.act(comma_app_state::AppAction::SetInboxFilters(comma_app_state::inbox_unfiltered().put(comma_app_state::inbox_by_status, Some(["needs_review"]))))
+  t.run_shown(300.0)
+  debug_assert(m.inbox_more.get() == 1, "the next page asked for by itself: \{m.inbox_more.get()}")
+  ib_feed(m, page1, [], has_more=true, loading_more=true)
+  t.run_shown(100.0)
+  let both : Array[comma_app_state::TaskItem] = []
+  for r in page1 {
+    both.push(r)
+  }
+  both.push(ib_row("nr", "Needs a look", comma_app_state::TaskState::NeedsReview, 60000L * 60L))
+  ib_feed(m, both, [], has_more=false)
+  t.run_shown(400.0)
+  debug_assert(shows(t, "Needs a look") && m.inbox_more.get() == 1, "its row shown, nothing more asked")
+  t.dispose()
+  // (a filter nothing ever passes: bounded)
+  let n = ib_model(page1, [], has_more=true)
+  n.act(comma_app_state::AppAction::SetInboxFilters(comma_app_state::inbox_unfiltered().put(comma_app_state::inbox_by_status, Some(["needs_review"]))))
+  let tn = page(n)
+  tn.run_shown(300.0)
+  for _i in 0..<40 {
+    ib_feed(n, page1, [], has_more=true, loading_more=true)
+    tn.run_shown(20.0)
+    ib_feed(n, page1, [], has_more=true)
+    tn.run_shown(20.0)
+  }
+  debug_assert(n.inbox_more.get() <= 21, "pages read for nothing stop: \{n.inbox_more.get()}")
+  tn.dispose()
+  // (unfiltered: as the end comes near)
+  let u = ib_model(page1, [], has_more=true)
+  let tu = page(u)
+  tu.run_shown(300.0)
+  debug_assert(u.inbox_more.get() == 0, "far: none")
+  let (x, y) = drawn_at(tu, "Done row 3")
+  for _i in 0..<10 {
+    tu.wheel(x, y, 400.0)
+    tu.run_shown(50.0)
+  }
+  tu.run_shown(300.0)
+  debug_assert(u.inbox_more.get() == 1, "near the end: the next page, no press: \{u.inbox_more.get()}")
+  tu.dispose()
+}
+
+// InboxView.tsx archiveItem (`navigate({ replace: true, to: "/inbox" })`)
+test "Inbox P2-324: archiving the open notification's Task goes back to the list with nothing open" {
+  let m = ib_model([ib_row("a1", "Archive me", comma_app_state::TaskState::Done, 60000L), ib_row("a2", "Keep me", comma_app_state::TaskState::Done, 120000L)], [])
+  let t = page(m)
+  t.run_shown(300.0)
+  t.tap_text("Archive me")
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::TaskArchived("a2"))
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("a1"), "another Task archived: still open")
+  m.act(comma_app_state::AppAction::TaskArchived("a1"))
+  t.run_shown(400.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox) && shows(t, msg("inbox_no_selection")), "back at the list, nothing open")
+  t.dispose()
+}
+
+// InboxView.tsx deleteItems: "3 notifications deleted"
+test "Inbox P2-325: Delete all says how many it deleted" {
+  let m = ib_model([ib_row("x1", "One", comma_app_state::TaskState::Done, 60000L), ib_row("x2", "Two", comma_app_state::TaskState::Done, 120000L), ib_row("x3", "Three", comma_app_state::TaskState::Done, 180000L)], [])
+  let t = page(m)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("inbox_actions"))
+  t.run_shown(300.0)
+  t.click(view::Role::MenuItem, label=msg("inbox_delete_all"))
+  t.run_shown(500.0)
+  let said = count_words("inbox_deleted_count", 3)
+  debug_assert(said.contains("3") && shows(t, said), "3 deleted: \{joined(drawn_words(t))}")
+  debug_assert(m.inbox_shown().length() == 0, "all gone")
+  t.dispose()
+}

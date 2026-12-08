@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "./support/page";
+import { testClock } from "./support/virtual-time";
 import { useWebApp } from "./support/web-app";
 
 // The web app, its client core's worker and the chat stub server run as one
@@ -44,9 +45,42 @@ async function streamedReply(page: Page) {
   await expect(participantStatus).toHaveAttribute("data-active", "false");
 }
 
+async function openFloatingRouter(page: Page) {
+  await page.getByTestId("floating-router-button").click();
+  await expect(page.getByTestId("floating-router-window")).toHaveAttribute(
+    "data-open",
+    "true"
+  );
+  await testClock().advanceFrames(2);
+  await page.evaluate(() => {
+    const shell = document.querySelector<HTMLElement>(
+      '[data-testid="floating-router-window"]'
+    );
+    if (!shell) return;
+    void shell.getBoundingClientRect();
+    for (const target of [
+      shell,
+      document.querySelector<HTMLElement>(".comma-router-trigger-host"),
+    ]) {
+      if (!target) continue;
+      for (const animation of target.getAnimations()) {
+        if (animation.effect?.getComputedTiming().iterations !== Infinity) {
+          animation.finish();
+        }
+      }
+    }
+  });
+  await testClock().advanceFrames(1);
+  // The conversation mounts in a transition after the window frame paints.
+  await expect(
+    page.getByTestId("floating-router-window").locator(".comma-chat-composer")
+  ).toBeVisible();
+}
+
 test("web Chat follows Participant status and commits one streamed reply", async ({
   page,
 }) => {
   await app.open(page);
+  await openFloatingRouter(page);
   await streamedReply(page);
 });

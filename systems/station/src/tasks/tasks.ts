@@ -2030,10 +2030,12 @@ export class Tasks implements ChatSurface {
     const milestones = from?.milestones ?? null;
     // The station's word that its Session's turn did not start: the host offers another model with it.
     const cannotStart = from?.cannotStart ? { cannot_start: { error: from.cannotStart } } : {};
+    // The station's word that its Session's turn ended without a result: the host counts it by this.
+    const turnFailed = from?.turnFailed ? { turn_failed: from.turnFailed } : {};
     const isOnlyMilestones = message.trim() === "" && files.length === 0 && Array.isArray(milestones) && milestones.length > 0;
     const answeredThrough = !isOnlyMilestones && row ? this.hub.store.lastDeliveredSeq(row.id, session) : null;
     const request = {
-      method: POST, task: where.task, session, text: message, key: randomUUID(), declared: from?.declared ?? null, ...(milestones ? { milestones } : {}), ...cannotStart,
+      method: POST, task: where.task, session, text: message, key: randomUUID(), declared: from?.declared ?? null, ...(milestones ? { milestones } : {}), ...cannotStart, ...turnFailed,
       ...(answeredThrough !== null ? { answered_through_seq: answeredThrough } : {}),
       ...(files.length > 0 ? { files: files.map((f, index) => ({ index, name: f.name, size: f.size })) } : {}),
     };

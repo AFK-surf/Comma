@@ -255,6 +255,14 @@ for (const name of ["motionLoginCodeError", "motionMascotElastic", "motionRailFo
 for (const [part, v] of Object.entries(motion.motionMessageSend)) {
   scalars(ident(["motion_message_send", part]), v, `motionMessageSend.${part}`);
 }
+// (the cleared deck's burst: its numbers, and its ranges as (least, most))
+scalars("motion_routine_cleared", motion.motionRoutineCleared, "motionRoutineCleared");
+for (const [k, v] of Object.entries(motion.motionRoutineCleared)) {
+  if (!Array.isArray(v)) continue;
+  doc(`motionRoutineCleared \`${k}\` (least, most).`);
+  say(`pub let ${ident(["motion_routine_cleared", k])} : (Double, Double) = (${dbl(v[0])}, ${dbl(v[1])})`);
+  count++;
+}
 
 
 // ---- component constants of styles.css: the `:root` custom properties of its `@layer components` (durations,

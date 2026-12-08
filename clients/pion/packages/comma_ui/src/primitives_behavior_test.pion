@@ -1,0 +1,227 @@
+// Behavior tests for cross-cutting UI primitives:
+// - plain_button_node hover ground feedback & disabled suppression
+// - Menu trigger & row focus ring modality (no lingering focus ring after pointer pick)
+// - HoverCard pointer-into-card retention, Escape dismissal, viewport clamping & unmount cleanup
+// - Tooltip press-to-dismiss, adjacent hot-handoff, viewport edge clamping, supporting copy & Escape
+// - Toast 5s auto-close, hover pause/resume, 20px leading avatar, action buttons & file transfer progress
+
+import "comma_icons"
+import "comma_tokens"
+import "signals"
+import "ui"
+import "view"
+
+test "plain_button_node paints restrained hover ground on pointer hover and stays static when disabled" {
+  set_dark(Some(false))
+  let t = case(fn(p : view::View) {
+    let _ = plain_button_node(p, fn() { "Plain action" }, fn() { () }, fn(b : view::View) {
+      let _ = b.padding(view::Live::Is((8.0, 6.0, 8.0, 6.0)))
+      let _ = text_node(b, fn() { "Plain action" })
+    })
+    let _ = plain_button_node(p, fn() { "Disabled action" }, fn() { () }, fn(b : view::View) {
+      let _ = b.padding(view::Live::Is((8.0, 6.0, 8.0, 6.0)))
+      let _ = text_node(b, fn() { "Disabled action" })
+    }, disabled=fn() { true })
+  })
+  let (ax, ay, aw, ah) = rect_of(t, view::Role::Button, "Plain action")
+  let has_hover_fill = fn(rx : Double, ry : Double, rw : Double, rh : Double) -> Bool {
+    let expected = colors().bg_secondary_hover
+    for d in t.drawn() {
+      if (d.x - rx).abs() <= 1.0 && (d.y - ry).abs() <= 1.0 && (d.w - rw).abs() <= 1.0 && (d.h - rh).abs() <= 1.0 && d.ground == expected {
+        return true
+      }
+    }
+    false
+  }
+  debug_assert(!has_hover_fill(ax, ay, aw, ah), "no hover ground at rest")
+  t.move_to(ax + aw / 2.0, ay + ah / 2.0)
+  t.run_shown(300.0)
+  debug_assert(has_hover_fill(ax, ay, aw, ah), "hovering plain_button_node paints bg_secondary_hover")
+  t.move_to(850.0, 650.0)
+  t.run_shown(300.0)
+  debug_assert(!has_hover_fill(ax, ay, aw, ah), "leaving plain_button_node clears hover ground")
+  let (dx, dy, dw, dh) = rect_of(t, view::Role::Button, "Disabled action")
+  t.move_to(dx + dw / 2.0, dy + dh / 2.0)
+  t.run_shown(300.0)
+  debug_assert(!has_hover_fill(dx, dy, dw, dh), "disabled plain_button_node does not paint hover ground")
+  t.dispose()
+}
+
+test "menu focus ring: pointer pick leaves no focus ring on trigger; keyboard flow restores it and rings focused row" {
+  let open = signals::signal(false)
+  let picked = ui::ref_new("")
+  let trigger_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let trig = button_node(p, fn() { "Account menu" }, fn() { cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, hierarchy=Hierarchy::SecondaryGray)
+    trigger_ref.v = Some(trig)
+    menu_node(layer, trig, open, fn() {
+      [
+        menu_item("Workspace A", fn() { picked.v = "A" }),
+        menu_item("Settings", fn() { picked.v = "Settings" }),
+      ]
+    }, label="Account")
+  })
+  // Pointer flow: click trigger, click row -> no lingering focus ring on trigger
+  t.click(view::Role::Button, label="Account menu")
+  t.run_shown(400.0)
+  debug_assert(open.get(), "menu opens on pointer click")
+  t.click(view::Role::MenuItem, label="Workspace A")
+  t.run_shown(400.0)
+  debug_assert(picked.v == "A" && !open.get(), "pointer pick ran action and closed menu")
+  match trigger_ref.v {
+    Some(trig) => debug_assert(!signals::untracked(fn() { trig.focus_shown() }), "pointer pick must not leave visible focus ring on menu trigger")
+    None => debug_assert(false, "trigger ref set")
+  }
+  // Keyboard flow: Tab to trigger, Enter opens menu, arrow moves focus, Escape closes and restores visible focus ring
+  t.tab()
+  t.run_shown(200.0)
+  t.key(ui::key_enter)
+  t.run_shown(400.0)
+  debug_assert(open.get(), "keyboard Enter opens menu")
+  t.key(ui::key_code_down)
+  t.run_shown(200.0)
+  debug_assert(t.focus_said().contains("Settings"), "keyboard down moves focus to Settings row")
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(!open.get(), "Escape closes menu")
+  match trigger_ref.v {
+    Some(trig) => debug_assert(signals::untracked(fn() { trig.focus_shown() }), "keyboard Escape restores visible focus ring on menu trigger")
+    None => debug_assert(false, "trigger ref set")
+  }
+  // Pointer-opened menu + keyboard navigation + Escape restores visible focus ring on trigger
+  t.click(view::Role::Button, label="Account menu")
+  t.run_shown(400.0)
+  debug_assert(open.get(), "menu opens on pointer click for mixed-input test")
+  t.key(ui::key_code_down)
+  t.run_shown(150.0)
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(!open.get(), "Escape closes pointer-opened menu")
+  match trigger_ref.v {
+    Some(trig) => debug_assert(signals::untracked(fn() { trig.focus_shown() }), "Escape from pointer-opened menu restores visible focus ring on trigger")
+    None => debug_assert(false, "trigger ref set")
+  }
+  t.dispose()
+}
+
+test "hover card: pointer into card keeps it open, Escape closes it, and viewport clamping keeps it inside window" {
+  let open = signals::signal(false)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(row : view::View) -> Unit {
+      let _ = row.width(view::Live::Is(Some(820.0))).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End))
+      let a = button_node(row, fn() { "PR #42" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray)
+      hover_card_node(layer, a, fn(c : view::View) {
+        let _ = text_node(c, fn() { "All checks passed" })
+      }, label="PR preview", open=open)
+    })
+  })
+  let (ax, ay, aw, ah) = rect_of(t, view::Role::Button, "PR #42")
+  t.move_to(ax + aw / 2.0, ay + ah / 2.0)
+  t.run_shown(400.0)
+  debug_assert(open.get(), "hover card opens after delay")
+  let (cx, cy, cw, ch) = rect_of(t, view::Role::Group, "PR preview")
+  debug_assert(cx >= hover_card_boundary_padding - 1.0 && cx + cw <= 900.0 - hover_card_boundary_padding + 1.0, "card clamped inside 900px viewport: \{cx}+\{cw}")
+  // Move pointer from trigger into the card body: must stay open past close delay
+  t.move_to(cx + cw / 2.0, cy + ch / 2.0)
+  t.run_shown(300.0)
+  debug_assert(open.get(), "moving pointer onto hover card content keeps it open")
+  // Escape dismisses open hover card
+  t.key(ui::key_escape)
+  t.run_shown(300.0)
+  debug_assert(!open.get(), "Escape closes open hover card")
+  t.dispose()
+}
+
+test "tooltip: press dismisses immediately, adjacent handoff swaps cleanly, supporting text renders, and edge anchor stays in viewport" {
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(row : view::View) -> Unit {
+      let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(12.0))
+      let a = icon_button_node(row, comma_icons::outlined_arrow_left, fn() { "Back" }, fn() { () })
+      tooltip_node(layer, a, fn() { "Back" }, side=view::Side::Bottom, shortcut=["⌘", "["], supporting=fn() { "Return to previous page" })
+      let b = icon_button_node(row, comma_icons::outlined_arrow_right, fn() { "Forward" }, fn() { () })
+      tooltip_node(layer, b, fn() { "Forward" }, side=view::Side::Bottom, shortcut=["⌘", "]"])
+    })
+  })
+  let (ax, ay, aw, ah) = rect_of(t, view::Role::Button, "Back")
+  let (bx, by, bw, bh) = rect_of(t, view::Role::Button, "Forward")
+  t.move_to(ax + aw / 2.0, ay + ah / 2.0)
+  t.run_shown(400.0)
+  let tip_a = t.get(view::Role::Tooltip, label="Back")
+  debug_assert(tip_a.rect.0 >= 0.0 && tip_a.rect.0 + tip_a.rect.2 <= 900.0, "tooltip stays inside viewport: \{tip_a.rect.0}+\{tip_a.rect.2}")
+  debug_assert(t.find("Return to previous page") is Some(_), "supporting text rendered")
+  debug_assert(t.find("⌘") is Some(_), "shortcut keycap rendered")
+  // Adjacent hot-handoff: moving to Forward swaps tooltip immediately on the very first frame with zero ghost of Back
+  t.move_to(bx + bw / 2.0, by + bh / 2.0)
+  t.run_for(16.0)
+  debug_assert(t.query(view::Role::Tooltip, label="Forward") is Some(_), "adjacent tooltip opens immediately on first frame of handoff")
+  debug_assert(t.query(view::Role::Tooltip, label="Back") is None, "previous tooltip disappears on first frame of handoff")
+  let mut back_ghost = false
+  for d in t.drawn() {
+    if d.words == "Return to previous page" && d.alpha > 0.01 {
+      back_ghost = true
+    }
+  }
+  debug_assert(!back_ghost, "previous tooltip leaves no fading ghost during hot-handoff")
+  // Clicking anchor hides tooltip immediately
+  t.tap(bx + bw / 2.0, by + bh / 2.0)
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Tooltip, label="Forward") is None, "clicking anchor dismisses tooltip")
+  // Quick click within 300ms hover delay suppresses tooltip even if pointer nudges 1px inside anchor;
+  // leaving and re-entering re-enables the tooltip normally
+  t.move_to(850.0, 650.0)
+  t.run_shown(200.0)
+  t.move_to(ax + aw / 2.0, ay + ah / 2.0)
+  t.run_shown(100.0)
+  t.tap(ax + aw / 2.0, ay + ah / 2.0)
+  t.move_to(ax + aw / 2.0 + 1.0, ay + ah / 2.0)
+  t.run_shown(500.0)
+  debug_assert(t.query(view::Role::Tooltip, label="Back") is None, "quick click within hover delay suppresses tooltip even after 1px move inside anchor")
+  t.move_to(850.0, 650.0)
+  t.run_shown(100.0)
+  t.move_to(ax + aw / 2.0, ay + ah / 2.0)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Tooltip, label="Back") is Some(_), "leaving and re-entering anchor shows tooltip again")
+  t.dispose()
+}
+
+test "toast: 5s default auto-close, hover pauses timer, leading avatar, inline action, and in-place file transfer progress" {
+  debug_assert(toast_stays == 5000.0, "default toast auto-close is 5000ms")
+  let toaster = Toaster::new()
+  let t = layered(fn(_p : view::View, layer : Layer) { toaster_node(layer, toaster) })
+  // 1. Default 5s auto-close + hover pause & resume
+  cause(fn() { toaster.show("Copied link", intent=Intent::Success) })
+  t.run_shown(2500.0)
+  debug_assert(t.find("Copied link") is Some(_), "still visible at 2.5s")
+  match t.find("Copied link") {
+    Some((tx, ty)) => t.move_to(tx, ty)
+    None => ()
+  }
+  t.run_shown(4000.0)
+  debug_assert(t.find("Copied link") is Some(_), "hover pauses auto-close timer past 5s")
+  t.move_to(10.0, 10.0)
+  t.run_shown(6000.0)
+  debug_assert(signals::untracked(fn() { toaster.shown.get() }).length() == 0, "resumes and auto-closes after pointer leaves")
+  // 2. Leading 20px avatar + inline action button
+  let undone = ui::ref_new(0)
+  cause(fn() {
+    toaster.show("Ada archived thread", avatar="Ada Park", actions=[("Undo", fn() { undone.v = undone.v + 1 })])
+  })
+  t.run_shown(400.0)
+  debug_assert(t.find("Ada archived thread") is Some(_), "avatar toast title rendered")
+  debug_assert(t.find("AP") is Some(_), "leading 20px avatar initials rendered")
+  t.click(view::Role::Button, label="Undo")
+  t.run_shown(400.0)
+  debug_assert(undone.v == 1 && signals::untracked(fn() { toaster.shown.get() }).length() == 0, "action button runs callback and dismisses toast")
+  // 3. File transfer progress toast updates in place by key
+  cause(fn() {
+    toaster.show("Receiving files", file_name="design-spec.pdf", progress=0.35, key="xfer-1")
+  })
+  t.run_shown(400.0)
+  debug_assert(t.find("design-spec.pdf") is Some(_) && t.find("35%") is Some(_), "file transfer chip and 35% shown")
+  cause(fn() {
+    toaster.show("Receiving files", file_name="design-spec.pdf", progress=0.82, key="xfer-1")
+  })
+  t.run_shown(300.0)
+  debug_assert(t.find("82%") is Some(_) && signals::untracked(fn() { toaster.shown.get() }).length() == 1, "progress updates in place without duplicating toast")
+  t.dispose()
+}

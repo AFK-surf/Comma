@@ -86,7 +86,7 @@ test "vault: a bearer is taken out of the answer, kept in the secret store, atta
   let seen = v.strip_issued("https://salix.comma.surf", answer.to_bytes()).to_string()
   debug_assert(!seen.contains("bearer-1") && seen.contains("\"credential\":\"cred_1\""), seen)
   match v.change(comma_core::VaultChange::Commit("cred_1")) {
-    comma_core::VaultAnswer::Vault(comma_core::BearerVault::Readable(Some(a), _)) => debug_assert(a.user_id == "u1", "committed")
+    comma_core::VaultAnswer::Vault(comma_core::BearerVault::Readable(Some(a), _, _)) => debug_assert(a.user_id == "u1", "committed")
     _ => debug_assert(false, "committed")
   }
   // Main's gate: the lease it holds gets the bearer; another is refused.
@@ -99,7 +99,7 @@ test "vault: a bearer is taken out of the answer, kept in the secret store, atta
   // A restart reads the same store (the bearer persisted in the secret store, not elsewhere).
   let v2 = CredentialVault::open(secrets)
   match v2.read() {
-    comma_core::BearerVault::Readable(Some(a), _) => debug_assert(a.ref_ == "cred_1" && a.session_id == "s1", "persisted")
+    comma_core::BearerVault::Readable(Some(a), _, _) => debug_assert(a.ref_ == "cred_1" && a.session_id == "s1", "persisted")
     _ => debug_assert(false, "persisted")
   }
   match secrets.get(VAULT_KEY) {
@@ -116,8 +116,37 @@ test "vault: a bearer is taken out of the answer, kept in the secret store, atta
   }
   let _ = v2.change(comma_core::VaultChange::Revoked("cred_1"))
   match v2.read() {
-    comma_core::BearerVault::Readable(None, p) => debug_assert(p.length() == 0, "gone")
+    comma_core::BearerVault::Readable(None, p, _) => debug_assert(p.length() == 0, "gone")
     _ => debug_assert(false, "gone")
+  }
+}
+
+test "vault: keeping or switching accounts closes the gate; a request of the lease before never carries the other bearer" {
+  let secrets = MemorySecretStore::new()
+  let v = CredentialVault::open(secrets)
+  let _ = v.strip_issued("https://salix.comma.surf", "{\"expires_at\":2000000000,\"session_id\":\"s1\",\"token\":\"bearer-a\",\"user\":{\"id\":\"ua\",\"email\":\"lin@example.com\"}}".to_bytes())
+  let _ = v.change(comma_core::VaultChange::Commit("cred_1"))
+  v.set_gate(Some(lease(1, "s1")))
+  // (account A kept; B signs in and is active)
+  let _ = v.change(comma_core::VaultChange::Keep)
+  debug_assert(v.authorization(product(lease(1, "s1"))).is_err(), "kept: A's lease refused before the core's new gate")
+  let _ = v.strip_issued("https://salix.comma.surf", "{\"expires_at\":2000000000,\"session_id\":\"s2\",\"token\":\"bearer-b\",\"user\":{\"id\":\"ub\",\"email\":\"kai@example.com\"}}".to_bytes())
+  let _ = v.change(comma_core::VaultChange::Commit("cred_2"))
+  v.set_gate(Some(lease(2, "s2")))
+  match v.authorization(product(lease(2, "s2"))) {
+    Ok(Some(a)) => debug_assert(a == "Bearer bearer-b", "B's own lease carries B")
+    _ => debug_assert(false, "B attached")
+  }
+  // (switched back to A: B's in-flight request, its lease still the gate's on the net thread, is refused at once)
+  let _ = v.change(comma_core::VaultChange::Activate("cred_1"))
+  debug_assert(v.authorization(product(lease(2, "s2"))).is_err(), "activated: B's lease never gets A's bearer")
+  // (even with a gate left on the lease before, the book gives the active bearer only to its own session)
+  v.set_gate(Some(lease(2, "s2")))
+  debug_assert(v.authorization(product(lease(2, "s2"))).is_err(), "the book refuses another session's lease")
+  v.set_gate(Some(lease(3, "s1")))
+  match v.authorization(product(lease(3, "s1"))) {
+    Ok(Some(a)) => debug_assert(a == "Bearer bearer-a", "A's lease carries A")
+    _ => debug_assert(false, "A attached")
   }
 }
 
@@ -184,16 +213,17 @@ fn bytes_contain(hay : Bytes, needle : String) -> Bool {
   false
 }
 
-test "secret: the file store keeps others out (0600, or sealed) and reads back" {
+test "secret: the device store seals its file, or keeps nothing on disk, and reads back" {
   let dir = comma_store::temp_dir()
   let key = "comma_net_test_" + clock_monotonic_us().to_string()
   let fs = FileSecretStore::new(dir)
   let doc = "{\"bearer\":\"plain-bearer-7f3a\"}"
   debug_assert(fs.get(key) == Ok(None), "absent")
   debug_assert(fs.set(key, doc).is_ok(), "written")
-  debug_assert(fs.mode(key) == 384, "0600")
   debug_assert(fs.get(key) == Ok(Some(doc)), "read back")
   if FileSecretStore::sealed() {
+    debug_assert(fs.custody() == Custody::SealedFile, "a sealing platform keeps a file")
+    debug_assert(fs.mode(key) == 384, "0600")
     // Windows: what is on disk is the DPAPI blob, not the document.
     match fs.on_disk(key) {
       Ok(Some(raw)) => {
@@ -206,10 +236,31 @@ test "secret: the file store keeps others out (0600, or sealed) and reads back" 
     debug_assert(fs.put_on_disk(key, "not a dpapi blob").is_ok(), "damaged")
     debug_assert(fs.get(key).is_err(), "damaged reads as an error")
     debug_assert(fs.set(key, doc).is_ok() && fs.get(key) == Ok(Some(doc)), "rewritten")
+  } else {
+    // Linux: the Secret Service, or this process's memory; never a file in the data directory.
+    debug_assert(fs.custody() != Custody::SealedFile, "no sealing: no file custody")
+    debug_assert(fs.mode(key) == -1, "no secret file is written")
+    debug_assert(fs.on_disk(key) is Ok(None), "nothing on disk")
   }
   debug_assert(fs.delete(key).is_ok() && fs.get(key) == Ok(None), "deleted")
   debug_assert(fs.delete(key).is_ok(), "deleting what is gone")
   ignore(json::Json::Null)
+}
+
+test "secret: a plain file an older build left is moved into the store and deleted" {
+  if FileSecretStore::sealed() {
+    return
+  }
+  let dir = comma_store::temp_dir()
+  let key = "comma_net_old_" + clock_monotonic_us().to_string()
+  let doc = "{\"bearer\":\"old-plain-bearer-91c2\"}"
+  let old = FileSecretStore::new(dir)
+  debug_assert(old.put_on_disk(key, doc).is_ok() && old.mode(key) == 384, "an older build's 0600 file")
+  let fs = FileSecretStore::new(dir)
+  debug_assert(fs.get(key) == Ok(Some(doc)), "its secret is kept")
+  debug_assert(fs.mode(key) == -1 && fs.on_disk(key) is Ok(None), "the plain file is gone")
+  debug_assert(fs.get(key) == Ok(Some(doc)), "still kept after the file is gone")
+  debug_assert(fs.delete(key).is_ok() && fs.get(key) == Ok(None), "deleted")
 }
 
 test "wire: credential filtering ignores header name casing" {

@@ -23,6 +23,7 @@ defmodule Salix.Control.Groups do
     inbound_whitelist
     lead_principals
     department_principals
+    inbound_sync
     strict_governance
     lead_user_ids
   )
@@ -55,6 +56,12 @@ defmodule Salix.Control.Groups do
   # inbound principal sync, kept separate from manual `inbound_whitelist.members`
   # so periodic syncs never overwrite manual or card-approved entries.
   @department_principals_max 2_000
+
+  # The last outcome of the CFT inbound principal sync, for the Data policy
+  # page: when it ran, each department rule's expanded count and whether its
+  # directory read failed or was cut at `@department_principals_max`, and how
+  # many leads or owners no directory could name. Only the CFT sync writes it.
+  @inbound_sync_statuses ~w(ok failed truncated)
 
   # The CFT organization's strict Swarm governance switch
   # (`BridgeForTeams.SwarmGovernance`), written only by the CFT sync. While it
@@ -190,6 +197,7 @@ defmodule Salix.Control.Groups do
          :ok <- validate_inbound_whitelist(attrs, group["project_kind"]),
          :ok <- validate_lead_principals(attrs),
          :ok <- validate_department_principals(attrs),
+         :ok <- validate_inbound_sync(attrs),
          :ok <- validate_boolean(attrs, "strict_governance"),
          :ok <- validate_lead_user_ids(attrs),
          :ok <- validate_group_agent_refs(attrs, group["tenant_id"], group["group_id"]),
@@ -293,6 +301,196 @@ defmodule Salix.Control.Groups do
   end
 
   def add_inbound_whitelist_member(_id, _key), do: {:error, :invalid_principal}
+
+  @doc """
+  Atomically patches `inbound_whitelist` on a `"standard"` Group using CAS
+  (`Store.update_record_checked/2`), preserving fields not named in `patch` so
+  concurrent edits and whitelist-card approvals never overwrite one another.
+
+  Supported keys in `patch`:
+    * `"restricted"` (`boolean`)
+    * `"deny_external"` (`boolean`)
+    * `"members"` (`[provider_user_key]`, full replacement)
+    * `"add_member"` (`provider_user_key`)
+    * `"remove_member"` (`provider_user_key`)
+    * `"departments"` (`[rule]`, full replacement)
+    * `"add_department"` (`rule`)
+    * `"remove_department"` (`%{"connect_id" => _, "department_id" => _}`)
+
+  When a department rule is removed or narrowed (`include_children: true -> false`),
+  existing `department_principals` entries for the affected connect(s) are pruned
+  atomically in the same write so revocation takes effect immediately.
+  """
+  @spec patch_inbound_whitelist(String.t(), String.t(), map()) :: {:ok, map()} | {:error, term()}
+  def patch_inbound_whitelist(id, tenant_id, patch)
+      when is_binary(id) and is_binary(tenant_id) and is_map(patch) do
+    with {:ok, group} <- get(id, tenant_id),
+         :ok <- whitelist_member_kind(group),
+         :ok <- validate_inbound_whitelist_patch(patch) do
+      Store.update_record_checked(Keys.ctl_group(id), fn current ->
+        cond do
+          current["tenant_id"] != tenant_id ->
+            {:error, :not_found}
+
+          whitelist_member_kind(current) != :ok ->
+            {:error, :inbound_whitelist_locked}
+
+          true ->
+            apply_inbound_whitelist_patch(current, patch)
+        end
+      end)
+    end
+  end
+
+  def patch_inbound_whitelist(_id, _tenant_id, _patch),
+    do: {:error, {:bad_request, "invalid inbound_whitelist patch"}}
+
+  defp validate_inbound_whitelist_patch(patch) do
+    allowed =
+      ~w(restricted deny_external members add_member remove_member departments add_department remove_department)
+
+    extra = Map.keys(patch) -- allowed
+
+    cond do
+      extra != [] ->
+        {:error, {:bad_request, "unknown inbound_whitelist patch keys"}}
+
+      Map.has_key?(patch, "restricted") and not is_boolean(patch["restricted"]) ->
+        {:error, {:bad_request, "inbound_whitelist.restricted must be a boolean"}}
+
+      Map.has_key?(patch, "deny_external") and not is_boolean(patch["deny_external"]) ->
+        {:error, {:bad_request, "inbound_whitelist.deny_external must be a boolean"}}
+
+      Map.has_key?(patch, "members") and
+          (not is_list(patch["members"]) or length(patch["members"]) > @inbound_whitelist_max or
+             not Enum.all?(patch["members"], &provider_user_key?/1)) ->
+        {:error,
+         {:bad_request,
+          "inbound_whitelist.members must be at most #{@inbound_whitelist_max} provider user keys"}}
+
+      Map.has_key?(patch, "add_member") and not provider_user_key?(patch["add_member"]) ->
+        {:error, {:bad_request, "inbound_whitelist.add_member must be a provider user key"}}
+
+      Map.has_key?(patch, "remove_member") and not provider_user_key?(patch["remove_member"]) ->
+        {:error, {:bad_request, "inbound_whitelist.remove_member must be a provider user key"}}
+
+      Map.has_key?(patch, "departments") and
+          not valid_whitelist_departments?(patch["departments"]) ->
+        {:error, {:bad_request, "inbound_whitelist.departments is invalid"}}
+
+      Map.has_key?(patch, "add_department") and
+          not valid_whitelist_departments?([patch["add_department"]]) ->
+        {:error, {:bad_request, "inbound_whitelist.add_department is invalid"}}
+
+      Map.has_key?(patch, "remove_department") and
+          not valid_department_ref?(patch["remove_department"]) ->
+        {:error, {:bad_request, "inbound_whitelist.remove_department is invalid"}}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp valid_department_ref?(%{"connect_id" => cid, "department_id" => did} = ref)
+       when is_binary(cid) and cid != "" and is_binary(did) and did != "" and map_size(ref) == 2,
+       do: true
+
+  defp valid_department_ref?(_other), do: false
+
+  defp apply_inbound_whitelist_patch(group, patch) do
+    current = if is_map(group["inbound_whitelist"]), do: group["inbound_whitelist"], else: %{}
+    restricted = Map.get(patch, "restricted", current["restricted"] == true)
+    deny_external = Map.get(patch, "deny_external", current["deny_external"] == true)
+    old_members = List.wrap(current["members"])
+    old_departments = if is_list(current["departments"]), do: current["departments"], else: []
+
+    with {:ok, members} <- next_members(old_members, patch),
+         {:ok, departments} <- next_departments(old_departments, patch) do
+      updated =
+        %{"restricted" => restricted, "members" => members}
+        |> then(&if(deny_external, do: Map.put(&1, "deny_external", true), else: &1))
+        |> then(&if(departments == [], do: &1, else: Map.put(&1, "departments", departments)))
+
+      next_group =
+        group
+        |> Map.put("inbound_whitelist", updated)
+        |> prune_revoked_department_principals(old_departments, departments)
+
+      {:ok, next_group}
+    end
+  end
+
+  defp next_members(_old, %{"members" => members}), do: {:ok, Enum.uniq(members)}
+
+  defp next_members(old, %{"add_member" => key}) do
+    cond do
+      key in old -> {:ok, old}
+      length(old) >= @inbound_whitelist_max -> {:error, :inbound_whitelist_full}
+      true -> {:ok, old ++ [key]}
+    end
+  end
+
+  defp next_members(old, %{"remove_member" => key}), do: {:ok, Enum.reject(old, &(&1 == key))}
+  defp next_members(old, _patch), do: {:ok, old}
+
+  defp next_departments(_old, %{"departments" => departments}), do: {:ok, departments}
+
+  defp next_departments(old, %{"add_department" => rule}) do
+    key = {rule["connect_id"], rule["department_id"]}
+    filtered = Enum.reject(old, &({&1["connect_id"], &1["department_id"]} == key))
+
+    if length(filtered) >= @inbound_whitelist_departments_max do
+      {:error, {:bad_request, "at most #{@inbound_whitelist_departments_max} department rules"}}
+    else
+      {:ok, filtered ++ [rule]}
+    end
+  end
+
+  defp next_departments(old, %{
+         "remove_department" => %{"connect_id" => cid, "department_id" => did}
+       }) do
+    {:ok, Enum.reject(old, &(&1["connect_id"] == cid and &1["department_id"] == did))}
+  end
+
+  defp next_departments(old, _patch), do: {:ok, old}
+
+  defp prune_revoked_department_principals(group, old_depts, []) when old_depts != [] do
+    Map.put(group, "department_principals", [])
+  end
+
+  defp prune_revoked_department_principals(group, _old_depts, []), do: group
+
+  defp prune_revoked_department_principals(group, old_depts, new_depts) do
+    new_by_key =
+      Map.new(new_depts, fn r ->
+        {{r["connect_id"], r["department_id"]}, r["include_children"]}
+      end)
+
+    revoked_connects =
+      for old <- old_depts,
+          key = {old["connect_id"], old["department_id"]},
+          new_inc = Map.get(new_by_key, key, :removed),
+          new_inc == :removed or (old["include_children"] == true and new_inc == false),
+          into: MapSet.new(),
+          do: old["connect_id"]
+
+    if MapSet.size(revoked_connects) == 0 do
+      group
+    else
+      remaining =
+        group
+        |> Map.get("department_principals", [])
+        |> List.wrap()
+        |> Enum.reject(fn key ->
+          case String.split(to_string(key), "|", parts: 3) do
+            ["provider_user", cid, _uid] -> MapSet.member?(revoked_connects, cid)
+            _ -> false
+          end
+        end)
+
+      Map.put(group, "department_principals", remaining)
+    end
+  end
 
   defp whitelist_member_kind(group) do
     if group["project_kind"] in [nil, "standard"],
@@ -701,6 +899,49 @@ defmodule Salix.Control.Groups do
           "department_principals must be at most #{@department_principals_max} provider user keys"}}
     end
   end
+
+  defp validate_inbound_sync(attrs) do
+    case Map.fetch(attrs, "inbound_sync") do
+      :error ->
+        :ok
+
+      {:ok,
+       %{
+         "synced_at" => synced_at,
+         "unresolved" => unresolved,
+         "truncated" => truncated,
+         "departments" => departments
+       } = sync}
+      when map_size(sync) == 4 and is_integer(synced_at) and is_integer(unresolved) and
+             unresolved >= 0 and is_boolean(truncated) and is_list(departments) and
+             length(departments) <= @inbound_whitelist_departments_max ->
+        if Enum.all?(departments, &valid_department_sync?/1),
+          do: :ok,
+          else: {:error, {:bad_request, "invalid inbound_sync.departments entry"}}
+
+      {:ok, _invalid} ->
+        {:error,
+         {:bad_request,
+          "inbound_sync must be {synced_at, unresolved, truncated, departments: at most #{@inbound_whitelist_departments_max}}"}}
+    end
+  end
+
+  defp valid_department_sync?(
+         %{
+           "connect_id" => connect_id,
+           "department_id" => department_id,
+           "count" => count,
+           "status" => status,
+           "reason" => reason
+         } = entry
+       )
+       when is_binary(connect_id) and connect_id != "" and is_binary(department_id) and
+              department_id != "" and is_integer(count) and count >= 0 and
+              status in @inbound_sync_statuses and is_binary(reason) and
+              byte_size(reason) <= 200,
+       do: map_size(entry) == 5
+
+  defp valid_department_sync?(_entry), do: false
 
   defp validate_lead_user_ids(attrs) do
     case Map.fetch(attrs, "lead_user_ids") do

@@ -1,0 +1,261 @@
+// People to React parity (PeopleRoute.tsx, PersonTasks.tsx, AcceptInviteDialog.tsx, PeoplePicker.tsx): Add's menu and
+// its invite link on the clipboard; the paste dialog naming the inviter; a person's Tasks (Tasks together and requests,
+// grouped, All / Together / Requests); Collaborate with more people and an address, its refusal in words; Request
+// their Comma as a request to the first workspace that takes one; a failed read with Retry; their tasks narrowed to
+// their requests; a long name cut short inside its row.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn pp_person(id : String, name : String, sends~ : Option[(String, Bool)] = None, receives~ : String = "") -> comma_app_state::PersonRow {
+  comma_app_state::PersonRow::{ id, name, email: id + "@example.com", sends, receives, blocked: false }
+}
+
+fn pp_feed(people : Array[comma_app_state::PersonRow]) -> comma_app_state::SettingsFeed {
+  comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, people: Some(people) }
+}
+
+fn pp_load(m : comma_app_state::AppModel, f : comma_app_state::SettingsFeed) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(f)))
+}
+
+// (People in workspace `ws_a`, signed in)
+fn pp_model() -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::People), people=[])
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "ws_a", name: "Acme", kind: "standard", org_name: "", icon_hash: "" }], "ws_a")))
+  // (People offered on this device, as a personal workspace needs it)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
+  m
+}
+
+fn pp_settings(fx : Array[comma_app_state::Effect]) -> Array[comma_app_state::SettingsCmd] {
+  let out : Array[comma_app_state::SettingsCmd] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Settings(c) => out.push(c)
+      _ => ()
+    }
+  }
+  out
+}
+
+// (a menu's row by its words, ticked or not)
+fn pp_menu_row(t : ui::Tester, label : String) -> Unit {
+  if t.query(view::Role::MenuItem, label~) is Some(_) {
+    t.click(view::Role::MenuItem, label~)
+  } else {
+    t.click(view::Role::MenuItemCheckbox, label~)
+  }
+}
+
+test "people add: Add's menu copies the server's invite link, says so; the paste dialog names the inviter and accepts" {
+  let m = pp_model()
+  let fx = effects_of(m)
+  pp_load(m, pp_feed([pp_person("u_kai", "Kai Chen")]))
+  let t = page(m)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("people_add"))
+  t.run_shown(250.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("people_add_link")) is Some(_) && t.query(view::Role::MenuItem, label=msg("people_add_enter")) is Some(_) && t.query(view::Role::MenuItem, label=msg("people_start_by_email")) is Some(_), "copy, enter and by email")
+  t.click(view::Role::MenuItem, label=msg("people_add_link"))
+  t.run_shown(200.0)
+  debug_assert(pp_settings(fx).contains(comma_app_state::SettingsCmd::CreateInvite), "a new invite asked")
+  let url = "https://app.comma.surf/#/settings?category=task-requests&invite=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde"
+  pp_load(m, comma_app_state::SettingsFeed::{ ..pp_feed([pp_person("u_kai", "Kai Chen")]), invite: Some((url, 0L)) })
+  t.run_shown(300.0)
+  debug_assert(t.clipboard() == url, "the server's link on the clipboard: " + t.clipboard())
+  debug_assert(shows(t, msg("task_requests_invite_copied")), "said copied")
+  // (its toast gone before the next way of adding someone: one toast at a time here)
+  t.run_shown(comma_ui::toast_stays + 1000.0)
+  // (Use an invite link…: the paste dialog)
+  t.click(view::Role::Button, label=msg("people_add"))
+  t.run_shown(250.0)
+  t.click(view::Role::MenuItem, label=msg("people_add_enter"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("people_add_enter_title")), "the dialog")
+  debug_assert(t.get(view::Role::Button, label=msg("people_accept")).disabled, "Accept waits for a read link")
+  t.click(view::Role::TextField, label=msg("task_requests_invite_link"))
+  t.type_text(url)
+  t.run_shown(100.0)
+  debug_assert(pp_settings(fx).contains(comma_app_state::SettingsCmd::EnterInvite(url)), "read as typed")
+  let entered = comma_app_state::EnteredLink::{ kind: "invite", ready: true, accepted: false, inviter: "Ray", workspace: "Ray's", own: false, provider: "", account: "" }
+  pp_load(m, comma_app_state::SettingsFeed::{ ..pp_feed([pp_person("u_kai", "Kai Chen")]), entered: Some(entered) })
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("people_accept_from", args=[("name", "Ray")])), "whose it is")
+  t.click(view::Role::Button, label=msg("people_accept"))
+  t.run_shown(100.0)
+  debug_assert(pp_settings(fx).contains(comma_app_state::SettingsCmd::AcceptEntered), "accepted")
+  pp_load(m, comma_app_state::SettingsFeed::{ ..pp_feed([pp_person("u_kai", "Kai Chen"), pp_person("u_ray", "Ray")]), entered: Some({ ..entered, accepted: true }) })
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("people_accepted", args=[("name", "Ray")])) && shows(t, "Ray") && !shows(t, msg("people_add_enter_title")), "said, closed, Ray listed")
+  t.dispose()
+}
+
+test "people tasks: a Task together and a request from the person count two, in progress and Waiting for you, with All / Together / Requests" {
+  let m = pp_model()
+  let p1 = pp_person("p1", "Pat Lee", sends=Some(("g_p1", false)))
+  let sf = comma_app_state::SettingsFeed::{
+    ..pp_feed([p1]),
+    incoming_requests: Some([
+      comma_app_state::IncomingRequestRow::{ id: "rq1", sender_id: "p1", task: "", sender: "Pat Lee", email: "p1@example.com", title: "Check the deck", content: "Please", status: "pending", created_ms: comma_app_state::fixture_now_ms - 60000L, decline_reason: "", cft: None },
+    ]),
+  }
+  pp_load(m, sf)
+  let task = comma_app_state::TaskItem::{ id: "t_tog", title: "Plan the offsite", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 0, updated_ms: comma_app_state::fixture_now_ms - 120000L, report: "" }
+  m.act(comma_app_state::AppAction::TasksLoaded([task]))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([comma_app_state::TaskMeta::{ id: "t_tog", activity: "running", labels: [], origin: "", pull: None, repeats: None, together: ["p1"], together_count: 1, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" }]))))
+  m.act(comma_app_state::AppAction::OpenPerson(Some("p1")))
+  let t = page(m)
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("people_detail_tasks")) && shows(t, "2"), "Tasks 2")
+  debug_assert(shows(t, msg("people_tasks_waiting")) && shows(t, "Check the deck"), "the request waits for the account")
+  debug_assert(shows(t, status_of(comma_app_state::TaskState::InProgress).label(locale())) && shows(t, "Plan the offsite"), "the Task together in progress")
+  debug_assert(t.query(view::Role::Button, label=msg("people_tasks_all")) is Some(_) && t.query(view::Role::Button, label=msg("people_tasks_requests")) is Some(_), "the filter with both kinds")
+  t.click(view::Role::Button, label=msg("people_tasks_requests"))
+  t.run_shown(250.0)
+  debug_assert(shows(t, "Check the deck") && !shows(t, "Plan the offsite"), "requests only")
+  t.dispose()
+}
+
+test "people together: Collaborate takes another person and an address, starts with both, and says the invite limit" {
+  let m = pp_model()
+  let fx = effects_of(m)
+  pp_load(m, pp_feed([pp_person("u_a", "Ann Lee", sends=Some(("g_a", false))), pp_person("u_b", "Bo Chen", sends=Some(("g_b", false)))]))
+  m.act(comma_app_state::AppAction::OpenPerson(Some("u_a")))
+  let t = page(m)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("people_task_together"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("people_together_with", args=[("names", "Ann Lee")])), "with Ann")
+  t.click(view::Role::Button, label=msg("people_add_people"))
+  t.run_shown(250.0)
+  pp_menu_row(t, "Bo Chen")
+  t.run_shown(250.0)
+  debug_assert(shows(t, msg("people_together_with", args=[("names", "Ann Lee and Bo Chen")])), "with Ann and Bo")
+  t.click(view::Role::Button, label=msg("people_invite_email"))
+  t.run_shown(300.0)
+  t.click(view::Role::TextField, label=msg("people_invite_email"))
+  t.type_text("c@x.com")
+  t.run_shown(50.0)
+  t.click(view::Role::Button, label=msg("people_invite_email_add"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("people_invite_email_note")), "the address will be emailed")
+  match signals::untracked(fn() { m.together.get() }) {
+    Some(d) => {
+      debug_assert(d.with == ["u_a", "u_b"] && d.emails == ["c@x.com"], "both people and the address")
+      m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherStart("Plan it", "ws_a")))
+      let started = fx.contains(comma_app_state::Effect::StartTogether(d.key, "ws_a", ["u_a", "u_b"], ["c@x.com"], "Plan it"))
+      debug_assert(started, "people=[A,B], emails=[c@x.com]")
+      m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherFailed(d.key, msg("people_start_failed_invite_daily_limit"))))
+    }
+    None => debug_assert(false, "a Task together being written")
+  }
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("people_start_failed_invite_daily_limit")), "the limit in words")
+  t.dispose()
+}
+
+test "people request: Request their Comma opens a request to their first workspace that takes one, listing both with what was sent" {
+  let m = pp_model()
+  let a = pp_person("u_a", "Ann Lee", receives="g_open")
+  let targets = [
+    comma_app_state::TargetRow::{ grant: "g_full", owner_id: "u_a", owner: "Ann Lee", workspace: "Home", sent_today: 20, daily_limit: 20, full: true },
+    comma_app_state::TargetRow::{ grant: "g_open", owner_id: "u_a", owner: "Ann Lee", workspace: "Lab", sent_today: 3, daily_limit: 20, full: false },
+  ]
+  pp_load(m, comma_app_state::SettingsFeed::{ ..pp_feed([a]), targets })
+  m.act(comma_app_state::AppAction::OpenPerson(Some("u_a")))
+  let t = page(m)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("people_send_request"))
+  t.run_shown(400.0)
+  match signals::untracked(fn() { m.new_task.get() }) {
+    Some(d) => debug_assert(d.asking && d.recipient == "g_open" && d.recipient_name == "Ann Lee", "a request to the open one")
+    None => debug_assert(false, "the New task window")
+  }
+  t.click(view::Role::Button, label="Ann Lee")
+  t.run_shown(250.0)
+  let full = "Ann Lee Home · " + msg("task_requests_sent_today", args=[("count", "20"), ("limit", "20")])
+  let open = "Ann Lee Lab · " + msg("task_requests_sent_today", args=[("count", "3"), ("limit", "20")])
+  debug_assert(t.query(view::Role::MenuItem, label=full) is Some(_) && t.get(view::Role::MenuItem, label=full).disabled, "the full one listed, not to be chosen")
+  debug_assert(t.query(view::Role::MenuItemCheckbox, label=open) is Some(_), "the open one ticked")
+  t.dispose()
+}
+
+test "people read failed: the rail says it with Retry, which reads People again; their tasks narrow Tasks to their requests" {
+  let m = pp_model()
+  let fx = effects_of(m)
+  pp_load(m, comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, people_failed: "http_500" })
+  let t = page(m)
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("people_load_failed")), "said")
+  let before = pp_settings(fx).length()
+  t.click(view::Role::Button, label=msg("common_retry"))
+  t.run_shown(100.0)
+  let after = pp_settings(fx)
+  debug_assert(after.length() == before + 1 && after[after.length() - 1] == comma_app_state::SettingsCmd::OpenArea("people"), "People read again")
+  // (their tasks: Tasks narrowed to `from:<them>`)
+  pp_load(m, pp_feed([pp_person("u_a", "Ann Lee", sends=Some(("g_a", false)))]))
+  m.act(comma_app_state::AppAction::OpenPerson(Some("u_a")))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("people_actions", args=[("name", "Ann Lee")]))
+  t.run_shown(250.0)
+  t.click(view::Role::MenuItem, label=msg("people_their_tasks"))
+  t.run_shown(300.0)
+  match signals::untracked(fn() { m.route.get() }) {
+    comma_app_state::Route::Tasks(_, _, _) => ()
+    _ => debug_assert(false, "on Tasks")
+  }
+  debug_assert(signals::untracked(fn() { m.task_facets.get() }) == comma_app_state::task_facets_only(comma_app_state::task_by_request, "from:u_a"), "narrowed to Ann's requests")
+  t.dispose()
+}
+
+test "people rail: a 60-character name ends in … inside its row's padding" {
+  let m = pp_model()
+  let long = "Alexandria Catherine Montgomery-Fitzgerald of Westminster Ab"
+  debug_assert(long.length() == 60, "60 characters")
+  pp_load(m, pp_feed([pp_person("u_long", long)]))
+  let t = page(m)
+  t.run_shown(300.0)
+  // (the rail beside the app's sidebar: its row ends at the rail's `px-xs` and the row's `px-md`)
+  let rail = t.get(view::Role::Group, label=msg("people_title")).rect
+  let row_right = rail.0 + rail.2 - comma_tokens::space_xs - comma_tokens::space_md
+  let mut seen = false
+  for d in t.drawn() {
+    if d.words != "" && d.words.starts_with("Alexandria") && d.x < rail.0 + rail.2 {
+      seen = true
+      debug_assert(d.x + d.w <= row_right + 0.5, "inside the row's padding: \{d.x + d.w} <= \{row_right}")
+      // (one line narrower than the name: drawn cut short, ending in "…" (view's words_cut))
+      let whole = ui::measure_text_width(long, comma_tokens::type_small.size)
+      debug_assert(d.words_look.max_lines == 1 && whole > d.w + 1.0, "cut short with …: \{whole} in \{d.w}, \{d.words_look.max_lines} line")
+    }
+  }
+  debug_assert(seen, "the name drawn")
+  t.dispose()
+}
+
+test "people tasks (#6804): a Task row opens in the right sidebar and the person stays chosen" {
+  let m = pp_model()
+  let collab = comma_app_state::CollabRow::{ id: "c1", invited: false, title: "Plan the launch", task: "t_c1", group: "g1", workspace: "ws_a", host: "u_a", host_name: "Ann Lee", host_avatar: "", members: [], member_people: [], at_ms: 0L }
+  pp_load(m, comma_app_state::SettingsFeed::{ ..pp_feed([pp_person("u_a", "Ann Lee")]), collabs: Some([collab]) })
+  m.act(comma_app_state::AppAction::OpenPerson(Some("u_a")))
+  let t = page(m)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label="Plan the launch")
+  t.run_shown(300.0)
+  let mut opened = false
+  for tab in signals::untracked(fn() { m.sidebar.tabs.get() }) {
+    match tab {
+      comma_app_state::SideTab::Task(x) => if x.task == "t_c1" { opened = true }
+      _ => ()
+    }
+  }
+  debug_assert(opened, "the Task opened in the right sidebar")
+  debug_assert(signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Place(comma_app_state::Nav::People), "still on People")
+  debug_assert(signals::untracked(fn() { m.person_open.get() }) == Some("u_a"), "Ann still chosen")
+  t.dispose()
+}

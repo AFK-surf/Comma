@@ -1,0 +1,95 @@
+// Settings › Team Workspace › Members through `FakeHost` (team-admin.ts `teamAdminMembers` and the member writes): a
+// page of the directory read alone and shown only while it is the page asked for; each member write under its own key,
+// with what its answer noted; the two DELETEs without a body.
+
+import "comma_protocol"
+
+fn tme_page(view : String, ids : Array[String], total : Int, limit : Int, offset : Int, query : String) -> String {
+  let rows : Array[String] = []
+  for id in ids {
+    rows.push("{\"bft_user_id\":\"" + id + "\",\"name\":\"" + id + "\",\"email\":\"" + id + "@example.com\",\"role\":\"member\",\"joined_at\":\"2026-03-05T08:00:00Z\",\"is_self\":false,\"binding\":{\"binding_id\":\"b_" + id + "\",\"binding_status\":\"suspended\",\"binding_version\":2,\"comma_email\":null,\"team_workspace_id\":null},\"usage\":{\"cap_credits\":5000000,\"cap_is_custom\":true,\"monthly_used_credits\":20,\"remaining_credits\":80},\"avatar\":{\"workspace_id\":\"ws_" + id + "\",\"avatar_id\":\"av_" + id + "\"}}")
+  }
+  "{\"view\":\"" + view + "\",\"members\":[" + rows.join(",") + "],\"total\":" + total.to_string() + ",\"limit\":" + limit.to_string() + ",\"offset\":" + offset.to_string() + ",\"next_offset\":" + (if offset + ids.length() < total { (offset + ids.length()).to_string() } else { "null" }) + ",\"query\":" + (if query == "" { "null" } else { "\"" + query + "\"" }) + "}"
+}
+
+// (where a member's avatar is read, "" where they have none)
+fn tme_avatar_path(ws : String, m : comma_protocol::TeamMember) -> String {
+  match comma_protocol::team_member_avatar_source(ws, m) {
+    Some(src) => comma_protocol::file_source_path(src, false).unwrap_or("")
+    None => ""
+  }
+}
+
+fn tme_ids(p : Option[comma_protocol::TeamMemberPage]) -> String {
+  match p {
+    Some(page) => {
+      let ids : Array[String] = []
+      for m in page.members {
+        ids.push(m.bft_user_id)
+      }
+      ids.join(",")
+    }
+    None => "<none>"
+  }
+}
+
+test "team members: a page read alone, as asked; the answer of a page no longer asked for is dropped; a write reads the page shown again" {
+  let h = wx_host()
+  let members = "/v1/comma/workspaces/ws_1/team-admin/members"
+  h.cmd(tx(TeamCmd::OpenTeamAdmin("ws_1", 50, 0, "")))
+  let overviews = wx_count(h, "GET", "/v1/comma/workspaces/ws_1/team-admin/overview")
+  // (a search: the members alone, with the server's own parameter names)
+  h.cmd(tx(TeamCmd::ReadTeamMembers("ws_1", 20, 0, " KAI@Example.com ")))
+  debug_assert(wx_count(h, "GET", "/v1/comma/workspaces/ws_1/team-admin/overview") == overviews, "a page of members reads no overview")
+  debug_assert(h.has_request("GET", members + "?limit=20&query=KAI%40Example.com"), "limit and query, as typed")
+  // (another page of the same search asked before the first answered: the first's answer, coming last, is dropped)
+  h.cmd(tx(TeamCmd::ReadTeamMembers("ws_1", 20, 40, "kai")))
+  debug_assert(respond_exact(h, "GET", members + "?limit=20&offset=40&query=kai", 200, tme_page("admin", ["u41"], 41, 20, 40, "kai")), "the third page")
+  debug_assert(respond_exact(h, "GET", members + "?limit=20&query=KAI%40Example.com", 200, tme_page("admin", ["u1"], 1, 20, 0, "KAI@Example.com")) && respond_exact(h, "GET", members + "?limit=50", 200, tme_page("admin", ["u1", "u2"], 2, 50, 0, "")), "the earlier reads answer late")
+  debug_assert(tme_ids(h.core.team_members("ws_1")) == "u41", "the page asked last is the one shown: " + tme_ids(h.core.team_members("ws_1")))
+  match h.core.team_members("ws_1") {
+    Some(p) => {
+      debug_assert(p.offset == 40L && p.limit == 20L && p.total == 41L && p.next_offset == None && p.query == Some("kai"), "the page as the server answered it")
+      let m = p.members[0]
+      debug_assert(m.joined_at == Some("2026-03-05T08:00:00Z") && m.binding_status == Some("suspended") && m.cap_is_custom && m.avatar == Some(("ws_u41", "av_u41")), "when they joined, their workspace's status, their own cap, their avatar")
+      debug_assert(tme_avatar_path("ws_1", m) == "/v1/comma/workspaces/ws_1/team-colleagues/ws_u41/avatar/av_u41", "a colleague's avatar read through their Team Workspace: " + tme_avatar_path("ws_1", m))
+      debug_assert(tme_avatar_path("ws_1", comma_protocol::TeamMember::{ ..m, is_self: true }) == "/v1/comma/me/avatar/av_u41", "the viewer's own as their profile avatar")
+    }
+    None => debug_assert(false, "a page")
+  }
+  // (a write, then the page shown read again: not the first page)
+  h.cmd(tx(TeamCmd::SetMemberCap("ws_1", "u41", 75000000L)))
+  debug_assert(wx_body(h, "PATCH", members + "/u41/cap") == "{\"cap_credits\":75000000}", "the cap in credits")
+  debug_assert(h.respond("PATCH", members + "/u41/cap", 200, "{\"member\":{},\"sync\":\"converged\"}") && h.has_request("GET", members + "?limit=20&offset=40&query=kai"), "saved, the page shown read again")
+}
+
+test "team members: invitations to two members do not wait on each other; an answer's note and a refusal's code are kept by key; pausing and removing send no body" {
+  let h = wx_host()
+  let members = "/v1/comma/workspaces/ws_1/team-admin/members"
+  // (an invitation sent again names the address alone: the role is the server's to keep)
+  h.cmd(tx(TeamCmd::InviteMember("ws_1", " mia@example.com ", "", "", -1L)))
+  h.cmd(tx(TeamCmd::InviteMember("ws_1", "noa@example.com", "admin", "", -1L)))
+  let bodies : Array[String] = []
+  for r in h.waiting() {
+    if r.req.method == "POST" && r.req.path == members {
+      bodies.push(r.req.body.unwrap_or(""))
+    }
+  }
+  debug_assert(bodies == ["{\"email\":\"mia@example.com\"}", "{\"email\":\"noa@example.com\",\"role\":\"admin\"}"], "both sent, each as asked: " + bodies.join(" "))
+  debug_assert(h.respond("POST", members, 200, "{\"outcome\":\"unchanged\",\"member\":{},\"sync\":\"pending_sync\"}") && h.respond("POST", members, 409, "{\"error\":\"already_member\"}"), "one already invited, one refused")
+  debug_assert(h.core.team_change("admin:ws_1:invite:mia@example.com") == Some(SendState::Sent) && h.core.team_change_note("admin:ws_1:invite:mia@example.com") == Some("unchanged,pending_sync"), "what the answer noted")
+  debug_assert(h.core.team_change("admin:ws_1:invite:noa@example.com") == Some(SendState::SendFailed("already_member")) && h.core.team_change_note("admin:ws_1:invite:noa@example.com") == None, "the refusal's code")
+  // (sent again: the old note is let go with the new write)
+  h.cmd(tx(TeamCmd::InviteMember("ws_1", "mia@example.com", "", "", -1L)))
+  debug_assert(h.core.team_change_note("admin:ws_1:invite:mia@example.com") == None, "no note while the next is under way")
+  h.cmd(tx(TeamCmd::UnbindMember("ws_1", "bu2")))
+  h.cmd(tx(TeamCmd::RemoveTeamMember("ws_1", "bu3")))
+  let mut bare = 0
+  for r in h.waiting() {
+    if r.req.method == "DELETE" && (r.req.path == members + "/bu2/binding" || r.req.path == members + "/bu3") && r.req.body == None {
+      bare += 1
+    }
+  }
+  debug_assert(bare == 2, "DELETE …/binding and DELETE …/<member>, neither with a body: \{bare}")
+  debug_assert(h.respond("DELETE", members + "/bu2/binding", 404, "{\"error\":\"binding_not_found\"}") && h.core.team_change("admin:ws_1:unbind:bu2") == Some(SendState::SendFailed("binding_not_found")), "no workspace to pause, said by its code")
+}

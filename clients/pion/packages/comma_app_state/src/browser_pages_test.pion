@@ -1,0 +1,104 @@
+// The Chat Sidebar's web pages as their host says them (sidebar.pion, desktop.pion): where a page went and its title,
+// who drives a page an Agent works in, whose data a page keeps, and the partitions kept by name.
+
+fn page_tab(m : AppModel, url : String) -> Int {
+  let _ = m.dispatch(AppAction::SetSidebarTab(SidebarTab::Browser))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::OpenBrowserTab(url)))
+  m.ui.browser_at.get()
+}
+
+fn page_of(m : AppModel, id : Int) -> BrowserTab {
+  for t in m.ui.browser_tabs.get() {
+    if t.id == id {
+      return t
+    }
+  }
+  BrowserTab::{ id: 0, url: "", title: "" }
+}
+
+test "browser P2-374: a page that went on of its own is its tab's address and title; an address typed has no title yet" {
+  let m = AppModel::new()
+  let a = page_tab(m, "https://shop.example/a")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::PageAt(a, "https://shop.example/b", "Order 42")))
+  debug_assert(page_of(m, a) == BrowserTab::{ id: a, url: "https://shop.example/b", title: "Order 42" }, "where the page went and what it is titled")
+  // (a host that has not said where it is: the address stays)
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::PageAt(a, "", "Order 42 · paid")))
+  debug_assert(page_of(m, a).url == "https://shop.example/b" && page_of(m, a).title == "Order 42 · paid", "a title alone")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::DuplicateTab("page:\{a}")))
+  let copy = m.ui.browser_at.get()
+  debug_assert(copy != a && page_of(m, copy).url == "https://shop.example/b" && page_of(m, copy).title == "Order 42 · paid", "the copy is of where the page is now")
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::BrowseTo(a, "example.org")))
+  debug_assert(page_of(m, a) == BrowserTab::{ id: a, url: "https://example.org", title: "" }, "the page left's title is not the next one's")
+  // (the same address typed again changes nothing)
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::PageAt(a, "https://example.org/", "Example")))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::BrowseTo(a, "https://example.org/")))
+  debug_assert(page_of(m, a).title == "Example", "kept")
+}
+
+test "browser P1-293: a page kept for another conversation is still open, and is told where it went there" {
+  let m = AppModel::new()
+  let _ = m.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, Some("t-1"))))
+  let a = page_tab(m, "https://example.com/form")
+  let _ = m.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, Some("t-2"))))
+  let b = page_tab(m, "https://example.org/")
+  debug_assert(m.browser_pages_all().contains(a) && m.browser_pages_all().contains(b), "both open: \{m.browser_pages_all().length()}")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::PageAt(a, "https://example.com/form?step=2", "Step 2")))
+  let _ = m.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, Some("t-1"))))
+  debug_assert(page_of(m, a).url == "https://example.com/form?step=2" && page_of(m, a).title == "Step 2", "as its host said while another conversation showed")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::CloseTab("page:\{a}")))
+  debug_assert(!m.browser_pages_all().contains(a) && m.browser_pages_all().contains(b), "closed: no longer open anywhere")
+  let _ = m.dispatch(AppAction::SignedOut)
+  debug_assert(m.browser_pages_all().length() == 0, "another account has none")
+}
+
+test "browser P2-277: a page an Agent has is taken over and handed back; one no Agent has is never the person's to take" {
+  let m = AppModel::new()
+  let a = page_tab(m, "https://example.com/")
+  debug_assert(m.browser_control(a) == None, "no Agent in it")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::TakeControl(a)))
+  debug_assert(m.browser_control(a) == None, "nothing to take")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::PageControl(a, Some(BrowserControl::ByAgent))))
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::ReturnControl(a)))
+  debug_assert(m.browser_control(a) == Some(BrowserControl::ByAgent), "the Agent's; nothing to hand back")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::TakeControl(a)))
+  debug_assert(m.browser_control(a) == Some(BrowserControl::ByHuman), "taken")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::ReturnControl(a)))
+  debug_assert(m.browser_control(a) == Some(BrowserControl::ByAgent), "handed back")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::CloseTab("page:\{a}")))
+  debug_assert(m.browser_control(a) == None && m.sidebar.control.get().length() == 0, "gone with its tab")
+}
+
+test "browser P1-195: a Team workspace keeps its own data, a Task its own under it only where sign-ins are separate" {
+  debug_assert(browser_partition_of("ws-personal", false, false, "t-1") == "comma-browser", "shared by the workspaces that are no Team's")
+  debug_assert(browser_partition_of("ws/team 1", true, false, "t-1") == "comma-browser-ws-ws_team_1", "a Team's own, its id's other characters made `_`")
+  debug_assert(browser_partition_of("", true, false, "t-1") == "comma-browser", "no workspace known yet: the shared one")
+  debug_assert(browser_partition_of("w", false, true, "t-1") == "comma-browser.task-t-1" && browser_partition_of("w", false, true, "t-2") == "comma-browser.task-t-2", "two Tasks apart")
+  debug_assert(browser_partition_of("w", true, true, "t-1") == "comma-browser-ws-w.task-t-1", "a Task's own under its Team's")
+  for host in ["home", "place:", "place:drive", ""] {
+    debug_assert(browser_partition_of("w", false, true, host) == "comma-browser", "a page beside no Task shares: \{host}")
+  }
+  // (the model's: off unless this device turned it on, the Task the sidebar is beside)
+  let m = AppModel::new()
+  let _ = m.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, Some("t-9"))))
+  debug_assert(m.browser_partition() == "comma-browser", "shared until turned on")
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("browserIsolated", "true"))))
+  debug_assert(m.browser_partition() == "comma-browser.task-t-9", "this Task's own")
+  let _ = m.dispatch(AppAction::Navigate(Route::Home))
+  debug_assert(m.browser_partition() == "comma-browser", "Home's pages share")
+}
+
+test "browser P1-193, P2-278: the partitions kept by name: the latest 64, a workspace's with its Tasks', a Team's the account lost" {
+  let (one, none) = browser_partitions_with([], "comma-browser")
+  debug_assert(one == ["comma-browser"] && none.length() == 0, "the first")
+  let (again, _) = browser_partitions_with(["a", "b", "c"], "a")
+  debug_assert(again == ["b", "c", "a"], "used again: the last")
+  let (kept, gone) = browser_partitions_with(["a", "b", "c"], "d", most=2)
+  debug_assert(kept == ["c", "d"] && gone == ["a", "b"], "past the most the oldest go")
+  debug_assert(browser_partitions_read(browser_partitions_text(["a", "b"]) + "\n\nb") == ["a", "b"], "read as kept, a name once")
+  let all = ["comma-browser", "comma-browser.task-t-1", "comma-browser-ws-w1", "comma-browser-ws-w1.task-t-2", "comma-browser-ws-w10", "comma-browser-ws-w2.task-t-3"]
+  debug_assert(browser_partitions_under(all, "comma-browser") == ["comma-browser", "comma-browser.task-t-1"], "the shared one's, never a Team's")
+  debug_assert(browser_partitions_under(all, "comma-browser-ws-w1") == ["comma-browser-ws-w1", "comma-browser-ws-w1.task-t-2"], "a Team's and its Tasks', never another Team's whose id starts as its does")
+  debug_assert(browser_partitions_under([], "comma-browser") == ["comma-browser"], "the workspace's own even where none was kept by name")
+  debug_assert(browser_partitions_gone(all, ["w1", "personal"]) == ["comma-browser-ws-w10", "comma-browser-ws-w2.task-t-3"], "the Teams the account no longer has; the shared one never")
+  debug_assert(browser_partitions_gone(all, ["w1", "w10", "w2"]).length() == 0, "none lost")
+}

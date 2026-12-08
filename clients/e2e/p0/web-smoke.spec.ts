@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { Buffer } from "node:buffer";
 import { installBrowserTestSession } from "../helpers/browser-auth";
+import { openFloatingRouter } from "../helpers/floating-router";
 import {
   chatSmokeWorkspaceChat,
   chatSmokeAssistantReply,
@@ -23,6 +24,7 @@ test("web app renders the authenticated Comma shell controls", async ({ page }) 
   await installBrowserTestSession(page, testSession);
 
   await page.goto("/");
+  await openFloatingRouter(page);
 
   await expect(page.getByRole("group", { name: "AI input" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Add attachment" })).toBeDisabled();
@@ -196,6 +198,7 @@ test("Comma Center sends through its single assistant conversation and keeps his
     });
 
     await page.goto("/");
+    await openFloatingRouter(page);
     const content = page.getByRole("region", { name: "Content" });
     const composer = content.locator(".comma-chat-composer");
     const textbox = composer.getByRole("textbox", { name: "AI prompt" });
@@ -233,6 +236,7 @@ test("Comma Center sends through its single assistant conversation and keeps his
     await expect(chatSidebar.getByRole("textbox", { name: "AI prompt" })).toBeVisible();
 
     await page.reload();
+    await openFloatingRouter(page);
     await expect(content.getByText("Comma Center smoke")).toBeVisible();
     await expect(content.getByText(chatSmokeAssistantReply)).toBeVisible();
   } finally {

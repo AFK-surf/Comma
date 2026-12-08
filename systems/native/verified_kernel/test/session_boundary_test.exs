@@ -1067,6 +1067,102 @@ defmodule SalixVerifiedKernel.SessionBoundaryTest do
              resume(changed, token, String.duplicate("a", 24))
   end
 
+  test "an activation shared with another provider's person installs the Comma person's scope" do
+    comma_origin = %{
+      "provider" => "internal",
+      "conversation_kind" => "user_chat",
+      "source_actor_type" => "user",
+      "agent_group_id" => "group",
+      "conversation_id" => "conversation",
+      "participant_id" => "participant",
+      "message_id" => "message"
+    }
+
+    telegram_origin = %{
+      "provider" => "telegram",
+      "source_actor_type" => "provider_user",
+      "agent_group_id" => "group",
+      "source_message_id" => "tg-1"
+    }
+
+    session =
+      Session.new("agent", "session")
+      |> Session.export()
+      |> Map.put(:messages, [
+        %{
+          id: 1,
+          role: "user",
+          content: "telegram message",
+          source_message_id: "tg-1",
+          trusted_origin: telegram_origin
+        },
+        %{
+          id: 2,
+          role: "runtime",
+          type: "tool_call_completed",
+          source_tool_call_id: "call-1",
+          trusted_origin: telegram_origin,
+          trusted_origin_source_message_ids: ["tg-1", "tg-0"]
+        },
+        %{
+          id: 3,
+          role: "user",
+          content: "loop tick",
+          source_message_id: "loop-1",
+          trusted_origin: %{
+            "provider" => "loop",
+            "source_actor_type" => "provider_system",
+            "agent_group_id" => "group",
+            "source_message_id" => "loop-1"
+          }
+        },
+        %{
+          id: 4,
+          role: "user",
+          content: "comma message",
+          source_message_id: "source",
+          trusted_origin: comma_origin
+        }
+      ])
+      |> Map.put(:next_message_id, 5)
+      |> Session.open()
+
+    args = {[], 0, nil, false}
+    entropy = String.duplicate("a", 24)
+
+    assert {:perform, {:authorize, %{"source_message_ids" => ["source"]} = candidate}, token} =
+             command(session, :activate, args)
+
+    assert {:perform, {:random, 18}, token} = resume(session, token, :ok)
+
+    assert {:perform,
+            {:write,
+             [
+               %{
+                 "type" => "visible_reply_activation_started",
+                 "scope" => %{
+                   "source_message_ids" => ["source"],
+                   "response_identity" => "rsp_" <> ^entropy
+                 }
+               } = started
+             ], _opts}, _continuation} = resume(session, token, entropy)
+
+    assert {:perform, {:random, 18}, retry_token} = command(session, :activate, args, candidate)
+
+    assert {:perform, {:write, [%{"type" => "visible_reply_activation_started"}], _opts},
+            _continuation} = resume(session, retry_token, entropy)
+
+    installed = apply_events(session, [started])
+
+    assert {:ok, %{"source_message_ids" => ["source"]}, :clean, :clean, false} =
+             Session.query(installed, :round_presentation)
+
+    source_ids = Session.query(installed, :current_source_ids)
+    assert "tg-1" in source_ids
+    assert "loop-1" in source_ids
+    assert "source" in source_ids
+  end
+
   test "one output plan distinguishes plain text, accepted end_turn, and repair without host phase decisions" do
     session = Session.new("agent", "session")
     assistant = %{"type" => "assistant", "message_id" => 1, "content" => "answer"}

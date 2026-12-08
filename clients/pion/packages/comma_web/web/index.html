@@ -199,6 +199,7 @@ if (dark === "0" || dark === "1") document.documentElement.className = dark === 
     host.env = (name) => {
       if (name === "__pathname") return location.pathname || "";
       if (name === "__hash") return location.hash || "";
+      if (name === "__origin") return location.origin || "";
       if (name === "__ua") return navigator.userAgent || "";
       if (name === "__google_available") return "1";
       if (name.startsWith("__set_hash:")) {
@@ -228,6 +229,27 @@ if (dark === "0" || dark === "1") document.documentElement.className = dark === 
         const res = gisResults.get(id) || "";
         if (res) gisResults.delete(id);
         return res;
+      }
+      if (name.startsWith("__guest_marker_get:")) {
+        const k = name.slice("__guest_marker_get:".length);
+        if (!k.startsWith("comma.guestImportPending.v1:")) return "";
+        try { return localStorage.getItem(k) || ""; } catch (e) { return ""; }
+      }
+      if (name.startsWith("__guest_marker_set:")) {
+        const rest = name.slice("__guest_marker_set:".length);
+        const nl = rest.indexOf("\n");
+        if (nl <= 0) return "";
+        const k = rest.slice(0, nl);
+        const v = rest.slice(nl + 1);
+        if (!k.startsWith("comma.guestImportPending.v1:")) return "";
+        try { localStorage.setItem(k, v); } catch (e) {}
+        return "1";
+      }
+      if (name.startsWith("__guest_marker_del:")) {
+        const k = name.slice("__guest_marker_del:".length);
+        if (!k.starts_with("comma.guestImportPending.v1:")) return "";
+        try { localStorage.removeItem(k); } catch (e) {}
+        return "1";
       }
       return origEnv(name);
     };

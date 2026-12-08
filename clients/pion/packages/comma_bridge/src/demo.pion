@@ -298,11 +298,31 @@ pub fn DemoApp::settle(self : DemoApp) -> Unit {
       moved = true
       more_rounds = more_rounds + 1
     }
+    let verify_body = if h.core.is_web_cookie() {
+      "{\"expires_at\":2000000000,\"session_id\":\"s_demo\",\"user\":{\"id\":\"u_demo\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"
+    } else {
+      "{\"expires_at\":2000000000,\"session_id\":\"s_demo\",\"token\":\"demo-bearer\",\"user\":{\"id\":\"u_demo\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"
+    }
+    if h.core.is_web_cookie() {
+      if h.find("GET", "/v1/comma/auth/session").is_some() {
+        let ok_session = h.core.session().is_signed_in()
+        if ok_session {
+          let _ = h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_demo\",\"user\":{\"id\":\"u_demo\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+        } else {
+          let _ = h.respond("GET", "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}")
+        }
+        moved = true
+      }
+    }
     let answers : Array[(String, String, String)] = [
       ("POST", "/v1/comma/auth/email/login", "{\"challenge_id\":\"ch_demo\",\"expires_in\":600}"),
-      ("POST", "/v1/comma/auth/email/verify", "{\"expires_at\":2000000000,\"session_id\":\"s_demo\",\"token\":\"demo-bearer\",\"user\":{\"id\":\"u_demo\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"),
+      ("POST", "/v1/comma/auth/email/verify", verify_body),
       ("POST", "/v1/comma/auth/logout", "{\"signed_out\":true}"),
       ("GET", "/v1/comma/auth/session", "{\"expires_at\":2000000000,\"session_id\":\"s_demo\",\"user\":{\"id\":\"u_demo\",\"email\":\"lin@example.com\"}}"),
+      ("GET", "/v1/comma/auth/guest", "{\"enabled\":true,\"pow\":{\"challenge\":\"demo_chal\",\"difficulty\":4,\"expires_at\":2000000000}}"),
+      ("POST", "/v1/comma/auth/guest", "{\"expires_at\":2000000000,\"session_id\":\"s_guest_demo\",\"user\":{\"id\":\"u_guest\",\"email\":\"guest@example.com\",\"kind\":\"guest\",\"name\":\"Guest\"}}"),
+      ("POST", "/v1/comma/auth/guest/handoff", "{\"expires_at\":2000003600}"),
+      ("POST", "/v1/comma/guest-imports", "{\"import_id\":\"imp_demo\"}"),
       // The phone's push token registered and its registration ended (comma_core push.pion).
       ("POST", "/v1/comma/notifications/devices", "{\"id\":\"reg_demo\",\"status\":\"active\"}"),
       ("DELETE", "/v1/comma/notifications/devices", "null"),
@@ -317,14 +337,12 @@ pub fn DemoApp::settle(self : DemoApp) -> Unit {
       ("GET", g + "/drive/tree", DEMO_TREE),
       ("GET", g + "/task-files", "{\"data\":[],\"next_cursor\":null}"),
       ("GET", g + "/conversations/t-trip/messages/m-q/attachments/2", DEMO_HOTELS),
-      // Plugins' catalog, MCP servers and channels (none connected); then the workspaces' list, whose path every
+      // Plugins' catalog and MCP servers; then the workspaces' list, whose path every
       // workspace's own begins with (answered last: a prefix answers the oldest request it matches).
       // (the still.fail devices before the catalog, whose path theirs begins with)
       ("GET", ws + "/plugins/stillfail/stillfail-stations", DEMO_DEVICES),
       ("GET", ws + "/plugins", demo_catalog(self.installed)),
       ("GET", ws + "/mcp-servers", DEMO_MCP_SERVERS),
-      ("GET", ws + "/integrations/wechat", "{\"connection\":null,\"pending\":null}"),
-      ("GET", ws + "/integrations/signal", "{\"bindings\":[],\"pending_claims\":[]}"),
       // A file sent into the workspace's files (an attachment).
       ("POST", g + "/files", "{\"path\":\"/uploads/demo-plan.txt\",\"name\":\"plan.txt\",\"size\":6}"),
       // A new Task (the New task panel's Create) and a new Collaborative Task (People's Task together).
@@ -334,6 +352,12 @@ pub fn DemoApp::settle(self : DemoApp) -> Unit {
       ("POST", ws + "/recommendations/refresh", "{\"envelope\":" + DEMO_ROUTINES + "}"),
       ("POST", ws + "/recommendations/dismissals", DEMO_ROUTINES),
       ("POST", ws + "/coding/sessions", "{\"task_id\":\"t-new\",\"group_id\":\"g_demo\"}"),
+      // The New task window's repositories and a repository's branches (the branches first: the repositories' path
+      // begins theirs), and the account's machines: its enrolled stations and its own computers.
+      ("GET", ws + "/coding/repos/example/demo-site/branches", "{\"branches\":[\"main\",\"release/1.4\"]}"),
+      ("GET", ws + "/coding/repos", "{\"repos\":[{\"owner\":\"example\",\"name\":\"demo-site\",\"default_branch\":\"main\",\"private\":false}]}"),
+      ("GET", ws + "/stations", "{\"stations\":[]}"),
+      ("GET", ws + "/devices", "{\"devices\":[]}"),
       ("POST", "/v1/comma/integrations/im-guest/claim", "{\"provider\":\"telegram\",\"workspace_id\":\"ws_demo\",\"already_redeemed\":false,\"return_url\":\"https://t.me/comma_demo_bot\",\"import\":{\"status\":\"completed\"}}"),
       ("GET", "/v1/comma/workspaces", "{\"data\":[{\"group_id\":\"g_demo\",\"id\":\"ws_demo\",\"name\":\"Smoke Workspace\",\"status\":\"ready\"}]}"),
     ]

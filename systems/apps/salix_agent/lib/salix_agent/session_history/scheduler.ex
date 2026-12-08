@@ -5,6 +5,8 @@ defmodule SalixAgent.SessionHistory.Scheduler do
   @limit 4
   @tenant_limit 2
 
+  def limit, do: @limit
+
   def start_link(opts), do: SystemsRuntime.Server.start_link(__MODULE__, opts, name: __MODULE__)
   def drain, do: SystemsRuntime.Server.cast(__MODULE__, :drain)
 

@@ -1,3 +1,4 @@
+import { Dropdown } from "@comma/ui/components/dropdown";
 import { ScrollArea, ScrollAreaLoadMore } from "@comma/ui/components/scroll-area";
 import { useEffect, useRef, useState } from "react";
 import type {
@@ -66,6 +67,8 @@ export function HealthPage({
   onRetry,
   onRetryAudit,
   loadAudit,
+  auditAction = null,
+  onAuditAction,
 }: {
   org: string;
   orgName: string | undefined;
@@ -74,6 +77,9 @@ export function HealthPage({
   onRetry: () => void;
   onRetryAudit: () => void;
   loadAudit: (cursor: string, signal: AbortSignal) => Promise<BftAuditPage>;
+  /** The audit list's action prefix filter (`"inbound_whitelist"`), or all. */
+  auditAction?: string | null;
+  onAuditAction?: (action: string | null) => void;
 }) {
   const data = health.state === "ready" ? health.data : undefined;
   return (
@@ -104,9 +110,11 @@ export function HealthPage({
           <div className="bft-health-rail">
             <RunnersPanel org={org} runners={data?.runners} />
             <AuditPanel
+              action={auditAction}
               first={audit}
-              key={org}
+              key={`${org}|${auditAction ?? ""}`}
               loadMore={loadAudit}
+              onAction={onAuditAction}
               onRetry={onRetryAudit}
             />
           </div>
@@ -280,14 +288,21 @@ interface AuditMore {
   cursor: string | null | undefined;
 }
 
+// The audit actions a reader may narrow the list to, by prefix.
+const auditFilters = [{ id: "inbound_whitelist", label: t.auditFilterInbound }];
+
 function AuditPanel({
   first,
   onRetry,
   loadMore,
+  action,
+  onAction,
 }: {
   first: Resource<BftAuditPage>;
   onRetry: () => void;
   loadMore: (cursor: string, signal: AbortSignal) => Promise<BftAuditPage>;
+  action: string | null;
+  onAction: ((action: string | null) => void) | undefined;
 }) {
   const page = first.state === "ready" ? first.data : undefined;
   // Fresh data for the first page (after a cached one) starts the list over.
@@ -339,6 +354,17 @@ function AuditPanel({
     >
       <div className="bft-panel-header">
         <h2 id="bft-audit-title">{t.auditTitle}</h2>
+        {onAction ? (
+          <Dropdown
+            ariaLabel={t.auditFilter}
+            contentAlign="end"
+            items={[{ id: "", label: t.auditFilterAll }, ...auditFilters]}
+            onChange={(id) => onAction(id || null)}
+            size="xs"
+            value={action ?? ""}
+            width="content"
+          />
+        ) : null}
       </div>
       {first.state === "error" ? (
         <ErrorState onRetry={onRetry} />
@@ -359,7 +385,7 @@ function AuditPanel({
               <li className="bft-audit-entry" key={entry.id}>
                 <div className="bft-audit-line">
                   <span className="bft-audit-action bft-truncate" title={entry.action}>
-                    {entry.action}
+                    {t.auditActions[entry.action] ?? entry.action}
                   </span>
                   <span className="bft-audit-time" title={entry.created_at}>
                     {relative(entry.created_at)}
@@ -369,7 +395,7 @@ function AuditPanel({
                   className="bft-audit-meta bft-truncate"
                   title={`${entry.actor} · ${entry.resource}`}
                 >
-                  {entry.actor} · {entry.resource}
+                  {t.auditActors[entry.actor] ?? entry.actor} · {entry.resource}
                 </div>
               </li>
             ))}

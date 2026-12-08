@@ -17,7 +17,8 @@ export type AppShortcutId =
   | "toggle-left-sidebar"
   | "history-back"
   | "history-forward"
-  | "toggle-right-sidebar";
+  | "toggle-right-sidebar"
+  | "toggle-comma-chat";
 
 export type AppShortcutDefinition = {
   id: AppShortcutId;
@@ -38,6 +39,7 @@ export const appShortcutDefinitions = [
   { id: "history-back", settingsItemId: "keyboard.history-back" },
   { id: "history-forward", settingsItemId: "keyboard.history-forward" },
   { id: "toggle-right-sidebar", settingsItemId: "keyboard.toggle-right-sidebar" },
+  { id: "toggle-comma-chat", settingsItemId: "keyboard.toggle-comma-chat" },
 ] as const satisfies readonly AppShortcutDefinition[];
 
 export type AppShortcutBindings = Record<AppShortcutId, AppKeybinding | null>;
@@ -67,6 +69,7 @@ export const createDefaultAppShortcutBindings = (
       ...primary,
       alt: true,
     }),
+    "toggle-comma-chat": chordKeybinding("KeyJ", primary),
   };
 };
 

@@ -271,165 +271,169 @@ defmodule SalixStore.AgentVMM do
     else
       inventory = Enum.take(inventory, @inventory_page_limit)
 
-      Repo.transaction(fn ->
-        registration =
-          Repo.one!(from(r in Registration, where: r.id == ^registration_id, lock: "FOR UPDATE"))
-
-        reject_inactive_registration!(registration)
-
-        # The pinned connector supplies a cryptographically random non-zero
-        # connection fence. It is opaque, not an ordered counter: equality is
-        # a duplicate. A different value fences the old stream immediately;
-        # the settlement worker later handles its in-flight commands.
-        if registration.current_connection_epoch == epoch, do: Repo.rollback(:stale_connection)
-
-        # An entry without an id, or an id the snapshot repeats with
-        # possibly contradictory facts, is dropped. Omission leaves the
-        # allocation's newer per-allocation facts untouched.
-        inventory_by_id =
-          inventory
-          |> Enum.filter(&(is_map(&1) and bounded_text?(Map.get(&1, "allocationId"), 256)))
-          |> Enum.group_by(&Map.get(&1, "allocationId"))
-          |> Enum.flat_map(fn
-            {id, [item]} -> [{id, item}]
-            {_id, _duplicates} -> []
-          end)
-          |> Map.new()
-
-        observed_ids = Map.keys(inventory_by_id)
-
-        known_allocations =
-          Repo.all(
-            from(a in Compute.Allocation,
-              join: b in Compute.ProviderBinding,
-              on: b.id == a.provider_binding_id,
-              where:
-                a.id in ^observed_ids and b.provider == "agent_vmm" and
-                  b.provider_ref == ^registration_id and a.status != "failed",
-              lock: "FOR UPDATE"
+      Compute.with_cloud_station_notifications(fn ->
+        Repo.transaction(fn ->
+          registration =
+            Repo.one!(
+              from(r in Registration, where: r.id == ^registration_id, lock: "FOR UPDATE")
             )
-          )
 
-        # An allocation this registration does not own, or one the server
-        # already marked failed, is a residual Host-local fact. It changes no
-        # cloud state here; the local disposal and repair paths own it.
-        observed_allocations = Enum.reject(known_allocations, &(&1.status == "released"))
+          reject_inactive_registration!(registration)
 
-        now = SystemsClock.utc_now()
+          # The pinned connector supplies a cryptographically random non-zero
+          # connection fence. It is opaque, not an ordered counter: equality is
+          # a duplicate. A different value fences the old stream immediately;
+          # the settlement worker later handles its in-flight commands.
+          if registration.current_connection_epoch == epoch, do: Repo.rollback(:stale_connection)
 
-        Enum.each(observed_allocations, fn allocation ->
-          item = Map.fetch!(inventory_by_id, allocation.id)
-          provider_revision = integer_field(item, "revision")
-          provider_state = inventory_allocation_state(Map.get(item, "state"))
-          status = inventory_allocation_status(provider_state)
+          # An entry without an id, or an id the snapshot repeats with
+          # possibly contradictory facts, is dropped. Omission leaves the
+          # allocation's newer per-allocation facts untouched.
+          inventory_by_id =
+            inventory
+            |> Enum.filter(&(is_map(&1) and bounded_text?(Map.get(&1, "allocationId"), 256)))
+            |> Enum.group_by(&Map.get(&1, "allocationId"))
+            |> Enum.flat_map(fn
+              {id, [item]} -> [{id, item}]
+              {_id, _duplicates} -> []
+            end)
+            |> Map.new()
 
-          observed_provider_revision =
-            integer_field(allocation.provider_observation || %{}, "allocation_revision")
+          observed_ids = Map.keys(inventory_by_id)
 
-          cond do
-            provider_revision <= 0 or is_nil(status) ->
-              # An unreadable entry is dropped like any omitted allocation.
-              :ok
-
-            observed_provider_revision > 0 and provider_revision < observed_provider_revision ->
-              # A reconnect snapshot can have been captured before a command
-              # completion advanced this allocation. The bounded snapshot is
-              # not authoritative over newer per-allocation facts.
-              :ok
-
-            true ->
-              observation_result =
-                if provider_state == "discarded" do
-                  Compute.complete_discarded_release(
-                    allocation.id,
-                    allocation.revision,
-                    allocation.generation,
-                    provider_revision
-                  )
-                else
-                  Compute.observe_allocation(
-                    allocation.id,
-                    allocation.revision,
-                    allocation.generation,
-                    status,
-                    "succeeded",
-                    %{
-                      "allocation_revision" => provider_revision,
-                      "allocation_state" => provider_state
-                    },
-                    authoritative_inventory: true,
-                    merge_provider_observation: true
-                  )
-                end
-
-              case observation_result do
-                {:ok, _observed} ->
-                  :ok
-
-                {:error, :stale_generation} ->
-                  :ok
-
-                {:error, reason} ->
-                  Repo.rollback(reason)
-              end
-          end
-        end)
-
-        # Host command ordering is scoped to one connection epoch. The
-        # registration lock serializes admission. The new epoch and sequence
-        # become visible together; child command settlement is asynchronous.
-        Repo.update_all(from(r in Registration, where: r.id == ^registration.id),
-          set: [
-            next_controller_sequence: 1,
-            current_gateway_instance_id: gateway_instance_id,
-            current_connection_epoch: epoch,
-            connected: true,
-            error_code: nil,
-            updated_at: now
-          ]
-        )
-
-        # The previous fence's observation never describes this connection.
-        # An absent or unusable embedded observation leaves none.
-        settled_observation? =
-          case Map.get(hello, "observation") do
-            observation when is_map(observation) ->
-              match?(
-                {:ok, _changed?},
-                settle_observation_locked(
-                  registration,
-                  gateway_instance_id,
-                  epoch,
-                  observation,
-                  now,
-                  true
-                )
+          known_allocations =
+            Repo.all(
+              from(a in Compute.Allocation,
+                join: b in Compute.ProviderBinding,
+                on: b.id == a.provider_binding_id,
+                where:
+                  a.id in ^observed_ids and b.provider == "agent_vmm" and
+                    b.provider_ref == ^registration_id and a.status != "failed",
+                lock: "FOR UPDATE"
               )
+            )
 
-            _ ->
-              false
+          # An allocation this registration does not own, or one the server
+          # already marked failed, is a residual Host-local fact. It changes no
+          # cloud state here; the local disposal and repair paths own it.
+          observed_allocations = Enum.reject(known_allocations, &(&1.status == "released"))
+
+          now = SystemsClock.utc_now()
+
+          Enum.each(observed_allocations, fn allocation ->
+            item = Map.fetch!(inventory_by_id, allocation.id)
+            provider_revision = integer_field(item, "revision")
+            provider_state = inventory_allocation_state(Map.get(item, "state"))
+            status = inventory_allocation_status(provider_state)
+
+            observed_provider_revision =
+              integer_field(allocation.provider_observation || %{}, "allocation_revision")
+
+            cond do
+              provider_revision <= 0 or is_nil(status) ->
+                # An unreadable entry is dropped like any omitted allocation.
+                :ok
+
+              observed_provider_revision > 0 and provider_revision < observed_provider_revision ->
+                # A reconnect snapshot can have been captured before a command
+                # completion advanced this allocation. The bounded snapshot is
+                # not authoritative over newer per-allocation facts.
+                :ok
+
+              true ->
+                observation_result =
+                  if provider_state == "discarded" do
+                    Compute.complete_discarded_release(
+                      allocation.id,
+                      allocation.revision,
+                      allocation.generation,
+                      provider_revision
+                    )
+                  else
+                    Compute.observe_allocation(
+                      allocation.id,
+                      allocation.revision,
+                      allocation.generation,
+                      status,
+                      "succeeded",
+                      %{
+                        "allocation_revision" => provider_revision,
+                        "allocation_state" => provider_state
+                      },
+                      authoritative_inventory: true,
+                      merge_provider_observation: true
+                    )
+                  end
+
+                case observation_result do
+                  {:ok, _observed} ->
+                    :ok
+
+                  {:error, :stale_generation} ->
+                    :ok
+
+                  {:error, reason} ->
+                    Repo.rollback(reason)
+                end
+            end
+          end)
+
+          # Host command ordering is scoped to one connection epoch. The
+          # registration lock serializes admission. The new epoch and sequence
+          # become visible together; child command settlement is asynchronous.
+          Repo.update_all(from(r in Registration, where: r.id == ^registration.id),
+            set: [
+              next_controller_sequence: 1,
+              current_gateway_instance_id: gateway_instance_id,
+              current_connection_epoch: epoch,
+              connected: true,
+              error_code: nil,
+              updated_at: now
+            ]
+          )
+
+          # The previous fence's observation never describes this connection.
+          # An absent or unusable embedded observation leaves none.
+          settled_observation? =
+            case Map.get(hello, "observation") do
+              observation when is_map(observation) ->
+                match?(
+                  {:ok, _changed?},
+                  settle_observation_locked(
+                    registration,
+                    gateway_instance_id,
+                    epoch,
+                    observation,
+                    now,
+                    true
+                  )
+                )
+
+              _ ->
+                false
+            end
+
+          if not settled_observation? do
+            Repo.delete_all(
+              from(o in RegistrationObservation, where: o.registration_id == ^registration.id)
+            )
           end
 
-        if not settled_observation? do
-          Repo.delete_all(
-            from(o in RegistrationObservation, where: o.registration_id == ^registration.id)
+          renew_authorization!(registration, now)
+
+          audit!(
+            registration.tenant_id,
+            "registration",
+            registration_id,
+            "connection_observed",
+            "succeeded",
+            %{
+              "connection_epoch" => epoch
+            }
           )
-        end
 
-        renew_authorization!(registration, now)
-
-        audit!(
-          registration.tenant_id,
-          "registration",
-          registration_id,
-          "connection_observed",
-          "succeeded",
-          %{
-            "connection_epoch" => epoch
-          }
-        )
-
-        {watermark, now}
+          {watermark, now}
+        end)
       end)
       |> case do
         {:ok, {_committed_watermark, _observed_at}} ->
@@ -1021,52 +1025,56 @@ defmodule SalixStore.AgentVMM do
       when is_binary(connection_epoch) and status in ~w(succeeded failed unknown_outcome) and
              is_map(evidence) do
     result =
-      Repo.transaction(fn ->
-        registration =
-          Repo.one!(from(r in Registration, where: r.id == ^registration_id, lock: "FOR UPDATE"))
-
-        unless connection_current?(registration, gateway_instance_id, connection_epoch),
-          do: Repo.rollback(:stale_command)
-
-        command =
-          Repo.one(
-            from(c in Compute.Command,
-              join: a in Compute.Allocation,
-              on: a.id == c.allocation_id,
-              join: b in Compute.ProviderBinding,
-              on: b.id == a.provider_binding_id,
-              where:
-                c.id == ^command_id and b.provider == "agent_vmm" and
-                  b.provider_ref == ^registration_id and
-                  c.connection_epoch == ^connection_epoch and
-                  c.status in ["admitted", "executing"],
-              lock: "FOR UPDATE"
+      Compute.with_cloud_station_notifications(fn ->
+        Repo.transaction(fn ->
+          registration =
+            Repo.one!(
+              from(r in Registration, where: r.id == ^registration_id, lock: "FOR UPDATE")
             )
-          )
 
-        if is_nil(command), do: Repo.rollback(:stale_command)
+          unless connection_current?(registration, gateway_instance_id, connection_epoch),
+            do: Repo.rollback(:stale_command)
 
-        settled_at = SystemsClock.utc_now()
+          command =
+            Repo.one(
+              from(c in Compute.Command,
+                join: a in Compute.Allocation,
+                on: a.id == c.allocation_id,
+                join: b in Compute.ProviderBinding,
+                on: b.id == a.provider_binding_id,
+                where:
+                  c.id == ^command_id and b.provider == "agent_vmm" and
+                    b.provider_ref == ^registration_id and
+                    c.connection_epoch == ^connection_epoch and
+                    c.status in ["admitted", "executing"],
+                lock: "FOR UPDATE"
+              )
+            )
 
-        retry_at =
-          if command.kind == "allocation.release" and status in ["failed", "unknown_outcome"],
-            do: DateTime.add(settled_at, 5, :second)
+          if is_nil(command), do: Repo.rollback(:stale_command)
 
-        {1, _} =
-          Repo.update_all(from(c in Compute.Command, where: c.id == ^command.id),
-            set: [
-              status: status,
-              outcome: command_outcome(status),
-              evidence: evidence,
-              next_attempt_at: retry_at,
-              updated_at: settled_at
-            ]
-          )
+          settled_at = SystemsClock.utc_now()
 
-        case apply_command_result(command, status, evidence, connection_epoch) do
-          :ok -> :ok
-          {:error, reason} -> Repo.rollback(reason)
-        end
+          retry_at =
+            if command.kind == "allocation.release" and status in ["failed", "unknown_outcome"],
+              do: DateTime.add(settled_at, 5, :second)
+
+          {1, _} =
+            Repo.update_all(from(c in Compute.Command, where: c.id == ^command.id),
+              set: [
+                status: status,
+                outcome: command_outcome(status),
+                evidence: evidence,
+                next_attempt_at: retry_at,
+                updated_at: settled_at
+              ]
+            )
+
+          case apply_command_result(command, status, evidence, connection_epoch) do
+            :ok -> :ok
+            {:error, reason} -> Repo.rollback(reason)
+          end
+        end)
       end)
 
     case result do
@@ -1672,67 +1680,69 @@ defmodule SalixStore.AgentVMM do
   @doc "Settle a bounded page of commands whose durable delivery or execution deadline elapsed."
   def settle_expired_commands(limit \\ 32, now \\ SystemsClock.utc_now())
       when limit in 1..32 and is_struct(now, DateTime) do
-    Repo.transaction(fn ->
-      commands =
-        Repo.all(
-          from(c in Compute.Command,
-            join: a in Compute.Allocation,
-            on: a.id == c.allocation_id,
-            join: b in Compute.ProviderBinding,
-            on: b.id == a.provider_binding_id,
-            where:
-              b.provider == "agent_vmm" and
-                c.status in ["pending", "admitted", "executing"] and c.deadline_at <= ^now,
-            order_by: [asc: c.deadline_at, asc: c.id],
-            limit: ^limit,
-            lock: "FOR UPDATE OF c0 SKIP LOCKED",
-            select: c
+    Compute.with_cloud_station_notifications(fn ->
+      Repo.transaction(fn ->
+        commands =
+          Repo.all(
+            from(c in Compute.Command,
+              join: a in Compute.Allocation,
+              on: a.id == c.allocation_id,
+              join: b in Compute.ProviderBinding,
+              on: b.id == a.provider_binding_id,
+              where:
+                b.provider == "agent_vmm" and
+                  c.status in ["pending", "admitted", "executing"] and c.deadline_at <= ^now,
+              order_by: [asc: c.deadline_at, asc: c.id],
+              limit: ^limit,
+              lock: "FOR UPDATE OF c0 SKIP LOCKED",
+              select: c
+            )
           )
-        )
 
-      Enum.each(commands, fn command ->
-        status =
-          if command.classification == "side_effecting", do: "unknown_outcome", else: "failed"
+        Enum.each(commands, fn command ->
+          status =
+            if command.classification == "side_effecting", do: "unknown_outcome", else: "failed"
 
-        Repo.update_all(from(c in Compute.Command, where: c.id == ^command.id),
-          set: [
-            status: status,
-            outcome: command_outcome(status),
-            evidence: %{"reason" => "execution_deadline_elapsed"},
-            next_attempt_at:
-              if(command.kind == "allocation.release",
-                do: DateTime.add(now, 5, :second),
-                else: nil
-              ),
-            updated_at: now
-          ]
-        )
+          Repo.update_all(from(c in Compute.Command, where: c.id == ^command.id),
+            set: [
+              status: status,
+              outcome: command_outcome(status),
+              evidence: %{"reason" => "execution_deadline_elapsed"},
+              next_attempt_at:
+                if(command.kind == "allocation.release",
+                  do: DateTime.add(now, 5, :second),
+                  else: nil
+                ),
+              updated_at: now
+            ]
+          )
+        end)
+
+        due_release_ids =
+          Repo.all(
+            from(c in Compute.Command,
+              where:
+                c.kind == "allocation.release" and
+                  c.status in ["failed", "unknown_outcome"] and
+                  not is_nil(c.next_attempt_at) and c.next_attempt_at <= ^now,
+              order_by: [asc: c.status, asc: c.next_attempt_at, asc: c.id],
+              limit: ^limit,
+              lock: "FOR UPDATE SKIP LOCKED",
+              select: c.id
+            )
+          )
+
+        retry_results =
+          Enum.map(due_release_ids, &Compute.refresh_due_release_obligation(&1, now))
+
+        %{
+          settled: length(commands),
+          release_retries: Enum.count(retry_results, &match?({:ok, :reissued}, &1)),
+          release_settled: Enum.count(retry_results, &match?({:ok, :settled}, &1)),
+          release_blocked: Enum.count(retry_results, &match?({:error, _}, &1)),
+          more?: length(commands) == limit or length(due_release_ids) == limit
+        }
       end)
-
-      due_release_ids =
-        Repo.all(
-          from(c in Compute.Command,
-            where:
-              c.kind == "allocation.release" and
-                c.status in ["failed", "unknown_outcome"] and
-                not is_nil(c.next_attempt_at) and c.next_attempt_at <= ^now,
-            order_by: [asc: c.status, asc: c.next_attempt_at, asc: c.id],
-            limit: ^limit,
-            lock: "FOR UPDATE SKIP LOCKED",
-            select: c.id
-          )
-        )
-
-      retry_results =
-        Enum.map(due_release_ids, &Compute.refresh_due_release_obligation(&1, now))
-
-      %{
-        settled: length(commands),
-        release_retries: Enum.count(retry_results, &match?({:ok, :reissued}, &1)),
-        release_settled: Enum.count(retry_results, &match?({:ok, :settled}, &1)),
-        release_blocked: Enum.count(retry_results, &match?({:error, _}, &1)),
-        more?: length(commands) == limit or length(due_release_ids) == limit
-      }
     end)
   rescue
     _ -> {:error, :unavailable}

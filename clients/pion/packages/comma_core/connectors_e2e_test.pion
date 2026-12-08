@@ -100,7 +100,7 @@ test "line: starts, reads every 3 s while the code waits, stops once connected, 
   debug_assert(h.respond("POST", CX_WS + "/integrations/line/connect", 200, "{}"), "started")
   debug_assert(h.respond("GET", CX_WS + "/integrations/line", 200, waiting), "waiting")
   h.cmd(cx(ConnectorCmd::CancelLine))
-  debug_assert(wx_body(h, "DELETE", CX_WS + "/integrations/line/connect") == "{\"code\":\"LN-77\"}", "cancel names the code")
+  debug_assert(om(h.find("DELETE", CX_WS + "/integrations/line/connect"), fn(r : SentRequest) { r.req.body.is_none() }) == Some(true), "a cancel names no code")
   debug_assert(h.respond("DELETE", CX_WS + "/integrations/line/connect", 200, "{\"cancelled\":true}"), "cancelled")
   debug_assert(h.respond("GET", CX_WS + "/integrations/line", 200, waiting), "read again")
   h.advance(3000L)
@@ -318,4 +318,214 @@ test "connectors: Telegram is refused in a Team Workspace; another workspace's p
     Some(o) => debug_assert(o.length() == 1 && o[0].bound, "bound shown")
     None => debug_assert(false, "organization servers")
   }
+}
+
+// --- WeChat and Signal, and what no channel may do -----------------------------------------------------------------------
+
+// (a WeChat record; `expires` Unix seconds)
+fn wc_rec(status : String, login : String, active~ : Bool = false, expires~ : String = "1700000300", id~ : String = "wx_1") -> String {
+  "{\"connect_id\":\"" + id + "\",\"status\":\"" + status + "\",\"login_status\":\"" + login + "\",\"connection_active\":" + (if active { "true" } else { "false" }) +
+  ",\"qrcode_url\":" + (if status == "pending" { "\"https://wx.example.com/q/" + id + "\"" } else { "null" }) + ",\"expires_at\":" + expires + (if active { ",\"wechat_id\":\"wxid_1\"" } else { "" }) + "}"
+}
+
+fn wc_state(connection : String, pending : String) -> String {
+  "{\"connection\":" + connection + ",\"pending\":" + pending + "}"
+}
+
+let WC : String = CX_WS + "/integrations/wechat"
+
+fn wc_pending(h : FakeHost) -> Option[String] {
+  match h.core.connectors().wechat {
+    Some(w) => om(w.pending, fn(p : comma_protocol::WeChatConnection) { p.login_status })
+    None => None
+  }
+}
+
+test "wechat: an attempt's QR code, checked at once and every 3 s, its pairing code, then connected; the connection ended" {
+  let h = wx_host()
+  h.cmd(cx(ConnectorCmd::Open("wechat")))
+  debug_assert(h.respond("GET", WC, 200, wc_state("null", "null")), "read when shown")
+  h.cmd(cx(ConnectorCmd::StartWeChat))
+  debug_assert(wx_body(h, "POST", WC + "/connect") == "{}", "started")
+  debug_assert(h.respond("POST", WC + "/connect", 201, wc_rec("pending", "wait")), "the attempt")
+  match h.core.connectors().wechat {
+    Some(w) => debug_assert(om(w.pending, fn(p : comma_protocol::WeChatConnection) { p.qrcode_url.unwrap_or("") }) == Some("https://wx.example.com/q/wx_1"), "its QR address")
+    None => debug_assert(false, "wechat")
+  }
+  debug_assert(wx_body(h, "POST", WC + "/connect/poll") == "{\"attempt_id\":\"wx_1\"}", "checked at once")
+  debug_assert(h.respond("POST", WC + "/connect/poll", 200, wc_rec("pending", "scaned")), "scanned")
+  h.advance(2999L)
+  debug_assert(!h.has_request("POST", WC + "/connect/poll"), "not before 3 s")
+  h.advance(1L)
+  debug_assert(h.respond("POST", WC + "/connect/poll", 200, wc_rec("pending", "need_verifycode")), "asks for the pairing code")
+  h.advance(30000L)
+  debug_assert(!h.has_request("POST", WC + "/connect/poll"), "it waits on the person: no checks")
+  h.cmd(cx(ConnectorCmd::VerifyWeChat("12 a3-4")))
+  debug_assert(wx_body(h, "POST", WC + "/connect/poll") == "{\"attempt_id\":\"wx_1\",\"verify_code\":\"1234\"}", "digits alone")
+  debug_assert(h.core.connectors().busy.contains("wechat"), "busy")
+  debug_assert(h.respond("POST", WC + "/connect/poll", 200, wc_rec("connected", "confirmed", active=true)), "connected")
+  match h.core.connectors().wechat {
+    Some(w) => debug_assert(w.pending.is_none() && om(w.connection, fn(c : comma_protocol::WeChatConnection) { c.wechat_id.unwrap_or("") }) == Some("wxid_1"), "the connection and its account")
+    None => debug_assert(false, "wechat")
+  }
+  h.advance(30000L)
+  debug_assert(!h.has_request("POST", WC + "/connect/poll"), "no more checks")
+  h.cmd(cx(ConnectorCmd::DisconnectWeChat))
+  debug_assert(h.respond("DELETE", WC, 200, "{\"disconnected\":true}"), "ended")
+  debug_assert(om(h.core.connectors().wechat, fn(w : comma_protocol::WeChatIntegration) { w.connection.is_none() }) == Some(true), "not connected now")
+}
+
+test "wechat: a cancel names the attempt and drops the check it overtook; an expired code is said without asking; a failed check stops until Refresh" {
+  let h = wx_host()
+  h.cmd(cx(ConnectorCmd::Open("wechat")))
+  // (an attempt a phone began: already pending when read)
+  debug_assert(h.respond("GET", WC, 200, wc_state("null", wc_rec("pending", "wait"))), "read")
+  debug_assert(h.has_request("POST", WC + "/connect/poll"), "checked")
+  h.cmd(cx(ConnectorCmd::CancelWeChat))
+  debug_assert(wx_body(h, "DELETE", WC + "/connect") == "{\"attempt_id\":\"wx_1\"}", "by its id")
+  debug_assert(h.respond("DELETE", WC + "/connect", 200, "{\"cancelled\":true}"), "cancelled")
+  debug_assert(h.respond("GET", WC, 200, wc_state("null", "null")), "read after")
+  debug_assert(h.respond("POST", WC + "/connect/poll", 200, wc_rec("pending", "scaned")), "the late check")
+  debug_assert(wc_pending(h) == None, "a check from before the cancel brings nothing back")
+  h.cmd(cx(ConnectorCmd::StartWeChat))
+  debug_assert(h.respond("POST", WC + "/connect", 201, wc_rec("pending", "wait", id="wx_2", expires="1700000004")), "another")
+  debug_assert(h.respond("POST", WC + "/connect/poll", 200, wc_rec("pending", "wait", id="wx_2", expires="1700000004")), "waits")
+  h.advance(3000L)
+  debug_assert(h.respond("POST", WC + "/connect/poll", 200, wc_rec("pending", "wait", id="wx_2", expires="1700000004")), "waits")
+  h.advance(3000L)
+  debug_assert(wc_pending(h) == Some("expired") && !h.has_request("POST", WC + "/connect/poll"), "expired, not asked")
+  h.cmd(cx(ConnectorCmd::StartWeChat))
+  debug_assert(h.respond("POST", WC + "/connect", 201, wc_rec("pending", "wait", id="wx_3")), "a new code")
+  debug_assert(h.respond("POST", WC + "/connect/poll", 502, "{\"error\":{\"code\":\"wechat_integration_unavailable\",\"message\":\"x\"}}"), "the check failed")
+  debug_assert(h.core.connectors().errors.contains("wechat"), "said")
+  h.advance(60000L)
+  debug_assert(!h.has_request("POST", WC + "/connect/poll"), "stopped")
+  h.cmd(cx(ConnectorCmd::Refresh("wechat")))
+  debug_assert(h.respond("GET", WC, 200, wc_state("null", wc_rec("prepared", "confirmed", id="wx_3"))), "read again")
+  debug_assert(h.respond("POST", WC + "/connect/poll", 200, wc_rec("connected", "confirmed", active=true, id="wx_3")), "a prepared one checked once more")
+  debug_assert(wc_pending(h) == None && !h.core.connectors().errors.contains("wechat"), "connected")
+}
+
+let SG : String = CX_WS + "/integrations/signal"
+let SG_NUMBER : String = "{\"override\":null,\"platform\":{\"e164\":\"+15550111\"},\"effective\":{\"e164\":\"+15550111\"}}"
+
+fn sg_state(bindings : String, claims : String, claim~ : String = "") -> String {
+  "{\"account\":{\"e164\":\"+15550111\"},\"bindings\":[" + bindings + "],\"pending_claims\":[" + claims + "]" + (if claim == "" { "" } else { ",\"claim\":" + claim }) + "}"
+}
+
+let SG_B1 : String = "{\"binding_id\":\"b1\",\"kind\":\"user\",\"peer\":\"p1\",\"display_name\":\"Lin\",\"bound_at\":1700000000000,\"number\":\"+15550111\"}"
+let SG_B2 : String = "{\"binding_id\":\"b2\",\"kind\":\"group\",\"peer\":\"p2\",\"display_name\":null,\"bound_at\":1700000000000,\"number\":\"+15550111\"}"
+let SG_C1 : String = "{\"claim_id\":\"c1\",\"expires_at\":1700000600000}"
+
+// (the number's path starts with the state's: each answered exactly)
+fn sg_read(h : FakeHost, body : String) -> Bool {
+  respond_exact(h, "GET", SG, 200, body)
+}
+
+test "signal: a new code's message shown until it is used, read every 3 s meanwhile; a chat disconnected" {
+  let h = wx_host()
+  h.cmd(cx(ConnectorCmd::Open("signal")))
+  debug_assert(sg_read(h, sg_state("", "")) && respond_exact(h, "GET", SG + "/number", 200, SG_NUMBER), "the state and the number")
+  h.cmd(cx(ConnectorCmd::NewSignalCode))
+  debug_assert(wx_body(h, "POST", SG + "/claims") == "{}", "a code asked for")
+  debug_assert(h.respond("POST", SG + "/claims", 200, sg_state("", SG_C1, claim="{\"claim_id\":\"c1\",\"code\":\"ABC\",\"command\":\"comma connect ABC\",\"number\":\"+15550111\",\"expires_at\":1700000600000}")), "made")
+  debug_assert(om(h.core.connectors().signal_code, fn(c : comma_protocol::SignalCode) { c.command }) == Some("comma connect ABC"), "its message")
+  h.advance(3000L)
+  debug_assert(cx_asked(h, "GET", SG + "/number") == 1, "a poll reads the state alone")
+  debug_assert(sg_read(h, sg_state("", SG_C1)), "still waits")
+  debug_assert(h.core.connectors().signal_code.is_some(), "still shown")
+  h.advance(3000L)
+  debug_assert(sg_read(h, sg_state(SG_B1 + "," + SG_B2, "")), "used")
+  debug_assert(h.core.connectors().signal_code.is_none(), "used, its message goes")
+  h.advance(30000L)
+  debug_assert(!h.has_request("GET", SG), "no code waits: no reads")
+  h.cmd(cx(ConnectorCmd::DisconnectSignal("b1")))
+  debug_assert(h.respond("DELETE", SG + "/bindings/b1", 503, "{\"error\":{\"code\":\"unavailable\",\"message\":\"x\"}}"), "refused")
+  debug_assert(h.core.connectors().refused == [("signal_binding", "unavailable")], "said for the chat's dialog alone")
+  h.cmd(cx(ConnectorCmd::DisconnectSignal("b1")))
+  debug_assert(h.core.connectors().refused.length() == 0, "asked again: no longer said")
+  debug_assert(h.respond("DELETE", SG + "/bindings/b1", 200, sg_state(SG_B2, "")), "ended")
+  debug_assert(om(h.core.connectors().signal, fn(x : comma_protocol::SignalIntegration) { x.bindings.length() }) == Some(1), "the other chat stays")
+  h.cmd(cx(ConnectorCmd::NewSignalCode))
+  h.cmd(cx(ConnectorCmd::Close("signal")))
+  debug_assert(h.respond("POST", SG + "/claims", 200, sg_state(SG_B2, SG_C1, claim="{\"claim_id\":\"c1\",\"code\":\"D\",\"command\":\"comma connect D\",\"number\":null,\"expires_at\":1700000600000}")), "answered after the page left")
+  debug_assert(h.core.connectors().signal_code.is_none(), "a code is never kept for a page that left")
+  h.advance(30000L)
+  debug_assert(!h.has_request("GET", SG), "nor polled")
+}
+
+test "channels: a change drops the read it overtook; a page left and shown again polls once; the polls end by count" {
+  let h = wx_host()
+  let far = "{\"photon_configured\":true,\"connection_active\":false,\"photon_online\":true,\"pending_claim\":{\"code\":\"CM-9\",\"expires_at\":1900000000,\"transport\":\"photon\",\"line_handle\":\"+15550199\"},\"link\":null}"
+  let im = CX_WS + "/integrations/imessage"
+  h.cmd(cx(ConnectorCmd::Open("imessage")))
+  debug_assert(h.respond("GET", im, 200, far), "waits")
+  h.advance(3000L)
+  // (a poll under way as the person cancels: its answer, from before, changes nothing, and what is true is read)
+  let late = match h.find("GET", im) { Some(r) => r.id; None => -1 }
+  h.cmd(cx(ConnectorCmd::CancelIMessage))
+  debug_assert(h.respond("DELETE", im + "/connect", 200, "{\"cancelled\":true}"), "cancelled")
+  debug_assert(cx_asked(h, "GET", im) == 3, "read after the change though a read was under way")
+  h.answer_id(late, 200, [], far.to_bytes())
+  debug_assert(h.respond("GET", im, 200, IM_IDLE), "what is true")
+  debug_assert(om(h.core.connectors().imessage, fn(i : comma_protocol::IMessageIntegration) { i.pending.is_none() }) == Some(true), "cancelled stays cancelled")
+  // (left and shown again within a poll's wait: one poll each 3 s, not two)
+  h.cmd(cx(ConnectorCmd::Refresh("imessage")))
+  debug_assert(h.respond("GET", im, 200, far), "waits again")
+  h.advance(1000L)
+  h.cmd(cx(ConnectorCmd::Close("imessage")))
+  h.cmd(cx(ConnectorCmd::Open("imessage")))
+  debug_assert(h.respond("GET", im, 200, far), "read as it shows")
+  let before = cx_asked(h, "GET", im)
+  for _ in 0..<5 {
+    h.advance(3000L)
+    let _ = h.respond("GET", im, 200, far)
+  }
+  debug_assert(cx_asked(h, "GET", im) == before + 5, "one read each 3 s")
+  // (an expiry years away does not keep it reading: it ends by count, said, and Refresh reads again)
+  let mut i = 0
+  while i < 400 {
+    h.advance(3000L)
+    let _ = h.respond("GET", im, 200, far)
+    i = i + 1
+  }
+  debug_assert(cx_asked(h, "GET", im) == before + comma_protocol::CHANNEL_MAX_CHECKS, "at most as many as it may")
+  debug_assert(h.core.connectors().errors.contains("imessage"), "said")
+  h.cmd(cx(ConnectorCmd::Refresh("imessage")))
+  debug_assert(h.respond("GET", im, 200, IM_LINKED) && !h.core.connectors().errors.contains("imessage"), "read again")
+}
+
+test "channels: Telegram's and Linear's sign-ins go on side by side; one given up stays to cancel; a new one is followed once" {
+  let h = wx_host()
+  let tg = CX_WS + "/integrations/telegram"
+  let ln = CX_WS + "/integrations/linear"
+  h.cmd(cx(ConnectorCmd::Open("telegram")))
+  h.cmd(cx(ConnectorCmd::Open("linear")))
+  debug_assert(h.respond("GET", tg, 200, TG_NONE) && h.respond("GET", ln, 200, LN_NONE), "read")
+  h.cmd(cx(ConnectorCmd::ConnectTelegram("staging")))
+  debug_assert(h.respond("POST", tg + "/connect", 201, "{\"authorization_url\":\"https://login.example.com/tg?state=a\",\"expires_in_seconds\":600,\"workspace_id\":\"ws_1\"}"), "telegram's page")
+  h.cmd(cx(ConnectorCmd::ConnectLinear("staging")))
+  debug_assert(h.respond("POST", ln + "/connect", 201, "{\"authorization_url\":\"https://linear.example.com/o?state=b\",\"expires_at\":\"2030-01-01\"}"), "linear's page")
+  debug_assert(h.core.connectors().attempts == ["telegram", "linear"], "both wait")
+  debug_assert(h.respond("GET", tg, 200, TG_LINKED), "telegram links")
+  let v = h.core.connectors()
+  debug_assert(v.attempts == ["linear"] && !v.busy.contains("telegram") && v.busy.contains("linear"), "linear still waits")
+  // (cancelled and begun again within a read's wait: the first one's timer reads nothing)
+  debug_assert(h.respond("GET", ln, 200, LN_NONE), "followed")
+  h.cmd(cx(ConnectorCmd::CancelLinear(false)))
+  debug_assert(h.respond("GET", ln, 200, LN_NONE), "read after")
+  h.cmd(cx(ConnectorCmd::ConnectLinear("staging")))
+  debug_assert(h.respond("POST", ln + "/connect", 201, "{\"authorization_url\":\"https://linear.example.com/o?state=c\",\"expires_at\":\"2030-01-01\"}"), "again")
+  debug_assert(h.respond("GET", ln, 200, LN_NONE), "followed")
+  let before = cx_asked(h, "GET", ln)
+  h.advance(1500L)
+  debug_assert(cx_asked(h, "GET", ln) == before + 1, "one read, not two")
+  for _ in 0..<3 {
+    let _ = h.respond("GET", ln, 500, "{}")
+    h.advance(1500L)
+  }
+  let g = h.core.connectors()
+  debug_assert(g.attempts == ["linear"] && g.errors.contains("linear") && !g.busy.contains("linear"), "given up: the person's to cancel")
+  h.cmd(cx(ConnectorCmd::CancelLinear(false)))
+  debug_assert(h.core.connectors().attempts.length() == 0 && h.has_request("GET", ln), "let go, read")
 }

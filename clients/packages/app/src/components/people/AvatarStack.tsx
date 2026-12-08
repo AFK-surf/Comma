@@ -15,7 +15,7 @@ export type Face = {
 const nameOf = (person: Face) => person.name || person.email || "";
 
 /** The surface a stack sits on: its faces are cut out of each other by a ring of it. */
-type Surface = "card" | "panel" | "popup" | "choice";
+type Surface = "card" | "panel" | "popup" | "choice" | "row";
 
 /** `2xs` (16px) sits in a line of chips; `compact` (20px) beside a line of small text; `xs` (24px) and `sm` (32px)
  * stand alone. */
@@ -27,6 +27,8 @@ const rings: Record<Surface, string> = {
   popup: "ring-bg-popup-primary",
   // A row of a `ChoiceList`, whose fill follows hover and the pick.
   choice: "ring-(--comma-choice-list-option-bg)",
+  // A list row that fills on hover: the row sets `--comma-face-ring` to its own fill.
+  row: "ring-(--comma-face-ring,var(--color-main-panel-bg))",
 };
 
 /** A face on show, or still on its way in or out. */
@@ -203,8 +205,8 @@ function StackedAvatar({
       className={cx(
         "relative flex rounded-full after:pointer-events-none after:absolute after:inset-0 after:rounded-full after:border-[0.5px] after:border-primary",
         // The hairline is a photo's edge here: the white ring a lone photo has, between it and the cut-out, would
-        // blur that edge at a stack's small sizes.
-        "[&_img]:ring-0",
+        // blur that edge at a stack's small sizes. Initials have the same ring: it goes too.
+        "[&_img]:ring-0 [&_span]:ring-0",
         size === "2xs" ? "ring-1" : "ring-2",
         rings[surface],
         // Initials a step smaller than a lone face's, so neighbours never touch.

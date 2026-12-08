@@ -102,7 +102,8 @@ test "Tasks P1-021: a card's and a row's date on the machine's clock, in Chinese
   tl.set_utc_offset(480)
   set_locale(comma_i18n::Locale::ZhCn)
   tl.run_shown(300.0)
-  debug_assert(tbg_seen(tl, "7月4日"), "a row in Chinese, UTC+8: \{tbg_said(tl)}")
+  // (a row's end says when it changed as TaskWorkspaceListRow's tail does: taskUpdatedAtLabel)
+  debug_assert(tbg_seen(tl, msg("tasks_updated_date", args=[("date", "7月4日")])), "a row in Chinese, UTC+8: \{tbg_said(tl)}")
   tl.set_utc_offset(0)
   tl.dispose()
   comma_app_state::set_local_offset(fn(_ms : Int64) { 0 })
@@ -172,12 +173,16 @@ test "Tasks P1-067: a column scrolled stays where it was as another column's Tas
   let mid2 = tbg_card(t, "Done 12")
   debug_assert((mid2.rect.1 - mid.rect.1).abs() <= 1.0, "the Done column stays at 600: \{mid.rect.1} -> \{mid2.rect.1}")
   debug_assert(mid2.id == mid.id, "the Done column's cards are kept: \{mid.id} -> \{mid2.id}")
-  // (a Task finished as the server says: it comes into Done, its column kept, the cards under it in place)
+  // (a Task finished as the server says: it comes into Done, its column kept, the cards under it in place;
+  // with `scrolls_window` virtualization, offscreen `Done new` mounts once scrolled back to the top)
   let arrived = changed.copy()
   arrived.push(tbg_task("t-new", "Done new", comma_app_state::TaskState::Done, comma_app_state::fixture_now_ms - 5000L))
   m.act(comma_app_state::AppAction::TasksLoaded(arrived))
   t.run_shown(300.0)
-  debug_assert(t.query(view::Role::Button, label="Done new") is Some(_) && tbg_card(t, "Done 12").id == mid.id, "a new card comes, the others kept")
+  debug_assert(tbg_card(t, "Done 12").id == mid.id, "a new card comes, the visible others kept")
+  t.wheel(area.rect.0 + area.rect.2 * 0.5, area.rect.1 + area.rect.3 * 0.5, -700.0)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Button, label="Done new") is Some(_), "a new card comes at the top of Done")
   // (the running Task finished: In progress goes, the board laid out anew)
   let finished = arrived.copy()
   finished[0] = comma_app_state::TaskItem::{ ..arrived[0], state: comma_app_state::TaskState::Done }
@@ -273,4 +278,60 @@ test "Tasks P1-069: a card's and a row's menu by a right press or the More butto
   let tasks = [tbg_task("t-run", "Running task", comma_app_state::TaskState::InProgress, comma_app_state::fixture_now_ms), tbg_task("t-done", "Done task", comma_app_state::TaskState::Done, comma_app_state::fixture_now_ms - 1000L)]
   tbg_menu_gate("board", tbg_board(tasks), "Done task")
   tbg_menu_gate("list", tbg_list(tasks), "Done task")
+}
+
+// (where in the frame's drawing the last of what says `w`, seen, is drawn: what is over the rest; -1 if none)
+fn tbg_drawn_at(t : ui::Tester, w : String) -> Int {
+  let mut at = -1
+  for i, d in t.drawn() {
+    if d.words == w && d.alpha > 0.5 {
+      at = i
+    }
+  }
+  at
+}
+
+test "Tasks board: a card dragged down over the next is drawn over it, back in its place once let go" {
+  let now = comma_app_state::fixture_now_ms
+  let m = tbg_board([
+    tbg_task("t-a", "First card", comma_app_state::TaskState::Done, now),
+    tbg_task("t-b", "Second card", comma_app_state::TaskState::Done, now - 1000L),
+  ])
+  let t = page(m)
+  t.run_shown(300.0)
+  let a = tbg_card(t, "First card").rect
+  let b = tbg_card(t, "Second card").rect
+  debug_assert(a.1 < b.1, "the first card over the second at rest: \{tbg_r(a)} \{tbg_r(b)}")
+  debug_assert(tbg_drawn_at(t, "First card") < tbg_drawn_at(t, "Second card"), "at rest each drawn in its place")
+  let d0 = t.drawn()[tbg_drawn_at(t, "First card")]
+  // (held and moved down to the second card's middle, not let go)
+  let (ax, ay) = (a.0 + a.2 * 0.5, a.1 + a.3 * 0.5)
+  let by = b.1 + b.3 * 0.5
+  t.hold_drag(ax, ay, ax, by)
+  t.run_shown(100.0)
+  let a1 = tbg_drawn_at(t, "First card")
+  let b1 = tbg_drawn_at(t, "Second card")
+  debug_assert(a1 >= 0 && b1 >= 0 && a1 > b1, "the dragged card drawn over the one it passes: \{a1} vs \{b1}")
+  // (drawn where the hand has it: its words as far down from where they stood as the hand went, and as far across)
+  let d1 = t.drawn()[a1]
+  debug_assert((d1.y - d0.y - (by - ay)).abs() < 1.0 && (d1.x - d0.x).abs() < 1.0, "the card follows the hand \{by - ay} down: (\{d0.x}, \{d0.y}) to (\{d1.x}, \{d1.y})")
+  // (its ground the card's own whatever the pointer is over: taskCardReorderContentDragging's
+  // `bg-todo-kanban-bg-card-primary!`)
+  let lr = (a.0, a.1 + (by - ay), a.2, a.3)
+  debug_assert(tbg_ground(t, lr) == comma_ui::colors().todo_kanban_bg_card_primary, "the dragged card's ground: \{tbg_ground(t, lr)}")
+  // (let go there: the two change places, each drawn in its place again)
+  t.release(ax, by)
+  t.run_shown(400.0)
+  let a2 = tbg_card(t, "First card").rect
+  let b2 = tbg_card(t, "Second card").rect
+  let (top, low) = if a2.1 < b2.1 { ("First card", "Second card") } else { ("Second card", "First card") }
+  debug_assert(tbg_drawn_at(t, top) < tbg_drawn_at(t, low), "let go, the higher card drawn first again: \{tbg_r(a2)} \{tbg_r(b2)}")
+  let mut seen = 0
+  for w in tbg_words(t) {
+    if w == "First card" {
+      seen += 1
+    }
+  }
+  debug_assert(seen == 1, "and drawn once: \{tbg_said(t)}")
+  t.dispose()
 }

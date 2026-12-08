@@ -1,0 +1,332 @@
+// Office previews of large documents: a workbook past the XML tree's node limit still shows its first rows, and a long
+// Word document makes only the blocks in view.
+
+import "comma_i18n"
+import "comma_ui"
+import "ooxml_zip"
+import "signals"
+import "ui"
+import "view"
+import "xml"
+
+// (an OOXML package, its parts stored: a test's large parts packed at once)
+fn op_package(parts : Array[(String, String)]) -> Bytes {
+  let z = ooxml_zip::ZipWriter::new()
+  for p in parts {
+    match z.add_file_stored(p.0, p.1.to_bytes()) {
+      Ok(_) => ()
+      Err(_) => ()
+    }
+  }
+  match z.finish() {
+    Ok(b) => b
+    Err(_) => Bytes::new(0)
+  }
+}
+
+let op_ns : String = "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
+
+fn op_workbook(sheet : String, strings : String) -> Bytes {
+  op_package([
+    ("xl/workbook.xml", ct_head + "<workbook " + op_ns + "><sheets><sheet name=\"Big\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"),
+    ("xl/_rels/workbook.xml.rels", ct_head + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"),
+    ("xl/sharedStrings.xml", ct_head + "<sst " + op_ns + ">" + strings + "</sst>"),
+    ("xl/worksheets/sheet1.xml", sheet),
+  ])
+}
+
+test "Office: a sheet past the XML tree's node limit shows its first rows, its shared strings read" {
+  // (35,000 rows of 10 cells: each cell a `c`, a `v` and its text, 1,085,000 nodes, past `xml`'s 1,000,000)
+  let n = 35000
+  let sheet = StringBuilder()
+  let strings = StringBuilder()
+  sheet.write_string(ct_head + "<worksheet " + op_ns + "><sheetData>")
+  for i in 1..<n + 1 {
+    strings.write_string("<si><t>Row \{i}</t></si>")
+    sheet.write_string("<row r=\"\{i}\"><c r=\"A\{i}\" t=\"s\"><v>\{i - 1}</v></c>")
+    for k in 1..<10 {
+      sheet.write_string("<c><v>\{i * 10 + k}</v></c>")
+    }
+    sheet.write_string("</row>")
+  }
+  sheet.write_string("</sheetData></worksheet>")
+  let xml_text = sheet.to_string()
+  debug_assert(xml::Document::parse(xml_text) is Err(_), "the sheet is past the tree's node limit")
+  match read_office("big.xlsx", op_workbook(xml_text, strings.to_string())) {
+    OfficeDoc::SheetDoc(sheets) => {
+      debug_assert(sheets.length() == 1 && sheets[0].cut && sheets[0].rows.length() == sheet_rows_max, "its first \{sheet_rows_max} rows, said cut: \{sheets[0].rows.length()}")
+      let first = sheets[0].rows[0]
+      let last = sheets[0].rows[sheet_rows_max - 1]
+      debug_assert(first == ["Row 1", "11", "12", "13", "14", "15", "16", "17", "18", "19"], "the first row: \{first.join(",")}")
+      debug_assert(last[0] == "Row 200" && last[9] == "2009", "the last row shown: \{last.join(",")}")
+    }
+    _ => debug_assert(false, "a workbook")
+  }
+}
+
+test "Office: a streamed sheet keeps its cells' meaning: rich strings, formulas' values, inline words, rows skipped, columns cut" {
+  let sheet = ct_head + "<worksheet " + op_ns + "><sheetData>" +
+    "<row r=\"1\"><c r=\"A1\" t=\"s\"><v>1</v></c><c r=\"B1\"><f>SUM(C1:D1)</f><v>3</v></c><c r=\"AA1\"><v>9</v></c></row>" +
+    "<row r=\"3\"/>" +
+    "<row r=\"4\"><c r=\"B4\" t=\"inlineStr\"><is><r><t>a</t></r><r><t>b</t></r></is></c><c r=\"C4\" t=\"b\"><v>0</v></c><c r=\"D4\" t=\"s\"/></row>" +
+    "</sheetData></worksheet>"
+  let strings = "<si><t>zero</t></si><si><r><t>Ri</t></r><r><t>ch</t></r><rPh><t>PH</t></rPh></si>"
+  match read_office("kinds.xlsx", op_workbook(sheet, strings)) {
+    OfficeDoc::SheetDoc(sheets) => {
+      let rows = sheets[0].rows
+      debug_assert(rows.length() == 4 && rows[0] == ["Rich", "3"] && rows[1] == [] && rows[2] == [] && rows[3] == ["", "ab", "FALSE", ""], "the cells as shown: \{rows.length()} rows")
+      debug_assert(sheets[0].cut, "a column past Z said cut")
+    }
+    _ => debug_assert(false, "a workbook")
+  }
+  // (a part cut off midway: the rows read before it show)
+  let broken = ct_head + "<worksheet " + op_ns + "><sheetData><row r=\"1\"><c t=\"s\"><v>0</v></c></row><row r=\"2\"><c t=\"s\"><v>1</v></c><c"
+  match read_office("broken.xlsx", op_workbook(broken, strings)) {
+    OfficeDoc::SheetDoc(sheets) => debug_assert(sheets[0].rows == [["zero"]], "the whole rows before the break: \{sheets[0].rows.length()}")
+    _ => debug_assert(false, "a workbook")
+  }
+}
+
+// (every node under `v`, itself counted)
+fn op_nodes(v : view::View) -> Int {
+  let mut n = 1
+  for k in v.kids() {
+    n = n + op_nodes(k)
+  }
+  n
+}
+
+// (the numbers of the paragraphs drawn)
+fn op_drawn(t : ui::Tester) -> Array[Int] {
+  let out : Array[Int] = []
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.words.starts_with("Paragraph ") {
+      match int_of(d.words.slice(10, d.words.length())) {
+        Some(i) => out.push(i)
+        None => ()
+      }
+    }
+  }
+  out
+}
+
+test "Office: a long Word document makes only the blocks in view, the middle and the end there as it is scrolled" {
+  let n = 5200
+  let w = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\""
+  let body = StringBuilder()
+  for i in 0..<n {
+    if i % 500 == 250 {
+      body.write_string("<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell \{i}</w:t></w:r></w:p></w:tc></w:tr></w:tbl>")
+    } else if i % 100 == 0 {
+      body.write_string("<w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:t>Heading \{i}</w:t></w:r></w:p>")
+    } else if i % 7 == 0 {
+      body.write_string("<w:p><w:pPr><w:numPr/></w:pPr><w:r><w:t>Item \{i}</w:t></w:r></w:p>")
+    } else {
+      body.write_string("<w:p><w:r><w:t>Paragraph \{i}</w:t></w:r></w:p>")
+    }
+  }
+  let docx = op_package([("word/document.xml", ct_head + "<w:document " + w + "><w:body>" + body.to_string() + "</w:body></w:document>")])
+  let doc = read_office("long.docx", docx)
+  match doc {
+    OfficeDoc::WordDoc(blocks) => debug_assert(blocks.length() == n && blocks[0] == WordBlock::WordHeading(1, "Heading 0") && blocks[250] == WordBlock::WordTable([["Cell 250"]]), "every block read: \{blocks.length()}")
+    _ => debug_assert(false, "a Word document")
+  }
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let root : Array[view::View] = []
+  word_blocks_made.v = 0
+  let t = ui::Tester::tree(fn(r : view::View) {
+    root.push(r)
+    office_node(r, doc)
+  }, w=1000.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(400.0)
+  let made0 = word_blocks_made.v
+  let nodes0 = op_nodes(root[0])
+  debug_assert(made0 > 0 && made0 < 100, "only the blocks in view made: \{made0} of \{n}")
+  debug_assert(nodes0 < 1000, "the page's nodes bounded: \{nodes0}")
+  debug_assert(op_drawn(t).contains(1), "the first paragraph drawn")
+  let area = t.get(view::Role::ScrollArea, label="office-preview-pages")
+  let cx = area.rect.0 + area.rect.2 * 0.5
+  let cy = area.rect.1 + area.rect.3 * 0.5
+  // (to the middle)
+  t.wheel(cx, cy, 60000.0)
+  t.run_shown(800.0)
+  let mid = op_drawn(t)
+  debug_assert(mid.length() > 0 && !mid.contains(1), "the middle drawn, the top gone: \{mid.length()}")
+  let mut lo = n
+  for i in mid {
+    if i < lo {
+      lo = i
+    }
+  }
+  debug_assert(lo > 500 && lo < n - 50, "paragraphs from the middle: from \{lo}")
+  debug_assert(op_nodes(root[0]) < 1000, "still bounded in the middle: \{op_nodes(root[0])}")
+  // (to the end)
+  t.wheel(cx, cy, 10000000.0)
+  t.run_shown(800.0)
+  let end = op_drawn(t)
+  debug_assert(end.contains(n - 1), "the last paragraph drawn: \{end.length()}")
+  debug_assert(op_nodes(root[0]) < 1000, "still bounded at the end: \{op_nodes(root[0])}")
+  debug_assert(word_blocks_made.v < n / 2, "never every block made: \{word_blocks_made.v} of \{n}")
+}
+
+test "Office: a short Word document is one page of all its blocks" {
+  let root : Array[view::View] = []
+  word_blocks_made.v = 0
+  let doc = read_office("Q4-report.docx", sample_docx())
+  let t = ui::Tester::tree(fn(r : view::View) {
+    root.push(r)
+    office_node(r, doc)
+  }, w=1000.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  match doc {
+    OfficeDoc::WordDoc(blocks) => debug_assert(word_blocks_made.v == blocks.length(), "every block made: \{word_blocks_made.v}")
+    _ => debug_assert(false, "a Word document")
+  }
+  debug_assert(t.query(view::Role::ScrollArea, label="office-preview-pages") is None, "no list of its own")
+}
+
+test "Office: the start of a deflated part is the part's own, however much of it is made" {
+  // (words that compress well, then ones that do not, so the blocks are of every kind)
+  let sb = StringBuilder()
+  let mut seed = 11
+  for i in 0..<9000 {
+    seed = (seed * 1103515 + 12345) & 0x3FFFFFFF
+    sb.write_string(if i % 3 == 0 { "<row r=\"\{i}\">" } else { "\{seed} " })
+  }
+  let words = sb.to_string()
+  for level in [0, 1, 6, 9] {
+    let z = ooxml_zip::ZipWriter::new()
+    debug_assert(z.add_file_with_options("a", words.to_bytes(), ooxml_zip::WriteOptions::deflated(level)) is Ok(_), "packed at \{level}")
+    let data = z.finish().unwrap_or(Bytes::new(0))
+    let e = match ooxml_zip::ZipReader::open(data) {
+      Ok(r) => r.entries()[0]
+      Err(_) => {
+        debug_assert(false, "opened")
+        return
+      }
+    }
+    for most in [1, 2, 300, 33000, words.length() - 1, words.length(), words.length() + 5] {
+      let want = words.slice(0, if most < words.length() { most } else { words.length() })
+      match entry_start(data, e, most) {
+        Some(b) => debug_assert(b.to_string() == want, "level \{level}: the first \{most} bytes")
+        None => debug_assert(false, "level \{level}: \{most} bytes made")
+      }
+    }
+    // (cut off midway: damaged, unless enough came before)
+    debug_assert(inflate_start(data, 31, 40, 100000) is None, "level \{level}: cut off")
+  }
+}
+
+test "Office: a sheet far past what is inflated whole shows its first rows, the rest never read" {
+  // (its first rows, then 17 MB of what is no XML: read that far, nothing would show)
+  let sheet = StringBuilder()
+  sheet.write_string(ct_head + "<worksheet " + op_ns + "><sheetData>")
+  for i in 1..<sheet_rows_max + 2 {
+    sheet.write_string("<row r=\"\{i}\"><c t=\"s\"><v>\{i % 2}</v></c><c><v>\{i}</v></c></row>")
+  }
+  let more = StringBuilder()
+  for _ in 0..<1100000 {
+    more.write_string("<<<<<<<<<<<<<<<<")
+  }
+  let junk = more.to_string()
+  sheet.write_string(junk)
+  let z = ooxml_zip::ZipWriter::new()
+  for p in [
+    ("xl/workbook.xml", ct_head + "<workbook " + op_ns + "><sheets><sheet name=\"Big\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"),
+    ("xl/_rels/workbook.xml.rels", ct_head + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"w\" Target=\"worksheets/sheet1.xml\"/></Relationships>"),
+    ("xl/sharedStrings.xml", ct_head + "<sst " + op_ns + "><si><t>even</t></si><si><t>odd</t></si><si><t>unused</t></si>" + junk),
+    ("xl/worksheets/sheet1.xml", sheet.to_string()),
+  ] {
+    debug_assert(z.add_file(p.0, p.1.to_bytes()) is Ok(_), p.0)
+  }
+  match read_office("huge.xlsx", z.finish().unwrap_or(Bytes::new(0))) {
+    OfficeDoc::SheetDoc(sheets) => {
+      let g = sheets[0]
+      debug_assert(g.cut && g.rows.length() == sheet_rows_max && g.rows[0] == ["odd", "1"] && g.rows[sheet_rows_max - 1] == ["even", "200"], "its first rows and their strings: \{g.rows.length()}")
+    }
+    _ => debug_assert(false, "a workbook")
+  }
+}
+
+test "Office: a document read on another thread comes back as it is read in place" {
+  for f in [("a.docx", sample_docx()), ("b.xlsx", sample_xlsx()), ("c.pptx", sample_pptx()), ("d.doc", sample_docx()), ("e.docx", "no package".to_bytes())] {
+    let ask = OfficeAsk::{ name: f.0, data: f.1.to_string(), gone: AtomicInt::new(0) }
+    debug_assert(ask.read().doc() == read_office(f.0, f.1), f.0)
+  }
+  let let_go = OfficeAsk::{ name: "a.docx", data: sample_docx().to_string(), gone: AtomicInt::new(1) }
+  debug_assert(let_go.read() is OfficeSaid::UnreadSaid(false), "one let go of is not read")
+}
+
+test "Office: the preview shows it is loading till the reader answers; let go of first, the answer draws nothing" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let asked : Array[(OfficeAsk, (OfficeSaid) -> Unit)] = []
+  set_office_reader(Some(fn(a : OfficeAsk, told : (OfficeSaid) -> Unit) { asked.push((a, told)) }))
+  let open = signals::signal(true)
+  let t = ui::Tester::tree(fn(r : view::View) {
+    r.show(fn() { open.get() }, at_once=true, fn(v : view::View) -> Unit { office_file_node(v, "b.xlsx", sample_xlsx()) })
+  }, w=1000.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  let said = fn(w : String) -> Bool {
+    for d in t.drawn() {
+      if d.words == w {
+        return true
+      }
+    }
+    false
+  }
+  let first = match read_office("b.xlsx", sample_xlsx()) { OfficeDoc::SheetDoc(s) => s[0].name; _ => "" }
+  t.run_shown(200.0)
+  debug_assert(asked.length() == 1 && said(msg("file_preview_loading")) && !said(first), "loading")
+  (asked[0].1)(asked[0].0.read())
+  t.run_shown(200.0)
+  debug_assert(said(first) && !said(msg("file_preview_loading")), "there once it is read")
+  open.set(false)
+  t.run_shown(100.0)
+  open.set(true)
+  t.run_shown(100.0)
+  debug_assert(asked.length() == 2 && asked[1].0.gone.load() == 0, "asked again")
+  open.set(false)
+  t.run_shown(100.0)
+  debug_assert(asked[1].0.gone.load() == 1, "let go of: the reader is told")
+  (asked[1].1)(asked[0].0.read())
+  t.run_shown(100.0)
+  debug_assert(!said(first), "an answer too late draws nothing")
+  t.dispose()
+  set_office_reader(None)
+}
+
+test "Office: a sheet's grid is made a few hundred cells a frame, and is whole in the end" {
+  let rows : Array[Array[String]] = []
+  for i in 0..<sheet_rows_max {
+    let r : Array[String] = []
+    for k in 0..<sheet_cols_max {
+      r.push("\{i}.\{k}")
+    }
+    rows.push(r)
+  }
+  let root : Array[view::View] = []
+  let t = ui::Tester::tree(fn(r : view::View) {
+    root.push(r)
+    office_node(r, OfficeDoc::SheetDoc([SheetGrid::{ name: "S", rows, cut: false }]))
+  }, w=1000.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  let mut before = op_nodes(root[0])
+  debug_assert(before < sheet_rows_max * sheet_cols_max, "not whole at first: \{before} nodes")
+  let mut most = 0
+  let mut frames = 0
+  while frames < 60 {
+    t.frame(ms=8.0)
+    let n = op_nodes(root[0])
+    if n - before > most {
+      most = n - before
+    }
+    if n == before && n > sheet_rows_max * sheet_cols_max * 2 {
+      break
+    }
+    before = n
+    frames += 1
+  }
+  debug_assert(most < 1200, "no frame makes more than \{most} nodes")
+  debug_assert(before > sheet_rows_max * sheet_cols_max * 2, "every cell there in the end: \{before} nodes")
+  t.dispose()
+}

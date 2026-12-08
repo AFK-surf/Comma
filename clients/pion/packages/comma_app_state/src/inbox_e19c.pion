@@ -1,0 +1,281 @@
+// Wave E-19C Inbox helpers: collaboration invitation row ids and display helpers (people/Invitations.tsx).
+
+///|
+/// The Inbox row id of a collaboration invitation (`collaboration:<id>`, TaskRequestInbox.tsx:743): what
+/// `Route::InboxOpen` holds while an invitation is open in the detail pane.
+pub fn inbox_collab_id(id : String) -> String {
+  "collaboration:" + id
+}
+
+///|
+/// The collaboration invitation id an Inbox row id stands for; None for a Task or request row.
+pub fn inbox_collab_of(id : String) -> Option[String] {
+  let prefix = "collaboration:"
+  if id.starts_with(prefix) {
+    Some(id.slice(prefix.length(), id.length()).to_string())
+  } else {
+    None
+  }
+}
+
+///|
+/// Pending collaboration invitations for the Inbox (`useInboxInvitationRows`, TaskRequestInbox.tsx:735-748).
+pub fn inbox_collab_rows(all : Array[CollabRow]) -> Array[CollabRow] {
+  let out : Array[CollabRow] = []
+  for c in all {
+    if c.invited {
+      out.push(c)
+    }
+  }
+  out
+}
+
+///|
+/// Everyone in a collaboration invitation besides the account itself (host first, then active or invited members,
+/// matching `Invitations.tsx:26-46, 176-181`): each `(user_id, display_name, avatar_id)`.
+pub fn collab_everyone(c : CollabRow, self_id : String) -> Array[(String, String, String)] {
+  let out : Array[(String, String, String)] = []
+  if c.host != "" {
+    out.push((c.host, c.host_name, c.host_avatar))
+  }
+  for m in c.member_people {
+    if m.0 != self_id && m.0 != c.host {
+      out.push(m)
+    }
+  }
+  out
+}
+
+// --- P1-229: In-app request arrival toasts + sound (TaskRequestInbox.tsx `useRequestArrivalToasts`) -----------------
+
+///|
+/// A toast raised by a request/grant arrival transition.
+#derive(Eq, Debug)
+pub struct ArrivalToast {
+  pub said : String
+  pub said_args : Array[(String, String)]
+  pub detail : String
+  pub actions : Array[(String, AppAction)]
+  pub key : String
+}
+
+///|
+/// Pure result of diffing two `SettingsFeed` snapshots for request/grant arrivals.
+#derive(Eq, Debug)
+pub struct ArrivalDiff {
+  pub toasts : Array[ArrivalToast]
+  pub play_sound : Bool
+  pub suppressed : Array[String]
+}
+
+///|
+/// The Inbox row id of a `people_joined` grant notification (`people_joined:<id>`).
+pub fn inbox_joined_id(id : String) -> String {
+  "people_joined:" + id
+}
+
+///|
+/// The grant id a `people_joined` Inbox row stands for; None otherwise.
+pub fn inbox_joined_of(id : String) -> Option[String] {
+  let prefix = "people_joined:"
+  if id.starts_with(prefix) {
+    Some(id.slice(prefix.length(), id.length()).to_string())
+  } else {
+    None
+  }
+}
+
+///|
+/// Total Inbox unread + waiting items count for the left rail pip and desktop Dock badge
+/// (`SidebarChrome.tsx:895`: task unreads + actionable incoming task requests including CFT
+/// held replies awaiting review + pending collaboration invitations).
+pub fn AppModel::inbox_badge_count(self : AppModel) -> Int {
+  let mut n = self.inbox_unread.get().length()
+  let feed = self.settings_feed.get()
+  match feed.incoming_requests {
+    Some(rs) => n += inbox_request_rows(rs).length()
+    None => ()
+  }
+  match feed.collabs {
+    Some(cs) => n += inbox_collab_rows(cs).length()
+    None => ()
+  }
+  n
+}
+
+///|
+/// Trims `text` and cuts at `max_len` code units with a trailing ellipsis (TaskRequestInbox.tsx:480, 396).
+pub fn truncate_arrival_preview(text : String, max_len : Int) -> String {
+  let t = text.trim(" \t\r\n").to_string()
+  if t.length() <= max_len {
+    t
+  } else {
+    t.slice(0, max_len).to_string() + "…"
+  }
+}
+
+///|
+/// Whether a sent request has a user-visible result (`sentHasResult`, TaskRequestInbox.tsx:153-157):
+/// declined, or accepted with a `task_status` outside in_progress / archived.
+pub fn sent_has_result(status : String, task_status : String) -> Bool {
+  if status == "declined" {
+    return true
+  }
+  if status == "accepted" && task_status != "" {
+    return task_status != "in_progress" && task_status != "running" && task_status != "queued" && task_status != "archived"
+  }
+  false
+}
+
+///|
+/// Pure diffing for in-app arrival toasts and request sound (`useRequestArrivalToasts`, TaskRequestInbox.tsx:237-541).
+/// First read of any list (`was.* == None`) raises nothing. Pagination backfills (`incoming_page_gen` change) suppress
+/// incoming-request arrival toasts and sound. Multiple arrivals in one snapshot each emit their own toast while the
+/// request sound plays at most once per batch.
+pub fn diff_request_arrivals(was : SettingsFeed, now : SettingsFeed, request_sound_on : Bool, suppressed~ : Array[String] = []) -> ArrivalDiff {
+  let toasts : Array[ArrivalToast] = []
+  let mut play_sound = false
+  let next_suppressed : Array[String] = []
+  for id in suppressed {
+    next_suppressed.push(id)
+  }
+  // (a) New incoming pending requests: toast `task_requests_arrived` for each + optional request sound (once per batch).
+  // Skip when `incoming_page_gen` advanced (`MoreIncomingRequests` pagination append, TaskRequestInbox.tsx:250).
+  if now.incoming_page_gen == was.incoming_page_gen {
+    match (was.incoming_requests, now.incoming_requests) {
+      (Some(before), Some(after)) => {
+        for r in after {
+          let mut seen = false
+          for b in before {
+            if b.id == r.id {
+              seen = true
+              break
+            }
+          }
+          if r.status == "pending" && !seen {
+            let name = if r.sender != "" { r.sender } else { r.email }
+            toasts.push(ArrivalToast::{
+              said: "task_requests_arrived",
+              said_args: [("name", name)],
+              detail: truncate_arrival_preview(r.content, 160),
+              actions: [("task_requests_view", AppAction::Navigate(Route::InboxOpen(inbox_request_id(r.id))))],
+              key: "task-request:" + r.id,
+            })
+            if request_sound_on {
+              play_sound = true
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  // (b) Results of sent requests: diff `(status, task_status, reply)` (TaskRequestInbox.tsx:340-370):
+  // - Historical backfill (`accepted:` -> terminal `task_status` with empty `reply`) is silent.
+  // - Late `reply` arriving after terminal `task_status` was already seen raises a toast.
+  // - Unseen rows older than the previous max `updated_ms` are suppressed.
+  match (was.sent_requests, now.sent_requests) {
+    (Some(before), Some(after)) => {
+      let mut max_seen_ms = 0L
+      for b in before {
+        if b.updated_ms > max_seen_ms {
+          max_seen_ms = b.updated_ms
+        }
+      }
+      for r in after {
+        if !sent_has_result(r.status, r.task_status) {
+          let keep : Array[String] = []
+          for sid in next_suppressed {
+            if sid != r.id {
+              keep.push(sid)
+            }
+          }
+          next_suppressed.clear()
+          for sid in keep {
+            next_suppressed.push(sid)
+          }
+          continue
+        }
+        let sig = r.status + ":" + r.task_status
+        let reply = r.reply.trim(" \t\r\n").to_string()
+        let mut prev_row : Option[SentRequestRow] = None
+        for b in before {
+          if b.id == r.id {
+            prev_row = Some(b)
+            break
+          }
+        }
+        let mut changed = false
+        match prev_row {
+          Some(b) => {
+            let prev_sig = b.status + ":" + b.task_status
+            let prev_reply = b.reply.trim(" \t\r\n").to_string()
+            if b.status == "accepted" && b.task_status == "" && reply == "" {
+              // Historical backfill without reply: suppress silently and remember this id so a later real reply raises once.
+              if !next_suppressed.contains(r.id) {
+                next_suppressed.push(r.id)
+              }
+            } else if prev_sig == sig {
+              if next_suppressed.contains(r.id) && prev_reply == "" && reply != "" {
+                changed = true
+              }
+            } else {
+              changed = true
+            }
+          }
+          None => changed = before.length() == 0 || r.updated_ms > max_seen_ms
+        }
+        if changed {
+          let keep : Array[String] = []
+          for sid in next_suppressed {
+            if sid != r.id {
+              keep.push(sid)
+            }
+          }
+          next_suppressed.clear()
+          for sid in keep {
+            next_suppressed.push(sid)
+          }
+          let (said, said_args) = if r.status == "declined" {
+            ("task_requests_declined_by", [("name", r.to)])
+          } else {
+            ("task_requests_result", [("name", r.to), ("status", r.task_status)])
+          }
+          toasts.push(ArrivalToast::{
+            said,
+            said_args,
+            detail: truncate_arrival_preview(reply, 160),
+            actions: [("task_requests_view", AppAction::Navigate(Route::InboxOpen(inbox_sent_id(r.id))))],
+            key: "task-request-result:" + r.id,
+          })
+        }
+      }
+    }
+    _ => next_suppressed.clear()
+  }
+  // (c) People joined via an invite link (`joinedGrants`, TaskRequestInbox.tsx:411-452): no sound.
+  match (was.joined_grants, now.joined_grants) {
+    (Some(before), Some(after)) => {
+      for g in after {
+        let mut seen = false
+        for b in before {
+          if b.0 == g.0 {
+            seen = true
+            break
+          }
+        }
+        if !seen {
+          toasts.push(ArrivalToast::{
+            said: "people_joined",
+            said_args: [("name", g.2)],
+            detail: "",
+            actions: [("task_requests_view", AppAction::Navigate(Route::Place(Nav::People)))],
+            key: "people-joined:" + g.0,
+          })
+        }
+      }
+    }
+    _ => ()
+  }
+  ArrivalDiff::{ toasts, play_sound, suppressed: next_suppressed }
+}

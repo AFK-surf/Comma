@@ -1313,6 +1313,8 @@ defmodule SalixIM.ProviderHTTP do
   # (`{:observe_only, _}`) is kept in the mirror only: no triage, no Router.
   # Such a person adding the bot to a chat records the bot's presence there.
   defp admit_feishu_event(connect, envelope) do
+    note_feishu_connect_tenant_key(connect, envelope)
+
     case SalixIM.LarkSuiteInboundGate.admit("feishu", connect, envelope) do
       :allow ->
         :ok
@@ -1329,11 +1331,24 @@ defmodule SalixIM.ProviderHTTP do
         SalixIM.LarkSuiteWhitelistRequests.request("feishu", connect, envelope)
         {:error, {:ignored, reason}}
 
+      {:deny, :external_sender = reason} ->
+        SalixIM.LarkSuiteInboundGate.block_external_chat_join_if_strict(connect, envelope)
+        {:error, {:ignored, reason}}
+
       {:deny, reason} ->
         {:error, {:ignored, reason}}
 
       {:error, _reason} = error ->
         error
+    end
+  end
+
+  defp note_feishu_connect_tenant_key(connect, envelope) do
+    if trim(connect["tenant_key"]) == "" do
+      case trim(get_in(envelope, ["header", "tenant_key"])) do
+        "" -> :ok
+        tenant_key -> _ = ProviderConnects.note_lark_suite_tenant_key(connect, tenant_key)
+      end
     end
   end
 
@@ -2480,6 +2495,21 @@ defmodule SalixIM.ProviderHTTP do
   # answer card).
   defp feishu_diagnostic_outcome({:ok, %{"toast" => _toast}}),
     do: {"decided", "info", nil, "feishu.callback.card_action", "Feishu card action decided"}
+
+  defp feishu_diagnostic_outcome({:error, {:ignored, :external_sender}}),
+    do:
+      {"ignored", "warning", "external_sender", "feishu.callback.ignored",
+       "Feishu callback blocked: external user denied by data policy"}
+
+  defp feishu_diagnostic_outcome({:error, {:ignored, :not_in_inbound_whitelist}}),
+    do:
+      {"ignored", "warning", "not_in_inbound_whitelist", "feishu.callback.ignored",
+       "Feishu callback blocked: sender is not on inbound whitelist"}
+
+  defp feishu_diagnostic_outcome({:error, {:ignored, :chat_not_authorized}}),
+    do:
+      {"ignored", "warning", "chat_not_authorized", "feishu.callback.ignored",
+       "Feishu callback blocked: chat not authorized under strict Swarm governance"}
 
   defp feishu_diagnostic_outcome({:error, {:ignored, reason}}),
     do:

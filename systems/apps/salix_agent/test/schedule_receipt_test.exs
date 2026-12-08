@@ -216,6 +216,72 @@ defmodule SalixAgent.ScheduleReceiptTest do
              "⏰ Schedule set\nNext: 2026-12-06 Sun 09:00, then 2026-12-13 Sun 09:00"
   end
 
+  test "a reminder shows in the asker's time, not UTC" do
+    slack = %{
+      @lark
+      | "provider" => "slack",
+        "source_message_id" => "im_provider:slack:1.0",
+        "source_text" => "明早 9 点提醒我跟进用量页",
+        "provider_context" => %{
+          "connect_id" => "sl1",
+          "channel_id" => "C1",
+          "message_ts" => "1.0"
+        }
+    }
+
+    create(
+      %{"prompt" => "remind them", "run_at" => "2026-12-06T09:00:00+08:00", "title" => "跟进用量页"},
+      ctx_for(slack)
+    )
+
+    assert_received {:sent, "slack", "slack.reply_message", params}
+    assert params["text"] == "⏰ 定时已建好：跟进用量页\n时间：2026-12-06 周日 09:00，只这一次（UTC+8）"
+
+    create(
+      %{
+        "prompt" => "check the balance",
+        "interval_minutes" => 15,
+        "timezone" => "Asia/Shanghai",
+        "title" => "查余额"
+      },
+      ctx_for(slack)
+    )
+
+    assert_received {:sent, "slack", "slack.reply_message", params}
+
+    assert params["text"] ==
+             "⏰ 定时已建好：查余额\n下次：2026-12-06 周日 09:00，之后每 15 分钟一次（Asia/Shanghai）"
+  end
+
+  test "an unknown timezone drops from a one-time reminder and rejects a cron one" do
+    create(
+      %{
+        "prompt" => "remind them",
+        "run_at" => "2026-12-06T09:00:00+08:00",
+        "timezone" => "UTC+8",
+        "title" => "跟进用量页"
+      },
+      ctx_for(@lark)
+    )
+
+    assert_received {:created, record}
+    refute Map.has_key?(record, "timezone")
+    assert_received {:sent, "lark", "lark.send_message", params}
+    assert params["text"] =~ "（UTC+8）"
+
+    create(
+      %{
+        "prompt" => "remind the team",
+        "cron" => "0 9 * * 0",
+        "timezone" => "Beijing",
+        "title" => "周报"
+      },
+      ctx_for(@lark)
+    )
+
+    refute_received {:created, _}
+  end
+
   test "the Router's own follow-up and a schedule firing as the source send nothing" do
     result = create(Map.put(@weekly, "own_work", true), ctx_for(@lark))
     assert %{"receipt" => %{"status" => "not_sent"}} = Jason.decode!(result.content)
@@ -250,6 +316,13 @@ defmodule SalixAgent.ScheduleReceiptTest do
              @lark,
              [@next_fire]
            ) == "⏰ 定时已建好\n时间：2026-12-06 周日 09:00，只这一次（Asia/Shanghai）"
+
+    assert ScheduleReceipt.text(
+             %{"run_at" => @next_fire},
+             english,
+             [@next_fire],
+             %{"run_at" => "2026-12-05T21:30:00-03:30"}
+           ) == "⏰ Schedule set\nAt: 2026-12-05 Sat 21:30, once only (UTC-3:30)"
 
     assert ScheduleReceipt.text(
              %{"interval_minutes" => 15, "name" => "Balance check"},

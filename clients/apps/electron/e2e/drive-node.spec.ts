@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startChatSmokeStub } from "../../../e2e/p0/chat-stub";
+import { openFloatingRouter } from "../../../e2e/helpers/floating-router";
 
 /**
  * Drive over the node, end to end through the production renderer, the
@@ -37,6 +38,7 @@ test.describe("drive over the node", () => {
       try {
         useApi(stub.server);
         await signIn({ email: DRIVE_E2E_EMAIL, userId: stub.userId });
+        await openFloatingRouter(page);
         const prompt = page.getByRole("textbox", { name: "AI prompt" }).first();
         await expect(prompt).toBeVisible();
         await prompt.click();

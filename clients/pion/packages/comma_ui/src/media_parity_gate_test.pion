@@ -1,0 +1,449 @@
+// The media parts against the React sources, one test an item (E-11aa): the lightbox's side buttons
+// (chat-panel-image-filmstrip.css), the video's frame, times, volume, speeds and download (ChatPanelMediaPlayer.tsx,
+// MediaVolumeControl.tsx), the audio card (`.chat-panel-audio`), the video bar sliding in (`.chat-panel-video-stage >
+// .chat-panel-media-player`), picture in picture (ChatPanelVideoPictureInPicture.tsx), the player's keys and tooltips
+// (MediaControlTooltip.tsx), the deck's throw and the card flying into the preview (ChatPanelImageGroup.tsx), and the
+// strip sliding (ChatPanelImageFilmstrip.tsx). Each reads what is drawn, frame by frame where it moves.
+
+import "comma_icons"
+import "comma_tokens"
+import "player"
+import "signals"
+import "ui"
+import "view"
+
+// (what is drawn of picture `src` that shows: the last such, as it is drawn over the rest)
+fn drawn_picture(t : ui::Tester, src : String) -> Option[view::Drawn] {
+  let mut out = None
+  for d in t.drawn() {
+    match d.image {
+      Some((k, _, _)) => if k == src && d.alpha > 0.001 { out = Some(d) }
+      None => ()
+    }
+  }
+  out
+}
+
+fn drawn_in(t : ui::Tester, r : (Double, Double, Double, Double), pick : (view::Drawn) -> Bool) -> Option[view::Drawn] {
+  for d in t.drawn() {
+    if d.x >= r.0 - 0.5 && d.y >= r.1 - 0.5 && d.x + d.w <= r.0 + r.2 + 0.5 && d.y + d.h <= r.1 + r.3 + 0.5 && pick(d) {
+      return Some(d)
+    }
+  }
+  None
+}
+
+fn r4(r : (Double, Double, Double, Double)) -> String {
+  "\{r.0},\{r.1} \{r.2}×\{r.3}"
+}
+
+fn near(a : Double, b : Double, by~ : Double = 0.5) -> Bool {
+  (a - b).abs() <= by
+}
+
+fn video_case(m : player::Media, w : Double, pip~ : signals::Signal[Bool] = signals::signal(false), download~ : () -> Unit = fn() { () }) -> ui::Tester {
+  layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(row : view::View) -> Unit {
+      let _ = row.width(view::Live::Is(Some(w)))
+      let _ = media_player_node(row, layer, m, pip~, download~)
+    })
+  })
+}
+
+fn hover(t : ui::Tester, r : (Double, Double, Double, Double)) -> Unit {
+  t.move_to(r.0 + r.2 / 2.0, r.1 + r.3 / 3.0)
+  t.run_shown(300.0)
+}
+
+// React: chat-panel-image-filmstrip.css `.chat-panel-image-filmstrip-navigation` (size-5xl, bg-base-white, base-black
+// ArrowLeftIcon / ArrowRightIcon, at the strip's edges)
+test "P2-017 lightbox: its side buttons are 40 × 40 white rounds with the arrows, at the strip's edges" {
+  let open = signals::signal(false)
+  let index = signals::signal(0)
+  let imgs = [group_image("a", "First"), group_image("b", "Second"), group_image("c", "Third")]
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = image_group_node(p, imgs, open=fn(i : Int) { cause(fn() { index.set(i); open.set(true) }) })
+    // (the arrows as they are drawn elsewhere, to know them by)
+    let _ = icon_node(p, comma_icons::outlined_arrow_left, comma_tokens::space_2xl, fn() { comma_tokens::palette_base_black }, label="ref-left")
+    let _ = icon_node(p, comma_icons::outlined_arrow_right, comma_tokens::space_2xl, fn() { comma_tokens::palette_base_black }, label="ref-right")
+    lightbox_node(layer, fn() { imgs }, open, index, title="Photos")
+  })
+  let key_of = fn(r : (Double, Double, Double, Double)) -> String {
+    match drawn_in(t, r, fn(d : view::Drawn) { d.image is Some(_) && near(d.w, comma_tokens::space_2xl) }) {
+      Some(d) => match d.image { Some((k, _, _)) => k; None => "" }
+      None => ""
+    }
+  }
+  let left_key = key_of(rect_of(t, view::Role::Image, "ref-left"))
+  let right_key = key_of(rect_of(t, view::Role::Image, "ref-right"))
+  t.click(view::Role::Button, label="Second")
+  t.run_shown(500.0)
+  let (ww, wh) = (900.0, 700.0)
+  let (sx, sy, sw, sh, _) = filmstrip_stage(ww, wh)
+  for side in [-1, 1] {
+    let label = if side < 0 { "Previous image" } else { "Next image" }
+    let (x, y, w, h) = rect_of(t, view::Role::Button, label)
+    debug_assert(near(w, 40.0) && near(h, 40.0), "\{label}: 40 × 40: \{w}×\{h}")
+    debug_assert(near(y + h / 2.0, sy + sh / 2.0), "\{label}: at the strip's middle: \{y}")
+    debug_assert(if side < 0 { near(x, sx) } else { near(x + w, sx + sw) }, "\{label}: on the strip's edge: \{x}")
+    let ground = drawn_in(t, (x, y, w, h), fn(d : view::Drawn) { near(d.w, 40.0) && d.ground != 0L })
+    debug_assert(match ground { Some(d) => d.ground == comma_tokens::palette_base_white && d.radius >= 20.0; None => false }, "\{label}: base-white, round")
+    let glyph = drawn_in(t, (x, y, w, h), fn(d : view::Drawn) { d.image is Some(_) && near(d.w, comma_tokens::space_2xl) })
+    debug_assert(match glyph { Some(d) => d.tint == comma_tokens::palette_base_black; None => false }, "\{label}: a base-black glyph")
+    debug_assert(key_of((x, y, w, h)) == (if side < 0 { left_key } else { right_key }) && left_key != right_key && left_key != "", "\{label}: the arrow, not a chevron")
+  }
+  t.dispose()
+}
+
+// React: ChatPanelMediaPlayer.tsx formatMediaTime, playbackRates and its rate menu, MediaVolumeControl.tsx, the download
+// control; chat-panel-media.css `.chat-panel-video` (its ratio within 9:16 … 21:9, `container-md` tall at most)
+test "P2-025 video: a 9:16 frame 560 tall at most, mm:ss, the volume's slider, the speeds' menu, Download" {
+  debug_assert(media_time(5000.0) == "00:05" && media_time(600000.0) == "10:00" && media_time(3723000.0) == "62:03", "mm:ss")
+  debug_assert(video_frame_size(1080.0, 1920.0, 820.0) == (315.0, 560.0), "9:16: \{video_frame_size(1080.0, 1920.0, 820.0).0}×\{video_frame_size(1080.0, 1920.0, 820.0).1}")
+  debug_assert(video_frame_size(1920.0, 1080.0, 480.0) == (480.0, 270.0), "16:9 in a 480 column")
+  debug_assert(media_speed_step(1.0, 1) == 1.25 && media_speed_step(1.0, -1) == 0.75 && media_speed_step(2.0, 1) == 2.0 && media_speed_step(1.1, 1) == 1.25, "steps")
+  let m = player::Media::new(key="gate-tall")
+  m.pin(media_status_at(5000.0, 60000.0, width=1080.0, height=1920.0))
+  let downloaded = ui::ref_new(0)
+  let t = video_case(m, 820.0, download=fn() { downloaded.v = downloaded.v + 1 })
+  let (vx, vy, vw, vh) = rect_of(t, view::Role::Group, "Media player")
+  debug_assert(near(vw, 315.0) && near(vh, 560.0) && vh <= 560.0, "the frame: \{vw}×\{vh}")
+  debug_assert(t.find("00:05") is Some(_) && t.find("01:00") is Some(_), "its times as mm:ss")
+  t.dispose()
+  // (a 16:9 one, wide enough for its speed (narrower than container-xs it is left out, `@max-xs:hidden`))
+  let m2 = player::Media::new(key="gate-wide")
+  m2.pin(media_status_at(5000.0, 60000.0))
+  let t = video_case(m2, 820.0, download=fn() { downloaded.v = downloaded.v + 1 })
+  let m = m2
+  let (vx, vy, vw, vh) = rect_of(t, view::Role::Group, "Media player")
+  debug_assert(near(vw, 556.0) && near(vh, 556.0 * 9.0 / 16.0), "16:9: container-md less xs wide: \{vw}×\{vh}")
+  hover(t, (vx, vy, vw, vh))
+  // (the volume: a first press opens its slider up its height, a press again mutes)
+  t.click(view::Role::Button, label="Volume 100%")
+  t.run_shown(300.0)
+  let sl = t.get(view::Role::Slider, label="Video volume")
+  debug_assert(sl.rect.3 > sl.rect.2 && near(sl.rect.3, comma_tokens::space_8xl), "a slider up its height: \{r4(sl.rect)}")
+  t.click(view::Role::Button, label="Volume 100%")
+  debug_assert(m.volume().1, "a press again mutes")
+  t.key(ui::key_escape)
+  t.run_shown(300.0)
+  // (the speeds: a menu, the one it plays at ticked)
+  hover(t, (vx, vy, vw, vh))
+  t.click(view::Role::Button, label="Playback speed 1x")
+  t.run_shown(300.0)
+  for r in media_speeds {
+    let l = media_speed_label(r)
+    debug_assert(t.query(view::Role::MenuItem, label=l) is Some(_) || t.query(view::Role::MenuItemCheckbox, label=l) is Some(_), "the menu has \{l}")
+  }
+  debug_assert(t.query(view::Role::MenuItemCheckbox, label="1x") is Some(_), "1x ticked")
+  t.click(view::Role::MenuItem, label="1.25x")
+  t.run_shown(300.0)
+  debug_assert(m.speed() == 1.25 && t.query(view::Role::Button, label="Playback speed 1.25x") is Some(_), "1.25x chosen: \{m.speed()}")
+  hover(t, (vx, vy, vw, vh))
+  t.click(view::Role::Button, label="Download video")
+  debug_assert(downloaded.v == 1, "Download calls back")
+  t.dispose()
+}
+
+// React: chat-panel-media.css `.chat-panel-audio`
+test "P2-026 audio: a card on bg-popup-secondary, rounded-xl, a 0.5 ring, shadow-sm, as wide as given up to 744" {
+  let m = player::Media::new(key="gate-audio")
+  m.pin(media_status_at(0.0, 30000.0))
+  for w in [360.0, 1000.0] {
+    let t = layered(fn(p : view::View, layer : Layer) {
+      let _ = p.box(fn(row : view::View) -> Unit {
+        let _ = row.width(view::Live::Is(Some(w)))
+        let _ = media_player_node(row, layer, m, kind=MediaKind::Audio, label="Voice note")
+      })
+    })
+    let (x, y, cw, ch) = rect_of(t, view::Role::Group, "Voice note")
+    debug_assert(near(cw, if w > 744.0 { 744.0 } else { w }) && ch >= 44.0, "as wide as given, 744 at most: \{cw}×\{ch}")
+    let card = drawn_in(t, (x, y, cw, ch), fn(d : view::Drawn) { near(d.w, cw) && near(d.h, ch) && d.ground != 0L })
+    debug_assert(match card { Some(d) => d.ground == colors().bg_popup_secondary && near(d.radius, 12.0) && d.edge == (comma_tokens::border_width_0_5, colors().border_primary); None => false }, "its card")
+    let mut shadowed = false
+    for d in t.drawn() {
+      if d.shadow.0 > 0.0 && d.x <= x && d.x + d.w >= x + cw - 1.0 {
+        shadowed = true
+      }
+    }
+    debug_assert(shadowed, "shadow-sm round it")
+    t.dispose()
+  }
+}
+
+// React: chat-panel-media.css `.chat-panel-video-stage > .chat-panel-media-player` (opacity 0, `translate3d(0, lg, 0)`,
+// `right/bottom/left: lg`; shown over state-change under the pointer)
+test "P2-104 video: its bar unseen off the frame, slid up to lg from its foot over state-change under the pointer" {
+  let m = player::Media::new(key="gate-bar")
+  m.pin(media_status_at(8000.0, 64000.0, playing=true))
+  let t = video_case(m, 480.0)
+  let (vx, vy, vw, vh) = rect_of(t, view::Role::Group, "Media player")
+  let bar = fn() { drawn_in(t, (vx - 1.0, vy - 20.0, vw + 2.0, vh + 40.0), fn(d : view::Drawn) { d.ground == colors().markdown_sound_video_bg_player_bar && d.w > vw / 2.0 }) }
+  t.move_to(5.0, 5.0)
+  t.run_shown(300.0)
+  debug_assert(match bar() { Some(d) => d.alpha <= 0.001; None => true }, "unseen off the frame")
+  t.move_to(vx + vw / 2.0, vy + vh / 3.0)
+  t.run_shown(16.0)
+  let early = match bar() { Some(d) => (d.alpha, d.y + d.h); None => (0.0, 0.0) }
+  t.run_shown(comma_tokens::ms_state_change)
+  match bar() {
+    Some(d) => {
+      debug_assert(d.alpha >= 0.999, "whole once in: \{d.alpha}")
+      debug_assert(near(d.y + d.h, vy + vh - comma_tokens::space_lg) && near(d.x, vx + comma_tokens::space_lg) && near(d.x + d.w, vx + vw - comma_tokens::space_lg), "lg in from the frame's sides and foot: \{d.x},\{d.y} \{d.w}×\{d.h}")
+      debug_assert(early.0 > 0.0 && early.0 < 0.999 && early.1 > d.y + d.h, "on its way up then: \{early.0} \{early.1}")
+    }
+    None => abort("no bar")
+  }
+  t.move_to(5.0, 5.0)
+  t.run_shown(300.0)
+  debug_assert(match bar() { Some(d) => d.alpha <= 0.001; None => true }, "gone with the pointer")
+  t.dispose()
+}
+
+// React: ChatPanelVideoPictureInPicture.tsx (dockedPlacement xl from the top right corner, the drag, clampPosition md,
+// Full window / the way back / Close)
+test "P2-105 picture in picture: xl from the top right, dragged and kept md in, three actions, Play here" {
+  let m = player::Media::new(key="gate-pip")
+  m.pin(media_status_at(0.0, 10000.0, playing=true))
+  let pip = signals::signal(false)
+  let t = video_case(m, 480.0, pip~)
+  let (vx, vy, vw, vh) = rect_of(t, view::Role::Group, "Media player")
+  hover(t, (vx, vy, vw, vh))
+  t.click(view::Role::Button, label="Picture in picture")
+  t.run_shown(600.0)
+  let (x, y, w, h) = rect_of(t, view::Role::Region, "Picture in picture")
+  debug_assert(near(w, 384.0) && near(h, 216.0), "container-xs wide at 16:9: \{w}×\{h}")
+  debug_assert(near(x + w, 900.0 - comma_tokens::space_xl) && near(y, comma_tokens::space_xl), "xl from the top right corner: \{x},\{y}")
+  debug_assert(t.query(view::Role::Button, label="Play here") is Some(_), "its frame says where it plays")
+  t.drag(x + w / 2.0, y + h / 2.0, x + w / 2.0 - 200.0, y + h / 2.0 + 200.0, steps=10)
+  t.run_shown(100.0)
+  let (x2, y2, _, _) = rect_of(t, view::Role::Region, "Picture in picture")
+  debug_assert(near(x2, x - 200.0, by=1.0) && near(y2, y + 200.0, by=1.0), "follows the hand: \{x2},\{y2}")
+  t.drag(x2 + w / 2.0, y2 + h / 2.0, x2 + w / 2.0 + 2000.0, y2 + h / 2.0 + 2000.0, steps=10)
+  t.run_shown(100.0)
+  let (x3, y3, _, _) = rect_of(t, view::Role::Region, "Picture in picture")
+  debug_assert(near(x3 + w, 900.0 - comma_tokens::space_md, by=1.0) && near(y3 + h, 700.0 - comma_tokens::space_md, by=1.0), "kept md in: \{x3},\{y3}")
+  hover(t, (x3, y3, w, h))
+  for label in ["Full window", "Back to video", "Close"] {
+    debug_assert(t.query(view::Role::Button, label~) is Some(_), "\{label}")
+  }
+  t.click(view::Role::Button, label="Back to video")
+  t.run_shown(400.0)
+  debug_assert(!pip.get() && t.query(view::Role::Region, label="Picture in picture") is None, "back in its frame")
+  t.dispose()
+}
+
+// React: ChatPanelMediaPlayer.tsx handlePlayerKeyDown (M, < , > .), MediaControlTooltip.tsx (hover only, its shortcut)
+test "P2-106 player: M mutes and back, > and < step the speed, a resting pointer's tooltip says Space" {
+  let m = player::Media::new(key="gate-keys")
+  m.pin(media_status_at(0.0, 30000.0))
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(row : view::View) -> Unit {
+      let _ = row.width(view::Live::Is(Some(480.0)))
+      let _ = media_player_node(row, layer, m, kind=MediaKind::Audio, label="Voice note")
+    })
+  })
+  t.tab()
+  t.run_shown(100.0)
+  t.key(ui::key_of_char('m'))
+  debug_assert(m.volume().1 || m.volume().0 == 0.0, "M mutes")
+  t.key(ui::key_of_char('m'))
+  debug_assert(!m.volume().1 && m.volume().0 == 1.0, "M again, as loud as before")
+  t.key(ui::key_of_char('>'))
+  debug_assert(m.speed() == 1.25, "> faster: \{m.speed()}")
+  t.key(ui::key_of_char('<'))
+  debug_assert(m.speed() == 1.0, "< slower: \{m.speed()}")
+  t.key(ui::key_of_char('.'), mods=ui::mod_shift_key)
+  debug_assert(m.speed() == 1.25, "Shift+. faster too: \{m.speed()}")
+  let (px, py, pw, ph) = rect_of(t, view::Role::Button, "Play")
+  t.move_to(px + pw / 2.0, py + ph / 2.0)
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::Tooltip, label="Play") is None, "not yet")
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Tooltip, label="Play") is Some(_) && t.find("Space") is Some(_), "Play, Space")
+  let (sx, sy, sw, sh) = rect_of(t, view::Role::Button, "Volume 100%")
+  t.move_to(sx + sw / 2.0, sy + sh / 2.0)
+  t.run_shown(500.0)
+  debug_assert(t.query(view::Role::Tooltip, label="Mute") is Some(_) && t.find("M") is Some(_), "Mute, M")
+  t.dispose()
+}
+
+// React: ChatPanelImageGroup.tsx's throw (FLIGHT_DURATION_MS, its keyframes) and the card's flight into the preview
+// (SHARED_OPEN_DURATION_MS); with motion reduced, there at once
+test "P2-403 deck: the front card thrown onto its pile over 320 ms; a card's picture flies into the preview over 280 ms" {
+  let imgs : Array[GroupImage] = []
+  for i in 0..<4 {
+    imgs.push(group_image("p\{i}", "Photo \{i + 1}"))
+  }
+  let open = signals::signal(false)
+  let index = signals::signal(0)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = image_group_node(p, imgs, start=true, open=fn(i : Int) { cause(fn() { index.set(i); open.set(true) }) })
+    lightbox_node(layer, fn() { imgs }, open, index, title="Photos")
+  })
+  for i in 0..<4 {
+    t.add_image("p\{i}", 1200, 900)
+  }
+  t.run_shown(100.0)
+  let card = rect_of(t, view::Role::Button, "Photo 1")
+  hover(t, card)
+  let start = match drawn_picture(t, "p0") { Some(d) => (d.x, d.turn); None => abort("no front card") }
+  t.click(view::Role::Button, label="Next image")
+  let xs : Array[Double] = []
+  let turns : Array[Double] = []
+  let over : Array[Bool] = []
+  for _k in 0..<17 {
+    t.run_shown(20.0)
+    let ds = t.drawn()
+    let mut at0 = -1
+    let mut at1 = -1
+    for j, d in ds {
+      match d.image {
+        Some((k, _, _)) => if d.alpha > 0.001 { if k == "p0" { at0 = j } else if k == "p1" { at1 = j } }
+        None => ()
+      }
+    }
+    match drawn_picture(t, "p0") {
+      Some(d) => { xs.push(d.x - start.0); turns.push(d.turn) }
+      None => abort("the thrown card unseen")
+    }
+    over.push(at0 > at1)
+  }
+  // (out past its slot to the left, turned, and back: every frame a step of the way, no jump)
+  let mut least = 0.0
+  for x in xs {
+    if x < least {
+      least = x
+    }
+  }
+  debug_assert(least < -100.0, "thrown out about 70% of a card: \{least}")
+  for k in 1..<xs.length() {
+    debug_assert((xs[k] - xs[k - 1]).abs() < 60.0, "no jump at \{k * 20} ms: \{xs[k - 1]} → \{xs[k]}")
+  }
+  let deg = fn(r : Double) { r * 180.0 / 3.141592653589793 }
+  debug_assert(deg(turns[4]) < -5.0, "turned toward its side midway: \{deg(turns[4])}°")
+  // (one deep on the left: 3px left, at 97% about its middle)
+  debug_assert(near(xs[16], -image_fan_shift + image_card_width * image_fan_scale / 2.0, by=0.1), "at its slot after 320 ms: \{xs[16]}")
+  debug_assert(near(deg(turns[16]), -image_fan_turn, by=0.05), "turned as one deep on the left: \{deg(turns[16])}°")
+  debug_assert(over[2] && !over[15], "over the new front till 60%, under it after: \{over[2]} \{over[15]}")
+  // (the front card now Photo 2: pressed, its picture flies from the card to its place on the strip)
+  let from = rect_of(t, view::Role::Button, "Photo 2")
+  t.tap(from.0 + from.2 / 2.0, from.1 + from.3 / 2.0)
+  // (the flight: the picture drawn last, over the strip, covering its box; landed, the strip's own is drawn last)
+  let flight = fn() -> Option[view::Drawn] {
+    let mut out = None
+    for d in t.drawn() {
+      match d.image {
+        Some((k, _, _)) => if k == "p1" && d.alpha > 0.5 { out = Some(d) }
+        None => ()
+      }
+    }
+    match out {
+      Some(d) => if d.image_cover { Some(d) } else { None }
+      None => None
+    }
+  }
+  match flight() {
+    Some(d) => debug_assert(near(d.x, from.0, by=2.0) && near(d.y, from.1, by=2.0) && near(d.w, from.2, by=3.0) && near(d.h, from.3, by=3.0), "its first frame on the card: \{d.x},\{d.y} \{d.w}×\{d.h} against \{r4(from)}")
+    None => abort("no flight")
+  }
+  t.run_shown(141.0)
+  let mid = match flight() { Some(d) => (d.x, d.y, d.w, d.h); None => abort("no flight midway") }
+  let (sx, sy, sw, sh, most) = filmstrip_stage(900.0, 700.0)
+  let fits = filmstrip_fits([(1200.0, 900.0), (1200.0, 900.0), (1200.0, 900.0), (1200.0, 900.0)], sw, sh, most)
+  let to = (sx + fits[1].x, sy + fits[1].y, fits[1].w, fits[1].h)
+  debug_assert(mid.2 > from.2 + 1.0 && mid.2 < to.2 - 1.0, "midway between: \{r4(mid)}")
+  t.run_shown(150.0)
+  let mut dump = ""
+  for d in t.drawn() {
+    match d.image {
+      Some((k, _, _)) => if k == "p1" { dump = dump + "[a=\{d.alpha} cover=\{d.image_cover} x=\{d.x} w=\{d.w}] " }
+      None => ()
+    }
+  }
+  debug_assert(flight() is None, "landed by 280 ms: \{dump}")
+  match drawn_picture(t, "p1") {
+    Some(d) => debug_assert(near(d.x, to.0) && near(d.y, to.1) && near(d.w, to.2) && near(d.h, to.3), "on the strip where it lies: \{d.x},\{d.y} \{d.w}×\{d.h} against \{r4(to)}")
+    None => abort("the strip unseen")
+  }
+  t.dispose()
+  // (with motion reduced: no throw, no flight)
+  ui::set_reduced_motion(Some(true))
+  let open2 = signals::signal(false)
+  let t2 = layered(fn(p : view::View, layer : Layer) {
+    let _ = image_group_node(p, imgs, start=true, open=fn(i : Int) { cause(fn() { index.set(i); open2.set(true) }) })
+    lightbox_node(layer, fn() { imgs }, open2, index, title="Photos")
+  })
+  for i in 0..<4 {
+    t2.add_image("p\{i}", 1200, 900)
+  }
+  t2.run_shown(100.0)
+  let c2 = rect_of(t2, view::Role::Button, "Photo 1")
+  hover(t2, c2)
+  let s2 = match drawn_picture(t2, "p0") { Some(d) => d.x; None => abort("no front card") }
+  t2.click(view::Role::Button, label="Next image")
+  t2.run_shown(20.0)
+  debug_assert(match drawn_picture(t2, "p0") { Some(d) => near(d.x, s2 - image_fan_shift + image_card_width * image_fan_scale / 2.0, by=0.1); None => false }, "at its slot at once")
+  ui::set_reduced_motion(None)
+  t2.dispose()
+}
+
+// React: ChatPanelImageFilmstrip.tsx (one strip, a window and the strip moved on one timeline over image-filmstrip;
+// faded through with motion reduced)
+test "P2-404 lightbox: → slides the strip, the picture shown going left and the next coming in from the right" {
+  let open = signals::signal(true)
+  let index = signals::signal(0)
+  let imgs = [group_image("a", "First", width=1200.0, height=900.0), group_image("b", "Second", width=900.0, height=1200.0), group_image("c", "Third", width=1600.0, height=900.0)]
+  let t = layered(fn(_p : view::View, layer : Layer) {
+    lightbox_node(layer, fn() { imgs }, open, index, title="Photos")
+  })
+  for im in imgs {
+    t.add_image(im.src, im.width.to_int(), im.height.to_int())
+  }
+  t.run_shown(500.0)
+  let (sx, sy, sw, sh, most) = filmstrip_stage(900.0, 700.0)
+  let fits = filmstrip_fits([(1200.0, 900.0), (900.0, 1200.0), (1600.0, 900.0)], sw, sh, most)
+  let a0 = match drawn_picture(t, "a") { Some(d) => d.x; None => abort("no first picture") }
+  debug_assert(near(a0, sx + fits[0].x), "the first in the window: \{a0}")
+  t.key(ui::key_code_right)
+  let ax : Array[Double] = []
+  let bx : Array[Double] = []
+  for _k in 0..<20 {
+    t.run_shown(20.0)
+    ax.push(match drawn_picture(t, "a") { Some(d) => d.x; None => -10000.0 })
+    bx.push(match drawn_picture(t, "b") { Some(d) => d.x; None => -10000.0 })
+  }
+  for k in 1..<10 {
+    debug_assert(ax[k] < ax[k - 1] || ax[k] == -10000.0, "the first goes left at \{k * 20} ms: \{ax[k - 1]} → \{ax[k]}")
+    debug_assert(bx[k] <= bx[k - 1], "the next comes from the right at \{k * 20} ms: \{bx[k - 1]} → \{bx[k]}")
+  }
+  debug_assert(bx[1] > sx + fits[1].x + 20.0, "the next from the right: \{bx[1]}")
+  debug_assert(near(bx[19], sx + fits[1].x), "the next in the window after image-filmstrip: \{bx[19]} against \{sx + fits[1].x}")
+  t.dispose()
+  // (with motion reduced: faded through, the strip there at once)
+  ui::set_reduced_motion(Some(true))
+  let index2 = signals::signal(0)
+  let t2 = layered(fn(_p : view::View, layer : Layer) {
+    lightbox_node(layer, fn() { imgs }, signals::signal(true), index2, title="Photos")
+  })
+  for im in imgs {
+    t2.add_image(im.src, im.width.to_int(), im.height.to_int())
+  }
+  t2.run_shown(500.0)
+  t2.key(ui::key_code_right)
+  t2.run_shown(100.0)
+  debug_assert(match drawn_picture(t2, "b") { Some(d) => near(d.x, sx + fits[1].x); None => false }, "past half its fade the next is where it goes")
+  t2.run_shown(200.0)
+  debug_assert(match drawn_picture(t2, "b") { Some(d) => d.alpha >= 0.999; None => false }, "faded back in")
+  ui::set_reduced_motion(None)
+  t2.dispose()
+}
+
+test "filmstrip geometry: fitted to the stage on one strip, the window the union of their heights" {
+  // (imageFilmstripGeometry.test.ts's cases)
+  let fits = filmstrip_fits([(1000.0, 500.0), (500.0, 1000.0)], 1000.0, 500.0, 800.0)
+  debug_assert(fits[0] == FilmFit::{ offset: 0.0, x: 100.0, y: 50.0, w: 800.0, h: 400.0 }, "wide: \{fits[0].x} \{fits[0].w}")
+  debug_assert(fits[1] == FilmFit::{ offset: 800.0, x: 375.0, y: 0.0, w: 250.0, h: 500.0 }, "tall: \{fits[1].x} \{fits[1].w}")
+  let (l, w, top, h, tx) = filmstrip_window(fits, 1, 500.0)
+  debug_assert(l == 375.0 && w == 250.0 && top == 0.0 && h == 500.0 && tx == 375.0 - 800.0, "the window on the tall one")
+}

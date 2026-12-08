@@ -544,6 +544,7 @@ describe("installing a plugin", () => {
     await t.time.pass(100);
     await expect(answer).resolves.toEqual({
       authorizationUrl: "https://github.test/authorize",
+      authorizationState: "attempt-1",
     });
     expect(shown()).toMatchObject({
       plugins: [{ id: "github", activity: "authorizing" }],
@@ -1260,6 +1261,7 @@ describe("installing a plugin", () => {
     await t.time.pass(100);
     await expect(answer).resolves.toEqual({
       authorizationUrl: "https://google.test/gmail",
+      authorizationState: "gmail",
     });
     await t.client.call("plugin.authorization.check", {});
     await t.time.pass(100);
@@ -1414,6 +1416,7 @@ describe("a server from before the one install", () => {
       t.client.call("plugin.install", { workspace: WS, plugin: "linear" })
     ).resolves.toEqual({
       authorizationUrl: "https://linear.test/authorize?state=legacy-state",
+      authorizationState: "legacy-state",
     });
     await t.time.pass(100);
     expect(shown()).toMatchObject({
@@ -2216,6 +2219,238 @@ describe("oauth_code_paste plugins (Google Colab)", () => {
       config_values: { GOOGLE_COLAB_AUTH_CODE: "reauth-code-123" },
     });
     expect(sources().sources?.[0]?.state).toBe("ready");
+  });
+
+  it("emits a reauthorized notice when verified reconnection completes, and not when abandoned", async () => {
+    const t = setup();
+    const google = plugin("google", { installed: true });
+    const reauthPath = `${catalogPath}/google/reauthorize`;
+    const sourcesPath = `${catalogPath}/google/personal-sources`;
+    let phase: "pending" | "reauthorized" | "abandoned" = "pending";
+    t.api.on("GET", catalogPath, { data: [google] });
+    t.api.on("GET", sourcesPath, () =>
+      json(200, {
+        pluginId: "google",
+        sources: [
+          {
+            connectionId: "gmail-composio",
+            toolkit: "gmail",
+            kind: "composio",
+            state: "ready",
+            selectedAccountId: "ca_new",
+            accountLabels: ["lin@example.com"],
+            candidates: [],
+          },
+        ],
+      })
+    );
+    t.api.on("POST", reauthPath, (request) => {
+      const body = request.body as { verify_only?: boolean };
+      if (!body.verify_only) {
+        return json(200, {
+          plugin: google,
+          authorization: {
+            state: "reauth-1",
+            authorizationUrl: "https://connect.composio.dev/gmail",
+          },
+        });
+      }
+      if (phase === "reauthorized") {
+        return json(200, { plugin: google, authorization: null, reauthorized: true });
+      }
+      if (phase === "abandoned") {
+        return json(200, { plugin: google, authorization: null });
+      }
+      return json(200, { plugin: google, authorization: { state: "reauth-1" } });
+    });
+
+    t.core.observeSession(signedIn());
+    const notices = t.watch<{ notices: PluginNotice[] }>({ topic: "pluginNotices" });
+    const sources = t.watch<PluginSourcesValue>({
+      topic: "pluginSources",
+      workspace: WS,
+      plugin: "google",
+    });
+    await t.time.pass(100);
+
+    await expect(
+      t.client.call("plugin.reauthorize", {
+        workspace: WS,
+        plugin: "google",
+        connection: "gmail-composio",
+      })
+    ).resolves.toEqual({
+      authorizationUrl: "https://connect.composio.dev/gmail",
+      authorizationState: "reauth-1",
+    });
+
+    phase = "reauthorized";
+    await t.client.call("plugin.authorization.check", {});
+    await t.time.pass(100);
+    expect(notices().notices).toMatchObject([
+      {
+        kind: "reauthorized",
+        plugin: "google",
+        workspace: WS,
+        connection: "gmail-composio",
+      },
+    ]);
+    expect(sources().sources?.[0]?.accountLabels).toEqual(["lin@example.com"]);
+
+    // Claim the notice, then verify an abandoned attempt (reauthorized omitted) does not emit one.
+    await t.client.call("plugin.notice.claim", { id: notices().notices[0]!.id });
+    phase = "pending";
+    await t.client.call("plugin.reauthorize", {
+      workspace: WS,
+      plugin: "google",
+      connection: "googlecalendar-composio",
+    });
+    phase = "abandoned";
+    await t.client.call("plugin.authorization.check", {});
+    await t.time.pass(100);
+    expect(notices().notices).toEqual([]);
+  });
+
+  it("supersedes an in-flight reauthorize request when reconnecting a different source of the same plugin", async () => {
+    const t = setup();
+    const google = plugin("google", { installed: true });
+    const reauthPath = `${catalogPath}/google/reauthorize`;
+    let gmailAborted = false;
+    t.api.on("GET", catalogPath, { data: [google] });
+    t.api.on("POST", reauthPath, (request, signal) => {
+      const body = request.body as { connection_id?: string };
+      if (body.connection_id === "gmail-composio") {
+        return new Promise(() => {
+          signal.addEventListener("abort", () => (gmailAborted = true));
+        });
+      }
+      return json(200, {
+        plugin: google,
+        authorization: {
+          state: "cal-1",
+          authorizationUrl: "https://connect.composio.dev/googlecalendar",
+        },
+      });
+    });
+
+    t.core.observeSession(signedIn());
+    const notices = t.watch<{ notices: PluginNotice[] }>({ topic: "pluginNotices" });
+    await t.time.pass(100);
+
+    const first = t.client
+      .call("plugin.reauthorize", {
+        workspace: WS,
+        plugin: "google",
+        connection: "gmail-composio",
+      })
+      .catch(() => "cancelled");
+    await t.time.pass(50);
+
+    const second = t.client.call("plugin.reauthorize", {
+      workspace: WS,
+      plugin: "google",
+      connection: "googlecalendar-composio",
+    });
+    await t.time.pass(100);
+
+    await expect(second).resolves.toEqual({
+      authorizationUrl: "https://connect.composio.dev/googlecalendar",
+      authorizationState: "cal-1",
+    });
+    await expect(first).resolves.toBe("cancelled");
+    expect(gmailAborted).toBe(true);
+    expect(notices().notices).toEqual([]);
+  });
+
+  it("ignores a state-scoped plugin.cancel from a superseded reauthorize so a newer reconnect still completes", async () => {
+    const t = setup();
+    const google = plugin("google", { installed: true });
+    const reauthPath = `${catalogPath}/google/reauthorize`;
+    const cancelPath = `${catalogPath}/google/personal-sources/cancel`;
+    t.api.on("GET", catalogPath, { data: [google] });
+    t.api.on("GET", `${catalogPath}/google/personal-sources`, { sources: [] });
+    t.api.on("POST", cancelPath, { cancelled: true });
+    t.api.on("POST", reauthPath, (request) => {
+      const body = request.body as {
+        connection_id?: string;
+        verify_only?: boolean;
+        authorization_state?: string;
+      };
+      if (body.verify_only && body.authorization_state === "cal-1") {
+        return json(200, { plugin: google, authorization: null, reauthorized: true });
+      }
+      if (body.connection_id === "gmail-composio") {
+        return json(200, {
+          plugin: google,
+          authorization: {
+            state: "gmail-1",
+            authorizationUrl: "https://connect.composio.dev/gmail",
+          },
+        });
+      }
+      return json(200, {
+        plugin: google,
+        authorization: {
+          state: "cal-1",
+          authorizationUrl: "https://connect.composio.dev/googlecalendar",
+        },
+      });
+    });
+
+    t.core.observeSession(signedIn());
+    const notices = t.watch<{ notices: PluginNotice[] }>({ topic: "pluginNotices" });
+    await t.time.pass(100);
+
+    const gmail = await t.client.call("plugin.reauthorize", {
+      workspace: WS,
+      plugin: "google",
+      connection: "gmail-composio",
+    });
+    expect(gmail).toMatchObject({ authorizationState: "gmail-1" });
+
+    const cal = await t.client.call("plugin.reauthorize", {
+      workspace: WS,
+      plugin: "google",
+      connection: "googlecalendar-composio",
+    });
+    expect(cal).toMatchObject({ authorizationState: "cal-1" });
+
+    // Stale open failure from Gmail arrives after Calendar started: must not cancel Calendar.
+    await t.client.call("plugin.cancel", {
+      workspace: WS,
+      plugin: "google",
+      state: "gmail-1",
+    });
+    await t.time.pass(100);
+    expect(t.api.seen("POST", cancelPath)).toEqual([]);
+
+    // Calendar still verifies and emits its reauthorized notice.
+    await t.client.call("plugin.authorization.check", {});
+    await t.time.pass(100);
+    expect(notices().notices).toMatchObject([
+      {
+        kind: "reauthorized",
+        plugin: "google",
+        workspace: WS,
+        connection: "googlecalendar-composio",
+      },
+    ]);
+
+    // A matching state-scoped cancel stops an active authorization and notifies the server.
+    await t.client.call("plugin.reauthorize", {
+      workspace: WS,
+      plugin: "google",
+      connection: "googlecalendar-composio",
+    });
+    await t.client.call("plugin.cancel", {
+      workspace: WS,
+      plugin: "google",
+      state: "cal-1",
+    });
+    await t.time.pass(100);
+    expect(t.api.seen("POST", cancelPath).map((r) => r.body)).toEqual([
+      { state: "cal-1" },
+    ]);
   });
 });
 

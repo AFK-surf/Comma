@@ -1,0 +1,62 @@
+// The composer's acceptance wave (chat/suggestions/suggestionAcceptanceMotion.ts `animateSuggestionAcceptance`), played
+// once as words arrive in a composer (New app's request): a luminous brand-blue highlight crossing the words from the
+// start to the end, over one glyph's spring and colour envelope and the stagger of the words' travel. It ends on the
+// first key (the field's words change), as the React wave does, and is never played where motion is reduced.
+
+import "comma_tokens"
+import "signals"
+import "ui"
+import "view"
+
+// (suggestionAcceptanceMotion.ts `GLYPH_DURATION`: one glyph's spring and colour envelope, ms)
+let glint_glyph_ms : Double = 540.0
+
+// (suggestionAcceptanceMotion.ts `STAGGER_PER_EM`: the wave's travel from left to right, ms an em; a character taken
+// as half an em, at most 60 of them)
+let glint_stagger_per_em : Double = 42.0
+
+///|
+/// The acceptance wave over `parent` (the composer's row holding `field`), once: shown while it crosses the words
+/// (said `composer-glint`), gone as it ends or as the field's words change; nothing where motion is reduced or the
+/// field is empty.
+pub fn draft_glint_node(parent : view::View, field : ui::Field) -> Unit {
+  let words = signals::untracked(fn() { field.text() })
+  if words == "" || signals::untracked(ui::reduced_motion) {
+    return
+  }
+  let chars = if words.length() > 60 { 60 } else { words.length() }
+  let ms = glint_glyph_ms + glint_stagger_per_em * chars.to_double() / 2.0
+  let on = signals::signal(true)
+  parent.show(fn() { on.get() }, fn(g : view::View) -> Unit {
+    let sweep = Eased::new(0.0)
+    let _ = g.over(view::Live::Is(true)).points(view::Live::Is(false)).clips(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Group, label="composer-glint"))))
+    let _ = g.box(fn(band : view::View) -> Unit {
+      // (a band two fifths of the row wide, from just before the words' start to just past their end; brightest
+      // in the middle of its way, as the glyphs crest)
+      let _ = band.over_at(view::Live::By(fn() {
+        let (_, _, w, _) = g.rect()
+        let bw = w * 0.4
+        let x = (w + bw) * sweep.shown(g) - bw
+        (Some(x), Some(0.0), Some(w - x - bw), Some(0.0))
+      }))
+      .points(view::Live::Is(false))
+      .radius(view::Live::Is(comma_tokens::radius_full))
+      .ground(view::Live::By(fn() {
+        let s = sweep.shown(g)
+        let crest = 1.0 - (2.0 * s - 1.0).abs()
+        alpha(colors().fg_brand_primary, 0.24 * crest)
+      }))
+    })
+    sweep.go(g, 1.0, ms, comma_tokens::ease_smooth_out)
+    // (the first key ends it)
+    g.reacts(fn() { field.text() }, fn(t : String) -> Unit { if t != words { on.set(false) } }, at_start=false)
+    let _ = g.when_active(fn() {
+      let hook = ui::on_before_frame(fn() {
+        if sweep.shown(g) >= 1.0 {
+          on.set(false)
+        }
+      })
+      fn() { ui::remove_before_frame(hook) }
+    })
+  })
+}

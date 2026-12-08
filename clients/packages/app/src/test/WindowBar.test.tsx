@@ -27,19 +27,9 @@ import {
 } from "../components/commaClientSettings";
 import { CommaSidebarProvider } from "../components/sidebar/SidebarContext";
 import { CommaAppShortcutsProvider } from "../components/shortcuts/commaAppShortcuts";
-import type { TaskViewModel } from "../components/tasks/useWorkspaceTasks";
 
 const mocks = vi.hoisted(() => ({
   openCommandPalette: vi.fn(),
-  workspace: {
-    activeGroupId: "grp_1" as string | undefined,
-    activeWorkspaceId: "wsp_1" as string | undefined,
-    tasks: [] as TaskViewModel[],
-  },
-}));
-
-vi.mock("../components/tasks/useWorkspaceTasks", () => ({
-  useWorkspaceTasks: () => mocks.workspace,
 }));
 
 // The palette itself is the search product surface's concern; the bar only
@@ -56,7 +46,6 @@ vi.mock("../components/search/CommandPaletteContext", () => ({
 describe("WindowBar", () => {
   beforeEach(() => {
     mocks.openCommandPalette.mockClear();
-    mocks.workspace.tasks = [];
   });
 
   it("enables history arrows only when navigation is available", async () => {
@@ -140,61 +129,10 @@ describe("WindowBar", () => {
     expect(toggle).toHaveAttribute("aria-expanded", "false");
   });
 
-  it("lists recent tasks newest first and opens the selected one", async () => {
-    mocks.workspace.tasks = [
-      {
-        conversationId: "cnv_older",
-        groupId: "grp_1",
-        statusBucket: "done",
-        title: "Older task",
-        updatedAt: 10,
-        workspaceId: "wsp_1",
-      },
-      {
-        conversationId: "cnv_newer",
-        groupId: "grp_1",
-        statusBucket: "in_progress",
-        title: "Newer task",
-        updatedAt: 20,
-        workspaceId: "wsp_1",
-      },
-    ] as TaskViewModel[];
-    const router = renderWindowBar();
-
-    await userEvent.click(await screen.findByRole("button", { name: "Recent tasks" }));
-
-    const menu = await screen.findByRole("menu", { name: "Recent tasks" });
-    expect(
-      within(menu).getByRole("group", { name: "Recent tasks" })
-    ).toBeInTheDocument();
-    const items = within(menu).getAllByRole("menuitem");
-    expect(items).toHaveLength(2);
-    expect(items[0]).toHaveAccessibleName("Newer task");
-    expect(items[1]).toHaveAccessibleName("Older task");
-    expect(within(menu).queryByTestId("comma-recent-tasks-empty")).toBeNull();
-
-    await userEvent.click(within(menu).getByRole("menuitem", { name: "Newer task" }));
-
-    await waitFor(() =>
-      expect(router.state.location.pathname).toBe("/tasks/wsp_1/grp_1/cnv_newer")
-    );
-    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
-  });
-
-  it("shows the empty state when the workspace has no recent tasks", async () => {
+  it("does not render a Recent tasks menu in the window bar", async () => {
     renderWindowBar();
-
-    await userEvent.click(await screen.findByRole("button", { name: "Recent tasks" }));
-
-    const menu = await screen.findByRole("menu", { name: "Recent tasks" });
-    const emptyState = within(menu).getByTestId("comma-recent-tasks-empty");
-    expect(emptyState).toHaveTextContent("No recent tasks");
-    // react-aria announces the empty state as the menu's only item; no task
-    // row and no "Recent tasks" section render beside it.
-    const items = within(menu).getAllByRole("menuitem");
-    expect(items).toHaveLength(1);
-    expect(items[0]).toContainElement(emptyState);
-    expect(within(menu).queryByRole("group")).toBeNull();
+    await screen.findByRole("button", { name: "Back" });
+    expect(screen.queryByRole("button", { name: "Recent tasks" })).toBeNull();
   });
 
   it("draws Windows' window buttons after a divider and acts on the window", async () => {

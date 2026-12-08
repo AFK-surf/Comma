@@ -127,14 +127,26 @@ test "team admin: the overview as the server shaped it; only the fields given sa
     None => debug_assert(false, "overview")
   }
   debug_assert(omo(h.core.team_members("ws_1"), 0, fn(p : comma_protocol::TeamMemberPage) { p.members.length() }) == 2, "members")
+  // (the workspaces' list as read so far: the switcher shows the organization's name and icon from it)
+  let lists = fn() {
+    let mut n = 0
+    for x in h.sent {
+      if x.req.method == "GET" && x.req.path == "/v1/comma/workspaces" {
+        n = n + 1
+      }
+    }
+    n
+  }
+  let listed = lists()
   h.cmd(tx(TeamCmd::SaveTeamName("ws_1", " Acme Inc ")))
   debug_assert(wx_body(h, "PATCH", "/v1/comma/workspaces/ws_1/team-admin/general") == "{\"name\":\"Acme Inc\"}", "only the name")
   debug_assert(h.respond("PATCH", "/v1/comma/workspaces/ws_1/team-admin/general", 200, "{\"org_id\":\"org_1\",\"name\":\"Acme Inc\",\"slug\":\"acme\",\"default_locale\":null,\"has_icon\":false,\"icon_hash\":null,\"team_projection_version\":2}"), "saved")
+  debug_assert(lists() == listed + 1, "the name saved: the workspaces read again for the switcher")
   debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/team-admin/overview", 200, TX_OVERVIEW) && h.respond("GET", "/v1/comma/workspaces/ws_1/team-admin/members?limit=20&query=ki", 200, TX_MEMBERS), "read again")
   h.cmd(tx(TeamCmd::SaveTeamLocale("ws_1", None)))
   debug_assert(wx_body(h, "PATCH", "/v1/comma/workspaces/ws_1/team-admin/general") == "{\"default_locale\":null}", "the locale cleared")
   debug_assert(h.respond("PATCH", "/v1/comma/workspaces/ws_1/team-admin/general", 403, "{\"error\":{\"code\":\"forbidden_role\",\"message\":\"x\"}}"), "refused")
-  debug_assert(h.core.team_change("admin:ws_1:general") == Some(SendState::SendFailed("forbidden_role")), "its code")
+  debug_assert(h.core.team_change("admin:ws_1:general:locale") == Some(SendState::SendFailed("forbidden_role")), "its code")
   debug_assert(h.has_request("GET", "/v1/comma/workspaces/ws_1/team-admin/overview"), "what is true read")
   h.cmd(tx(TeamCmd::SaveTeamModels("ws_1", "[{\"kind\":\"catalog\",\"model\":\"m1\"}]", "", "")))
   debug_assert(wx_body(h, "PATCH", "/v1/comma/workspaces/ws_1/team-admin/models") == "{\"allowed_models\":[{\"kind\":\"catalog\",\"model\":\"m1\"}]}", "the allowlist")

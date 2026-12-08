@@ -1,0 +1,352 @@
+// Guest session proof-of-work (SHA-256) and Web guest auth wire contract, 1:1 with
+// `clients/packages/session-contract/src/guest-pow.ts` and `clients/packages/core/src/session/web-auth.ts`.
+
+import "json"
+
+pub let AUTH_GUEST_PATH : String = "/v1/comma/auth/guest"
+pub let AUTH_GUEST_HANDOFF_PATH : String = "/v1/comma/auth/guest/handoff"
+pub let GUEST_IMPORTS_PATH : String = "/v1/comma/guest-imports"
+pub let GUEST_IMPORT_MARKER_PREFIX : String = "comma.guestImportPending.v1:"
+pub let GUEST_CLAIM_FALLBACK_S : Int64 = 3600L
+
+// Upper bound on nonces tried for one challenge (2^26, matching guestPowMaxAttempts).
+pub let GUEST_POW_MAX_ATTEMPTS : Int = 67108864
+// Nonces solved per cooperative batch before yielding back to the host event loop.
+pub let GUEST_POW_BATCH_SIZE : Int = 2048
+
+pub struct GuestPowChallenge {
+  pub challenge : String
+  pub difficulty : Int
+  pub expires_at : Int64
+}
+
+pub struct GuestAvailability {
+  pub enabled : Bool
+  pub pow : Option[GuestPowChallenge]
+}
+
+pub struct GuestPowSolution {
+  pub challenge : String
+  pub nonce : String
+}
+
+pub struct GuestHandoff {
+  pub expires_at : Int64
+}
+
+pub struct GuestImportAnswer {
+  pub import_id : String
+}
+
+// --- Pure Pion SHA-256 (FIPS 180-4) ---------------------------------------------------------------------------------
+
+let SHA256_K : FixedArray[Int64] = [
+  0x428a2f98L, 0x71374491L, 0xb5c0fbcfL, 0xe9b5dba5L, 0x3956c25bL, 0x59f111f1L, 0x923f82a4L, 0xab1c5ed5L,
+  0xd807aa98L, 0x12835b01L, 0x243185beL, 0x550c7dc3L, 0x72be5d74L, 0x80deb1feL, 0x9bdc06a7L, 0xc19bf174L,
+  0xe49b69c1L, 0xefbe4786L, 0x0fc19dc6L, 0x240ca1ccL, 0x2de92c6fL, 0x4a7484aaL, 0x5cb0a9dcL, 0x76f988daL,
+  0x983e5152L, 0xa831c66dL, 0xb00327c8L, 0xbf597fc7L, 0xc6e00bf3L, 0xd5a79147L, 0x06ca6351L, 0x14292967L,
+  0x27b70a85L, 0x2e1b2138L, 0x4d2c6dfcL, 0x53380d13L, 0x650a7354L, 0x766a0abbL, 0x81c2c92eL, 0x92722c85L,
+  0xa2bfe8a1L, 0xa81a664bL, 0xc24b8b70L, 0xc76c51a3L, 0xd192e819L, 0xd6990624L, 0xf40e3585L, 0x106aa070L,
+  0x19a4c116L, 0x1e376c08L, 0x2748774cL, 0x34b0bcb5L, 0x391c0cb3L, 0x4ed8aa4aL, 0x5b9cca4fL, 0x682e6ff3L,
+  0x748f82eeL, 0x78a5636fL, 0x84c87814L, 0x8cc70208L, 0x90befffaL, 0xa4506cebL, 0xbef9a3f7L, 0xc67178f2L,
+]
+
+fn rotr32(x : Int64, n : Int) -> Int64 {
+  let u = x & 0xFFFFFFFFL
+  ((u >> n) | ((u << (32 - n)) & 0xFFFFFFFFL)) & 0xFFFFFFFFL
+}
+
+fn read_be32(b : Bytes, off : Int) -> Int64 {
+  ((b[off].to_int().to_int64() & 0xFFL) << 24) |
+  ((b[off + 1].to_int().to_int64() & 0xFFL) << 16) |
+  ((b[off + 2].to_int().to_int64() & 0xFFL) << 8) |
+  (b[off + 3].to_int().to_int64() & 0xFFL)
+}
+
+fn write_be32(out : Bytes, off : Int, v : Int64) -> Unit {
+  out[off] = ((v >> 24) & 0xFFL).to_int().to_byte()
+  out[off + 1] = ((v >> 16) & 0xFFL).to_int().to_byte()
+  out[off + 2] = ((v >> 8) & 0xFFL).to_int().to_byte()
+  out[off + 3] = (v & 0xFFL).to_int().to_byte()
+}
+
+///|
+/// Computes the 32-byte SHA-256 digest of `data`.
+pub fn sha256(data : Bytes) -> Bytes {
+  let msg_len = data.length()
+  let rem = (msg_len + 1) % 64
+  let pad_zeros = if rem <= 56 { 56 - rem } else { 120 - rem }
+  let total = msg_len + 1 + pad_zeros + 8
+  let buf = Bytes::new(total)
+  for i in 0..<msg_len {
+    buf[i] = data[i]
+  }
+  buf[msg_len] = 0x80.to_byte()
+  let bit_len = msg_len.to_int64() * 8L
+  write_be32(buf, total - 8, (bit_len >> 32) & 0xFFFFFFFFL)
+  write_be32(buf, total - 4, bit_len & 0xFFFFFFFFL)
+
+  let mut h0 : Int64 = 0x6a09e667L
+  let mut h1 : Int64 = 0xbb67ae85L
+  let mut h2 : Int64 = 0x3c6ef372L
+  let mut h3 : Int64 = 0xa54ff53aL
+  let mut h4 : Int64 = 0x510e527fL
+  let mut h5 : Int64 = 0x9b05688cL
+  let mut h6 : Int64 = 0x1f83d9abL
+  let mut h7 : Int64 = 0x5be0cd19L
+
+  let w : FixedArray[Int64] = FixedArray::make(64, 0L)
+  let mut off = 0
+  while off < total {
+    for i in 0..<16 {
+      w[i] = read_be32(buf, off + i * 4)
+    }
+    for i in 16..<64 {
+      let s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ ((w[i - 15] & 0xFFFFFFFFL) >> 3)
+      let s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ ((w[i - 2] & 0xFFFFFFFFL) >> 10)
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & 0xFFFFFFFFL
+    }
+    let mut a = h0
+    let mut b = h1
+    let mut c = h2
+    let mut d = h3
+    let mut e = h4
+    let mut f = h5
+    let mut g = h6
+    let mut h = h7
+    for i in 0..<64 {
+      let s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+      let ch = (e & f) ^ ((e ^ 0xFFFFFFFFL) & g)
+      let t1 = (h + s1 + ch + SHA256_K[i] + w[i]) & 0xFFFFFFFFL
+      let s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+      let maj = (a & b) ^ (a & c) ^ (b & c)
+      let t2 = (s0 + maj) & 0xFFFFFFFFL
+      h = g
+      g = f
+      f = e
+      e = (d + t1) & 0xFFFFFFFFL
+      d = c
+      c = b
+      b = a
+      a = (t1 + t2) & 0xFFFFFFFFL
+    }
+    h0 = (h0 + a) & 0xFFFFFFFFL
+    h1 = (h1 + b) & 0xFFFFFFFFL
+    h2 = (h2 + c) & 0xFFFFFFFFL
+    h3 = (h3 + d) & 0xFFFFFFFFL
+    h4 = (h4 + e) & 0xFFFFFFFFL
+    h5 = (h5 + f) & 0xFFFFFFFFL
+    h6 = (h6 + g) & 0xFFFFFFFFL
+    h7 = (h7 + h) & 0xFFFFFFFFL
+    off = off + 64
+  }
+
+  let out = Bytes::new(32)
+  write_be32(out, 0, h0)
+  write_be32(out, 4, h1)
+  write_be32(out, 8, h2)
+  write_be32(out, 12, h3)
+  write_be32(out, 16, h4)
+  write_be32(out, 20, h5)
+  write_be32(out, 24, h6)
+  write_be32(out, 28, h7)
+  out
+}
+
+///|
+/// Formats a byte buffer as lowercase hexadecimal.
+pub fn bytes_hex(b : Bytes) -> String {
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  for i in 0..<b.length() {
+    let v = b[i].to_int() & 0xFF
+    sb.write_byte(digits.code_unit_at((v >> 4) & 0xF).to_byte())
+    sb.write_byte(digits.code_unit_at(v & 0xF).to_byte())
+  }
+  sb.to_string()
+}
+
+///|
+/// Whether `digest` starts with at least `bits` zero bits (MSB of byte 0 first).
+pub fn has_leading_zero_bits(digest : Bytes, bits : Int) -> Bool {
+  if bits < 0 || bits > digest.length() * 8 {
+    return false
+  }
+  let full_bytes = bits / 8
+  for i in 0..<full_bytes {
+    if (digest[i].to_int() & 0xFF) != 0 {
+      return false
+    }
+  }
+  let rem = bits % 8
+  if rem == 0 {
+    return true
+  }
+  let mask = (0xFF << (8 - rem)) & 0xFF
+  ((digest[full_bytes].to_int() & 0xFF) & mask) == 0
+}
+
+///|
+/// Searches `[start_nonce, min(start_nonce + count, GUEST_POW_MAX_ATTEMPTS))` for a decimal nonce such that
+/// `SHA-256(challenge + ":" + nonce)` starts with at least `difficulty` zero bits.
+pub fn solve_guest_pow_range(
+  challenge : String,
+  difficulty : Int,
+  start_nonce : Int,
+  count : Int,
+) -> Option[GuestPowSolution] {
+  if challenge == "" || difficulty < 1 || difficulty > 64 || start_nonce < 0 || count <= 0 || start_nonce >= GUEST_POW_MAX_ATTEMPTS {
+    return None
+  }
+  let end_raw = start_nonce + count
+  let limit = if end_raw < start_nonce || end_raw > GUEST_POW_MAX_ATTEMPTS {
+    GUEST_POW_MAX_ATTEMPTS
+  } else {
+    end_raw
+  }
+  let prefix = challenge + ":"
+  let mut nonce = start_nonce
+  while nonce < limit {
+    let nstr = nonce.to_string()
+    let digest = sha256((prefix + nstr).to_bytes())
+    if has_leading_zero_bits(digest, difficulty) {
+      return Some(GuestPowSolution::{ challenge, nonce: nstr })
+    }
+    nonce = nonce + 1
+  }
+  None
+}
+
+///|
+/// Finds the first decimal nonce `0, 1, ...` such that `SHA-256(challenge + ":" + nonce)` starts with
+/// at least `difficulty` zero bits, bounded by `min(max_attempts, GUEST_POW_MAX_ATTEMPTS)`.
+pub fn solve_guest_pow(
+  challenge : String,
+  difficulty : Int,
+  max_attempts~ : Int = GUEST_POW_MAX_ATTEMPTS,
+) -> Option[GuestPowSolution] {
+  let limit = if max_attempts <= 0 {
+    0
+  } else if max_attempts > GUEST_POW_MAX_ATTEMPTS {
+    GUEST_POW_MAX_ATTEMPTS
+  } else {
+    max_attempts
+  }
+  solve_guest_pow_range(challenge, difficulty, 0, limit)
+}
+
+// --- Guest wire codecs & marker helpers -----------------------------------------------------------------------------
+
+pub fn decode_guest_pow_challenge(v : json::Json, path : String) -> Result[GuestPowChallenge, DecodeError] {
+  let _ = obj_of(v, path)?
+  let challenge = req_str_bounded(v, "challenge", path, 1, 2048)?
+  let diff64 = req_int(v, "difficulty", path)?
+  if diff64 < 1L || diff64 > 64L {
+    return Err(DecodeError::new(path + ".difficulty", "expected integer in 1..64"))
+  }
+  let expires_at = req_int(v, "expires_at", path)?
+  if expires_at <= 0L {
+    return Err(DecodeError::new(path + ".expires_at", "expected positive integer"))
+  }
+  Ok(GuestPowChallenge::{ challenge, difficulty: diff64.to_int(), expires_at })
+}
+
+///|
+/// Decodes `GET /v1/comma/auth/guest` (`guestAvailabilityRemoteSchema`).
+pub fn decode_guest_availability(v : json::Json, path : String) -> Result[GuestAvailability, DecodeError] {
+  let _ = obj_of(v, path)?
+  let enabled = req_bool(v, "enabled", path)?
+  let pow = match v.get("pow") {
+    None | Some(json::Json::Null) => None
+    Some(pv) => Some(decode_guest_pow_challenge(pv, path + ".pow")?)
+  }
+  Ok(GuestAvailability::{ enabled, pow })
+}
+
+///|
+/// Builds `POST /v1/comma/auth/guest` request body with client metadata and solved PoW.
+pub fn guest_start_body(sol : GuestPowSolution, kind : ClientKind, platform : String) -> json::Json {
+  let pairs = client_metadata(kind, platform)
+  pairs.push((
+    "pow",
+    jobj([("challenge", jstr(sol.challenge)), ("nonce", jstr(sol.nonce))]),
+  ))
+  jobj(pairs)
+}
+
+///|
+/// Decodes `POST /v1/comma/auth/guest/handoff` (`guestHandoff`: rejects `claim` field in Cookie transport).
+pub fn decode_guest_handoff(v : json::Json, path : String) -> Result[GuestHandoff, DecodeError] {
+  let _ = obj_of(v, path)?
+  match v.get("claim") {
+    Some(_) => return Err(DecodeError::new(path + ".claim", "claim must stay in HttpOnly Cookie"))
+    None => ()
+  }
+  let expires_at = req_int(v, "expires_at", path)?
+  if expires_at <= 0L {
+    return Err(DecodeError::new(path + ".expires_at", "expected positive integer"))
+  }
+  Ok(GuestHandoff::{ expires_at })
+}
+
+///|
+/// Decodes `POST /v1/comma/guest-imports` (`guestImportAnswer`).
+pub fn decode_guest_import(v : json::Json, path : String) -> Result[GuestImportAnswer, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(GuestImportAnswer::{ import_id: req_str_bounded(v, "import_id", path, 1, 256)? })
+}
+
+///|
+/// Whether a `POST /v1/comma/auth/guest` refusal was `400 { error: "guest_pow_invalid" }`.
+pub fn is_guest_pow_rejection(status : Int, body : Option[json::Json]) -> Bool {
+  if status != 400 {
+    return false
+  }
+  match body {
+    Some(b) => b.get_str("error") == Some("guest_pow_invalid")
+    None => false
+  }
+}
+
+///|
+/// Maps a refused `POST /v1/comma/auth/guest` response (`guestStartRefusal` in web-auth.ts).
+pub fn guest_start_refusal(status : Int, body : Option[json::Json]) -> OpError {
+  if status == 404 {
+    match body {
+      Some(b) if b.get_str("error") == Some("guest_mode_disabled") => return OpError::Unsupported
+      _ => ()
+    }
+  }
+  if status == 429 {
+    return OpError::RateLimited
+  }
+  if status >= 500 {
+    return OpError::ProviderUnavailable
+  }
+  OpError::UnknownErr
+}
+
+///|
+/// Storage key for a pending guest import marker (`guestImportMarkerKey`).
+pub fn guest_import_marker_key(origin : String) -> String {
+  GUEST_IMPORT_MARKER_PREFIX + origin
+}
+
+///|
+/// Encodes the persistent guest import marker (`{ "expiresAtEpochSeconds": <n> }`).
+pub fn encode_guest_import_marker(expires_at_epoch_seconds : Int64) -> String {
+  encode(jobj([("expiresAtEpochSeconds", json::Json::Int(expires_at_epoch_seconds))]))
+}
+
+///|
+/// Decodes the persistent guest import marker; returns `None` on malformed or non-positive values.
+pub fn decode_guest_import_marker(raw : String) -> Option[Int64] {
+  match json::parse(raw) {
+    Ok(v) =>
+      match v.get_i64("expiresAtEpochSeconds") {
+        Some(n) if n > 0L => Some(n)
+        _ => None
+      }
+    Err(_) => None
+  }
+}

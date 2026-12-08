@@ -1,0 +1,518 @@
+defmodule CommaWeb.ProactiveSelfClosingTest do
+  @moduledoc """
+  Virtual-clock integration suite for Part 2 self-closing advice (Benchmark B):
+
+    1. Notified advice (`1.0.5 (27)`) -> superseding build (`1.0.6 (27)`) settles
+       `resolved` -> exactly 1 `mail.close_advice` Router wake carrying prior
+       advice text, Home entry transitioned to `handled`, 0 notification quota
+       spent (even when ordinary & signal budgets are exhausted).
+    2a. Never notified (`quiet`) -> superseding build settles `resolved` ->
+        silent `handled`, 0 Router wakes.
+    2b. Pre-delivery race (`present` committed, `decision == nil`) ->
+        superseding build settles `resolved` before Router calls `notify` ->
+        silent `handled` bumps generation, Router's late `notify` fails with
+        `:mail_source_changed` -> 0 messages.
+    3. After Case 1 closed with `1.0.6 (27)` -> late attempt-3 failure for
+       `1.0.5 (27)` arrives -> deterministically vetoed to `resolved`
+       (`superseded_by_newer_resolution`) -> 0 handoffs, 0 wakes.
+    4. After Case 1 closed -> duplicate `1.0.6 (27)` ready email settles
+       `resolved` -> entry already `handled` -> 0 wakes.
+  """
+
+  use Comma.DataCase, async: false
+
+  alias Comma.Data.{MemberSourceItem, RecommendationProfile, Workspace, WorkspaceMembership}
+  alias CommaWeb.{ProactiveCheck, ProactiveUnreadFallback}
+  alias SalixIM.{ConversationServer, Conversations, MailInteraction}
+  alias SalixStore.Ids
+
+  setup do
+    SalixAgent.TestSupport.stop_all_agents()
+    SalixStore.Repo.query!("TRUNCATE schedules, schedule_runs")
+
+    old_s3 = SystemsRuntime.get_env(:salix_store, :s3_backend)
+    SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
+
+    if SystemsRuntime.Proc.whereis(SalixStore.S3.Fake),
+      do: SalixStore.S3.Fake.reset(),
+      else: start_supervised!(SalixStore.S3.Fake)
+
+    SalixAgent.TestSupport.configure_control_fixtures!()
+
+    on_exit(fn ->
+      SalixAgent.TestSupport.stop_all_agents()
+
+      if is_nil(old_s3),
+        do: SystemsRuntime.delete_env(:salix_store, :s3_backend),
+        else: SystemsRuntime.put_env(:salix_store, :s3_backend, old_s3)
+    end)
+
+    tenant = SalixAgent.TestSupport.new_tenant_id()
+    group = Ids.new_group_id(tenant)
+
+    router =
+      SalixAgent.TestSupport.create_control_agent!(Ids.new_agent_id(group), %{
+        "tenant_id" => tenant,
+        "group_id" => group,
+        "role" => "router"
+      })
+
+    SalixAgent.TestSupport.create_control_group!(group, %{"router_agent_id" => router["agent_id"]})
+
+    {:ok, user} =
+      Comma.Accounts.create_user(%{
+        "email" => "selfclose-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
+      })
+
+    workspace =
+      Comma.Repo.insert!(
+        Workspace.changeset(%Workspace{}, %{
+          id: "wsp_sc_#{SystemsRuntime.Proc.unique_integer([:positive])}",
+          owner_user_id: user["id"],
+          salix_tenant_id: tenant,
+          salix_group_id: group,
+          group_generation: "test",
+          salix_router_agent_id: router["agent_id"],
+          salix_worker_agent_id: Ids.new_agent_id(group),
+          billing_owner_id: "sc-test-#{tenant}",
+          name: "SelfClose"
+        })
+      )
+
+    Comma.Repo.insert!(
+      WorkspaceMembership.changeset(%WorkspaceMembership{}, %{
+        workspace_id: workspace.id,
+        user_id: user["id"],
+        role: "owner"
+      })
+    )
+
+    profile =
+      Comma.Repo.insert!(%RecommendationProfile{
+        workspace_id: workspace.id,
+        user_id: user["id"],
+        relevance_mode: "member",
+        sources: [],
+        source_revision: 1,
+        snapshot_source_revision: 1
+      })
+
+    {:ok, home} = SalixIM.RouterConversationInput.ensure(group)
+
+    ctx = %{
+      tenant_id: tenant,
+      group_id: group,
+      agent_id: router["agent_id"],
+      session_id: router["router_session_id"]
+    }
+
+    workspace_map = %{
+      "id" => workspace.id,
+      "default_group_id" => group,
+      "router_agent_id" => router["agent_id"]
+    }
+
+    %{
+      user: user,
+      workspace: workspace,
+      workspace_map: workspace_map,
+      profile: profile,
+      group: group,
+      home_id: home["conversation_id"],
+      router_id: router["agent_id"],
+      ctx: ctx
+    }
+  end
+
+  test "Benchmark B: notified 1.0.5 -> 1.0.6 ready sends 1 closure wake (0 quota), then late 1.0.5 failure and duplicate 1.0.6 send 0",
+       f do
+    t_1206 = ~U[2026-12-07 04:06:00Z]
+    t_1241 = ~U[2026-12-07 04:41:00Z]
+    t_1309 = ~U[2026-12-07 05:09:00Z]
+    t_1315 = ~U[2026-12-07 05:15:00Z]
+
+    # Step 1 (12:06): 1.0.5 (27) failure was presented, notified, and visibly posted by Router in Home.
+    key_105 = MailInteraction.key("ca_outlook", "outlook-tf-105")
+
+    assert {:ok, presented} =
+             ConversationServer.mail_interaction(f.group, f.home_id, f.user["id"], f.router_id, %{
+               "action" => "present",
+               "automatic" => true,
+               "decision" => "signal",
+               "urgency" => "normal",
+               "pool" => "signal",
+               "reason" => "Comma 1.0.5 (27) rejected; Re-run restores old version.",
+               "assessment" => %{"role" => "act", "signal" => true, "code" => false},
+               "key" => key_105,
+               "request_id" => "check:tf-105",
+               "account_id" => "ca_outlook",
+               "thread_id" => "outlook-tf-105",
+               "message_id" => "obs-105",
+               "subject" => "App Store Connect: Comma 1.0.5 (27) has one or more issues",
+               "source_url" => "https://outlook.office.com/mail/id/105",
+               "text" => "Comma 1.0.5 (27) rejected on TestFlight; use version_bump=patch."
+             })
+
+    assert {:ok, _} =
+             ConversationServer.mail_interaction(f.group, f.home_id, f.user["id"], f.router_id, %{
+               "action" => "notify",
+               "key" => key_105,
+               "generation" => presented["generation"],
+               "request_id" => "notify:tf-105",
+               "reason" => "Advised owner not to click Re-run and use version_bump=patch"
+             })
+
+    prior_advice_text =
+      "Comma 1.0.5 (27) 上传 TestFlight 被拒（build 27 已被占用）。不要直接点 Re-run，改用 version_bump=patch 重跑一次。"
+
+    assert {:ok, _} =
+             ConversationServer.append_group_conversation_message(f.group, f.home_id, %{
+               "kind" => "message",
+               "actor_type" => "agent",
+               "agent_id" => f.router_id,
+               "content" => [%{"type" => "text", "text" => prior_advice_text}]
+             })
+
+    # The 2-hour signal notification spacing means signal notification budget is
+    # already closed right after 12:06 — proving close_advice spends 0 quota and
+    # still fires even while the signal pool is closed.
+    {:ok, conv_before_1241} = Conversations.get_group_conversation_record(f.group, f.home_id)
+    now_1241_ms = DateTime.to_unix(t_1241, :millisecond)
+    now_ms = SystemsClock.system_time(:millisecond)
+
+    assert {:closed, _} =
+             MailInteraction.signal_budget(conv_before_1241, f.user["id"], :notification, now_ms)
+
+    # Step 2 (12:41): 1.0.6 (27) TestFlight available arrives and screening settles it as resolved continuing m1.
+    known_1241 = ProactiveCheck.matters(conv_before_1241, f.user["id"], t_1241)
+    m_105 = Enum.find(known_1241, &(&1["key"] == key_105))
+    assert is_map(m_105)
+
+    item_106 =
+      insert_item!(f.profile, %{
+        "sourceId" => "ca_outlook",
+        "sourceVersion" => "v-106",
+        "toolkit" => "outlook",
+        "app" => "Outlook",
+        "title" => "App Store Connect: Comma 1.0.6 (27) is ready to test on TestFlight",
+        "url" => "https://outlook.office.com/mail/id/106",
+        "excerpt" =>
+          "Comma 1.0.6 (27) has finished processing and is ready to test on TestFlight.",
+        "relationship" => "addressed_to_you",
+        "arrivedAt" => t_1241
+      })
+
+    {:ok, {:settle, "resolved", assessment_106}} =
+      ProactiveCheck.decide(
+        %{
+          "id" => item_106["id"],
+          "continues" => m_105["id"],
+          "repeats" => false,
+          "code" => false,
+          "role" => "reference",
+          "link" => "account",
+          "cost" => "",
+          "due" => nil,
+          "reversible" => true,
+          "decision" => "resolved",
+          "reason" =>
+            "Replacement build Comma 1.0.6 (27) finished TestFlight processing and supersedes 1.0.5 (27).",
+          "message" => nil
+        },
+        item_106,
+        t_1241,
+        known_1241
+      )
+
+    assert {:ok, :quiet} =
+             ProactiveCheck.route_screened(
+               f.workspace_map,
+               f.ctx,
+               f.home_id,
+               f.profile,
+               conv_before_1241,
+               [{item_106, {:ok, {:settle, "resolved", assessment_106}}}],
+               now_1241_ms
+             )
+
+    # Verify Case 1: entry moved to handled with resolution target 1.0.6 (27) and EXACTLY 1 mail.close_advice event.
+    {:ok, conv_after_1241} = Conversations.get_group_conversation_record(f.group, f.home_id)
+    closed_entry = MailInteraction.entries(conv_after_1241)[key_105]
+    assert closed_entry["state"] == "handled"
+    assert closed_entry["generation"] == presented["generation"] + 1
+    assert closed_entry["resolution"]["advice_closed"] == true
+    assert closed_entry["resolution"]["target"]["version"] == [1, 0, 6]
+    assert closed_entry["resolution"]["target"]["build"] == 27
+
+    # Also confirms unread fallback would abort because entry is now handled.
+    refute ProactiveUnreadFallback.eligible?(closed_entry)
+
+    close_events = close_advice_events(f.group, f.home_id)
+    assert length(close_events) == 1
+    [close_event] = close_events
+    assert get_in(close_event, ["metadata", "mail_source"]) == key_105
+    assert %{"agent_input" => %{content: input_content}} = close_event
+    assert input_content =~ "1.0.6 (27)"
+    assert input_content =~ "不要直接点 Re-run"
+
+    # Step 3 (13:09 — Case 3): Late attempt-3 failure for 1.0.5 (27) arrives.
+    # Even if the screening model tries to interrupt/signal, monotonic target guard vetoes it to resolved!
+    known_1309 = ProactiveCheck.matters(conv_after_1241, f.user["id"], t_1309)
+
+    late_105 =
+      insert_item!(f.profile, %{
+        "sourceId" => "gh_binding",
+        "sourceVersion" => "v-105-att3",
+        "toolkit" => "github",
+        "app" => "GitHub",
+        "title" => "iOS TestFlight failed for Comma 1.0.5 (27) on main (attempt 3)",
+        "url" => "https://github.com/AFK-surf/Cue/actions/runs/999",
+        "excerpt" => "Bundle version 27 already used for Comma 1.0.5.",
+        "relationship" => "failed_in_your_repo",
+        "arrivedAt" => t_1309
+      })
+
+    assert {:ok, {:settle, "resolved", vetoed_1309}} =
+             ProactiveCheck.decide(
+               %{
+                 "id" => late_105["id"],
+                 "continues" => nil,
+                 "repeats" => false,
+                 "code" => false,
+                 "role" => "act",
+                 "link" => "portrait",
+                 "cost" => "Release failed again",
+                 "due" => nil,
+                 "reversible" => true,
+                 "decision" => "signal",
+                 "reason" => "Attempt 3 of 1.0.5 failed.",
+                 "message" => "Comma 1.0.5 (27) attempt 3 failed again."
+               },
+               late_105,
+               t_1309,
+               known_1309
+             )
+
+    assert vetoed_1309["veto"] == "superseded_by_newer_resolution"
+
+    assert {:ok, :quiet} =
+             ProactiveCheck.route_screened(
+               f.workspace_map,
+               f.ctx,
+               f.home_id,
+               f.profile,
+               conv_after_1241,
+               [{late_105, {:ok, {:settle, "resolved", vetoed_1309}}}],
+               DateTime.to_unix(t_1309, :millisecond)
+             )
+
+    # Still exactly 1 closure event (0 new messages, resolution target untouched).
+    assert length(close_advice_events(f.group, f.home_id)) == 1
+    {:ok, conv_after_1309} = Conversations.get_group_conversation_record(f.group, f.home_id)
+
+    assert MailInteraction.entries(conv_after_1309)[key_105]["resolution"]["target"]["version"] ==
+             [1, 0, 6]
+
+    # Step 4 (13:15 — Case 4): Duplicate 1.0.6 (27) ready notice settles resolved -> 0 new closure wakes.
+    dup_106 =
+      insert_item!(f.profile, %{
+        "sourceId" => "ca_outlook",
+        "sourceVersion" => "v-106-dup",
+        "toolkit" => "outlook",
+        "app" => "Outlook",
+        "title" => "App Store Connect: Comma 1.0.6 (27) is ready to test on TestFlight",
+        "url" => "https://outlook.office.com/mail/id/106-dup",
+        "excerpt" =>
+          "Comma 1.0.6 (27) has finished processing and is ready to test on TestFlight.",
+        "relationship" => "addressed_to_you",
+        "arrivedAt" => t_1315
+      })
+
+    assert {:ok, :quiet} =
+             ProactiveCheck.route_screened(
+               f.workspace_map,
+               f.ctx,
+               f.home_id,
+               f.profile,
+               conv_after_1309,
+               [{dup_106, {:ok, {:settle, "resolved", assessment_106}}}],
+               DateTime.to_unix(t_1315, :millisecond)
+             )
+
+    assert length(close_advice_events(f.group, f.home_id)) == 1
+
+    # Bonus (Case 5): A failure for a NEWER build Comma 1.0.7 (28) is NOT suppressed.
+    newer_107 = %{
+      "id" => "outlook:107",
+      "sourceId" => "ca_outlook",
+      "sourceVersion" => "v-107",
+      "toolkit" => "outlook",
+      "app" => "Outlook",
+      "title" => "App Store Connect: Comma 1.0.7 (28) rejected",
+      "url" => "https://outlook.office.com/mail/id/107",
+      "excerpt" => "Comma 1.0.7 (28) missing export compliance.",
+      "relationship" => "addressed_to_you",
+      "arrivedAt" => DateTime.add(t_1315, 600, :second)
+    }
+
+    newer_107 = Map.put(newer_107, "members", [newer_107])
+
+    assert {:ok, {:handoff, handed, _msg}} =
+             ProactiveCheck.decide(
+               %{
+                 "id" => "outlook:107",
+                 "continues" => nil,
+                 "repeats" => false,
+                 "code" => false,
+                 "role" => "act",
+                 "link" => "account",
+                 "cost" => "1.0.7 blocked",
+                 "due" => nil,
+                 "reversible" => true,
+                 "decision" => "signal",
+                 "reason" => "Newer release 1.0.7 (28) has an export compliance blocker.",
+                 "message" => "Comma 1.0.7 (28) 缺少出口合规声明，被 Apple 拦截。"
+               },
+               newer_107,
+               DateTime.add(t_1315, 600, :second),
+               known_1309
+             )
+
+    assert handed["decision"] == "signal"
+    assert DateTime.compare(t_1206, t_1241) == :lt
+  end
+
+  test "Benchmark B Case 2: quiet or pre-delivery-race entry closes silently with 0 closure wakes and cancels in-flight notify",
+       f do
+    now = ~U[2026-12-07 04:41:00Z]
+    now_ms = DateTime.to_unix(now, :millisecond)
+
+    # Case 2b (pre-delivery race): 1.0.5 (27) was presented (decision == nil), Router has NOT called notify yet.
+    race_key = MailInteraction.key("ca_outlook", "outlook-race-105")
+
+    assert {:ok, presented} =
+             ConversationServer.mail_interaction(f.group, f.home_id, f.user["id"], f.router_id, %{
+               "action" => "present",
+               "automatic" => true,
+               "decision" => "signal",
+               "urgency" => "normal",
+               "pool" => "signal",
+               "assessment" => %{"role" => "act", "signal" => true, "code" => false},
+               "key" => race_key,
+               "request_id" => "check:race-105",
+               "account_id" => "ca_outlook",
+               "thread_id" => "outlook-race-105",
+               "message_id" => "obs-race-105",
+               "subject" => "App Store Connect: Comma 1.0.5 (27) rejected",
+               "source_url" => "https://outlook.office.com/mail/id/race-105",
+               "text" => "Comma 1.0.5 (27) rejected."
+             })
+
+    # 1.0.6 (27) arrives BEFORE Router finishes calling notify.
+    {:ok, conv} = Conversations.get_group_conversation_record(f.group, f.home_id)
+    known = ProactiveCheck.matters(conv, f.user["id"], now)
+    m_race = Enum.find(known, &(&1["key"] == race_key))
+
+    item_106 =
+      insert_item!(f.profile, %{
+        "sourceId" => "ca_outlook",
+        "sourceVersion" => "v-race-106",
+        "toolkit" => "outlook",
+        "app" => "Outlook",
+        "title" => "App Store Connect: Comma 1.0.6 (27) is ready to test on TestFlight",
+        "url" => "https://outlook.office.com/mail/id/race-106",
+        "excerpt" => "Comma 1.0.6 (27) finished processing.",
+        "relationship" => "addressed_to_you",
+        "arrivedAt" => now
+      })
+
+    {:ok, {:settle, "resolved", assessment_106}} =
+      ProactiveCheck.decide(
+        %{
+          "id" => item_106["id"],
+          "continues" => m_race["id"],
+          "repeats" => false,
+          "code" => false,
+          "role" => "reference",
+          "link" => "account",
+          "cost" => "",
+          "due" => nil,
+          "reversible" => true,
+          "decision" => "resolved",
+          "reason" => "Comma 1.0.6 (27) succeeded.",
+          "message" => nil
+        },
+        item_106,
+        now,
+        known
+      )
+
+    assert {:ok, :quiet} =
+             ProactiveCheck.route_screened(
+               f.workspace_map,
+               f.ctx,
+               f.home_id,
+               f.profile,
+               conv,
+               [{item_106, {:ok, {:settle, "resolved", assessment_106}}}],
+               now_ms
+             )
+
+    # Silent handled: 0 mail.close_advice wakes, generation bumped.
+    assert close_advice_events(f.group, f.home_id) == []
+    {:ok, conv_after} = Conversations.get_group_conversation_record(f.group, f.home_id)
+    entry_after = MailInteraction.entries(conv_after)[race_key]
+    assert entry_after["state"] == "handled"
+    assert entry_after["generation"] == presented["generation"] + 1
+    refute entry_after["resolution"]["advice_closed"] == true
+
+    # In-flight Router's delayed notify at the old generation is rejected cleanly -> 0 messages total.
+    assert {:error, :mail_source_changed} =
+             ConversationServer.mail_interaction(f.group, f.home_id, f.user["id"], f.router_id, %{
+               "action" => "notify",
+               "key" => race_key,
+               "generation" => presented["generation"],
+               "request_id" => "notify:race-105-late",
+               "reason" => "Too late"
+             })
+  end
+
+  defp insert_item!(profile, attrs) do
+    raw_arrived = attrs["arrivedAt"] || SystemsClock.utc_now()
+    arrived = %{raw_arrived | microsecond: {elem(raw_arrived.microsecond, 0), 6}}
+    url = attrs["url"]
+    item_key = :crypto.hash(:sha256, url) |> Base.encode16(case: :lower)
+
+    record =
+      Comma.Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: attrs["sourceId"],
+        toolkit: attrs["toolkit"],
+        item_key: item_key,
+        url: url,
+        app: attrs["app"],
+        title: attrs["title"],
+        excerpt: attrs["excerpt"],
+        relationship: attrs["relationship"],
+        facts: %{},
+        provider_ids: %{},
+        fingerprint: attrs["sourceVersion"] || item_key,
+        baseline: false,
+        first_seen_at: arrived,
+        last_seen_at: arrived,
+        changed_at: arrived
+      })
+
+    view = ProactiveCheck.view(record)
+    Map.put(view, "members", [view])
+  end
+
+  defp close_advice_events(group_id, home_id) do
+    {:ok, messages} =
+      Conversations.list_group_conversation_messages(group_id, home_id, tail: 50, limit: 50)
+
+    Enum.filter(messages, fn msg ->
+      get_in(msg, ["metadata", "event_type"]) == "mail.close_advice"
+    end)
+  end
+end

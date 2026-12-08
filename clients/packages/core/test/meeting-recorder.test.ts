@@ -7,7 +7,10 @@ import * as messages from "@comma/i18n/messages";
 import { describe, expect, it } from "vitest";
 import type { MeetingRecorderValue } from "../src/contract.ts";
 import type { MeetingCaptureState, MeetingPresenceMeeting } from "../src/host.ts";
-import { MEETING_JOURNAL_KEY } from "../src/meeting/tasks.ts";
+import {
+  MEETING_JOURNAL_KEY,
+  localStorageWorkspaceIdFor,
+} from "../src/meeting/tasks.ts";
 import {
   FakeHost,
   FakeMeetingMain,
@@ -2346,5 +2349,1020 @@ describe("meeting recording multipart upload (P1)", () => {
     await t.settle();
     expect(host.api.seen("POST", "/v1/comma/me/bootstrap")).toHaveLength(1);
     expect(t.state().taskSync?.task?.taskId).toBe("task-0");
+  });
+
+  it("exposes workspace metadata, retries only the chosen item, and explicitly rebinds a personal 402 entry to the active team workspace", async () => {
+    const host = new FakeHost();
+    host.uploadsLocalFiles = true;
+    const sampleBytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+    host.localFiles.set("ref-1", sampleBytes);
+    host.localFiles.set("ref-2", sampleBytes);
+
+    const personalWs = {
+      id: "ws-personal",
+      group_id: "grp-personal",
+      name: "Personal",
+      kind: "standard",
+    };
+    const teamWs = {
+      id: "ws-team",
+      group_id: "grp-team",
+      name: "Acme",
+      kind: "team",
+      org_id: "org-1",
+      org_name: "Acme Team",
+    };
+
+    const seedJournal = [
+      {
+        account: "https://api.comma.test:alice",
+        key: "manual:stuck-1",
+        app: "Manual",
+        version: 1,
+        action: "finalize",
+        outputs: [],
+        workspace: { id: "ws-personal", group_id: "grp-personal" },
+        entry: {
+          occurrence_id: "occ-stuck-1",
+          name: "Stuck Personal 1",
+          started_at: Date.UTC(2026, 0, 1, 9, 0),
+          archive_date: "2026-01-01",
+        },
+        receipt: {
+          group_id: "grp-personal",
+          task_id: "task-old-1",
+          status: "active",
+          meeting: {
+            occurrence_id: "occ-stuck-1",
+            name: "Stuck Personal 1",
+            archive_date: "2026-01-01",
+            started_at: Date.UTC(2026, 0, 1, 9, 0),
+            phase: "awaiting_recording",
+            version: 0,
+          },
+        },
+        file: {
+          localFileRef: "ref-1",
+          name: "stuck-1.m4a",
+          mediaType: "audio/mp4",
+          size: sampleBytes.byteLength,
+          snapshotPath: "/tmp/stuck-1.m4a",
+        },
+        final: {
+          recordingId: "rec-1",
+          sourcePath: "/tmp/stuck-1.m4a",
+          smartSummary: true,
+          recording: {
+            ...recording,
+            driveFile: {
+              space: "drive-personal",
+              path: "recording/2026-01-01/stuck-1.m4a",
+            },
+          },
+        },
+      },
+      {
+        account: "https://api.comma.test:alice",
+        key: "manual:stuck-2",
+        app: "Manual",
+        version: 1,
+        action: "finalize",
+        outputs: [],
+        workspace: { id: "ws-personal", group_id: "grp-personal" },
+        entry: {
+          occurrence_id: "occ-stuck-2",
+          name: "Stuck Personal 2",
+          started_at: Date.UTC(2026, 0, 1, 8, 0),
+          archive_date: "2026-01-01",
+        },
+        file: {
+          localFileRef: "ref-2",
+          name: "stuck-2.m4a",
+          mediaType: "audio/mp4",
+          size: sampleBytes.byteLength,
+          snapshotPath: "/tmp/stuck-2.m4a",
+        },
+        final: {
+          recordingId: "rec-2",
+          sourcePath: "/tmp/stuck-2.m4a",
+          smartSummary: true,
+          recording: {
+            ...recording,
+            driveFile: {
+              space: "drive-personal",
+              path: "recording/2026-01-01/stuck-2.m4a",
+            },
+          },
+        },
+      },
+    ];
+    host.storage.set(MEETING_JOURNAL_KEY, utf8(JSON.stringify(seedJournal)));
+
+    const t = setup({ host, initial: [], lateSignIn: true });
+    host.api.on("GET", "/v1/comma/workspaces", {
+      data: [personalWs, teamWs],
+    });
+    host.api.on("POST", "/v1/comma/groups/grp-personal/meeting-tasks", () =>
+      json(402, { error: "billing_unavailable", reason: "insufficient_credits" })
+    );
+    host.api.on("POST", "/v1/comma/groups/grp-personal/uploads", () =>
+      json(402, { error: "billing_unavailable", reason: "insufficient_credits" })
+    );
+    const oldDismissals: unknown[] = [];
+    host.api.on(
+      "POST",
+      "/v1/comma/groups/grp-personal/meeting-tasks/occ-stuck-1",
+      (req) => {
+        oldDismissals.push(req.body);
+        return json(200, {
+          group_id: "grp-personal",
+          task_id: "task-old-1",
+          status: "archived",
+          meeting: {
+            occurrence_id: "occ-stuck-1",
+            name: "Stuck Personal 1",
+            archive_date: "2026-01-01",
+            started_at: Date.UTC(2026, 0, 1, 9, 0),
+            phase: "dismissed",
+            version: 1,
+          },
+        });
+      }
+    );
+
+    const teamTasks: Record<string, Receipt> = {};
+    host.api.on("POST", "/v1/comma/groups/grp-team/meeting-tasks", (req) => {
+      const body = req.body as Receipt["meeting"];
+      const receipt: Receipt = {
+        group_id: "grp-team",
+        task_id: "task-team-1",
+        status: "active",
+        meeting: { ...body, phase: "awaiting_recording", version: 0 },
+      };
+      teamTasks[body.occurrence_id] = receipt;
+      return json(200, receipt);
+    });
+    host.api.on("POST", "/v1/comma/groups/grp-team/uploads", () =>
+      json(200, {
+        upload_id: "up-team-1",
+        part_size: 5_242_880,
+        expires_at: "2026-01-02T00:00:00Z",
+      })
+    );
+    host.api.on("PUT", "/v1/comma/groups/grp-team/uploads/up-team-1/parts/1", () =>
+      json(200, { etag: "etag-1" })
+    );
+    host.api.on("POST", "/v1/comma/groups/grp-team/uploads/up-team-1/complete", () =>
+      json(200, {
+        path: "/uploads/team-stuck-1.m4a",
+        name: "stuck-1.m4a",
+        size: sampleBytes.byteLength,
+      })
+    );
+    const teamFinalizes: unknown[] = [];
+    host.api.on("POST", "/v1/comma/groups/grp-team/meeting-tasks/*", (req) => {
+      const occId = decodeURIComponent(req.path.split("/").at(-1)!);
+      teamFinalizes.push({ occId, body: req.body });
+      const prev = teamTasks[occId]!;
+      return json(200, {
+        ...prev,
+        meeting: { ...prev.meeting, phase: "saved", version: 1 },
+      });
+    });
+
+    await t.settle(10);
+    t.client.subscribe(
+      { topic: "workspaces" },
+      () => undefined,
+      () => undefined
+    );
+    await t.settle(10);
+    t.core.observeSession(signedIn("alice"));
+    await t.settle(100);
+    const selectTeam = t.client.call("workspace.select", {
+      workspace: "ws-team",
+    });
+    await t.settle(100);
+    await selectTeam;
+
+    // Startup auto-retry must NOT silently rebind across workspaces.
+    expect(
+      host.api.seen("POST", "/v1/comma/groups/grp-team/meeting-tasks")
+    ).toHaveLength(0);
+    const pendingBefore = t.state().pendingSyncs ?? [];
+    expect(pendingBefore).toHaveLength(2);
+    expect(pendingBefore[0]).toMatchObject({
+      occurrenceId: "occ-stuck-1",
+      status: "error",
+      workspaceId: "ws-personal",
+      workspaceName: "Personal",
+    });
+
+    // Per-item retry without rebindToActive retries ONLY occ-stuck-1 in grp-personal.
+    const personalUploadsBefore = host.api.seen(
+      "POST",
+      "/v1/comma/groups/grp-personal/uploads"
+    ).length;
+    const personalTasksBefore = host.api.seen(
+      "POST",
+      "/v1/comma/groups/grp-personal/meeting-tasks"
+    ).length;
+    const retryOnly1 = t.client.call("meetingRecorder.retryTaskSync", {
+      occurrenceId: "occ-stuck-1",
+    });
+    await t.settle(100);
+    await retryOnly1;
+    expect(host.api.seen("POST", "/v1/comma/groups/grp-personal/uploads").length).toBe(
+      personalUploadsBefore + 1
+    );
+    expect(
+      host.api.seen("POST", "/v1/comma/groups/grp-personal/meeting-tasks").length
+    ).toBe(personalTasksBefore);
+    expect(
+      host.api.seen("POST", "/v1/comma/groups/grp-team/meeting-tasks")
+    ).toHaveLength(0);
+
+    // Bulk rebindToActive without occurrenceId must NOT rebind entries across workspaces.
+    const bulkRebind = t.client.call("meetingRecorder.retryTaskSync", {
+      rebindToActive: true,
+    });
+    await t.settle(100);
+    await bulkRebind;
+    expect(
+      host.api.seen("POST", "/v1/comma/groups/grp-team/meeting-tasks")
+    ).toHaveLength(0);
+
+    // Explicit rebindToActive with occurrenceId moves ONLY occ-stuck-1 to ws-team with a fresh
+    // occurrence_id, preserves the real audio driveFile pointer, and dismisses the old personal Task.
+    const rebind1 = t.client.call("meetingRecorder.retryTaskSync", {
+      occurrenceId: "occ-stuck-1",
+      rebindToActive: true,
+    });
+    await t.settle(150);
+    await rebind1;
+
+    expect(oldDismissals).toEqual([{ action: "dismiss", version: 1 }]);
+    expect(teamFinalizes).toHaveLength(1);
+    const finalized = teamFinalizes[0] as {
+      occId: string;
+      body: { recording: { driveFile: { space: string } } };
+    };
+    expect(finalized.occId).not.toBe("occ-stuck-1");
+    expect(finalized.body.recording.driveFile.space).toBe("drive-personal");
+
+    // occ-stuck-2 remains untouched in personal workspace.
+    const pendingAfter = t.state().pendingSyncs ?? [];
+    expect(pendingAfter).toHaveLength(1);
+    expect(pendingAfter[0]?.occurrenceId).toBe("occ-stuck-2");
+    expect(pendingAfter[0]?.workspaceId).toBe("ws-personal");
+  });
+
+  it("binds a new recording to the target Team Workspace even while workspace.select is still preloading", async () => {
+    const host = new FakeHost();
+    const personalWs = {
+      id: "ws-personal",
+      group_id: "grp-personal",
+      name: "Personal",
+      kind: "standard",
+    };
+    const teamWs = {
+      id: "ws-team",
+      group_id: "grp-team",
+      name: "Acme",
+      kind: "team",
+      org_id: "org-1",
+    };
+
+    const t = setup({ host, initial: [] });
+    host.api.on("GET", "/v1/comma/workspaces", { data: [personalWs, teamWs] });
+    // Keep team tasks list pending so workspace.select stays in #switching preload window (<1500ms).
+    host.api.on(
+      "GET",
+      "/v1/comma/groups/grp-team/tasks*",
+      () => new Promise(() => undefined)
+    );
+    host.api.on("POST", "/v1/comma/groups/grp-team/meeting-tasks", (req) => {
+      const body = req.body as Receipt["meeting"];
+      return json(200, {
+        group_id: "grp-team",
+        task_id: "task-team-preload",
+        status: "active",
+        meeting: { ...body, phase: "awaiting_recording", version: 0 },
+      });
+    });
+
+    t.client.subscribe(
+      { topic: "workspaces" },
+      () => undefined,
+      () => undefined
+    );
+    t.client.subscribe(
+      { topic: "tasks", workspace: "" },
+      () => undefined,
+      () => undefined
+    );
+    await t.settle(100);
+
+    // Initiate switch to ws-team without waiting the 1500ms SWITCH_PREPARE_MS preload timeout.
+    await t.client.call("workspace.select", { workspace: "ws-team" });
+    await t.client.call("meetingRecorder.startManual", {
+      generation: t.state().generation,
+    });
+    await t.settle(100);
+
+    expect(t.main.seen("start").at(-1)?.localStorageWorkspaceId).toBe("ws-team");
+    expect(
+      host.api.seen("POST", "/v1/comma/groups/grp-personal/meeting-tasks")
+    ).toHaveLength(0);
+    expect(
+      host.api.seen("POST", "/v1/comma/groups/grp-team/meeting-tasks")
+    ).toHaveLength(1);
+  });
+
+  it("never resumes a prior unfinalized meeting from another workspace and preserves declined recorded priors", async () => {
+    const host = new FakeHost();
+    const personalWs = {
+      id: "ws-personal",
+      group_id: "grp-personal",
+      name: "Personal",
+      kind: "standard",
+    };
+    const teamWs = {
+      id: "ws-team",
+      group_id: "grp-team",
+      name: "Acme",
+      kind: "team",
+      org_id: "org-1",
+    };
+    const journal = [
+      {
+        account: "https://api.comma.test:alice",
+        key: "meet:personal-prior",
+        app: meeting.name,
+        version: 1,
+        action: "recording",
+        outputs: [],
+        workspace: { id: "ws-personal", group_id: "grp-personal" },
+        entry: {
+          occurrence_id: "occ-personal-prior",
+          name: "Personal Prior",
+          started_at: Date.UTC(2026, 0, 1, 8, 0),
+          archive_date: "2026-01-01",
+        },
+        receipt: {
+          group_id: "grp-personal",
+          task_id: "task-personal-prior",
+          status: "active",
+          meeting: {
+            occurrence_id: "occ-personal-prior",
+            name: "Personal Prior",
+            archive_date: "2026-01-01",
+            started_at: Date.UTC(2026, 0, 1, 8, 0),
+            phase: "recording",
+            version: 1,
+          },
+        },
+      },
+      {
+        account: "https://api.comma.test:alice",
+        key: "meet:team-prior",
+        app: meeting.name,
+        version: 1,
+        action: "recording",
+        outputs: [],
+        workspace: { id: "ws-team", group_id: "grp-team" },
+        entry: {
+          occurrence_id: "occ-team-prior",
+          name: "Team Prior",
+          started_at: Date.UTC(2026, 0, 1, 8, 30),
+          archive_date: "2026-01-01",
+        },
+        receipt: {
+          group_id: "grp-team",
+          task_id: "task-team-prior",
+          status: "active",
+          meeting: {
+            occurrence_id: "occ-team-prior",
+            name: "Team Prior",
+            archive_date: "2026-01-01",
+            started_at: Date.UTC(2026, 0, 1, 8, 30),
+            phase: "recording",
+            version: 1,
+          },
+        },
+      },
+    ];
+    host.storage.set(MEETING_JOURNAL_KEY, utf8(JSON.stringify(journal)));
+
+    const t = setup({ host, initial: [] });
+    t.main.on("recover", () => "new");
+    host.api.on("GET", "/v1/comma/workspaces", {
+      data: [personalWs, teamWs],
+    });
+    host.api.on("POST", "/v1/comma/groups/grp-team/meeting-tasks", (req) => {
+      const body = req.body as Receipt["meeting"];
+      return json(200, {
+        group_id: "grp-team",
+        task_id: "task-team-new",
+        status: "active",
+        meeting: { ...body, phase: "awaiting_recording", version: 0 },
+      });
+    });
+
+    t.client.subscribe(
+      { topic: "workspaces" },
+      () => undefined,
+      () => undefined
+    );
+    await t.settle(100);
+    await t.client.call("workspace.select", { workspace: "ws-team" });
+    await t.settle(100);
+
+    // Presence detects a new meeting while in ws-team:
+    // - must only prompt about the same-workspace team prior (never personal prior),
+    // - declining ("new") must NOT auto-discard an already-recorded server Task without confirmation.
+    t.present([meeting]);
+    await t.settle(100);
+
+    expect(t.main.seen("recover")).toHaveLength(1);
+    expect(
+      host.api.seen(
+        "POST",
+        "/v1/comma/groups/grp-personal/meeting-tasks/occ-personal-prior"
+      )
+    ).toHaveLength(0);
+    expect(
+      host.api.seen("POST", "/v1/comma/groups/grp-team/meeting-tasks/occ-team-prior")
+    ).toHaveLength(0);
+    expect(
+      host.api.seen("POST", "/v1/comma/groups/grp-team/meeting-tasks")
+    ).toHaveLength(1);
+    expect(t.state().taskSync?.task?.workspaceId).toBe("ws-team");
+  });
+
+  it("keeps provisioning Team recordings locked to local:team and never hijacks them to personal after switching", async () => {
+    const host = new FakeHost();
+    const personalWs = {
+      id: "ws-personal",
+      group_id: "grp-personal",
+      name: "Personal",
+      kind: "standard",
+    };
+    const provisioningTeam = {
+      id: "ws-team-prov",
+      group_id: "grp-team-prov",
+      name: "Acme Prov",
+      kind: "team",
+      org_id: "org-1",
+      status: "provisioning",
+    };
+
+    const t = setup({ host, initial: [] });
+    host.api.on("GET", "/v1/comma/workspaces", {
+      data: [personalWs, provisioningTeam],
+    });
+    t.client.subscribe(
+      { topic: "workspaces" },
+      () => undefined,
+      () => undefined
+    );
+    await t.settle(100);
+    await t.client.call("workspace.select", { workspace: "ws-team-prov" });
+    await t.settle(100);
+
+    await t.client.call("meetingRecorder.startManual", {
+      generation: t.state().generation,
+    });
+    await t.settle(100);
+    expect(t.main.seen("start").at(-1)?.localStorageWorkspaceId).toBe("ws-team-prov");
+
+    // Switch back to personal and retry: the recording must stay bound to ws-team-prov, never grp-personal.
+    await t.client.call("workspace.select", { workspace: "ws-personal" });
+    await t.settle(100);
+    await t.client.call("meetingRecorder.retryTaskSync", {});
+    await t.settle(100);
+
+    expect(
+      host.api.seen("POST", "/v1/comma/groups/grp-personal/meeting-tasks")
+    ).toHaveLength(0);
+    expect(
+      host.api.seen("POST", "/v1/comma/groups/grp-team-prov/meeting-tasks")
+    ).toHaveLength(0);
+  });
+
+  it("fails closed on cold start for lost or team workspaces while keeping personal standard on Drive", () => {
+    const unloadedWorkspaces = {
+      list: () => null,
+      lostTarget: () => null,
+      targetForAccount: () => null,
+    } as unknown as Parameters<typeof localStorageWorkspaceIdFor>[0];
+
+    const cases: Array<{
+      meta: Record<string, unknown>;
+      entryWorkspaceId?: string;
+      expected: string | undefined;
+    }> = [
+      // 1. Entry already bound to a workspace fails closed until capabilities load.
+      { meta: {}, entryWorkspaceId: "ws-team", expected: "ws-team" },
+      // 2. Persisted lost Team workspace fails closed.
+      {
+        meta: {
+          lostWorkspace: { id: "ws-lost", name: "Lost", kind: "team" },
+        },
+        expected: "ws-lost",
+      },
+      // 3. Persisted Team selection fails closed.
+      {
+        meta: { activeWorkspace: "ws-team", activeWorkspaceKind: "team" },
+        expected: "ws-team",
+      },
+      // 4. Persisted personal standard selection stays on personal Synchronicity Drive.
+      {
+        meta: {
+          activeWorkspace: "ws-personal",
+          activeWorkspaceKind: "standard",
+        },
+        expected: undefined,
+      },
+      // 5. Default unselected account stays on personal Synchronicity Drive (no orphan bucket).
+      { meta: {}, expected: undefined },
+    ];
+
+    for (const c of cases) {
+      const account = {
+        meta: (key: string) => (key in c.meta ? c.meta[key] : null),
+      } as unknown as Parameters<typeof localStorageWorkspaceIdFor>[1];
+      expect(
+        localStorageWorkspaceIdFor(unloadedWorkspaces, account, c.entryWorkspaceId)
+      ).toBe(c.expected);
+    }
+  });
+
+  it("starts local audio capture immediately without waiting for slow POST /meeting-tasks network sync", async () => {
+    const host = new FakeHost();
+    const personalWs = {
+      id: "ws-personal",
+      group_id: "grp-personal",
+      name: "Personal",
+      kind: "standard",
+    };
+    const teamWs = {
+      id: "ws-team",
+      group_id: "grp-team",
+      name: "Acme",
+      kind: "team",
+      org_id: "org-1",
+    };
+
+    const t = setup({ host, initial: [] });
+    host.api.on("GET", "/v1/comma/workspaces", { data: [personalWs, teamWs] });
+    // Hang POST /meeting-tasks indefinitely to simulate offline / slow network.
+    host.api.on(
+      "POST",
+      "/v1/comma/groups/grp-team/meeting-tasks",
+      () => new Promise(() => undefined)
+    );
+    t.client.subscribe(
+      { topic: "workspaces" },
+      () => undefined,
+      () => undefined
+    );
+    await t.settle(100);
+    await t.client.call("workspace.select", { workspace: "ws-team" });
+    await t.settle(100);
+
+    await t.client.call("meetingRecorder.startManual", {
+      generation: t.state().generation,
+    });
+    await t.settle(50);
+
+    // Local capture must already have started with the right workspace isolation while HTTP hangs.
+    expect(t.main.seen("start")).toHaveLength(1);
+    expect(t.main.seen("start")[0]?.localStorageWorkspaceId).toBe("ws-team");
+    expect(
+      host.api.seen("POST", "/v1/comma/groups/grp-team/meeting-tasks")
+    ).toHaveLength(1);
+  });
+
+  it("skips legacy localFileRef fallback on Team finalize 400 and shows team copy when Team 402 lacks exhaustion_scope", async () => {
+    const host = new FakeHost();
+    host.uploadsLocalFiles = true;
+    const sampleBytes = new Uint8Array([9, 8, 7, 6]);
+    host.localFiles.set("ref-400", sampleBytes);
+    host.localFiles.set("ref-402", sampleBytes);
+    const personalWs = {
+      id: "ws-personal",
+      group_id: "grp-personal",
+      name: "Personal",
+      kind: "standard",
+    };
+    const teamWs = {
+      id: "ws-team",
+      group_id: "grp-team",
+      name: "Acme",
+      kind: "team",
+      org_id: "org-1",
+    };
+    const journal = [
+      {
+        account: "https://api.comma.test:alice",
+        key: "manual:team-400",
+        app: "Manual",
+        version: 1,
+        action: "finalize",
+        outputs: [],
+        workspace: { id: "ws-team", group_id: "grp-team" },
+        entry: {
+          occurrence_id: "occ-team-400",
+          name: "Team 400",
+          started_at: Date.UTC(2026, 0, 1, 10, 0),
+          archive_date: "2026-01-01",
+        },
+        file: {
+          localFileRef: "ref-400",
+          name: "team-400.m4a",
+          mediaType: "audio/mp4",
+          size: sampleBytes.byteLength,
+          snapshotPath: "/tmp/team-400.m4a",
+        },
+        final: {
+          recordingId: "rec-400",
+          sourcePath: "/tmp/team-400.m4a",
+          smartSummary: true,
+          recording: {
+            ...recording,
+            driveFile: {
+              space: "local:ws-team",
+              path: "recording/2026-01-01/team-400.m4a",
+            },
+          },
+        },
+      },
+      {
+        account: "https://api.comma.test:alice",
+        key: "manual:team-402-noscope",
+        app: "Manual",
+        version: 1,
+        action: "finalize",
+        outputs: [],
+        workspace: { id: "ws-team", group_id: "grp-team" },
+        entry: {
+          occurrence_id: "occ-team-402-noscope",
+          name: "Team 402 No Scope",
+          started_at: Date.UTC(2026, 0, 1, 9, 30),
+          archive_date: "2026-01-01",
+        },
+        file: {
+          localFileRef: "ref-402",
+          name: "team-400.m4a",
+          mediaType: "audio/mp4",
+          size: sampleBytes.byteLength,
+          snapshotPath: "/tmp/team-400.m4a",
+        },
+        final: {
+          recordingId: "rec-402",
+          sourcePath: "/tmp/team-400.m4a",
+          smartSummary: true,
+          recording: {
+            ...recording,
+            driveFile: {
+              space: "local:ws-team",
+              path: "recording/2026-01-01/team-402.m4a",
+            },
+          },
+        },
+      },
+    ];
+    host.storage.set(MEETING_JOURNAL_KEY, utf8(JSON.stringify(journal)));
+
+    const t = setup({ host, initial: [] });
+    host.api.on("GET", "/v1/comma/workspaces", { data: [personalWs, teamWs] });
+    host.api.on("POST", "/v1/comma/groups/grp-team/meeting-tasks", (req) => {
+      const body = req.body as Receipt["meeting"];
+      if (body.occurrence_id === "occ-team-402-noscope") {
+        return json(402, {
+          error: "billing_unavailable",
+          reason: "insufficient_credits",
+        });
+      }
+      return json(200, {
+        group_id: "grp-team",
+        task_id: "task-team-400",
+        status: "active",
+        meeting: { ...body, phase: "awaiting_recording", version: 0 },
+      });
+    });
+    host.api.on("POST", "/v1/comma/groups/grp-team/uploads", () =>
+      json(200, {
+        upload_id: "up-400",
+        part_size: 5_242_880,
+        expires_at: "2026-01-02T00:00:00Z",
+      })
+    );
+    host.api.on("PUT", "/v1/comma/groups/grp-team/uploads/up-400/parts/1", () =>
+      json(200, { etag: "etag-400" })
+    );
+    host.api.on("POST", "/v1/comma/groups/grp-team/uploads/up-400/complete", () =>
+      json(200, {
+        path: "/uploads/team-400.m4a",
+        name: "team-400.m4a",
+        size: sampleBytes.byteLength,
+      })
+    );
+    host.api.on("POST", "/v1/comma/groups/grp-team/meeting-tasks/occ-team-400", () =>
+      json(400, { error: "invalid_attachment_size" })
+    );
+
+    t.client.subscribe(
+      { topic: "workspaces" },
+      () => undefined,
+      () => undefined
+    );
+    await t.settle(150);
+
+    // Team finalize 400 must NOT invoke personal local-file registration fallback.
+    expect(t.main.seen("register")).toHaveLength(0);
+    // Team 402 without exhaustion_scope must show team billing copy, NOT personal top-up copy.
+    const noScopeItem = (t.state().pendingSyncs ?? []).find(
+      (i) => i.occurrenceId === "occ-team-402-noscope"
+    );
+    expect(noScopeItem?.error).toBe(
+      messages.billing_team_out_of_credits_detail({}, { locale: "en" })
+    );
+  });
+
+  it("keeps archive failure visible in pendingSyncs after restart even when archiveFailureShown is already persisted", async () => {
+    const host = new FakeHost();
+    const teamWs = {
+      id: "ws-team",
+      group_id: "grp-team",
+      name: "Acme",
+      kind: "team",
+      org_id: "org-1",
+    };
+    const journal = [
+      {
+        account: "https://api.comma.test:alice",
+        key: "manual:archive-fail",
+        app: "Manual",
+        version: 1,
+        action: "finalize",
+        outputs: [],
+        archiveFailureShown: true,
+        workspace: { id: "ws-team", group_id: "grp-team" },
+        entry: {
+          occurrence_id: "occ-archive-fail",
+          name: "Archive Failed Before Restart",
+          started_at: Date.UTC(2026, 0, 1, 11, 0),
+          archive_date: "2026-01-01",
+        },
+        receipt: {
+          group_id: "grp-team",
+          task_id: "task-archive-1",
+          status: "active",
+          meeting: {
+            occurrence_id: "occ-archive-fail",
+            name: "Archive Failed Before Restart",
+            archive_date: "2026-01-01",
+            started_at: Date.UTC(2026, 0, 1, 11, 0),
+            phase: "processing",
+            version: 1,
+          },
+        },
+        final: {
+          recordingId: "rec-archive",
+          sourcePath: "/tmp/archive.m4a",
+          smartSummary: true,
+          recording: {
+            ...recording,
+            driveFile: {
+              space: "local:ws-team",
+              path: "recording/2026-01-01/archive.m4a",
+            },
+          },
+        },
+      },
+    ];
+    host.storage.set(MEETING_JOURNAL_KEY, utf8(JSON.stringify(journal)));
+
+    host.api.on("GET", "/v1/comma/workspaces", { data: [teamWs] });
+    // Task conversation is settled with no outputs -> archive ends as "settled" (missing).
+    host.api.on("GET", "/v1/comma/groups/grp-team/conversations/task-archive-1", () =>
+      json(200, {
+        status: "ready_for_review",
+        messages: [],
+      })
+    );
+    const t = setup({ host, initial: [], lateSignIn: true });
+    await t.settle(10);
+    t.core.observeSession(signedIn("alice"));
+    await t.settle(1_000);
+
+    // Must remain visible in pendingSyncs with structured archive stage + localized copy (never raw "Archive settled").
+    const item = (t.state().pendingSyncs ?? []).find(
+      (i) => i.occurrenceId === "occ-archive-fail"
+    );
+    expect(item).toMatchObject({
+      occurrenceId: "occ-archive-fail",
+      status: "error",
+      archive: "missing",
+      error:
+        "The meeting Task has no summary files yet. Continue the Task, then retry.",
+      workspaceId: "ws-team",
+      task: {
+        groupId: "grp-team",
+        taskId: "task-archive-1",
+        workspaceId: "ws-team",
+      },
+    });
+    expect(item?.error).not.toContain("Archive settled");
+
+    // Discarding an already-finalized archive failure clears it from pendingSyncs.
+    await t.client.call("meetingRecorder.discardPendingSync", {
+      occurrenceId: "occ-archive-fail",
+    });
+    await t.settle(50);
+    expect(t.state().pendingSyncs).toBeUndefined();
+  });
+
+  it("localizes archive failures in zh-CN, distinguishes local write failures, and resolves legacy workspace by group_id", async () => {
+    const host = new FakeHost();
+    const teamWs = {
+      id: "ws-team",
+      group_id: "grp-team",
+      name: "Acme",
+      kind: "team",
+      org_id: "org-1",
+    };
+    const journal = [
+      {
+        account: "https://api.comma.test:alice",
+        key: "manual:zh-missing",
+        app: "Manual",
+        version: 1,
+        action: "finalize",
+        outputs: [],
+        archiveFailureShown: true,
+        workspace: { id: "ws-team", group_id: "grp-team" },
+        entry: {
+          occurrence_id: "occ-zh-missing",
+          name: "Silent Meeting",
+          started_at: Date.UTC(2026, 0, 1, 11, 0),
+          archive_date: "2026-01-01",
+        },
+        receipt: {
+          group_id: "grp-team",
+          task_id: "task-zh-missing",
+          status: "active",
+          meeting: {
+            occurrence_id: "occ-zh-missing",
+            name: "Silent Meeting",
+            archive_date: "2026-01-01",
+            started_at: Date.UTC(2026, 0, 1, 11, 0),
+            phase: "processing",
+            version: 1,
+          },
+        },
+        final: {
+          recordingId: "rec-zh-missing",
+          sourcePath: "/tmp/silent.m4a",
+          smartSummary: true,
+          recording: {
+            ...recording,
+            driveFile: {
+              space: "comma-drive",
+              path: "recording/2026-01-01/silent.m4a",
+            },
+          },
+        },
+      },
+      {
+        account: "https://api.comma.test:alice",
+        key: "manual:local-write-err",
+        app: "Manual",
+        version: 1,
+        action: "finalize",
+        outputs: [],
+        archiveFailureShown: true,
+        workspace: { id: "ws-team", group_id: "grp-team" },
+        entry: {
+          occurrence_id: "occ-local-write-err",
+          name: "Local Write Fail",
+          started_at: Date.UTC(2026, 0, 1, 10, 0),
+          archive_date: "2026-01-01",
+        },
+        receipt: {
+          group_id: "grp-team",
+          task_id: "task-local-write-err",
+          status: "active",
+          meeting: {
+            occurrence_id: "occ-local-write-err",
+            name: "Local Write Fail",
+            archive_date: "2026-01-01",
+            started_at: Date.UTC(2026, 0, 1, 10, 0),
+            phase: "processing",
+            version: 1,
+          },
+        },
+        final: {
+          recordingId: "rec-local-write-err",
+          sourcePath: "/tmp/write-err.m4a",
+          smartSummary: true,
+          recording: {
+            ...recording,
+            driveFile: {
+              space: "comma-drive",
+              path: "recording/2026-01-01/write-err.m4a",
+            },
+          },
+        },
+      },
+      {
+        account: "https://api.comma.test:alice",
+        key: "manual:legacy-group",
+        app: "Manual",
+        version: 2,
+        action: "finalize",
+        outputs: [],
+        entry: {
+          occurrence_id: "occ-legacy-group",
+          name: "Legacy Entry",
+          started_at: Date.UTC(2026, 0, 1, 9, 0),
+          archive_date: "2026-01-01",
+        },
+        receipt: {
+          group_id: "grp-team",
+          task_id: "task-legacy-1",
+          status: "active",
+          meeting: {
+            occurrence_id: "occ-legacy-group",
+            name: "Legacy Entry",
+            archive_date: "2026-01-01",
+            started_at: Date.UTC(2026, 0, 1, 9, 0),
+            phase: "saving",
+            version: 1,
+          },
+        },
+        final: {
+          recordingId: "rec-legacy",
+          sourcePath: "/tmp/legacy.m4a",
+          smartSummary: true,
+          recording: {
+            ...recording,
+            driveFile: {
+              space: "comma-drive",
+              path: "recording/2026-01-01/legacy.m4a",
+            },
+          },
+        },
+      },
+    ];
+    host.storage.set(MEETING_JOURNAL_KEY, utf8(JSON.stringify(journal)));
+
+    const t = setup({ host, initial: [], lateSignIn: true });
+    host.api.on("GET", "/v1/comma/workspaces", { data: [teamWs] });
+    host.api.on("GET", "/v1/comma/groups/grp-team/conversations/task-zh-missing", () =>
+      json(200, {
+        status: "completed",
+        messages: [],
+      })
+    );
+    host.api.on(
+      "GET",
+      "/v1/comma/groups/grp-team/conversations/task-local-write-err",
+      () => json(500, { error: "server_error" })
+    );
+    await t.settle(10);
+    t.core.observeSession(signedIn("alice"));
+    await t.settle(1_000);
+    await t.client.call("chat.locale", { locale: "zh-CN" });
+    await t.settle(100);
+
+    const pending = t.state().pendingSyncs ?? [];
+    const missingItem = pending.find((i) => i.occurrenceId === "occ-zh-missing");
+    expect(missingItem).toMatchObject({
+      occurrenceId: "occ-zh-missing",
+      status: "error",
+      archive: "missing",
+      error: "会议 Task 还没有生成总结文件。请在 Task 中继续处理后重试。",
+      workspaceId: "ws-team",
+    });
+
+    const errItem = pending.find((i) => i.occurrenceId === "occ-local-write-err");
+    expect(errItem).toMatchObject({
+      occurrenceId: "occ-local-write-err",
+      status: "error",
+      archive: "error",
+      error: "会议文件未能保存到本机目录。你可以在会议 Task 中查看并重试。",
+      workspaceId: "ws-team",
+    });
+
+    const legacyItem = pending.find((i) => i.occurrenceId === "occ-legacy-group");
+    expect(legacyItem).toMatchObject({
+      occurrenceId: "occ-legacy-group",
+      workspaceId: "ws-team",
+      workspaceName: "Acme",
+      workspaceKind: "team",
+    });
   });
 });

@@ -182,7 +182,10 @@ test("electron routes one Chat send through the Main-owned /v1 proxy", async ({
     await appWindow.evaluate(installAssetsFetchRecorder);
     await appWindow.waitForLoadState("domcontentloaded");
 
-    await appWindow.getByRole("link", { name: "Inbox", exact: true }).click();
+    // The Inbox page stays at its address; the rail's bell now opens a popover.
+    await appWindow.evaluate(() => {
+      window.location.hash = "#/inbox";
+    });
     const content = appWindow.getByRole("region", { name: "Content" });
 
     // The host list supplies the notification used to open this Chat.

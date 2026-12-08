@@ -307,6 +307,33 @@ defmodule SalixAgent.AgentWorkspace do
     do: {:error, :invalid_operation_id}
 
   @doc false
+  # Maintenance-only commit path for archived agents (used by historical blob
+  # isolation backfill). Refuses active agents so live mutations stay serialized
+  # through `AgentActor`, and relies on S3 ETag CAS + event preconditions.
+  @spec commit_archived_operation(String.t(), String.t(), term(), [map()], keyword()) ::
+          {:ok, term()} | {:error, term()}
+  def commit_archived_operation(agent_id, operation_id, result, events, opts \\ [])
+
+  def commit_archived_operation(agent_id, operation_id, result, events, opts)
+      when is_binary(agent_id) and is_binary(operation_id) and operation_id != "" and
+             is_list(events) and is_list(opts) do
+    case SalixAgent.Control.get_record(agent_id) do
+      {:ok, record} ->
+        if SalixAgent.Control.archived?(record) do
+          do_commit_operation(agent_id, operation_id, result, events, opts, @max_commit_retries)
+        else
+          {:error, :agent_not_archived}
+        end
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  def commit_archived_operation(_agent_id, _operation_id, _result, _events, _opts),
+    do: {:error, :invalid_operation_id}
+
+  @doc false
   @spec prepare_operation(String.t(), String.t(), term(), [map()], keyword()) ::
           {:ok, {:committed, term()} | {:prepared, PreparedOperation.t()}} | {:error, term()}
   def prepare_operation(agent_id, operation_id, result, events, opts \\ [])
@@ -494,6 +521,16 @@ defmodule SalixAgent.AgentWorkspace do
           {:halt, {:error, :destination_exists}}
         else
           {:cont, :ok}
+        end
+
+      %{"type" => "vfs_write", "path" => path, "if_match_uuid" => expected_uuid}, :ok
+      when is_binary(expected_uuid) and expected_uuid != "" ->
+        case Map.get(state.vfs, path) do
+          %{"ref" => %{"uuid" => ^expected_uuid}} -> {:cont, :ok}
+          %{"ref" => %{uuid: ^expected_uuid}} -> {:cont, :ok}
+          %{ref: %{"uuid" => ^expected_uuid}} -> {:cont, :ok}
+          %{ref: %{uuid: ^expected_uuid}} -> {:cont, :ok}
+          _ -> {:halt, {:error, :uuid_mismatch}}
         end
 
       _event, :ok ->

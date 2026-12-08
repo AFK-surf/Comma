@@ -21,13 +21,23 @@ final class HomeTaskPager {
     private(set) var moving = false
     /// The status the strip shows or is turning to, which the switcher and the title show too.
     private(set) var pending: TaskBucket?
+    /// The status whose page is currently opaque on the strip; on a tap it starts on the old status for one update
+    /// so the strip mounts showing the old rows without a blank frame before sliding to `pending`.
+    private(set) var displayed: TaskBucket?
     /// Advances when a tap has put the strip on the old page, for the view to turn it an update later.
     private(set) var turns = 0
     /// Advances when the strip comes to rest on `pending`'s page, for the view to hand that status to the list.
     private(set) var arrivals = 0
-    /// The top of the rows in global coordinates, where the strip is drawn. Not observed: it moves with every
-    /// scroll, and is only read while the strip moves.
+    /// The top of the rows in global coordinates while `moving` is true, kept in step with any scroll-to-top so the
+    /// strip stays locked under `HomeTaskHeader`. Never written while `moving` is false.
+    private(set) var liveRowsTop: CGFloat = 0
+    /// The top of the rows in global coordinates, last measured from `HomeTaskHeader` while it was on screen.
     @ObservationIgnored var rowsTop: CGFloat = 0
+    /// The resting global `maxY` of `HomeTaskHeader` (`rowsTop + scrollOffset` while on screen), so `liveRowsTop`
+    /// stays accurate even if `HomeTaskHeader` was scrolled off screen and recycled by `List`.
+    @ObservationIgnored var rowsTopAtRest: CGFloat?
+    /// How far `List` is currently scrolled past its top (`contentOffset.y + contentInsets.top`). Not observed.
+    @ObservationIgnored var scrollOffset: CGFloat = 0
     /// The heights of the list's rows above the Tasks (the greeting, the platform cards, the section title), which
     /// do not change as the list scrolls.
     @ObservationIgnored var rowsAbove: [CGFloat] = [0, 0, 0]
@@ -47,6 +57,31 @@ final class HomeTaskPager {
     /// finger all the way swings several times as far as the finger moves.
     private static let follow: CGFloat = 0.15
 
+    /// Records `HomeTaskHeader`'s global bottom edge while it is visible in the list.
+    func updateRowsTop(_ maxY: CGFloat) {
+        rowsTop = maxY
+        rowsTopAtRest = maxY + scrollOffset
+        if moving, abs(liveRowsTop - maxY) > 0.25 {
+            instantly { liveRowsTop = maxY }
+        }
+    }
+
+    /// Records the list's current scroll offset (`contentOffset.y + contentInsets.top`). Only publishes `liveRowsTop`
+    /// while the strip is on screen, so normal scrolling causes no extra redraws.
+    func updateScrollOffset(_ offset: CGFloat) {
+        let clamped = max(0, offset)
+        scrollOffset = clamped
+        guard moving, let rest = rowsTopAtRest else { return }
+        let live = rest - clamped
+        if abs(liveRowsTop - live) > 0.25 {
+            instantly { liveRowsTop = live }
+        }
+    }
+
+    private var currentRowsTop: CGFloat {
+        rowsTopAtRest.map { $0 - scrollOffset } ?? rowsTop
+    }
+
     /// The finger at `position` along the switcher, in statuses, where `shown`'s page is when it takes hold.
     func track(_ position: CGFloat, from shown: TaskBucket?) {
         if !tracking {
@@ -54,7 +89,10 @@ final class HomeTaskPager {
             trail = []
             settles += 1
             if pending == nil { pending = shown }
-            if !moving, let page = Self.page(of: shown) { instantly { base = page; slack = 0; moving = true } }
+            if !moving, let page = Self.page(of: shown) {
+                let top = currentRowsTop
+                instantly { base = page; slack = 0; displayed = pending; liveRowsTop = top; moving = true }
+            }
         }
         let chosen = Self.page(of: pending) ?? position.rounded()
         // `slack` already holds where its springs are taking it, so the strip comes to rest where the finger says.
@@ -71,6 +109,7 @@ final class HomeTaskPager {
             withAnimation(CommaMotion.settle) { slack += (1 - Self.follow) * (to - from) }
         }
         pending = bucket
+        displayed = bucket
         return true
     }
 
@@ -85,7 +124,10 @@ final class HomeTaskPager {
     /// to the new one. False when there is no page to turn from, and the list should take `new` at once.
     @discardableResult func turn(from old: TaskBucket?, to new: TaskBucket) -> Bool {
         guard !tracking, let from = Self.page(of: old), Self.page(of: new) != nil else { return false }
-        if !moving { instantly { base = from; slack = 0; moving = true } }
+        if !moving {
+            let top = currentRowsTop
+            instantly { base = from; slack = 0; displayed = old; liveRowsTop = top; moving = true }
+        }
         pending = new
         turns += 1
         return true
@@ -94,6 +136,7 @@ final class HomeTaskPager {
     /// Turns the strip to the page of the status a tap chose.
     func turn() {
         guard let page = Self.page(of: pending) else { return }
+        withAnimation(CommaMotion.settle) { displayed = pending }
         settle(to: page, speed: 0)
     }
 
@@ -104,7 +147,7 @@ final class HomeTaskPager {
         Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(120))
             guard let self, self.settles == settle, !self.tracking else { return }
-            self.instantly { self.moving = false; self.pending = nil }
+            self.instantly { self.moving = false; self.pending = nil; self.displayed = nil }
         }
     }
 
@@ -166,21 +209,29 @@ struct HomeTaskPages: View {
             if pager.moving {
                 // Toward the trailing edge: right to left, the layout mirrors these offsets and the pages run leftward.
                 let step = proxy.size.width
+                let rowsY = pager.liveRowsTop - proxy.frame(in: .global).minY
+                let clipTop = max(0, rowsY)
                 ZStack(alignment: .topLeading) {
                     ForEach(Array(HomeTaskPager.order.enumerated()), id: \.element) { index, bucket in
                         HomeTaskPage(store: store, query: query, bucket: bucket, emptyHeight: emptyHeight)
                             .frame(width: step, alignment: .top)
                             // Only the chosen status's rows show: a finger resting off its middle never shows the
                             // next status's rows beside them, and the page left behind fades as it slides away.
-                            .opacity(bucket == pager.pending ? 1 : 0)
-                            .animation(CommaMotion.settle, value: pager.pending)
+                            .opacity(bucket == (pager.displayed ?? pager.pending) ? 1 : 0)
+                            .animation(CommaMotion.settle, value: pager.displayed)
                             .offset(x: CGFloat(index) * step)
                     }
                 }
-                .offset(y: pager.rowsTop - proxy.frame(in: .global).minY)
+                .offset(y: rowsY)
                 // The finger's part, then the springs'.
                 .offset(x: -pager.base * step)
                 .offset(x: -pager.slack * step)
+                .frame(width: step, height: proxy.size.height, alignment: .topLeading)
+                // Never draw over `HomeTaskHeader`, `PlatformCarousel`, the navigation bar or the status bar while a
+                // scrolled list glides back to the top; leave the bottom open under the translucent switcher and bar.
+                .mask(alignment: .top) {
+                    Rectangle().padding(.top, clipTop).ignoresSafeArea(edges: .bottom)
+                }
             }
         }
         .allowsHitTesting(false)
@@ -200,18 +251,38 @@ private struct HomeTaskPage: View {
 
     var body: some View {
         let rows = query.rows(for: bucket, tasks: store.tasks, pinned: store.pinnedTaskIDs, order: store.taskBoardOrder)
+        let filling = store.hasMoreTasks && (
+            bucket == query.selectedBucket
+                ? (store.loadingMore || query.needsMore(visible: rows.count, hasMore: true))
+                : true
+        )
         VStack(spacing: 0) {
             if !store.tasksLoaded {
-                TaskSkeletonRows()
+                TaskSkeletonRows(padded: true)
             } else if store.taskListFailed, store.tasks.isEmpty {
                 TaskListFailedState(store: store, minHeight: emptyHeight)
-            } else if rows.isEmpty {
-                HomeTaskEmptyState(reason: query.appliedCount > 0 ? .filtered : .status(bucket),
-                                   messageComma: {}, clearFilters: {}, minHeight: emptyHeight)
+            } else if rows.isEmpty, !filling {
+                let reason: HomeTaskEmptyState.Reason = store.tasks.isEmpty
+                    ? .noTasks
+                    : (query.appliedCount > 0 ? .filtered : .status(bucket))
+                HomeTaskEmptyState(reason: reason, messageComma: {}, clearFilters: {},
+                                   lookFurther: store.hasMoreTasks ? {} : nil, minHeight: emptyHeight)
             } else {
                 ForEach(rows.prefix(Self.rowLimit)) { task in
                     TaskListRow(task: task, pinned: store.pinnedTaskIDs.contains(task.id)) {}
                         .padding(ListRowInset.task.edges)
+                }
+                if store.hasMoreTasks, rows.count < Self.rowLimit, filling || !rows.isEmpty {
+                    Group {
+                        if filling {
+                            ProgressView()
+                        } else {
+                            Button("Load more") {}
+                                .buttonStyle(CommaButtonStyle(hierarchy: .secondary, compact: true))
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .padding(.vertical, 8)
                 }
             }
         }

@@ -210,6 +210,10 @@ defmodule BridgeForTeams.Salix.Erpc do
     do: call(@groups, :update, [group_id, attrs, tenant_id], hint: group_id)
 
   @impl true
+  def patch_group_inbound_whitelist(group_id, tenant_id, patch),
+    do: call(@groups, :patch_inbound_whitelist, [group_id, tenant_id, patch], hint: group_id)
+
+  @impl true
   def get_group(group_id), do: call(@groups, :get, [group_id], hint: group_id)
 
   @impl true
@@ -978,6 +982,22 @@ defmodule BridgeForTeams.Salix.Erpc do
       )
 
   @impl true
+  def data_policy_pending_requests(tenant_id, group_id),
+    do:
+      call(@memory_writers, :pending_requests, [tenant_id, group_id],
+        hint: group_id,
+        timeout: @triage_read_timeout
+      )
+
+  @impl true
+  def data_policy_recent_blocks(tenant_id, group_id),
+    do:
+      call(@memory_writers, :recent_blocks, [tenant_id, group_id],
+        hint: group_id,
+        timeout: @triage_read_timeout
+      )
+
+  @impl true
   def slack_history_source_authority(request),
     do:
       call(@slack_history_reader, :source_authority, [request],
@@ -1663,7 +1683,7 @@ defmodule BridgeForTeams.Salix.Erpc do
   @impl true
   def stillfail_connect_line(tenant_id, group_id),
     do:
-      call(@stillfail_devices, :connect_line, [group_id, tenant_id, %{"product" => "cft"}],
+      call(@stillfail_devices, :connect_swarm_line, [group_id, tenant_id, %{"product" => "cft"}],
         hint: group_id
       )
 

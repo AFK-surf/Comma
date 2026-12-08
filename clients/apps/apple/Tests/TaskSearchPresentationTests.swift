@@ -1610,6 +1610,43 @@ final class TaskSearchPresentationTests: XCTestCase {
                        "Leaving a hinge-capable display restores the normal layout")
     }
 
+    /// `HomeTaskHeader` fills the List's 44pt minimum row height even when actions move into the toolbar (Duo / iPad),
+    /// so `HomeTaskPager`'s measured `rowsTop` lands flush with the first `TaskListRow` and never jumps vertically on handoff.
+    func testHomeTaskHeaderBottomAlignsWithFirstTaskRowWithoutActions() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let original = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 600)
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; original?.makeKeyAndVisible() }
+
+        let query = HomeTaskQuery()
+        let pager = HomeTaskPager()
+        let task = TaskSummary.listed("review0", title: "Review the launch checklist", status: "ready_for_review", section: "needs_review")
+        for showsActions in [false, true] {
+            var headerMaxY: CGFloat?
+            var firstRowMinY: CGFloat?
+            let host = UIHostingController(rootView: List {
+                HomeTaskHeader(query: query, pager: pager, openFilters: {}, openArchive: {}, showsActions: showsActions)
+                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { headerMaxY = $0 }
+                    .commaListRow()
+                TaskListRow(task: task, pinned: false) {}
+                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { firstRowMinY = $0 }
+                    .commaListRow(.task)
+            }
+            .listStyle(.plain)
+            .environment(\.defaultMinListRowHeight, 44)
+            .environment(\.dynamicTypeSize, .large))
+            window.rootViewController = host
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(300))
+            let maxY = try XCTUnwrap(headerMaxY, "Header geometry reported (showsActions=\(showsActions))")
+            let minY = try XCTUnwrap(firstRowMinY, "First row geometry reported (showsActions=\(showsActions))")
+            XCTAssertEqual(maxY + ListRowInset.task.edges.top, minY, accuracy: 0.5,
+                           "Header bottom must align with first Task row (showsActions=\(showsActions))")
+        }
+    }
+
     private func attach(_ window: UIWindow, named name: String) {
         window.layoutIfNeeded()
         let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in

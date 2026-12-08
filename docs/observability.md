@@ -4,7 +4,7 @@
 
 Each BEAM VM starts `systems_observability` before selected subsystems. It serves cluster-only `/metrics` on port 9568 and runs one OTel SDK.
 Managed Prometheus scrapes application and collector metrics. Applications send OTLP traces to the Comma collector. JSON stdout goes to Cloud Logging.
-ClickHouse stays the business, usage, and billing fact store.
+ClickHouse holds business, usage, and billing facts; [TenantPurge](../systems/apps/salix_analytics/lib/salix_analytics/tenant_purge.ex) purges non-billing tables on account deletion (5 billing tables kept).
 Telemetry outages must not affect readiness or business results.
 
 Metric definitions and checked-in dashboards and rules are the catalog. Do not copy it into docs.
@@ -20,9 +20,8 @@ A change to these bounds requires cardinality evidence and consumer and config r
 
 ## Comma product analytics
 
-[Comma.Analytics](../systems/apps/comma_core/lib/comma/analytics.ex) exports Users/activity by User ID (email, created, kind, status, locale, `is_internal`; no guests, content, or `deleted` sweeps). With `comma.analytics.personal_api_key` + `project_id` (`api_host` default `host`), account deletion calls PostHog Delete Person (`delete_events=true`) instead of `$identify`.
-
-Manual erasure: set `comma.analytics.excluded_user_ids` on pods, drain in-flight, delete PostHog data.
+[Comma.Analytics](../systems/apps/comma_core/lib/comma/analytics.ex) exports Users/activity by ID (no guests/content/`deleted` sweeps); `personal_api_key` + `project_id` runs PostHog Delete Person (`delete_events=true`), falling back to `$identify` on final failure.
+Manual erasure: set `excluded_user_ids`, drain in-flight, delete PostHog data.
 
 Request DNT suppresses route observations, including Tasks, but not account imports.
 

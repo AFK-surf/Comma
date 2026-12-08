@@ -2,9 +2,13 @@
 // shows it (`ExtraCmd::Open`) and changed one request at a time:
 // - Privacy: the account's open sessions (a session signed out leaves the list at once, then it is read again) and
 //   the account's deletion (a code mailed, then the six digits; the session ends with the account);
-// - Profile: the name and the language saved to the profile;
-// - Usage & billing: the balance and subscription, the plans, the Stripe portal or a checkout (a page the host opens),
-//   a redeemed code (the balance read again);
+// - Profile: the name (shown at once, the saved one back where it is refused) and the language saved to the profile,
+//   the avatar sent as a picture (shown at once from its bytes, the saved one back where it is refused); the email
+//   change and the account's deletion each start over when their dialog opens again;
+// - Usage & billing: the balance and subscription with its grants, the plans, the Stripe portal or a checkout (a page
+//   the host opens), a plan change quoted first (`subscription/preview`) and made only once confirmed
+//   (`subscription/change`, an upgrade's payment page opened), the renewal cancelled, a redeemed code (the balance
+//   read again), the balance read again when the window comes back;
 // - Model & API: the Router's and the Tasks' model, the Tasks' place, the reply style, the provider profiles and a key
 //   added; the Router's instructions (General › System prompt);
 // - Labels: the Group's catalog; each change answers the new catalog;
@@ -12,7 +16,8 @@
 // - Voice: the voice line's numbers and the API keys;
 // - Archived and Shared tasks: 50 a page, the next when asked; an unarchived or stopped one leaves the list at once;
 // - People: the grants this workspace gave, the targets the person may ask, the people blocked (a Team workspace),
-//   and the changes the People menu makes;
+//   and the changes the People menu makes; the requests either side sent and the Tasks together others host (a
+//   person's Tasks, PersonTasks.tsx);
 // - the client's own preferences (`comma.client-prefs` on the device: notifications, fonts, motion, meeting, …).
 //
 // Bounds: one read in flight per area; each change one request (and at most one read after it); at most five pages of
@@ -33,19 +38,46 @@ pub enum ExtraCmd {
   DeleteAccount(String)
   SaveName(String)
   SaveProfileLocale(String)
-  // The email change: a code to the address held; the new address with that code; the new address's code.
+  // The email change (EmailChangeDialog.tsx): a code to the address held; that code typed (no request: it goes with
+  // the new address); the new address; the new address's code.
   RequestEmailCode
-  SendNewEmailCode(String, String)
+  EmailHeldCode(String)
+  SendNewEmailCode(String)
   ConfirmEmail(String)
+  // A flow's dialog opened again: it starts over (`email` or `deletion`).
+  ResetFlow(String)
+  // The accounts kept signed in on this device (Settings › Profile › Other accounts): another added (the one in use
+  // kept), a kept one switched to, a kept one signed out (by user id).
+  AddAccount
+  SwitchAccount(String)
+  SignOutAccount(String)
+  // A picture for the avatar (its bytes, type and name: profile.ts:98 `profile.uploadAvatar`).
+  UploadAvatar(ImmArray[Byte], String, String)
   OpenBillingPortal
   Checkout(String)
   Redeem(String)
+  // The balance read again (`billing.refresh` with a workspace: the summary only).
+  RefreshBilling
+  // A plan change quoted (`billing.previewChange`), the quote dropped, or the change made under it (`billing.change`).
+  PreviewChange(String)
+  DropPreview
+  ConfirmChange
+  // The renewal cancelled (`billing.cancelRenewal`).
+  CancelRenewal
+  // The page's last outcome (a code redeemed or refused) put away: the next code is being typed.
+  ClearBillingNotice
+  // Dismisses the current workspace's personal credit warning until a lower threshold or new grant arrives.
+  DismissCreditWarning
+  // Watches (true) or stops watching (false) credit warnings for the active workspace (`useCreditWarning.ts`).
+  WatchCreditWarning(Bool)
   // (name, colour, description)
   CreateLabel(String, String, String)
   // (label, name, colour, description)
   UpdateLabel(String, String, String, String)
   DeleteLabel(String)
   SetLabelPolicy(Bool)
+  // An Agent's label proposal approved (true) or rejected (`taskLabels.resolve`).
+  ResolveLabelProposal(String, Bool)
   Unarchive(String)
   // A Task of the list archived (tasks-archive.ts `tasks.archive`): it leaves the list once the server took it.
   Archive(String)
@@ -82,6 +114,10 @@ pub enum ExtraCmd {
   ChangeProfile(String, String, String)
   DeleteProfile(String)
   CheckProfile(String)
+  // Subscription OAuth sign-in (models.ts `models.signIn.*`): begin (provider, account_id, version), complete (attempt_id, code), clear.
+  SignInBegin(String, String, String)
+  SignInComplete(String, String)
+  SignInClear
   SaveInstructions(String)
   // People: a grant's mode (auto), a grant revoked, a person blocked or unblocked, a request sent (grant, key, words).
   SetRequestMode(String, Bool)
@@ -91,6 +127,25 @@ pub enum ExtraCmd {
   SendRequest(String, String, String)
   AcceptTaskRequest(String)
   DeclineTaskRequest(String, String)
+  // A request accepted as a Task that runs where chosen; the next page of the workspace's requests; a Comma for Teams
+  // request's held reply published, kept back or confirmed; a request the person sent withdrawn while it waits, or
+  // hidden once it was decided (TaskRequestInbox.tsx, CftReplyReview.tsx).
+  AcceptTaskRequestOn(String, comma_protocol::AcceptPlace)
+  MoreTaskRequests
+  ReplyCftRequest(String, comma_protocol::CftReplyAction)
+  WithdrawSentRequest(String)
+  HideSentRequest(String)
+  // Settings › Task requests (useTaskRequestsCategory.tsx): an invite link made; a pasted invite or chat account link
+  // previewed, accepted, or put away (the made invite with it); a linked chat account unlinked; whether the person's own
+  // requests become Tasks at once (`task-request-own`); an organization's Comma for Teams link removed, and a link
+  // completed on the way back (grant, state).
+  CreateInvite
+  EnterInvite(String)
+  AcceptEntered
+  ClearInvite
+  Unlink(String)
+  SetOwnAuto(Bool)
+  UnlinkCft(String)
   // A preference of this device's (`comma.client-prefs`).
   SetPref(String, String)
   // Condensed Workspace (`condensed.ts`).
@@ -115,11 +170,18 @@ enum ExtraReq {
   EmailCode
   EmailNewCode
   EmailConfirm
-  SaveProfile
+  // A profile's change: its language, or (None) its name.
+  SaveProfile(Option[String])
   Summary(String)
   Plans
   BillingPage(String)
   Redeem(String)
+  // (workspace, plan)
+  Preview(String, String)
+  Change(String, String)
+  Cancel(String)
+  // The avatar sent (its turn).
+  Avatar(Int)
   Labels(String)
   LabelChange(String, String)
   Archived(String, Bool)
@@ -136,6 +198,7 @@ enum ExtraReq {
   VoiceVerifyStart(String, String, Int)
   VoicePreview(String)
   VoiceKeyCreated(String)
+  VoiceKeyDeleted(String, String)
   AgentModels(String)
   Profiles(String)
   Catalog(String)
@@ -143,6 +206,9 @@ enum ExtraReq {
   // (workspace, profile): a profile answered, or removed
   ProfileSaved(String, String)
   ProfileRemoved(String, String)
+  SignInBegin(String, String)
+  SignInComplete(String, String)
+  SignInPoll(String, String, Int)
   Instructions(String)
   SaveInstructions(String)
   Grants(String)
@@ -150,7 +216,28 @@ enum ExtraReq {
   Blocks(String)
   IncomingRequests(String)
   TaskRequestAction(String, String)
+  // (workspace, the cursor asked with)
+  MoreIncomingRequests(String, String)
+  SentRequests(String)
+  // (workspace, key, request): its answer is the request as it now stands.
+  TaskRequestAccepted(String, String, String)
+  TaskRequestAnswered(String, String, String)
+  SentRequestChange(String, String)
   PeopleChange(String, String)
+  InviteCreated(String)
+  // (the token previewed)
+  InvitePreview(String)
+  LinkPreview(String)
+  InviteAccepted(String, String)
+  LinkAccepted(String)
+  ProviderLinks
+  LinkRemoved(String)
+  Own(String)
+  OwnChange(String, Bool)
+  CftLinks
+  CftUnlinked(String)
+  // (workspace) the Tasks together others host.
+  Collabs(String)
   Condensed(String)
   CondensedChange(String, String)
   EnrollDevice(String, Int)
@@ -164,13 +251,39 @@ pub struct ExtraView {
   pub sessions_error : Bool
   // The account's deletion: its challenge once a code was mailed.
   pub deletion : Option[String]
-  // The email change: 0 not begun, 1 the held address's code mailed, 2 the new address's code mailed, 3 changed.
+  // What stops the deletion (AccountDeletionDialog.tsx): a subscription still renewing (`subscription`) or the
+  // organizations the account alone owns (`sole_owner`, their names).
+  pub deletion_block : Option[(String, Array[String])]
+  // The email change (EmailChangeDialog.tsx `Step`): 0 intro, 1 the held address's code mailed (current-code), 2 that
+  // code typed (new-email), 3 the new address's code mailed (new-code), 4 changed.
   pub email_step : Int
+  // When an address refused as `email_pending_deletion` frees (ISO, "" not said).
+  pub email_pending_at : String
+  // The name saved and shown while the server has not answered (None: none in flight), and how many saves of it
+  // were refused (each told once).
+  pub name_pending : Option[String]
+  pub name_failures : Int
+  // A picture sent for the avatar and shown while the server has not answered: (its turn, its bytes).
+  pub avatar_pending : Option[(Int, Bytes)]
+  // The profile's name as shown (the one being saved first, "" none read) and its avatar ("" none).
+  pub profile_name : String
+  pub avatar_id : String
+  // The current workspace's name.
+  pub workspace_name : String
+  // What the last account change said (`Core::account_note`).
+  pub account_note : (Int, String, String)
   pub summary : Option[comma_protocol::BillingSummary]
   pub plans : Array[comma_protocol::BillingPlan]
   pub billing_error : Option[String]
+  pub credit_warning : Option[comma_protocol::CreditWarning]
   // A code redeemed ("" none yet).
   pub redeemed : String
+  // A plan change quoted, waiting to be confirmed: (plan, quote).
+  pub preview : Option[(String, comma_protocol::BillingPreview)]
+  // The app's channel (`production`, `staging`, `development`): where Comma for Teams is bought.
+  pub channel : String
+  // The accounts this device keeps signed in besides the one in use, of this server: (user id, email).
+  pub accounts : Array[(String, String)]
   pub models : Option[comma_protocol::AgentModels]
   pub profiles : Array[comma_protocol::ModelProfile]
   // The catalog, and whether the profiles were read: the models page's choices wait for both.
@@ -178,7 +291,13 @@ pub struct ExtraView {
   pub profiles_read : Bool
   // A read of the models page refused (the Agents', the profiles' or the catalog's): the server's code.
   pub models_error : Option[String]
+  // Active subscription OAuth sign-in attempt, its provider source, and any failure code.
+  pub sign_in : Option[comma_protocol::SubscriptionSignIn]
+  pub sign_in_provider : String
+  pub sign_in_error : String
   pub instructions : Option[String]
+  // Whether the Router's instructions were refused as last read (`failure: "load"`).
+  pub instructions_error : Bool
   pub labels : Option[comma_protocol::LabelCatalog]
   pub labels_error : Bool
   pub archived : Option[Array[comma_protocol::ArchivedTask]]
@@ -197,12 +316,40 @@ pub struct ExtraView {
   pub voice_preview : Option[comma_protocol::VoicePreview]
   pub contacts : Option[Array[comma_protocol::Contact]]
   pub people_error : Option[String]
+  // The targets the person may ask (their limits: the New task window's recipients) and the Tasks together others
+  // host (None: not read).
+  pub targets : Array[comma_protocol::RequestTarget]
+  pub collabs : Option[Array[comma_protocol::PersonCollab]]
+  // Active grants accepted via an invite link (`joinedGrants`, TaskRequestInbox.tsx:90-98): (grant_id, person_id, name).
+  pub joined_grants : Option[Array[(String, String, String)]]
+  // Real `accepted_at` timestamps for `joined_grants`: (grant_id, accepted_at).
+  pub joined_grant_times : Array[(String, Double)]
   pub condensed : Option[comma_protocol::CondensedWorkspace]
   pub condensed_error : Bool
   pub enrollment : Option[comma_protocol::StationEnrollment]
   pub enrollment_error : Bool
   pub incoming_requests : Option[Array[comma_protocol::IncomingTaskRequest]]
   pub incoming_requests_error : Bool
+  // Whether the workspace has more requests than were read (`incomingNextCursor`), and how many pagination pages
+  // (`MoreIncomingRequests`) have been appended in this workspace so arrival diffing suppresses pagination backfills.
+  pub incoming_requests_more : Bool
+  pub incoming_page_gen : Int
+  // The requests the person sent (`sent`); the Task the request last accepted here became (request, group, task) and
+  // how many were accepted here (each opens once).
+  pub sent_requests : Option[Array[comma_protocol::SentTaskRequest]]
+  pub sent_requests_error : Bool
+  pub accepted_task : Option[(String, String, String)]
+  pub accepted_count : Int
+  // Settings › Task requests: the invite last made; a pasted link (`invite` or `link`, its token, whether accepted) and
+  // what it previews; the linked chat accounts; whether the person's own requests become Tasks at once; the linked
+  // Comma for Teams organizations (None: not read).
+  pub invite : Option[comma_protocol::RequestInvite]
+  pub entered : Option[(String, String, Bool)]
+  pub invite_preview : Option[comma_protocol::InvitePreview]
+  pub link_preview : Option[(String, String)]
+  pub provider_links : Option[Array[comma_protocol::ProviderLink]]
+  pub own_auto : Option[Bool]
+  pub cft_links : Option[Array[comma_protocol::CftPersonalLink]]
   pub team : Bool
   // The changes in flight, by their key (`session:<id>`, `label:<id>`, `unarchive:<id>`, `share:<id>`, …).
   pub busy : Array[String]
@@ -222,18 +369,37 @@ struct ExtraState {
   mut sessions_reading : Bool
   mut sessions_error : Bool
   mut deletion : Option[String]
+  mut deletion_block : Option[(String, Array[String])]
   mut email_step : Int
   mut email_challenge : String
+  mut email_code : String
+  mut email_pending_at : String
+  mut name_pending : Option[String]
+  mut name_failures : Int
+  mut avatar_pending : Option[(Int, Bytes)]
+  mut avatar_turn : Int
   mut summary : Option[comma_protocol::BillingSummary]
   mut plans : Array[comma_protocol::BillingPlan]
   mut billing_error : Option[String]
+  credit_dismissed : Map[String, (String, Int)]
+  mut credit_watch_ws : String
+  mut credit_watchers : Int
+  mut credit_poll_timer : Option[Int]
   mut redeemed : String
+  // (plan, quote, the request id the change is made with)
+  mut preview : Option[(String, comma_protocol::BillingPreview, String)]
   mut models : Option[comma_protocol::AgentModels]
   mut profiles : Array[comma_protocol::ModelProfile]
   mut catalog : Option[comma_protocol::ModelCatalog]
   mut profiles_read : Bool
   mut models_error : Option[String]
+  mut sign_in : Option[comma_protocol::SubscriptionSignIn]
+  mut sign_in_provider : String
+  mut sign_in_error : String
+  mut sign_in_gen : Int
+  mut sign_in_timer : Option[Int]
   mut instructions : Option[(String, Option[String])]
+  mut instructions_error : Bool
   mut labels : Option[comma_protocol::LabelCatalog]
   mut labels_error : Bool
   mut archived : Option[Array[comma_protocol::ArchivedTask]]
@@ -255,6 +421,7 @@ struct ExtraState {
   mut targets : Option[Array[comma_protocol::RequestTarget]]
   mut blocked : Array[comma_protocol::RequestPerson]
   mut people_error : Option[String]
+  mut collabs : Option[Array[comma_protocol::PersonCollab]]
   mut condensed : Option[comma_protocol::CondensedWorkspace]
   mut condensed_error : Bool
   mut enrollment : Option[comma_protocol::StationEnrollment]
@@ -262,6 +429,22 @@ struct ExtraState {
   mut enrollment_gen : Int
   mut incoming_requests : Option[Array[comma_protocol::IncomingTaskRequest]]
   mut incoming_requests_error : Bool
+  // The cursor of the next page ("" none) and the rows the later pages and the answers brought (`#incomingExtras`): a
+  // read of the first page keeps those it does not list.
+  mut incoming_next : String
+  mut incoming_page_gen : Int
+  mut incoming_extras : Array[comma_protocol::IncomingTaskRequest]
+  mut sent_requests : Option[Array[comma_protocol::SentTaskRequest]]
+  mut sent_requests_error : Bool
+  mut accepted_task : Option[(String, String, String)]
+  mut accepted_count : Int
+  mut invite : Option[comma_protocol::RequestInvite]
+  mut entered : Option[(String, String, Bool)]
+  mut invite_preview : Option[comma_protocol::InvitePreview]
+  mut link_preview : Option[(String, String)]
+  mut provider_links : Option[Array[comma_protocol::ProviderLink]]
+  mut own_auto : Option[Bool]
+  mut cft_links : Option[Array[comma_protocol::CftPersonalLink]]
   // Reads in flight, by area.
   reading : Map[String, Bool]
   // An Agent's model chosen while its last save is in flight, by its key: saved once that one is answered.
@@ -283,18 +466,36 @@ fn new_extra_state() -> ExtraState {
     sessions_reading: false,
     sessions_error: false,
     deletion: None,
+    deletion_block: None,
     email_step: 0,
     email_challenge: "",
+    email_code: "",
+    email_pending_at: "",
+    name_pending: None,
+    name_failures: 0,
+    avatar_pending: None,
+    avatar_turn: 0,
     summary: None,
     plans: [],
     billing_error: None,
+    credit_dismissed: Map::new(),
+    credit_watch_ws: "",
+    credit_watchers: 0,
+    credit_poll_timer: None,
     redeemed: "",
+    preview: None,
     models: None,
     profiles: [],
     catalog: None,
     profiles_read: false,
     models_error: None,
+    sign_in: None,
+    sign_in_provider: "",
+    sign_in_error: "",
+    sign_in_gen: 0,
+    sign_in_timer: None,
     instructions: None,
+    instructions_error: false,
     labels: None,
     labels_error: false,
     archived: None,
@@ -316,6 +517,7 @@ fn new_extra_state() -> ExtraState {
     targets: None,
     blocked: [],
     people_error: None,
+    collabs: None,
     condensed: None,
     condensed_error: false,
     enrollment: None,
@@ -323,6 +525,20 @@ fn new_extra_state() -> ExtraState {
     enrollment_gen: 0,
     incoming_requests: None,
     incoming_requests_error: false,
+    incoming_next: "",
+    incoming_page_gen: 0,
+    incoming_extras: [],
+    sent_requests: None,
+    sent_requests_error: false,
+    accepted_task: None,
+    accepted_count: 0,
+    invite: None,
+    entered: None,
+    invite_preview: None,
+    link_preview: None,
+    provider_links: None,
+    own_auto: None,
+    cft_links: None,
     reading: Map::new(),
     waiting: Map::new(),
     busy: [],
@@ -335,6 +551,78 @@ fn new_extra_state() -> ExtraState {
 }
 
 pub let PREFS_KEY : String = "comma.client-prefs"
+pub let CREDIT_DISMISSED_KEY : String = "comma.credit-warnings"
+let CREDIT_WARNING_POLL_MS : Int64 = 60000L
+
+fn Core::save_credit_dismissed(self : Core) -> Unit {
+  let rows : Array[json::Json] = []
+  let mut count = 0
+  for k in self.extra.credit_dismissed.keys() {
+    if count >= 64 {
+      break
+    }
+    match self.extra.credit_dismissed.get(k) {
+      Some((grants, threshold)) => {
+        rows.push(json::Json::Array([comma_protocol::jstr(k), comma_protocol::jstr(grants), comma_protocol::jint(threshold.to_int64())]))
+        count = count + 1
+      }
+      None => ()
+    }
+  }
+  self.emit(Effect::StorePut(CREDIT_DISMISSED_KEY, comma_protocol::encode(json::Json::Array(rows))))
+}
+
+fn Core::schedule_credit_poll(self : Core, ws : String) -> Unit {
+  match self.extra.credit_poll_timer {
+    Some(id) => self.cancel_timer(id)
+    None => ()
+  }
+  let id = self.set_timer(Timer::CreditWarningPoll(self.lease_gen(), ws), CREDIT_WARNING_POLL_MS)
+  self.extra.credit_poll_timer = Some(id)
+}
+
+fn Core::on_credit_warning_poll(self : Core, gen : Int, ws : String) -> Unit {
+  self.extra.credit_poll_timer = None
+  if gen != self.lease_gen() || ws == "" || self.extra.credit_watchers <= 0 || self.extra.credit_watch_ws != ws {
+    return
+  }
+  let cur_ws = match self.extra_ws() {
+    Some((w, _)) => w
+    None => ""
+  }
+  if cur_ws != ws {
+    self.extra.credit_watch_ws = ""
+    return
+  }
+  self.extra_read("summary", comma_protocol::billing_summary_path(ws), ExtraReq::Summary(ws))
+  if self.extra.plans.length() == 0 {
+    self.extra_read("plans", comma_protocol::BILLING_PLANS_PATH, ExtraReq::Plans)
+  }
+  self.schedule_credit_poll(ws)
+}
+
+///|
+/// Active credit warning for the current workspace (`billing.ts` `creditWarning` + dismissal check).
+pub fn Core::credit_warning(self : Core) -> Option[comma_protocol::CreditWarning] {
+  let x = self.extra
+  match x.summary {
+    None => None
+    Some(s) =>
+      match comma_protocol::credit_warning_of(s, x.plans) {
+        None => None
+        Some(w) => {
+          if w.exhaustion_scope != "" {
+            return Some(w)
+          }
+          let key = if s.billing_account_id != "" { s.billing_account_id } else { x.workspace }
+          match x.credit_dismissed.get(key) {
+            Some((grants, dismissed_threshold)) if grants == comma_protocol::credit_warning_grant_scope(s) && w.threshold >= dismissed_threshold => None
+            _ => Some(w)
+          }
+        }
+      }
+  }
+}
 
 pub fn Core::extra(self : Core) -> ExtraView {
   let x = self.extra
@@ -350,17 +638,37 @@ pub fn Core::extra(self : Core) -> ExtraView {
     sessions: x.sessions,
     sessions_error: x.sessions_error,
     deletion: x.deletion,
+    deletion_block: x.deletion_block,
     email_step: x.email_step,
+    email_pending_at: x.email_pending_at,
+    name_pending: x.name_pending,
+    name_failures: x.name_failures,
+    avatar_pending: x.avatar_pending,
     summary: x.summary,
     plans: x.plans,
     billing_error: x.billing_error,
+    credit_warning: self.credit_warning(),
     redeemed: x.redeemed,
+    preview: match x.preview { Some((plan, p, _)) => Some((plan, p)); None => None },
+    channel: channel_name(self.info.channel),
+    profile_name: match x.name_pending {
+      Some(n) => n
+      None => match self.profile { Some(p) => p.name.unwrap_or(""); None => "" }
+    },
+    avatar_id: match self.profile { Some(p) => p.avatar_id.unwrap_or(""); None => "" },
+    workspace_name: match self.current_ws() { Some(w) => w.name; None => "" },
+    account_note: self.account_note,
+    accounts: self.other_accounts(),
     models: x.models,
     profiles: x.profiles,
     catalog: x.catalog,
     profiles_read: x.profiles_read,
     models_error: x.models_error,
+    sign_in: x.sign_in,
+    sign_in_provider: x.sign_in_provider,
+    sign_in_error: x.sign_in_error,
     instructions: match x.instructions { Some((c, _)) => Some(c); None => None },
+    instructions_error: x.instructions_error,
     labels: x.labels,
     labels_error: x.labels_error,
     archived: x.archived,
@@ -379,15 +687,66 @@ pub fn Core::extra(self : Core) -> ExtraView {
     voice_preview: x.voice_preview,
     contacts: match (x.grants, x.targets) {
       (None, None) => None
+      // (the grants not read: People says so and offers it again, never a list of the targets alone,
+      // PeopleRoute.tsx:230)
+      (None, _) => if x.people_error is Some(_) { None } else { Some(comma_protocol::contacts_of([], x.targets.unwrap_or([]), x.blocked)) }
       (g, t) => Some(comma_protocol::contacts_of(g.unwrap_or([]), t.unwrap_or([]), x.blocked))
     },
     people_error: x.people_error,
+    targets: x.targets.unwrap_or([]),
+    collabs: x.collabs,
+    joined_grants: match x.grants {
+      Some(gs) => {
+        let out : Array[(String, String, String)] = []
+        for g in gs {
+          if g.active && g.from_invite && g.accepted_at is Some(_) {
+            match g.grantee {
+              Some(p) => {
+                let name = match p.name { Some(n) if n != "" => n; _ => p.email.unwrap_or("") }
+                out.push((g.id, p.id, name))
+              }
+              None => ()
+            }
+          }
+        }
+        Some(out)
+      }
+      None => None
+    },
+    joined_grant_times: match x.grants {
+      Some(gs) => {
+        let out : Array[(String, Double)] = []
+        for g in gs {
+          if g.active && g.from_invite {
+            match g.accepted_at {
+              Some(at) => out.push((g.id, at))
+              None => ()
+            }
+          }
+        }
+        out
+      }
+      None => []
+    },
     condensed: x.condensed,
     condensed_error: x.condensed_error,
     enrollment: x.enrollment,
     enrollment_error: x.enrollment_error,
     incoming_requests: x.incoming_requests,
     incoming_requests_error: x.incoming_requests_error,
+    incoming_requests_more: x.incoming_next != "",
+    incoming_page_gen: x.incoming_page_gen,
+    sent_requests: x.sent_requests,
+    sent_requests_error: x.sent_requests_error,
+    accepted_task: x.accepted_task,
+    accepted_count: x.accepted_count,
+    invite: x.invite,
+    entered: x.entered,
+    invite_preview: x.invite_preview,
+    link_preview: x.link_preview,
+    provider_links: x.provider_links,
+    own_auto: x.own_auto,
+    cft_links: x.cft_links,
     team: match x.summary { Some(s) => s.workspace_kind == Some("team"); None => false },
     busy: x.busy.copy(),
     failed: x.failed,
@@ -407,6 +766,24 @@ fn Core::bump_extra(self : Core) -> Unit {
 // The kept preferences, read at start.
 fn Core::extra_start(self : Core, entries : Array[(String, String)]) -> Unit {
   for e in entries {
+    if e.0 == CREDIT_DISMISSED_KEY {
+      match json::parse(e.1) {
+        Ok(json::Json::Array(rows)) => {
+          for row in rows {
+            match row {
+              json::Json::Array(triple) if triple.length() == 3 =>
+                match (triple[0], triple[1], triple[2]) {
+                  (json::Json::Str(k), json::Json::Str(g), json::Json::Int(t)) =>
+                    self.extra.credit_dismissed.set(k, (g, t.to_int()))
+                  _ => ()
+                }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+    }
     if e.0 == PREFS_KEY {
       // (`[[key, value], …]`)
       match json::parse(e.1) {
@@ -433,12 +810,23 @@ fn Core::extra_start(self : Core, entries : Array[(String, String)]) -> Unit {
 
 // Another account (or none): nothing of the one before is kept; this device's preferences stay.
 fn Core::forget_extra(self : Core) -> Unit {
+  match self.extra.credit_poll_timer {
+    Some(id) => self.cancel_timer(id)
+    None => ()
+  }
   let prefs = self.extra.prefs
+  let dismissed = self.extra.credit_dismissed
   let ver = self.extra.ver
   self.extra = new_extra_state()
   for k in prefs.keys() {
     match prefs.get(k) {
       Some(v) => self.extra.prefs.set(k, v)
+      None => ()
+    }
+  }
+  for k in dismissed.keys() {
+    match dismissed.get(k) {
+      Some(v) => self.extra.credit_dismissed.set(k, v)
       None => ()
     }
   }
@@ -512,6 +900,35 @@ fn Core::extra_settled(self : Core, key : String, failed : Option[String]) -> Un
   self.bump_extra()
 }
 
+// A request as an answer or a later page said it: it takes its row's place in the list (`replace`: an answer is newer
+// than the row; a later page never replaces a row the first page listed), else it is added after them and kept as an
+// extra, so the first page read again does not drop it.
+fn Core::keep_incoming(self : Core, row : comma_protocol::IncomingTaskRequest, replace : Bool) -> Unit {
+  let x = self.extra
+  let rows = x.incoming_requests.unwrap_or([])
+  let next : Array[comma_protocol::IncomingTaskRequest] = []
+  let mut found = false
+  for r in rows {
+    if r.id == row.id {
+      found = true
+      next.push(if replace { row } else { r })
+    } else {
+      next.push(r)
+    }
+  }
+  if !found {
+    next.push(row)
+    x.incoming_extras.push(row)
+  } else if replace {
+    for i, e in x.incoming_extras {
+      if e.id == row.id {
+        x.incoming_extras[i] = row
+      }
+    }
+  }
+  x.incoming_requests = Some(next)
+}
+
 // The workspace the areas are for: the current one (the areas of another start from nothing).
 fn Core::extra_ws(self : Core) -> Option[(String, String)] {
   match self.current_ws() {
@@ -554,6 +971,9 @@ fn Core::on_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
       self.bump_extra()
       return
     }
+    ExtraCmd::AddAccount => return self.add_account()
+    ExtraCmd::SwitchAccount(u) => return self.switch_account(u)
+    ExtraCmd::SignOutAccount(u) => return self.sign_out_account(u)
     _ => ()
   }
   if self.lease().is_none() {
@@ -591,36 +1011,72 @@ fn Core::on_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
       }
     ExtraCmd::RequestEmailCode => {
       self.extra.email_step = 0
+      self.extra.email_code = ""
       self.extra_change("email:code", "POST", comma_protocol::EMAIL_CHANGE_CODE_PATH, Some(comma_protocol::jobj([])), ExtraReq::EmailCode)
     }
-    ExtraCmd::SendNewEmailCode(email, code) => {
+    // (EmailChangeDialog.tsx `current-code`: the code goes with the new address, nothing is asked yet)
+    ExtraCmd::EmailHeldCode(code) =>
+      if self.extra.email_step == 1 {
+        if comma_protocol::six_digits(code) {
+          self.extra.email_code = code
+          self.extra.email_step = 2
+          self.extra.failed = None
+        } else {
+          self.extra.failed = Some(("email:new", "invalid_verification_code"))
+        }
+        self.bump_extra()
+      }
+    ExtraCmd::SendNewEmailCode(email) => {
       let e = email.trim(" ").to_string()
-      if self.extra.email_step != 1 {
+      if self.extra.email_step != 2 {
         ()
-      } else if !comma_protocol::six_digits(code) || e == "" || e.length() > 320 {
-        self.extra.failed = Some(("email:new", if e == "" { "invalid_email" } else { "invalid_code" }))
+      } else if e == "" || e.length() > 320 || e.index_of("@") <= 0 {
+        self.extra.failed = Some(("email:new", "invalid_email"))
         self.bump_extra()
       } else {
-        self.extra_change("email:new", "POST", comma_protocol::EMAIL_CHANGE_NEW_CODE_PATH, Some(comma_protocol::email_new_code_body(e, self.extra.email_challenge, code)), ExtraReq::EmailNewCode)
+        self.extra_change("email:new", "POST", comma_protocol::EMAIL_CHANGE_NEW_CODE_PATH, Some(comma_protocol::email_new_code_body(e, self.extra.email_challenge, self.extra.email_code)), ExtraReq::EmailNewCode)
       }
     }
     ExtraCmd::ConfirmEmail(code) =>
-      if self.extra.email_step != 2 {
+      if self.extra.email_step != 3 {
         ()
       } else if !comma_protocol::six_digits(code) {
-        self.extra.failed = Some(("email:confirm", "invalid_code"))
+        self.extra.failed = Some(("email:confirm", "invalid_verification_code"))
         self.bump_extra()
       } else {
         self.extra_change("email:confirm", "POST", comma_protocol::EMAIL_CHANGE_PATH, Some(comma_protocol::account_deletion_body(self.extra.email_challenge, code)), ExtraReq::EmailConfirm)
       }
+    ExtraCmd::ResetFlow(flow) => {
+      let x = self.extra
+      if flow == "email" {
+        x.email_step = 0
+        x.email_challenge = ""
+        x.email_code = ""
+        x.email_pending_at = ""
+      } else if flow == "deletion" {
+        x.deletion = None
+        x.deletion_block = None
+      }
+      match x.failed {
+        Some((k, _)) => if k.starts_with(if flow == "email" { "email:" } else { "deletion:" }) { x.failed = None }
+        None => ()
+      }
+      self.bump_extra()
+    }
+    // (profile.ts:65 `profile.update`: trimmed, 1 to 64 characters; shown at once, the saved one back if refused)
     ExtraCmd::SaveName(name) => {
-      let n = name.trim(" ").to_string()
-      if n != "" {
-        self.extra_change("profile:name", "PATCH", comma_protocol::PROFILE_PATH, Some(comma_protocol::profile_patch_body(Some(n), None)), ExtraReq::SaveProfile)
+      let n = name.trim(" \t\r\n").to_string()
+      if n != "" && name_chars(n) <= PROFILE_NAME_MAX && !self.extra.busy.contains("profile:name") {
+        self.extra.name_pending = Some(n)
+        self.extra_change("profile:name", "PATCH", comma_protocol::PROFILE_PATH, Some(comma_protocol::profile_patch_body(Some(n), None)), ExtraReq::SaveProfile(None))
+        if !self.extra.busy.contains("profile:name") {
+          self.extra.name_pending = None
+        }
       }
     }
+    ExtraCmd::UploadAvatar(bytes, kind, name) => self.upload_avatar(bytes, kind, name)
     ExtraCmd::SaveProfileLocale(l) =>
-      self.extra_change("profile:locale", "PATCH", comma_protocol::PROFILE_PATH, Some(comma_protocol::profile_patch_body(None, Some(l))), ExtraReq::SaveProfile)
+      self.extra_change("profile:locale", "PATCH", comma_protocol::PROFILE_PATH, Some(comma_protocol::profile_patch_body(None, Some(l))), ExtraReq::SaveProfile(Some(l)))
     _ => self.on_ws_extra_cmd(cmd)
   }
 }
@@ -634,18 +1090,109 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
   let base = self.config.api_base_url
   let env = comma_protocol::ascii_lower(channel_name(self.info.channel))
   match cmd {
-    ExtraCmd::OpenBillingPortal =>
+    ExtraCmd::OpenBillingPortal => {
+      self.extra.redeemed = ""
       self.extra_change("billing:portal", "POST", comma_protocol::billing_portal_path(ws), Some(comma_protocol::billing_portal_body(comma_protocol::billing_return_url(base, env, "portal"), self.random_id("bill"))), ExtraReq::BillingPage("portal"))
-    ExtraCmd::Checkout(plan) =>
+    }
+    ExtraCmd::Checkout(plan) => {
+      self.extra.redeemed = ""
       self.extra_change("billing:checkout:" + plan, "POST", comma_protocol::billing_checkout_path(ws), Some(comma_protocol::billing_checkout_body(plan, comma_protocol::billing_return_url(base, env, "success"), comma_protocol::billing_return_url(base, env, "cancel"), self.random_id("bill"))), ExtraReq::BillingPage("checkout:" + plan))
+    }
+    // (billing.ts:449: a code of 3 characters or more, trimmed; the page's last outcome put away first)
     ExtraCmd::Redeem(code) => {
       let c = code.trim(" ").to_string()
-      if c.length() < 3 {
-        self.extra.failed = Some(("billing:redeem", "invalid_code"))
-        self.bump_extra()
-      } else {
+      if c.length() >= 3 {
+        self.extra.redeemed = ""
         self.extra_change("billing:redeem", "POST", comma_protocol::billing_redeem_path(ws), Some(comma_protocol::billing_redeem_body(c, self.random_id("bill"))), ExtraReq::Redeem(ws))
       }
+    }
+    ExtraCmd::ClearBillingNotice => {
+      let x = self.extra
+      let failed_redeem = match x.failed { Some((k, _)) => k == "billing:redeem"; None => false }
+      if x.redeemed != "" || failed_redeem {
+        x.redeemed = ""
+        if failed_redeem {
+          x.failed = None
+        }
+        self.bump_extra()
+      }
+    }
+    ExtraCmd::DismissCreditWarning => {
+      let x = self.extra
+      match x.summary {
+        Some(s) =>
+          match comma_protocol::credit_warning_of(s, x.plans) {
+            Some(w) if w.exhaustion_scope == "" => {
+              let key = if s.billing_account_id != "" { s.billing_account_id } else { x.workspace }
+              x.credit_dismissed.set(key, (comma_protocol::credit_warning_grant_scope(s), w.threshold))
+              self.save_credit_dismissed()
+              self.bump_extra()
+            }
+            _ => ()
+          }
+        None => ()
+      }
+    }
+    ExtraCmd::WatchCreditWarning(active) => {
+      let x = self.extra
+      if !active {
+        if x.credit_watchers > 0 {
+          x.credit_watchers = x.credit_watchers - 1
+        }
+        if x.credit_watchers == 0 || ws == "" {
+          x.credit_watch_ws = ""
+          match x.credit_poll_timer {
+            Some(id) => {
+              self.cancel_timer(id)
+              x.credit_poll_timer = None
+            }
+            None => ()
+          }
+        }
+      } else {
+        x.credit_watchers = x.credit_watchers + 1
+        if ws == "" {
+          return
+        }
+        let need_fetch = x.credit_watch_ws != ws || x.summary.is_none()
+        x.credit_watch_ws = ws
+        if need_fetch {
+          self.extra_read("summary", comma_protocol::billing_summary_path(ws), ExtraReq::Summary(ws))
+          if x.plans.length() == 0 {
+            self.extra_read("plans", comma_protocol::BILLING_PLANS_PATH, ExtraReq::Plans)
+          }
+        }
+        if x.credit_poll_timer.is_none() || need_fetch {
+          self.schedule_credit_poll(ws)
+        }
+      }
+    }
+    ExtraCmd::RefreshBilling => {
+      self.extra_read("summary", comma_protocol::billing_summary_path(ws), ExtraReq::Summary(ws))
+      if self.extra.plans.length() == 0 {
+        self.extra_read("plans", comma_protocol::BILLING_PLANS_PATH, ExtraReq::Plans)
+      }
+      self.bump_extra()
+    }
+    ExtraCmd::PreviewChange(plan) => {
+      self.extra.redeemed = ""
+      self.extra_change("billing:preview:" + plan, "POST", comma_protocol::billing_preview_path(ws), Some(comma_protocol::billing_preview_body(plan, self.random_id("bill"))), ExtraReq::Preview(ws, plan))
+    }
+    ExtraCmd::DropPreview =>
+      if self.extra.preview is Some(_) && !busy_with(self.extra.busy, "billing:change:") {
+        self.extra.preview = None
+        self.bump_extra()
+      }
+    // (billing.ts:410: under the quote's price and proration date, with the request id the quote was asked with)
+    ExtraCmd::ConfirmChange =>
+      match self.extra.preview {
+        Some((plan, p, request)) =>
+          self.extra_change("billing:change:" + plan, "POST", comma_protocol::billing_change_path(ws), Some(comma_protocol::billing_change_body(plan, p, comma_protocol::billing_return_url(base, env, "subscription"), request)), ExtraReq::Change(ws, plan))
+        None => ()
+      }
+    ExtraCmd::CancelRenewal => {
+      self.extra.redeemed = ""
+      self.extra_change("billing:cancel", "POST", comma_protocol::billing_cancel_path(ws), Some(comma_protocol::billing_cancel_body(self.random_id("bill"))), ExtraReq::Cancel(ws))
     }
     ExtraCmd::CreateLabel(name, color, description) => {
       let n = name.trim(" ").to_string()
@@ -665,6 +1212,8 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
       }
       self.extra_change("label:policy", "PATCH", comma_protocol::label_policy_path(group), Some(comma_protocol::label_policy_body(auto)), ExtraReq::LabelChange(group, "label:policy"))
     }
+    ExtraCmd::ResolveLabelProposal(id, approve) =>
+      self.extra_change("proposal:" + id, "POST", comma_protocol::label_proposal_resolve_path(group, id), Some(comma_protocol::label_proposal_resolve_body(approve)), ExtraReq::LabelChange(group, "proposal:" + id))
     ExtraCmd::Unarchive(id) =>
       match self.extra.archived {
         Some(rows) => {
@@ -811,11 +1360,7 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
         self.bump_extra()
       }
     ExtraCmd::DeleteVoiceKey(key) => {
-      match self.extra.voice_keys {
-        Some(ks) => self.extra.voice_keys = Some(keep(ks, fn(k : comma_protocol::VoiceKey) { k.key_id != key }))
-        None => ()
-      }
-      self.extra_change("voicekey:" + key, "DELETE", comma_protocol::voice_key_path(ws, key), None, ExtraReq::VoiceChange(ws, "voicekey:" + key))
+      self.extra_change("voicekey:" + key, "DELETE", comma_protocol::voice_key_path(ws, key), None, ExtraReq::VoiceKeyDeleted(ws, key))
     }
     ExtraCmd::SetModel(which, model, profile, effort, paid) => {
       let some = fn(v : String) { if v == "" { None } else { Some(v) } }
@@ -875,6 +1420,46 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
         Some(_) => self.extra_read("profiles", comma_protocol::model_profiles_page_path(ws), ExtraReq::Profiles(ws))
         None => ()
       }
+    ExtraCmd::SignInBegin(provider, account_id, version) => {
+      let prov = provider.trim(" ").to_string()
+      if prov != "" {
+        self.stop_sign_in_poll()
+        self.extra.sign_in_gen = self.extra.sign_in_gen + 1
+        self.extra.sign_in = None
+        self.extra.sign_in_provider = prov
+        self.extra.sign_in_error = ""
+        let acc = account_id.trim(" ").to_string()
+        let ver = if version.trim(" ").to_string() != "" {
+          version.trim(" ").to_string()
+        } else if acc != "" {
+          match self.extra_profile(acc) {
+            Some(p) => p.version
+            None => ""
+          }
+        } else {
+          ""
+        }
+        let mode = if comma_protocol::is_device_sign_in(prov) { "device" } else { "" }
+        self.extra_change("model:signin", "POST", comma_protocol::model_profiles_oauth_path(ws), Some(comma_protocol::subscription_sign_in_begin_body(prov, mode, acc, ver)), ExtraReq::SignInBegin(ws, prov))
+      }
+    }
+    ExtraCmd::SignInComplete(attempt_id, code) => {
+      let c = code.trim(" \t\r\n").to_string()
+      if attempt_id != "" && c != "" {
+        self.extra.sign_in_error = ""
+        self.extra_change("model:signin", "POST", comma_protocol::model_profiles_oauth_attempt_path(ws, attempt_id), Some(comma_protocol::subscription_sign_in_complete_body(c)), ExtraReq::SignInComplete(ws, attempt_id))
+      }
+    }
+    ExtraCmd::SignInClear => {
+      self.stop_sign_in_poll()
+      self.extra.sign_in_gen = self.extra.sign_in_gen + 1
+      if self.extra.sign_in.is_some() || self.extra.sign_in_provider != "" || self.extra.sign_in_error != "" {
+        self.extra.sign_in = None
+        self.extra.sign_in_provider = ""
+        self.extra.sign_in_error = ""
+        self.bump_extra()
+      }
+    }
     ExtraCmd::SaveInstructions(text) => {
       let hash = match self.extra.instructions { Some((_, h)) => h; None => None }
       self.extra_change("instructions", "PUT", comma_protocol::router_instructions_path(group), Some(comma_protocol::instructions_body(text, hash)), ExtraReq::SaveInstructions(group))
@@ -942,6 +1527,93 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
     ExtraCmd::DeclineTaskRequest(req_id, reason) =>
       if req_id != "" {
         self.extra_change("task_request:" + req_id, "POST", comma_protocol::incoming_task_request_decline_path(ws, req_id), Some(comma_protocol::decline_task_request_body(reason)), ExtraReq::TaskRequestAction(ws, "task_request:" + req_id))
+      }
+    ExtraCmd::AcceptTaskRequestOn(req_id, place) =>
+      if req_id != "" {
+        // (`personalBilling`, workspace-capabilities.ts: a workspace that is not a team's bills the person)
+        let body = comma_protocol::accept_task_request_body_on(place, self.workspace_kind(ws) != "team")
+        self.extra_change("task_request:" + req_id, "POST", comma_protocol::incoming_task_request_accept_path(ws, req_id), Some(body), ExtraReq::TaskRequestAccepted(ws, "task_request:" + req_id, req_id))
+      }
+    ExtraCmd::MoreTaskRequests => {
+      let cursor = self.extra.incoming_next
+      if cursor != "" {
+        self.extra_change("task_requests_more", "GET", comma_protocol::incoming_task_requests_path(ws, Some(cursor)), None, ExtraReq::MoreIncomingRequests(ws, cursor))
+      }
+    }
+    ExtraCmd::ReplyCftRequest(req_id, action) =>
+      if req_id != "" {
+        self.extra_change("cft_reply:" + req_id, "POST", comma_protocol::cft_reply_path(ws, req_id, comma_protocol::cft_reply_endpoint(action)), Some(comma_protocol::cft_reply_body(action)), ExtraReq::TaskRequestAnswered(ws, "cft_reply:" + req_id, req_id))
+      }
+    ExtraCmd::WithdrawSentRequest(req_id) =>
+      if req_id != "" {
+        self.extra_change("sent_request:" + req_id, "POST", comma_protocol::sent_task_request_withdraw_path(req_id, ws), Some(comma_protocol::jobj([])), ExtraReq::SentRequestChange(ws, "sent_request:" + req_id))
+      }
+    ExtraCmd::HideSentRequest(req_id) =>
+      if req_id != "" {
+        self.extra_change("sent_request:" + req_id, "DELETE", comma_protocol::sent_task_request_path(req_id, ws), None, ExtraReq::SentRequestChange(ws, "sent_request:" + req_id))
+      }
+    ExtraCmd::CreateInvite =>
+      self.extra_change("invite:create", "POST", comma_protocol::task_request_grants_path(ws), Some(comma_protocol::create_invite_body()), ExtraReq::InviteCreated(ws))
+    ExtraCmd::EnterInvite(text) => {
+      let x = self.extra
+      x.invite_preview = None
+      x.link_preview = None
+      x.failed = None
+      // (useTaskRequestsCategory.tsx `enter`: an invite link previews its inviter; a chat account link its account)
+      match comma_protocol::task_request_invite_token(text) {
+        Some(t) => {
+          x.entered = Some(("invite", t, false))
+          let _ = self.extra_request("GET", comma_protocol::task_request_invite_path(t, ws), None, ExtraReq::InvitePreview(t))
+        }
+        None =>
+          match comma_protocol::provider_link_token(text) {
+            Some(t) => {
+              x.entered = Some(("link", t, false))
+              let _ = self.extra_request("GET", comma_protocol::provider_link_request_path(t), None, ExtraReq::LinkPreview(t))
+            }
+            None => {
+              x.entered = None
+              x.failed = Some(("invite:enter", "invalid_link"))
+            }
+          }
+      }
+      self.bump_extra()
+    }
+    ExtraCmd::AcceptEntered =>
+      match self.extra.entered {
+        Some(("invite", t, false)) =>
+          // (an own invite is never accepted: the preview says it is the person's)
+          match self.extra.invite_preview {
+            Some(p) =>
+              if !p.own {
+                self.extra_change("invite:accept", "POST", comma_protocol::task_request_invite_accept_path(t), Some(comma_protocol::invite_accept_body(ws)), ExtraReq::InviteAccepted(ws, t))
+              }
+            None => ()
+          }
+        Some(("link", t, false)) =>
+          self.extra_change("invite:accept", "POST", comma_protocol::provider_link_accept_path(t), Some(comma_protocol::jobj([])), ExtraReq::LinkAccepted(t))
+        _ => ()
+      }
+    ExtraCmd::ClearInvite => {
+      self.extra.invite = None
+      self.extra.entered = None
+      self.extra.invite_preview = None
+      self.extra.link_preview = None
+      self.bump_extra()
+    }
+    ExtraCmd::Unlink(id) =>
+      if id != "" {
+        self.extra_change("link:" + id, "DELETE", comma_protocol::provider_link_path(id), None, ExtraReq::LinkRemoved(id))
+      }
+    ExtraCmd::SetOwnAuto(auto) => {
+      // (shown at once; a refusal goes back to what was saved)
+      let before = self.extra.own_auto.unwrap_or(false)
+      self.extra.own_auto = Some(auto)
+      self.extra_change("own", "PATCH", comma_protocol::task_request_own_path(ws), Some(comma_protocol::request_mode_body(auto)), ExtraReq::OwnChange(ws, before))
+    }
+    ExtraCmd::UnlinkCft(org) =>
+      if org != "" {
+        self.extra_change("cft:" + org, "DELETE", comma_protocol::cft_personal_link_path(org), None, ExtraReq::CftUnlinked(org))
       }
     _ => ()
   }
@@ -1035,6 +1707,8 @@ fn Core::open_extra(self : Core, area : String) -> Unit {
     self.extra_read("catalog", comma_protocol::MODEL_CATALOG_PATH, ExtraReq::Catalog(ws))
   } else if area == "general" {
     self.extra_read("models", comma_protocol::agent_models_path(ws), ExtraReq::AgentModels(ws))
+    // (read again; a refusal before is said again only if it is refused again)
+    self.extra.instructions_error = false
     self.extra_read("instructions", comma_protocol::router_instructions_path(group), ExtraReq::Instructions(group))
   } else if area == "labels" {
     self.extra_read("labels", comma_protocol::labels_path(group), ExtraReq::Labels(group))
@@ -1051,13 +1725,28 @@ fn Core::open_extra(self : Core, area : String) -> Unit {
     self.extra_read("condensed", comma_protocol::condensed_workspace_path(group), ExtraReq::Condensed(group))
   } else if area == "incoming_requests" {
     self.extra_read("incoming_requests", comma_protocol::incoming_task_requests_path(ws, None), ExtraReq::IncomingRequests(ws))
+    self.extra_read("sent_requests", comma_protocol::sent_task_requests_path(ws), ExtraReq::SentRequests(ws))
+    self.extra_read("collabs", comma_protocol::collaborations_of_path(ws), ExtraReq::Collabs(ws))
+    self.extra_read("grants", comma_protocol::task_request_grants_path(ws), ExtraReq::Grants(ws))
   } else if area == "task_requests" {
     self.extra_read("incoming_requests", comma_protocol::incoming_task_requests_path(ws, None), ExtraReq::IncomingRequests(ws))
     self.extra_read("grants", comma_protocol::task_request_grants_path(ws), ExtraReq::Grants(ws))
     self.extra_read("targets", comma_protocol::task_request_targets_path(ws), ExtraReq::Targets(ws))
+    // (task-requests.ts `read`: the sent requests, the linked chat accounts and the own-request mode with them; the
+    // Comma for Teams links are the account's)
+    self.extra_read("sent_requests", comma_protocol::sent_task_requests_path(ws), ExtraReq::SentRequests(ws))
+    self.extra_read("provider_links", comma_protocol::PROVIDER_LINKS_PATH, ExtraReq::ProviderLinks)
+    self.extra_read("own", comma_protocol::task_request_own_path(ws), ExtraReq::Own(ws))
+    self.extra_read("cft_links", comma_protocol::CFT_PERSONAL_LINKS_PATH, ExtraReq::CftLinks)
   } else if area == "people" {
+    // (read again; a failure before is said again only if this read fails too: Retry, PeopleRoute.tsx:242)
+    self.extra.people_error = None
     self.extra_read("grants", comma_protocol::task_request_grants_path(ws), ExtraReq::Grants(ws))
     self.extra_read("targets", comma_protocol::task_request_targets_path(ws), ExtraReq::Targets(ws))
+    // (a person's Tasks: the requests either side sent and the Tasks together others host, PersonTasks.tsx:103)
+    self.extra_read("incoming_requests", comma_protocol::incoming_task_requests_path(ws, None), ExtraReq::IncomingRequests(ws))
+    self.extra_read("sent_requests", comma_protocol::sent_task_requests_path(ws), ExtraReq::SentRequests(ws))
+    self.extra_read("collabs", comma_protocol::collaborations_of_path(ws), ExtraReq::Collabs(ws))
     // (the workspace's kind is the billing summary's: a Team workspace's blocked people are read with it)
     self.extra_read("summary", comma_protocol::billing_summary_path(ws), ExtraReq::Summary(ws))
   }
@@ -1138,9 +1827,24 @@ fn then[T](r : Result[json::Json, String], f : (json::Json, String) -> Result[T,
 fn Core::on_extra_http(self : Core, gen : Int, req : ExtraReq, r : HttpResult, timed_out : Bool) -> Unit {
   let done = fn(v : Result[json::Json, String]) { self.on_extra_answer(req, v) }
   self.on_product(gen, r, timed_out, fn(v : json::Json) { done(Ok(v)) }, fn(e : comma_protocol::ApiError) {
-    // (a 404 of a share or a session already gone is what was asked)
+    // (what a refusal's body says besides its code: the organizations the account alone owns
+    // (account-deletion.ts:23), when an address waiting to be deleted frees (EmailChangeDialog.tsx:58))
+    let body = match r {
+      HttpResult::Answered(_, _, b) => comma_protocol::parse_body(b)
+      HttpResult::Failed(_) => None
+    }
+    match (req, e.code) {
+      (ExtraReq::DeletionCode, "sole_owner_must_transfer") => self.extra.deletion_block = Some(("sole_owner", comma_protocol::deletion_orgs(body)))
+      (ExtraReq::DeletionCode, "subscription_active") => self.extra.deletion_block = Some(("subscription", []))
+      (ExtraReq::EmailNewCode, "email_pending_deletion") =>
+        self.extra.email_pending_at = match body { Some(b) => b.get_str("deletion_scheduled_at").unwrap_or(""); None => "" }
+      _ => ()
+    }
+    // (a 404 of a share or a session already gone is what was asked; 422 on profile key writes reports key_rejected)
     match (req, e.status) {
       (ExtraReq::RevokeSession(_), Some(404)) => done(Ok(json::Json::Null))
+      (ExtraReq::ModelChange(_, "model:profile"), Some(422)) | (ExtraReq::ProfileSaved(_, _), Some(422)) =>
+        done(Err(if e.code == "" || e.code == "http_422" || e.code == "unprocessable_entity" { if e.message != "" { e.message } else { "key_rejected" } } else { e.code }))
       _ => done(Err(e.code))
     }
   })
@@ -1213,6 +1917,7 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
           match decode_or(v, comma_protocol::decode_challenge) {
             Ok(c) => {
               x.deletion = Some(c)
+              x.deletion_block = None
               self.extra_settled("deletion:code", None)
             }
             Err(e) => self.extra_settled("deletion:code", Some(e))
@@ -1232,15 +1937,30 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
       match then(r, comma_protocol::decode_challenge) {
         Ok(c) => {
           x.email_challenge = c
-          x.email_step = if req == ExtraReq::EmailCode { 1 } else { 2 }
+          x.email_step = if req == ExtraReq::EmailCode { 1 } else { 3 }
           self.extra_settled(if x.email_step == 1 { "email:code" } else { "email:new" }, None)
         }
-        Err(e) => self.extra_settled(if req == ExtraReq::EmailCode { "email:code" } else { "email:new" }, Some(e))
+        Err(e) => {
+          if req == ExtraReq::EmailNewCode {
+            // (EmailChangeDialog.tsx:170: a wrong code goes back to it, the same challenge; a taken address or one
+            // waiting to be deleted back to the start; anything else stays where it is)
+            if e == "invalid_verification_code" {
+              x.email_step = 1
+              x.email_code = ""
+            } else if e == "email_taken" || e == "email_pending_deletion" {
+              x.email_step = 0
+              x.email_challenge = ""
+              x.email_code = ""
+            }
+          }
+          self.extra_settled(if req == ExtraReq::EmailCode { "email:code" } else { "email:new" }, Some(e))
+        }
       }
     ExtraReq::EmailConfirm =>
       match then(r, comma_protocol::decode_email_changed) {
         Ok(_) => {
-          x.email_step = 3
+          x.email_step = 4
+          x.email_code = ""
           x.email_challenge = ""
           self.extra_settled("email:confirm", None)
           // (the session is checked again: the profile shows the new address)
@@ -1248,11 +1968,23 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         }
         Err(e) => self.extra_settled("email:confirm", Some(e))
       }
-    ExtraReq::SaveProfile => {
-      let key = if x.busy.contains("profile:name") { "profile:name" } else { "profile:locale" }
+    ExtraReq::SaveProfile(lang) => {
+      let key = if lang is Some(_) { "profile:locale" } else { "profile:name" }
+      if lang is None {
+        x.name_pending = None
+        if r is Err(_) {
+          x.name_failures = x.name_failures + 1
+        }
+      }
       match r {
         Ok(v) => {
           self.on_profile(v)
+          // (the language is the account's: this device switches once the account has it, AppSettingsRoute.tsx
+          // `saveLocale`)
+          match lang {
+            Some(l) => self.update_settings(Settings::{ ..self.settings, locale: if l == "zh-CN" { LocalePref::Zh } else { LocalePref::En } })
+            None => ()
+          }
           self.extra_settled(key, None)
         }
         Err(e) => self.extra_settled(key, Some(e))
@@ -1301,6 +2033,48 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         }
         Err(e) => self.extra_settled("billing:redeem", Some(e))
       }
+    ExtraReq::Preview(ws, plan) => {
+      let key = "billing:preview:" + plan
+      match then(r, comma_protocol::decode_billing_preview) {
+        Ok(p) => {
+          if ws == x.workspace {
+            x.preview = Some((plan, p, self.random_id("bill")))
+          }
+          self.extra_settled(key, None)
+        }
+        Err(e) => self.extra_settled(key, Some(e))
+      }
+    }
+    ExtraReq::Change(ws, plan) => {
+      let key = "billing:change:" + plan
+      match then(r, comma_protocol::decode_billing_change) {
+        Ok((_, url)) => {
+          let upgrade = match x.preview { Some((_, p, _)) => p.effect == "upgrade"; None => false }
+          if upgrade && url == "" {
+            // (an upgrade is paid on Stripe's page: none to open is a failed change, useUsageBillingCategory.tsx:257)
+            self.extra_settled(key, Some("subscription_payment_failed"))
+          } else {
+            x.preview = None
+            if url != "" {
+              x.pages = x.pages + 1
+              x.page = Some((x.pages, url))
+            }
+            self.extra_settled(key, None)
+          }
+          self.reread_billing(ws)
+        }
+        Err(e) => self.extra_settled(key, Some(e))
+      }
+    }
+    ExtraReq::Cancel(ws) =>
+      match r {
+        Ok(_) => {
+          self.extra_settled("billing:cancel", None)
+          self.reread_billing(ws)
+        }
+        Err(e) => self.extra_settled("billing:cancel", Some(e))
+      }
+    ExtraReq::Avatar(turn) => self.on_avatar(turn, r)
     ExtraReq::Labels(group) => {
       self.extra_done("labels")
       if group != x.group {
@@ -1489,6 +2263,19 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         self.extra_read("voice_keys", comma_protocol::voice_keys_path(ws), ExtraReq::VoiceKeys(ws))
       }
     }
+    ExtraReq::VoiceKeyDeleted(ws, kid) => {
+      let err = err_of(r)
+      if err.is_none() && ws == x.workspace {
+        match x.voice_keys {
+          Some(ks) => x.voice_keys = Some(keep(ks, fn(k : comma_protocol::VoiceKey) { k.key_id != kid }))
+          None => ()
+        }
+      }
+      self.extra_settled("voicekey:" + kid, err)
+      if ws == x.workspace {
+        self.extra_read("voice_keys", comma_protocol::voice_keys_path(ws), ExtraReq::VoiceKeys(ws))
+      }
+    }
     ExtraReq::VoiceVerifyStart(ws, e164, gen) => {
       match r {
         Ok(_) => if ws == x.workspace && gen == x.voice_verify_gen { x.voice_verify_sent = e164 }
@@ -1581,6 +2368,106 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
       }
       self.extra_settled("account:" + id, match answer { Err(e) => Some(e); Ok(_) => None })
     }
+    ExtraReq::SignInBegin(ws, provider) => {
+      match then(r, comma_protocol::decode_subscription_sign_in) {
+        Ok(attempt) => {
+          if ws == x.workspace {
+            x.sign_in = Some(attempt)
+            x.sign_in_provider = provider
+            x.sign_in_error = ""
+            if attempt.mode == "device" {
+              self.schedule_sign_in_poll(attempt.id, attempt.interval)
+            } else if attempt.url != "" {
+              x.pages = x.pages + 1
+              x.page = Some((x.pages, attempt.url))
+            }
+          }
+          self.extra_settled("model:signin", None)
+        }
+        Err(e) => {
+          if ws == x.workspace {
+            self.stop_sign_in_poll()
+            x.sign_in = None
+            x.sign_in_error = e
+          }
+          self.extra_settled("model:signin", Some(e))
+        }
+      }
+    }
+    ExtraReq::SignInPoll(ws, attempt_id, gen) => {
+      if ws != x.workspace || gen != x.sign_in_gen {
+        return
+      }
+      match then(r, comma_protocol::decode_subscription_sign_in_poll) {
+        Ok(comma_protocol::SubscriptionSignInPoll::PollDone(p)) => {
+          self.stop_sign_in_poll()
+          let mut found = false
+          let kept : Array[comma_protocol::ModelProfile] = []
+          for old in x.profiles {
+            if old.id == p.id {
+              kept.push(p)
+              found = true
+            } else {
+              kept.push(old)
+            }
+          }
+          if !found {
+            kept.push(p)
+          }
+          x.profiles = kept
+          x.sign_in = None
+          x.sign_in_provider = ""
+          x.sign_in_error = ""
+          self.extra_read("profiles", comma_protocol::model_profiles_page_path(ws), ExtraReq::Profiles(ws))
+        }
+        Ok(comma_protocol::SubscriptionSignInPoll::PollPending(interval)) => {
+          self.schedule_sign_in_poll(attempt_id, interval)
+        }
+        Err(e) => {
+          self.stop_sign_in_poll()
+          x.sign_in = None
+          x.sign_in_error = e
+        }
+      }
+    }
+    ExtraReq::SignInComplete(ws, _attempt_id) => {
+      match then(r, comma_protocol::decode_model_profile) {
+        Ok(p) => {
+          if ws == x.workspace {
+            self.stop_sign_in_poll()
+            let mut found = false
+            let kept : Array[comma_protocol::ModelProfile] = []
+            for old in x.profiles {
+              if old.id == p.id {
+                kept.push(p)
+                found = true
+              } else {
+                kept.push(old)
+              }
+            }
+            if !found {
+              kept.push(p)
+            }
+            x.profiles = kept
+            x.sign_in = None
+            x.sign_in_provider = ""
+            x.sign_in_error = ""
+            self.extra_read("profiles", comma_protocol::model_profiles_page_path(ws), ExtraReq::Profiles(ws))
+          }
+          self.extra_settled("model:signin", None)
+        }
+        Err(e) => {
+          if ws == x.workspace {
+            if e == "authorization_expired" {
+              self.stop_sign_in_poll()
+              x.sign_in = None
+            }
+            x.sign_in_error = e
+          }
+          self.extra_settled("model:signin", Some(e))
+        }
+      }
+    }
     ExtraReq::ModelChange(ws, key) => {
       if key == "model:profile" {
         match then(r, comma_protocol::decode_model_profile) {
@@ -1609,8 +2496,11 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         return
       }
       match then(r, comma_protocol::decode_instructions) {
-        Ok(i) => x.instructions = Some(i)
-        Err(_) => ()
+        Ok(i) => {
+          x.instructions = Some(i)
+          x.instructions_error = false
+        }
+        Err(_) => x.instructions_error = true
       }
     }
     ExtraReq::SaveInstructions(group) =>
@@ -1667,18 +2557,116 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
       if ws != x.workspace {
         return
       }
-      match then(r, comma_protocol::decode_incoming_task_requests) {
-        Ok(rows) => {
+      match then(r, comma_protocol::decode_incoming_task_page) {
+        Ok((rows, next)) => {
+          // (the first page read again: the rows only later pages or answers brought stay after it, those it now lists
+          // are its own, task-requests.ts `shownReceived`)
+          let extras : Array[comma_protocol::IncomingTaskRequest] = []
+          for e in x.incoming_extras {
+            let mut listed = false
+            for row in rows {
+              if row.id == e.id {
+                listed = true
+              }
+            }
+            if !listed {
+              extras.push(e)
+              rows.push(e)
+            }
+          }
+          x.incoming_extras = extras
           x.incoming_requests = Some(rows)
+          x.incoming_next = next
           x.incoming_requests_error = false
         }
         Err(_) => x.incoming_requests_error = true
+      }
+    }
+    ExtraReq::MoreIncomingRequests(ws, cursor) => {
+      // (a page asked with a cursor the list no longer has is another list's: dropped, task-requests.ts `#updateIncoming`)
+      let stale = ws != x.workspace || cursor != x.incoming_next
+      match then(r, comma_protocol::decode_incoming_task_page) {
+        Ok((rows, next)) => {
+          self.extra_settled("task_requests_more", None)
+          if !stale {
+            for row in rows {
+              self.keep_incoming(row, false)
+            }
+            if rows.length() > 0 {
+              x.incoming_page_gen = x.incoming_page_gen + 1
+            }
+            x.incoming_next = next
+          }
+        }
+        Err(e) => self.extra_settled("task_requests_more", Some(e))
+      }
+    }
+    ExtraReq::SentRequests(ws) => {
+      self.extra_done("sent_requests")
+      if ws != x.workspace {
+        return
+      }
+      match then(r, comma_protocol::decode_sent_task_requests) {
+        Ok(rows) => {
+          x.sent_requests = Some(rows)
+          x.sent_requests_error = false
+        }
+        Err(_) => x.sent_requests_error = true
+      }
+    }
+    ExtraReq::TaskRequestAccepted(ws, key, req_id) => {
+      self.extra_settled(key, err_of(r))
+      if ws != x.workspace {
+        return
+      }
+      match then(r, fn(v : json::Json, path : String) { comma_protocol::decode_incoming_task_request(v, path) }) {
+        Ok(row) => {
+          self.keep_incoming(row, true)
+          // (the Task it became: opened once by whoever shows the request, and listed by the Tasks' own stream)
+          match (row.task_id, row.task_group_id) {
+            (Some(task), Some(group)) => {
+              x.accepted_task = Some((req_id, group, task))
+              x.accepted_count = x.accepted_count + 1
+            }
+            _ => ()
+          }
+        }
+        Err(_) => ()
+      }
+      self.extra_read("incoming_requests", comma_protocol::incoming_task_requests_path(ws, None), ExtraReq::IncomingRequests(ws))
+    }
+    ExtraReq::TaskRequestAnswered(ws, key, _req_id) => {
+      self.extra_settled(key, err_of(r))
+      if ws != x.workspace {
+        return
+      }
+      match then(r, fn(v : json::Json, path : String) { comma_protocol::decode_incoming_task_request(v, path) }) {
+        Ok(row) => self.keep_incoming(row, true)
+        // (a refusal: the request is read again as the server has it, task-requests.ts `tapError`)
+        Err(_) => self.extra_read("incoming_requests", comma_protocol::incoming_task_requests_path(ws, None), ExtraReq::IncomingRequests(ws))
+      }
+    }
+    ExtraReq::SentRequestChange(ws, key) => {
+      self.extra_settled(key, err_of(r))
+      if ws == x.workspace {
+        self.extra_read("sent_requests", comma_protocol::sent_task_requests_path(ws), ExtraReq::SentRequests(ws))
       }
     }
     ExtraReq::TaskRequestAction(ws, key) => {
       self.extra_settled(key, err_of(r))
       if ws == x.workspace {
         self.extra_read("incoming_requests", comma_protocol::incoming_task_requests_path(ws, None), ExtraReq::IncomingRequests(ws))
+      }
+    }
+    ExtraReq::Collabs(ws) => {
+      self.extra_done("collabs")
+      if ws != x.workspace {
+        return
+      }
+      match then(r, comma_protocol::decode_person_collabs) {
+        Ok(rows) => x.collabs = Some(rows)
+        // (a failed read keeps the last list, task-requests.ts `value`)
+        Err(_) => ()
       }
     }
     ExtraReq::PeopleChange(ws, key) => {
@@ -1691,6 +2679,106 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
           self.extra_read("blocks", comma_protocol::task_request_blocks_path(ws), ExtraReq::Blocks(ws))
         }
       }
+    }
+    ExtraReq::InviteCreated(ws) => {
+      match then(r, comma_protocol::decode_created_invite) {
+        Ok(i) => if ws == x.workspace { x.invite = Some(i) }
+        Err(_) => ()
+      }
+      self.extra_settled("invite:create", err_of(r))
+      if ws == x.workspace {
+        self.extra_read("grants", comma_protocol::task_request_grants_path(ws), ExtraReq::Grants(ws))
+      }
+    }
+    ExtraReq::InvitePreview(t) =>
+      match x.entered {
+        Some((_, now, _)) =>
+          if now == t {
+            match then(r, comma_protocol::decode_invite_preview) {
+              Ok(p) => x.invite_preview = Some(p)
+              Err(e) => x.failed = Some(("invite:enter", e))
+            }
+          }
+        None => ()
+      }
+    ExtraReq::LinkPreview(t) =>
+      match x.entered {
+        Some((_, now, _)) =>
+          if now == t {
+            match then(r, comma_protocol::decode_link_preview) {
+              Ok(p) => x.link_preview = Some(p)
+              Err(e) => x.failed = Some(("invite:enter", e))
+            }
+          }
+        None => ()
+      }
+    ExtraReq::InviteAccepted(ws, t) => {
+      let failed = err_of(r)
+      match (failed, x.entered) {
+        (None, Some((k, now, _))) => if now == t { x.entered = Some((k, t, true)) }
+        _ => ()
+      }
+      self.extra_settled("invite:accept", failed)
+      if ws == x.workspace {
+        self.extra_read("targets", comma_protocol::task_request_targets_path(ws), ExtraReq::Targets(ws))
+        self.extra_read("grants", comma_protocol::task_request_grants_path(ws), ExtraReq::Grants(ws))
+      }
+    }
+    ExtraReq::LinkAccepted(t) => {
+      let failed = err_of(r)
+      match (failed, x.entered) {
+        (None, Some((k, now, _))) => if now == t { x.entered = Some((k, t, true)) }
+        _ => ()
+      }
+      self.extra_settled("invite:accept", failed)
+      self.extra_read("provider_links", comma_protocol::PROVIDER_LINKS_PATH, ExtraReq::ProviderLinks)
+    }
+    ExtraReq::ProviderLinks => {
+      self.extra_done("provider_links")
+      match then(r, comma_protocol::decode_provider_links) {
+        Ok(rows) => x.provider_links = Some(rows)
+        Err(_) => ()
+      }
+    }
+    ExtraReq::LinkRemoved(id) => {
+      self.extra_settled("link:" + id, err_of(r))
+      self.extra_read("provider_links", comma_protocol::PROVIDER_LINKS_PATH, ExtraReq::ProviderLinks)
+    }
+    ExtraReq::Own(ws) => {
+      self.extra_done("own")
+      if ws == x.workspace && !x.busy.contains("own") {
+        match then(r, comma_protocol::decode_own_mode) {
+          Ok(auto) => x.own_auto = Some(auto)
+          Err(_) => ()
+        }
+      }
+    }
+    ExtraReq::OwnChange(ws, before) =>
+      match then(r, comma_protocol::decode_own_mode) {
+        Ok(auto) => {
+          self.extra_settled("own", None)
+          if ws == x.workspace {
+            x.own_auto = Some(auto)
+          }
+        }
+        Err(e) => {
+          self.extra_settled("own", Some(e))
+          // (the switch goes back: useTaskRequestsCategory.tsx `setOwnMode` on failure)
+          if ws == x.workspace {
+            x.own_auto = Some(before)
+          }
+        }
+      }
+    ExtraReq::CftLinks => {
+      self.extra_done("cft_links")
+      match then(r, comma_protocol::decode_cft_personal_links) {
+        Ok(rows) => x.cft_links = Some(rows)
+        Err(_) => ()
+      }
+    }
+    ExtraReq::CftUnlinked(org) => {
+      self.extra_settled("cft:" + org, err_of(r))
+      self.extra_read("cft_links", comma_protocol::CFT_PERSONAL_LINKS_PATH, ExtraReq::CftLinks)
     }
     ExtraReq::Condensed(group) => {
       self.extra_done("condensed")
@@ -1734,4 +2822,159 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
       }
   }
   self.bump_extra()
+}
+
+// --- Profile's name and avatar, billing's rereads -------------------------------------------------------------------
+
+// The longest name (profile.ts:70, the server's `@max_name_length`).
+pub let PROFILE_NAME_MAX : Int = 64
+
+///|
+/// A name's length in characters (Unicode scalars), as the server counts it.
+pub fn name_chars(s : String) -> Int {
+  let mut n = 0
+  for i in 0..<s.length() {
+    if (s.code_unit_at(i) & 0xC0) != 0x80 {
+      n += 1
+    }
+  }
+  n
+}
+
+fn busy_with(busy : Array[String], prefix : String) -> Bool {
+  for k in busy {
+    if k.starts_with(prefix) {
+      return true
+    }
+  }
+  false
+}
+
+// A change or a cancellation went through: the balance and the plans read again (billing.ts:888 `#reread`).
+fn Core::reread_billing(self : Core, ws : String) -> Unit {
+  if ws != self.extra.workspace {
+    return
+  }
+  self.extra_read("summary", comma_protocol::billing_summary_path(ws), ExtraReq::Summary(ws))
+  self.extra_read("plans", comma_protocol::BILLING_PLANS_PATH, ExtraReq::Plans)
+}
+
+// The `multipart/form-data` body of the avatar: one part named `avatar` of its type (profile.ts:110), its file name's
+// quotes and line breaks made `_`.
+fn avatar_multipart(boundary : String, name : String, kind : String, data : Bytes) -> Bytes {
+  let clean = StringBuilder()
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    if c == 0x22 || c == 0x0D || c == 0x0A {
+      clean.write_string("_")
+    } else {
+      clean.write_string(name.slice(i, i + 1))
+    }
+  }
+  let head = ("--" + boundary + "\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"" + clean.to_string() + "\"\r\nContent-Type: " + kind + "\r\n\r\n").to_bytes()
+  let tail = ("\r\n--" + boundary + "--\r\n").to_bytes()
+  let out = Bytes::new(head.length() + data.length() + tail.length())
+  for i in 0..<head.length() {
+    out[i] = head[i]
+  }
+  for i in 0..<data.length() {
+    out[head.length() + i] = data[i]
+  }
+  for i in 0..<tail.length() {
+    out[head.length() + data.length() + i] = tail[i]
+  }
+  out
+}
+
+// A picture for the avatar (profile.ts:98): shown at once from its bytes, sent as `PUT /me/avatar`; one in flight.
+fn Core::upload_avatar(self : Core, data : ImmArray[Byte], kind : String, name : String) -> Unit {
+  let x = self.extra
+  let bytes = Bytes::new(data.length())
+  for i in 0..<data.length() {
+    bytes[i] = data[i]
+  }
+  if x.busy.contains("profile:avatar") {
+    return
+  }
+  if bytes.length() == 0 || bytes.length() > comma_protocol::AVATAR_UPLOAD_MAX {
+    x.failed = Some(("profile:avatar", "avatar_too_large"))
+    self.bump_extra()
+    return
+  }
+  let lease = match self.lease() {
+    Some(l) => l
+    None => return
+  }
+  x.avatar_turn = x.avatar_turn + 1
+  let turn = x.avatar_turn
+  let boundary = "comma-" + self.random_id("av")
+  let body = avatar_multipart(boundary, name, kind, bytes)
+  let id = self.fresh_id()
+  let headers = self.base_headers()
+  headers.push(("content-type", "multipart/form-data; boundary=" + boundary))
+  let timeout = comma_protocol::REQUEST_TIMEOUT_MS + (body.length() / 32768 + 1).to_int64() * 1000L
+  self.pending.set(id, Pending::Extra(self.lease_gen(), ExtraReq::Avatar(turn)))
+  let t = self.set_timer(Timer::RequestTimeout(id), timeout)
+  self.timeouts.set(id, t)
+  // (the body's bytes as they are: the hosts write a body's bytes unchanged)
+  self.emit(Effect::Http(id, HttpRequest::{ method: "PUT", path: comma_protocol::AVATAR_PATH, headers, body: Some(body.to_string()), lease: Some(lease), credential: None }, timeout))
+  x.avatar_pending = Some((turn, bytes))
+  x.busy.push("profile:avatar")
+  x.failed = None
+  self.bump_extra()
+}
+
+// The avatar's answer: the profile the server answered (its new `avatar_id`), or the saved one back.
+fn Core::on_avatar(self : Core, turn : Int, r : Result[json::Json, String]) -> Unit {
+  let x = self.extra
+  match x.avatar_pending {
+    Some((t, _)) => if t == turn { x.avatar_pending = None }
+    None => ()
+  }
+  match r {
+    Ok(v) => {
+      self.on_profile(v)
+      self.extra_settled("profile:avatar", None)
+    }
+    Err(e) => self.extra_settled("profile:avatar", Some(e))
+  }
+}
+
+fn Core::stop_sign_in_poll(self : Core) -> Unit {
+  match self.extra.sign_in_timer {
+    Some(t) => {
+      self.cancel_timer(t)
+      self.extra.sign_in_timer = None
+    }
+    None => ()
+  }
+}
+
+fn Core::schedule_sign_in_poll(self : Core, attempt_id : String, interval_sec : Int) -> Unit {
+  self.stop_sign_in_poll()
+  let sec = if interval_sec > 0 { interval_sec } else { 5 }
+  let delay = sec.to_int64() * 1000L
+  let t = self.set_timer(Timer::SignInPoll(self.lease_gen(), self.extra.sign_in_gen, attempt_id), delay)
+  self.extra.sign_in_timer = Some(t)
+}
+
+fn Core::on_sign_in_poll(self : Core, epoch : Int, gen : Int, attempt_id : String) -> Unit {
+  let x = self.extra
+  if epoch != self.lease_gen() || gen != x.sign_in_gen || x.workspace == "" {
+    return
+  }
+  x.sign_in_timer = None
+  let matches = match x.sign_in {
+    Some(a) => a.id == attempt_id && a.mode == "device"
+    None => false
+  }
+  if !matches {
+    return
+  }
+  let ws = x.workspace
+  if !self.extra_request("POST", comma_protocol::model_profiles_oauth_attempt_path(ws, attempt_id), Some(comma_protocol::subscription_sign_in_complete_body("")), ExtraReq::SignInPoll(ws, attempt_id, gen)) {
+    x.sign_in = None
+    x.sign_in_error = "offline"
+    self.bump_extra()
+  }
 }

@@ -47,6 +47,7 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         TARGETED_DEVICE_FAMILY: "1"
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_CADisableMinimumFrameDurationOnPhone: YES
         # The composer's microphone records for dictation.
         INFOPLIST_KEY_NSMicrophoneUsageDescription: Talk with Comma in a voice call, or dictate a message.
         # The share sheet's Save Image asks for add-only access.

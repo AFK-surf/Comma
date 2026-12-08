@@ -19,6 +19,7 @@ import { XIcon } from "@comma/ui/components/icons";
 import { toast } from "@comma/ui/components/toast";
 import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef } from "react";
+import { Toggle } from "@comma/ui/components/toggle";
 import { useTaskReviewSeenMarks } from "../tasks/taskReviewAttention";
 import { useTaskArchive } from "../tasks/useTaskArchive";
 import { InboxActionsMenu } from "./InboxActionsMenu";
@@ -66,6 +67,8 @@ import { useInboxSyncToasts } from "./useInboxSyncToasts";
 import { usePublishTaskSequence, type TaskSequence } from "../tasks/taskSequence";
 
 export interface InboxViewProps {
+  /** Whether this surface is currently open (re-opening a kept-mounted popover refreshes requests). */
+  active?: boolean | undefined;
   loadMoreError?: string | undefined;
   loadMorePending?: boolean | undefined;
   onLoadMore?: (() => void) | undefined;
@@ -74,6 +77,11 @@ export interface InboxViewProps {
   /** The request open in the detail pane, if one is. */
   selectedRequestId?: string | undefined;
   selectedInvitationId?: string | undefined;
+  /**
+   * `page`: the Inbox page's resizable rail. `popover`: the Notifications popover, titled Notifications, with an
+   * Unreads switch in its header.
+   */
+  variant?: "page" | "popover" | undefined;
 }
 
 /**
@@ -83,6 +91,7 @@ export interface InboxViewProps {
  * fabricated data.
  */
 export function InboxView({
+  active = true,
   loadMoreError,
   loadMorePending = false,
   onLoadMore,
@@ -90,7 +99,9 @@ export function InboxView({
   selectedConversationId,
   selectedRequestId,
   selectedInvitationId,
+  variant = "page",
 }: InboxViewProps) {
+  const popover = variant === "popover";
   const locale = useCommaLocale();
   const messages = useCommaMessages();
   // The reader may widen the list up to half the window; its divider resets it.
@@ -128,12 +139,14 @@ export function InboxView({
     () => [...incomingRows, ...invitationRows, ...sentRows, ...joinedRows],
     [incomingRows, invitationRows, joinedRows, sentRows]
   );
-  // Opening the Inbox reads them again: the server tells no client of a new one.
+  // Opening the Inbox (or re-opening the kept-mounted Notifications popover)
+  // reads them again: the server tells no client of a new one.
   useEffect(() => {
+    if (!active) return;
     void call("taskRequests.refresh", {}).catch(() => undefined);
     // Invitations to Tasks together come the same way: read again on opening.
     void call("collaborations.refresh", {}).catch(() => undefined);
-  }, [call]);
+  }, [active, call]);
   // Archived conversations and deleted notifications leave the rail; filters
   // only hide rows, and the footer reports how many.
   const items = useMemo(
@@ -143,10 +156,12 @@ export function InboxView({
       ),
     [result?.items, deletedMarks]
   );
-  const visibleItems = useMemo(
-    () => applyInboxFilters(items, filters),
-    [items, filters]
-  );
+  const visibleItems = useMemo(() => {
+    const shown = applyInboxFilters(items, filters);
+    return filters.unreadOnly
+      ? shown.filter((item) => isInboxItemUnread(seenMarks, unreadMarks, item))
+      : shown;
+  }, [items, filters, seenMarks, unreadMarks]);
   const [readItems, unreadItems] = useMemo(() => {
     const read: ProductInboxItem[] = [];
     const unread: ProductInboxItem[] = [];
@@ -156,11 +171,17 @@ export function InboxView({
     return [read, unread];
   }, [visibleItems, seenMarks, unreadMarks]);
   const filtered = isInboxFiltered(filters);
-  const requestRows = useMemo(
-    () =>
-      filtered ? applyInboxRequestFilters(allRequestRows, filters) : allRequestRows,
-    [allRequestRows, filtered, filters]
-  );
+  const requestRows = useMemo(() => {
+    const shown = filtered
+      ? applyInboxRequestFilters(allRequestRows, filters)
+      : allRequestRows;
+    // Unread keeps what still waits for an answer: requests received and invitations.
+    return filters.unreadOnly
+      ? shown.filter(
+          (row) => row.kind === "task_request" || row.kind === "collaboration_invite"
+        )
+      : shown;
+  }, [allRequestRows, filtered, filters]);
   const hiddenCount =
     items.length - visibleItems.length + allRequestRows.length - requestRows.length;
   const day = new Date(uiClock.now()).setHours(0, 0, 0, 0);
@@ -284,26 +305,51 @@ export function InboxView({
 
   return (
     <aside
-      aria-label={messages.inbox_region()}
-      className="relative flex h-full min-h-0 shrink-0 flex-col border-r-[0.5px] border-primary bg-main-panel-bg"
-      data-testid="inbox-conversation-rail"
+      aria-label={popover ? messages.notifications_title() : messages.inbox_region()}
+      className={
+        popover
+          ? "relative flex h-full min-h-0 w-full min-w-0 flex-col"
+          : "relative flex h-full min-h-0 shrink-0 flex-col bg-main-panel-bg shadow-[inset_-0.5px_0_0_0_var(--color-border-primary)]"
+      }
+      data-testid={popover ? "notifications-list" : "inbox-conversation-rail"}
       ref={railRef}
-      style={{ flexBasis: railWidth, width: railWidth }}
+      style={popover ? undefined : { flexBasis: railWidth, width: railWidth }}
     >
-      <RailResizeHandle
-        hint={messages.rail_resize_hint()}
-        label={messages.inbox_rail_resize()}
-        minWidth={commaInboxConversationRailWidth}
-        onWidthChange={setRailWidth}
-        rail={railRef}
-        testId="inbox-rail-resize"
-        width={railWidth}
-      />
-      <ContentHeader className="comma-inbox-rail-header justify-between">
-        <h1 className="m-0 text-sm font-medium leading-5 tracking-[-0.14px] text-primary">
-          {messages.inbox_title()}
+      {popover ? null : (
+        <RailResizeHandle
+          hint={messages.rail_resize_hint()}
+          label={messages.inbox_rail_resize()}
+          minWidth={commaInboxConversationRailWidth}
+          onWidthChange={setRailWidth}
+          rail={railRef}
+          testId="inbox-rail-resize"
+          width={railWidth}
+        />
+      )}
+      <ContentHeader
+        className="comma-inbox-rail-header justify-between"
+        windowDragRegion={!popover}
+      >
+        <h1 className="m-0 truncate text-sm font-medium leading-5 tracking-[-0.14px] text-primary">
+          {popover ? messages.notifications_title() : messages.inbox_title()}
         </h1>
-        <div className="flex items-center gap-xs">
+        <div className="flex shrink-0 items-center gap-xs">
+          {popover ? (
+            <Toggle
+              aria-label={messages.notifications_unreads()}
+              checked={filters.unreadOnly === true}
+              className="comma-notifications-unreads mr-xs flex-row-reverse items-center"
+              label={messages.notifications_unreads()}
+              onChange={(event) =>
+                setFilters((current) => ({
+                  ...current,
+                  unreadOnly: event.target.checked || undefined,
+                }))
+              }
+              size="sm"
+              slim
+            />
+          ) : null}
           <InboxActionsMenu
             canDeleteAll={visibleItems.length + decidedSentRows.length > 0}
             canDeleteRead={readItems.length + decidedSentRows.length > 0}

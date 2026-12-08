@@ -16,6 +16,20 @@ defmodule SalixIM.Ports.InboundWhitelist do
 
   def add_member(group_id, key), do: impl().add_member(group_id, key)
 
+  @doc """
+  Records a lead's decision on a whitelist request card of the Group for its
+  owners (`facts`: `decision` `"approved"` or `"rejected"`, `provider`,
+  `connect_id`, `via`). Best effort: always `:ok`.
+  """
+  @callback record_decision(group_id :: String.t(), facts :: map()) :: :ok
+
+  def record_decision(group_id, facts) do
+    impl().record_decision(group_id, facts)
+    :ok
+  rescue
+    _exception -> :ok
+  end
+
   defp impl,
     do: SystemsRuntime.get_env(:salix_im, :inbound_whitelist_mod, __MODULE__.Unconfigured)
 
@@ -25,5 +39,8 @@ defmodule SalixIM.Ports.InboundWhitelist do
 
     @impl true
     def add_member(_group_id, _key), do: {:error, :inbound_whitelist_not_configured}
+
+    @impl true
+    def record_decision(_group_id, _facts), do: :ok
   end
 end

@@ -1,0 +1,680 @@
+// Settings › Team Workspace › Members held to the React page (TeamSettingsMembersTab.tsx, TeamMembersDirectory.tsx,
+// TeamMemberDialogs.tsx, teamMembers.ts) and to the routes it reads and writes
+// (`CommaWeb.TeamWorkspaceAdminEndpoints.members/2`, `CommaWeb.TeamWorkspaceAdminMemberEndpoints`), the whole chain:
+// a server answering as `BridgeForTeams.TeamWorkspaceAdminRead` and `TeamWorkspaceAdminMembers` do, the core, the
+// bridge, the model and the page in a window. Each test reads only what a person sees and what the server was sent.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_i18n"
+import "comma_icons"
+import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
+import "json"
+import "ui"
+import "view"
+
+// A member as the server holds them: their workspace's status ("" none), their own monthly cap (-1: the default's),
+// what they used this month, their avatar's id ("" none) and when they joined.
+struct TmMember {
+  id : String
+  name : String
+  email : String
+  mut role : String
+  mut binding : String
+  mut cap : Int64
+  used : Int64
+  avatar : String
+  joined : String
+}
+
+fn tm_member(id : String, name : String, role : String, binding : String, cap~ : Int64 = -1L, used~ : Int64 = 0L, avatar~ : String = "", joined~ : String = "2026-03-05T08:00:00Z") -> TmMember {
+  TmMember::{ id, name, email: comma_protocol::ascii_lower(name) + "@example.com", role, binding, cap, used, avatar, joined }
+}
+
+// The organization as the server holds it: who reads it (the first member, in their `role`), the seats bought
+// (-1: not sold by the seat) and taken, the console's address, the default monthly cap; the requests it answered
+// (method, path, body); the refusals it gives next (method, a part of the path, status, code); and whether the
+// directory's reads wait to be answered by hand.
+struct TmServer {
+  host : comma_core::FakeHost
+  members : Array[TmMember]
+  mut role : String
+  mut purchased : Int
+  mut occupied : Int
+  mut console : String
+  default_cap : Int64
+  seen : Array[(String, String, String)]
+  refusals : Array[(String, String, Int, String)]
+  mut holds_reads : Bool
+}
+
+fn tm_q(s : String) -> String {
+  "\"" + s + "\""
+}
+
+fn tm_or_null(s : String) -> String {
+  if s == "" { "null" } else { tm_q(s) }
+}
+
+// (`TeamWorkspaceAdminRead.member_dto/7`: every row's base; the binding, cap and usage for an owner or admin, and
+// for a member on their own row; `TeamWorkspaceAdminEndpoints.with_avatars/2`: an active workspace's avatar)
+fn TmServer::member_json(self : TmServer, p : TmMember, is_self : Bool) -> String {
+  let admin = self.role != "member"
+  let mut s = "{\"bft_user_id\":" + tm_q(p.id) + ",\"name\":" + tm_q(p.name) + ",\"email\":" + tm_q(p.email) + ",\"role\":" + tm_q(p.role) + ",\"joined_at\":" + tm_or_null(p.joined) + ",\"is_self\":" + (if is_self { "true" } else { "false" })
+  if admin || is_self {
+    let cap = if p.cap >= 0L { p.cap } else { self.default_cap }
+    s = s + ",\"user_status\":\"active\",\"sso_provider\":null,\"binding\":" +
+      (if p.binding == "" { "null" } else { "{\"binding_id\":\"b_" + p.id + "\",\"binding_status\":" + tm_q(p.binding) + ",\"binding_version\":1,\"comma_email\":" + tm_q(p.email) + ",\"team_workspace_id\":\"ws_" + p.id + "\"}" }) +
+      ",\"usage\":" +
+      (if p.binding == "" { "null" } else { "{\"cap_credits\":" + cap.to_string() + ",\"cap_is_custom\":" + (if p.cap >= 0L { "true" } else { "false" }) + ",\"monthly_used_credits\":" + p.used.to_string() + ",\"remaining_credits\":" + (cap - p.used).to_string() + "}" })
+  }
+  s = s + ",\"avatar\":" + (if p.avatar != "" && p.binding == "active" { "{\"workspace_id\":\"ws_" + p.id + "\",\"avatar_id\":" + tm_q(p.avatar) + "}" } else { "null" })
+  s + "}"
+}
+
+fn tm_int(s : String) -> Int {
+  let mut v = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 0x30 && c <= 0x39 {
+      v = v * 10 + (c - 0x30)
+    }
+  }
+  v
+}
+
+fn tm_hex(c : Int) -> Int {
+  if c >= 0x30 && c <= 0x39 { c - 0x30 } else if c >= 0x41 && c <= 0x46 { c - 0x41 + 10 } else if c >= 0x61 && c <= 0x66 { c - 0x61 + 10 } else { 0 }
+}
+
+// (a query value as the server reads it: `%XX` decoded; the tests' are ASCII)
+fn tm_unescape(s : String) -> String {
+  let ascii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < s.length() {
+    if s.code_unit_at(i) == 0x25 && i + 2 < s.length() {
+      let v = tm_hex(s.code_unit_at(i + 1)) * 16 + tm_hex(s.code_unit_at(i + 2))
+      if v >= 0x20 && v < 0x7F {
+        sb.write_string(ascii.slice(v - 0x20, v - 0x20 + 1))
+      }
+      i += 3
+    } else {
+      sb.write_string(s.slice(i, i + 1))
+      i += 1
+    }
+  }
+  sb.to_string()
+}
+
+// (a path's query parameter, "" where it has none)
+fn tm_param(path : String, name : String) -> String {
+  let q = path.index_of("?")
+  if q < 0 {
+    return ""
+  }
+  for kv in path.slice(q + 1, path.length()).split("&") {
+    let e = kv.index_of("=")
+    if e > 0 && kv.slice(0, e) == name {
+      return tm_unescape(kv.slice(e + 1, kv.length()))
+    }
+  }
+  ""
+}
+
+// (`TeamWorkspaceAdminRead.member_page/2`: `limit` 1..100 (default 50), `offset`, `query` matching the email or the
+// name whatever its case; `next_offset` while more follow; the query echoed)
+fn TmServer::page_json(self : TmServer, path : String) -> String {
+  let limit = if tm_param(path, "limit") == "" { 50 } else { tm_int(tm_param(path, "limit")) }
+  let offset = tm_int(tm_param(path, "offset"))
+  let query = tm_param(path, "query")
+  let needle = comma_protocol::ascii_lower(query)
+  let matched : Array[(TmMember, Bool)] = []
+  for i, p in self.members {
+    if needle == "" || comma_protocol::ascii_lower(p.email).contains(needle) || comma_protocol::ascii_lower(p.name).contains(needle) {
+      matched.push((p, i == 0))
+    }
+  }
+  let rows : Array[String] = []
+  for i, x in matched {
+    if i >= offset && i < offset + limit {
+      rows.push(self.member_json(x.0, x.1))
+    }
+  }
+  let next = offset + rows.length()
+  "{\"view\":" + tm_q(if self.role == "member" { "directory" } else { "admin" }) + ",\"members\":[" + rows.join(",") + "],\"total\":" + matched.length().to_string() + ",\"limit\":" + limit.to_string() + ",\"offset\":" + offset.to_string() + ",\"next_offset\":" + (if next < matched.length() && rows.length() > 0 { next.to_string() } else { "null" }) + ",\"query\":" + tm_or_null(query) + "}"
+}
+
+// (`TeamWorkspaceAdminRead.org_overview/3`: `general.member_count` and `seat_limit` are the directory's and the
+// plan's own; the seats to show are `seats.purchased_seats` (null where the plan sells none) and `occupied_seats`)
+fn TmServer::overview_json(self : TmServer) -> String {
+  let admin = self.role != "member"
+  let purchased = if self.purchased < 0 { "null" } else { self.purchased.to_string() }
+  "{\"workspace_id\":\"ws_team\",\"general\":{\"org_id\":\"org_1\",\"name\":\"Acme\",\"slug\":\"acme\",\"default_locale\":null,\"has_icon\":false,\"icon_hash\":null,\"my_role\":" + tm_q(self.role) + ",\"member_count\":" + self.members.length().to_string() + ",\"owner_count\":1,\"admin_count\":0,\"billing_tier\":\"managed\",\"billing_available\":true,\"subscription_active\":true,\"seat_limit\":25,\"cft_dashboard_url\":" + tm_or_null(self.console) + "}," +
+  "\"seats\":{\"seat_consumption_rule\":\"org_membership\",\"purchased_seats\":" + purchased + ",\"directory_member_count\":" + self.occupied.to_string() + ",\"occupied_seats\":" + self.occupied.to_string() + ",\"remaining_seats\":null,\"over_purchased_seats\":" + (if self.purchased >= 0 && self.occupied > self.purchased { "true" } else { "false" }) + ",\"active_bindings_count\":1,\"pending_bindings_count\":0}," +
+  "\"permissions\":{\"my_role\":" + tm_q(self.role) + ",\"capabilities\":{\"can_update_org\":" + (if admin { "true" } else { "false" }) + ",\"can_manage_members\":" + (if admin { "true" } else { "false" }) + ",\"can_manage_models\":" + (if admin { "true" } else { "false" }) + ",\"can_leave_org\":true,\"is_sole_owner\":false},\"model_policy\":null,\"department_count\":null,\"search_grant_count\":null}," +
+  "\"security\":{\"sso_enabled\":false},\"usage\":{\"billing_tier\":\"managed\",\"upgrade_placeholder\":false,\"payer_label_kind\":\"org\",\"available\":true,\"pool\":{\"status\":\"active\",\"period_start\":null,\"period_end\":null,\"default_member_cap_credits\":" + self.default_cap.to_string() + "},\"me\":null,\"exhaustion_state\":\"none\"},\"plugins\":{\"available\":false},\"skills\":{\"available\":false},\"mcp\":{\"available\":false}}"
+}
+
+fn TmServer::find(self : TmServer, id : String) -> Option[TmMember] {
+  for p in self.members {
+    if p.id == id {
+      return Some(p)
+    }
+  }
+  None
+}
+
+// (the member a write's path names: the id after `/members/`)
+fn tm_target(path : String) -> String {
+  let at = path.index_of("/members/")
+  if at < 0 {
+    return ""
+  }
+  let rest = path.slice(at + 9, path.length())
+  let end = rest.index_of("/")
+  if end < 0 { rest } else { rest.slice(0, end) }
+}
+
+// One request answered as `CommaWeb.TeamWorkspaceAdminEndpoints` and `TeamWorkspaceAdminMemberEndpoints` would.
+fn TmServer::answer(self : TmServer, r : comma_core::SentRequest) -> Unit {
+  let method = r.req.method
+  let path = r.req.path
+  let body = r.req.body.unwrap_or("")
+  self.seen.push((method, path, body))
+  let send = fn(status : Int, text : String) { self.host.answer_id(r.id, status, [], text.to_bytes()) }
+  if method == "GET" {
+    if path.contains("/team-admin/overview") {
+      send(200, self.overview_json())
+    } else {
+      send(200, self.page_json(path))
+    }
+    return
+  }
+  // (a refusal waiting for this write: `{"error": "<code>"}` under its status)
+  for i, x in self.refusals {
+    if x.0 == method && path.contains(x.1) {
+      let keep : Array[(String, String, Int, String)] = []
+      for j, y in self.refusals {
+        if j != i {
+          keep.push(y)
+        }
+      }
+      self.refusals.clear()
+      for y in keep {
+        self.refusals.push(y)
+      }
+      send(x.2, "{\"error\":" + tm_q(x.3) + "}")
+      return
+    }
+  }
+  let sent = match json::parse(if body == "" { "{}" } else { body }) {
+    Ok(v) => v
+    Err(_) => json::Json::Null
+  }
+  let target = tm_target(path)
+  if method == "POST" {
+    // (`invite_in_tx`: a member with no live workspace is invited again, a new address joins as a member)
+    let email = sent.get_str("email").unwrap_or("")
+    let mut known = false
+    for p in self.members {
+      if p.email == email {
+        p.binding = "pending_signup"
+        known = true
+      }
+    }
+    if !known {
+      let p = tm_member("u_new", email.slice(0, email.index_of("@")), sent.get_str("role").unwrap_or("member"), "pending_signup")
+      self.members.push(TmMember::{ ..p, email })
+    }
+    send(200, "{\"outcome\":\"invited\",\"member\":{},\"sync\":\"converged\"}")
+  } else if method == "PATCH" && path.ends_with("/role") {
+    match self.find(target) {
+      Some(p) => {
+        p.role = sent.get_str("role").unwrap_or(p.role)
+      }
+      None => ()
+    }
+    send(200, "{\"member\":{},\"sync\":\"converged\"}")
+  } else if method == "PATCH" && path.ends_with("/cap") {
+    match self.find(target) {
+      Some(p) => {
+        p.cap = sent.get_i64("cap_credits").unwrap_or(-1L)
+      }
+      None => ()
+    }
+    send(200, "{\"member\":{},\"sync\":\"converged\"}")
+  } else if method == "DELETE" && path.ends_with("/binding") {
+    match self.find(target) {
+      Some(p) => {
+        p.binding = "unbound"
+      }
+      None => ()
+    }
+    send(200, "{\"member\":{},\"sync\":\"converged\"}")
+  } else if method == "DELETE" {
+    let keep : Array[TmMember] = []
+    for p in self.members {
+      if p.id != target {
+        keep.push(p)
+      }
+    }
+    self.members.clear()
+    for p in keep {
+      self.members.push(p)
+    }
+    send(200, "{\"removed\":true,\"sync\":\"converged\"}")
+  } else {
+    send(404, "{\"error\":\"not_found\"}")
+  }
+}
+
+// What the tests drive: the server, the bridge over the core, and the page in a window.
+struct TmRun {
+  srv : TmServer
+  b : Bridge
+  sig : comma_core::CoreSignals
+  t : ui::Tester
+}
+
+// The Team Workspace's requests waiting are answered (the directory's reads left waiting while `holds_reads`), and
+// what the core read reaches the model.
+fn TmRun::settle(self : TmRun) -> Unit {
+  let mut moved = true
+  let mut rounds = 0
+  while moved && rounds < 8 {
+    moved = false
+    rounds += 1
+    for r in self.srv.host.waiting() {
+      let team = r.req.path.contains("/team-admin/")
+      let held = self.srv.holds_reads && r.req.method == "GET" && r.req.path.contains("/team-admin/members")
+      if team && !held {
+        self.srv.answer(r)
+        moved = true
+      }
+    }
+    let _ = self.sig.apply(self.srv.host.core)
+    self.b.sync()
+  }
+}
+
+// (a moment passes in the window, the server answers, the page shows it; twice, for a write and the read after it)
+fn TmRun::step(self : TmRun) -> Unit {
+  for _i in 0..<2 {
+    self.t.run_shown(350.0)
+    self.settle()
+  }
+  self.t.run_shown(350.0)
+}
+
+// The directory's read whose path holds `part` answered alone (while the server holds its reads).
+fn TmRun::answer_read(self : TmRun, part : String) -> Bool {
+  for r in self.srv.host.waiting() {
+    if r.req.method == "GET" && r.req.path.contains("/team-admin/members") && r.req.path.contains(part) {
+      self.srv.answer(r)
+      let _ = self.sig.apply(self.srv.host.core)
+      self.b.sync()
+      return true
+    }
+  }
+  false
+}
+
+// Signed in to a Team Workspace as `role` (the first member), Settings › Members open.
+fn tm_open(role : String, members : Array[TmMember], purchased~ : Int = -1, occupied~ : Int = 0, console~ : String = "") -> TmRun {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let srv = TmServer::{ host, members, role, purchased, occupied, console, default_cap: 100000000L, seen: [], refusals: [], holds_reads: false }
+  host.start()
+  let _ = sig.apply(host.core)
+  b.sync()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_tm\",\"expires_in\":600}")
+  let _ = sig.apply(host.core)
+  b.sync()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_tm\",\"token\":\"t-tm\",\"user\":{\"id\":\"u_tm\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_tm\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_t\",\"id\":\"ws_team\",\"name\":\"Acme\",\"kind\":\"team\",\"status\":\"ready\"}]}")
+  let _ = sig.apply(host.core)
+  b.sync()
+  // (the workspace's kind is its billing summary's: read on Usage & billing, then Members)
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::UsageBilling))
+  let _ = sig.apply(host.core)
+  b.sync()
+  debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_team/billing/summary", 200, "{\"billing_account_id\":\"ba\",\"current_credits\":\"0\",\"workspace_kind\":\"team\",\"active_grants\":[]}"), "the billing summary read")
+  let _ = sig.apply(host.core)
+  b.sync()
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamMembers))
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  let r = TmRun::{ srv, b, sig, t }
+  r.step()
+  r
+}
+
+fn tm_words(t : ui::Tester) -> String {
+  let mut s = ""
+  for d in t.drawn() {
+    if d.words != "" && d.alpha > 0.5 {
+      s = s + d.words + " | "
+    }
+  }
+  s
+}
+
+fn tm_shows(t : ui::Tester, w : String) -> Bool {
+  for d in t.drawn() {
+    if d.words == w && d.alpha > 0.5 {
+      return true
+    }
+  }
+  false
+}
+
+// (where `w` is drawn: its box's middle)
+fn tm_at(t : ui::Tester, w : String) -> (Double, Double) {
+  for d in t.drawn() {
+    if d.words == w && d.alpha > 0.5 {
+      return (d.x + d.w / 2.0, d.y + d.h / 2.0)
+    }
+  }
+  debug_assert(false, "\"" + w + "\" is not drawn: " + tm_words(t))
+  (0.0, 0.0)
+}
+
+// (how many requests the server answered whose method is `method` and whose path holds `part`)
+fn TmServer::asked(self : TmServer, method : String, part : String) -> Int {
+  let mut n = 0
+  for x in self.seen {
+    if x.0 == method && x.1.contains(part) {
+      n += 1
+    }
+  }
+  n
+}
+
+// (the body of the last request of `method` whose path holds `part`; "<none>" where there was none)
+fn TmServer::body_of(self : TmServer, method : String, part : String) -> String {
+  let mut out = "<none>"
+  for x in self.seen {
+    if x.0 == method && x.1.contains(part) {
+      out = x.2
+    }
+  }
+  out
+}
+
+fn tm_said(r : TmRun) -> String {
+  match r.b.model.ui.notice.get() {
+    Some(n) => n.title
+    None => ""
+  }
+}
+
+fn tm_menu(r : TmRun, name : String) -> Unit {
+  r.t.click(view::Role::Button, label=comma_app::msg("team_settings_member_actions", args=[("name", name)]))
+  r.t.run_shown(300.0)
+}
+
+fn tm_has_item(r : TmRun, key : String) -> Bool {
+  r.t.query(view::Role::MenuItem, label=comma_app::msg(key)) is Some(_)
+}
+
+// P1-278: the directory groups a page by each member's workspace: Active, Invited, Paused, No workspace.
+test "team members: one member of each workspace status sits under its own bar, each counting one; an invited member is not Active" {
+  let r = tm_open("owner", [
+    tm_member("u1", "Lin", "owner", "active"),
+    tm_member("u2", "Mia", "member", "pending_acceptance"),
+    tm_member("u3", "Noa", "member", "unbound"),
+    tm_member("u4", "Oto", "member", ""),
+  ])
+  let t = r.t
+  for key in ["team_settings_binding_active", "team_settings_binding_pending", "team_settings_binding_paused", "team_settings_binding_none"] {
+    debug_assert(t.query(view::Role::Group, label=comma_app::msg(key) + " 1") is Some(_), "the " + comma_app::msg(key) + " bar counts its one member: " + tm_words(t))
+  }
+  // (each under its own bar: the bars and the members come down the page in the server's order of statuses)
+  let y = fn(w : String) { tm_at(t, w).1 }
+  debug_assert(y(comma_app::msg("team_settings_binding_active")) < y("lin@example.com") && y("lin@example.com") < y(comma_app::msg("team_settings_binding_pending")) && y(comma_app::msg("team_settings_binding_pending")) < y("mia@example.com") && y("mia@example.com") < y(comma_app::msg("team_settings_binding_paused")) && y(comma_app::msg("team_settings_binding_paused")) < y("noa@example.com") && y("noa@example.com") < y(comma_app::msg("team_settings_binding_none")) && y(comma_app::msg("team_settings_binding_none")) < y("oto@example.com"), "each member under their status's bar: " + tm_words(t))
+  t.dispose()
+}
+
+// P1-279: a page at a time, the search the server's (`limit`, `offset`, `query`).
+test "team members: a team of 120 pages to its 101st member; a search asks the server, in any case; cleared, the first page again; a late answer does not replace the page asked last" {
+  let members : Array[TmMember] = []
+  for i in 1..<121 {
+    let n = if i < 10 { "00" + i.to_string() } else if i < 100 { "0" + i.to_string() } else { i.to_string() }
+    members.push(tm_member("u" + n, "M" + n, if i == 1 { "owner" } else { "member" }, "active"))
+  }
+  let r = tm_open("owner", members)
+  let t = r.t
+  let next = comma_app::msg("team_settings_member_page_next")
+  debug_assert(tm_shows(t, "m001@example.com") && tm_shows(t, "m020@example.com") && !tm_shows(t, "m021@example.com"), "the first twenty: " + tm_words(t))
+  debug_assert(tm_shows(t, comma_app::msg("team_settings_member_list_range", args=[("from", "1"), ("to", "20"), ("total", "120")])), "where the page is in the directory: " + tm_words(t))
+  // (Next sits below the first twenty rows: pressed as a person reaching it would, by its own action)
+  for _i in 0..<5 {
+    t.act(view::Role::Button, view::Action::Activate, label=next)
+    r.step()
+  }
+  debug_assert(tm_shows(t, "m101@example.com") && !tm_shows(t, "m100@example.com"), "the 101st member, five pages on: " + tm_words(t))
+  debug_assert(r.srv.asked("GET", "/team-admin/members?limit=20&offset=100") == 1, "the sixth page asked of the server")
+  // (the search: typed in capitals, asked of the server a pause later, from the first page)
+  t.click(view::Role::TextField, label=comma_app::msg("team_settings_member_search"))
+  t.type_text("M101@EXAMPLE.COM")
+  r.step()
+  debug_assert(r.srv.asked("GET", "/team-admin/members?limit=20&query=M101%40EXAMPLE.COM") == 1, "the search asked of the server with `query`, no offset")
+  debug_assert(tm_shows(t, "m101@example.com") && !tm_shows(t, "m102@example.com") && !tm_shows(t, "m001@example.com"), "the member it names, alone: " + tm_words(t))
+  // (cleared: the first page again)
+  let firsts = r.srv.asked("GET", "/team-admin/members?limit=20")
+  t.act(view::Role::TextField, view::Action::SetText(""), label=comma_app::msg("team_settings_member_search"))
+  r.step()
+  debug_assert(tm_shows(t, "m001@example.com") && tm_shows(t, "m020@example.com") && !tm_shows(t, "m101@example.com"), "cleared: the first page: " + tm_words(t))
+  let last = r.srv.seen[r.srv.seen.length() - 1]
+  debug_assert(r.srv.asked("GET", "/team-admin/members?limit=20") > firsts && last.1.ends_with("/team-admin/members?limit=20"), "read with neither `query` nor `offset`: " + last.1)
+  // (two searches under way, the earlier answered last: the page shown is the later search's)
+  r.srv.holds_reads = true
+  t.click(view::Role::TextField, label=comma_app::msg("team_settings_member_search"))
+  t.type_text("m11")
+  t.run_shown(400.0)
+  t.type_text("9")
+  t.run_shown(400.0)
+  debug_assert(r.answer_read("query=m119") && r.answer_read("query=m11"), "both searches asked, the later answered first")
+  t.run_shown(400.0)
+  debug_assert(tm_shows(t, "m119@example.com") && !tm_shows(t, "m110@example.com"), "the later search's page stays: " + tm_words(t))
+  t.dispose()
+}
+
+// P1-169: pause, invite again, the monthly limit (the three writes as the routes take them).
+test "team members: an active member's menu edits their monthly limit and pauses their workspace; a paused member's sends the invitation again" {
+  let r = tm_open("owner", [
+    tm_member("u1", "Lin", "owner", "active"),
+    tm_member("u2", "Kai", "member", "active", used=8000000L),
+    tm_member("u3", "Noa", "member", "unbound"),
+  ])
+  let t = r.t
+  tm_menu(r, "Kai")
+  debug_assert(tm_has_item(r, "team_settings_member_edit_cap") && tm_has_item(r, "team_settings_member_pause") && !tm_has_item(r, "team_settings_member_reinvite"), "an active member: Edit monthly limit and Pause")
+  // (the monthly limit: dollars typed, credits sent)
+  t.click(view::Role::MenuItem, label=comma_app::msg("team_settings_member_edit_cap"))
+  t.run_shown(350.0)
+  t.click(view::Role::TextField, label=comma_app::msg("team_settings_cap_amount"))
+  t.type_text("75")
+  t.run_shown(100.0)
+  t.click(view::Role::Button, label=comma_app::msg("settings_profile_save"))
+  r.step()
+  debug_assert(r.srv.body_of("PATCH", "/team-admin/members/u2/cap") == "{\"cap_credits\":75000000}", "PATCH …/members/u2/cap with the credits: " + r.srv.body_of("PATCH", "/team-admin/members/u2/cap"))
+  debug_assert(tm_shows(t, comma_app::msg("team_settings_member_usage_value", args=[("used", "$8.00"), ("cap", "$75")])) && tm_shows(t, comma_app::msg("team_settings_member_cap_custom")), "their own limit shown beside what they used: " + tm_words(t))
+  debug_assert(tm_said(r) == comma_app::msg("team_settings_cap_saved") && t.query(view::Role::Dialog, label=comma_app::msg("team_settings_cap_title")).is_none(), "saved: said, the dialog closed: " + tm_said(r))
+  // (paused: the workspace suspended, the membership kept)
+  tm_menu(r, "Kai")
+  t.click(view::Role::MenuItem, label=comma_app::msg("team_settings_member_pause"))
+  t.run_shown(350.0)
+  t.click(view::Role::Button, label=comma_app::msg("team_settings_pause_confirm"))
+  r.step()
+  debug_assert(r.srv.asked("DELETE", "/team-admin/members/u2/binding") == 1 && r.srv.body_of("DELETE", "/team-admin/members/u2/binding") == "", "DELETE …/members/u2/binding, no body: \"" + r.srv.body_of("DELETE", "/team-admin/members/u2/binding") + "\"")
+  debug_assert(t.query(view::Role::Group, label=comma_app::msg("team_settings_binding_paused") + " 2") is Some(_) && t.query(view::Role::Group, label=comma_app::msg("team_settings_binding_active") + " 1") is Some(_), "Kai now under Paused: " + tm_words(t))
+  debug_assert(tm_said(r) == comma_app::msg("team_settings_paused", args=[("name", "Kai")]), "said paused: " + tm_said(r))
+  // (invited again: the address alone, the role left to the server)
+  tm_menu(r, "Noa")
+  debug_assert(tm_has_item(r, "team_settings_member_reinvite") && !tm_has_item(r, "team_settings_member_pause") && !tm_has_item(r, "team_settings_member_edit_cap"), "a paused member: Resend invitation")
+  t.click(view::Role::MenuItem, label=comma_app::msg("team_settings_member_reinvite"))
+  r.step()
+  debug_assert(r.srv.body_of("POST", "/team-admin/members") == "{\"email\":\"noa@example.com\"}", "POST …/members with the address alone: " + r.srv.body_of("POST", "/team-admin/members"))
+  debug_assert(t.query(view::Role::Group, label=comma_app::msg("team_settings_binding_pending") + " 1") is Some(_) && tm_said(r) == comma_app::msg("team_settings_invited", args=[("email", "noa@example.com")]), "Noa invited again, and said so: " + tm_words(t))
+  t.dispose()
+}
+
+// P1-280: a refused write says why by the server's code and keeps its dialog; only a write that went closes it.
+test "team members: a refused invitation, role change or removal says the server's reason and stays open; sent, it closes and says so" {
+  let r = tm_open("owner", [
+    tm_member("u1", "Lin", "owner", "active"),
+    tm_member("u2", "Kai", "member", "active"),
+  ])
+  let t = r.t
+  let open = fn(title : String) { t.query(view::Role::Dialog, label=comma_app::msg(title)) is Some(_) }
+  // (an invitation the server refuses with 409: already a member under another role)
+  r.srv.refusals.push(("POST", "/team-admin/members", 409, "already_member"))
+  t.click(view::Role::Button, label=comma_app::msg("team_settings_invite"))
+  t.run_shown(350.0)
+  t.click(view::Role::TextField, label=comma_app::msg("team_settings_invite_email"))
+  t.type_text("kai@example.com")
+  t.run_shown(100.0)
+  t.click(view::Role::Button, label=comma_app::msg("team_settings_invite_send"))
+  r.step()
+  debug_assert(open("team_settings_invite_title") && tm_shows(t, comma_app::msg("team_settings_member_error_already_member")), "409 already_member: the dialog stays and says why: " + tm_words(t))
+  debug_assert(tm_said(r) != comma_app::msg("team_settings_invited", args=[("email", "kai@example.com")]), "nothing said sent")
+  // (sent again, taken: closed, and said)
+  t.click(view::Role::Button, label=comma_app::msg("team_settings_invite_send"))
+  r.step()
+  debug_assert(!open("team_settings_invite_title") && tm_said(r) == comma_app::msg("team_settings_invited", args=[("email", "kai@example.com")]), "taken: closed and said: " + tm_said(r))
+  // (the only owner giving up their rank: 409 last_owner)
+  r.srv.refusals.push(("PATCH", "/team-admin/members/u1/role", 409, "last_owner"))
+  tm_menu(r, "Lin")
+  t.click(view::Role::MenuItem, label=comma_app::msg("team_settings_member_make_member"))
+  t.run_shown(350.0)
+  t.click(view::Role::Button, label=comma_app::msg("team_settings_demote_self_confirm"))
+  r.step()
+  debug_assert(open("team_settings_demote_self_title") && tm_shows(t, comma_app::msg("team_settings_member_error_last_owner")), "409 last_owner: the dialog stays and says why: " + tm_words(t))
+  t.click(view::Role::Button, label=comma_app::msg("settings_profile_cancel"))
+  t.run_shown(350.0)
+  // (a role change applied at once, refused 403: an error toast)
+  r.srv.refusals.push(("PATCH", "/team-admin/members/u2/role", 403, "insufficient_role"))
+  tm_menu(r, "Kai")
+  t.click(view::Role::MenuItem, label=comma_app::msg("team_settings_member_make_admin"))
+  r.step()
+  debug_assert(tm_said(r) == comma_app::msg("team_settings_member_error_owner_required") && tm_shows(t, comma_app::msg("team_settings_role_member")), "403: said why, Kai still a member: " + tm_said(r))
+  // (a removal refused 403, then taken)
+  r.srv.refusals.push(("DELETE", "/team-admin/members/u2", 403, "forbidden"))
+  tm_menu(r, "Kai")
+  t.click(view::Role::MenuItem, label=comma_app::msg("team_settings_member_remove"))
+  t.run_shown(350.0)
+  t.click(view::Role::Button, label=comma_app::msg("team_settings_remove_confirm"))
+  r.step()
+  debug_assert(open("team_settings_remove_title") && tm_shows(t, comma_app::msg("team_settings_member_error_owner_required")) && tm_shows(t, "kai@example.com"), "403: the dialog stays and says why, Kai still listed: " + tm_words(t))
+  t.click(view::Role::Button, label=comma_app::msg("team_settings_remove_confirm"))
+  r.step()
+  debug_assert(!open("team_settings_remove_title") && tm_said(r) == comma_app::msg("team_settings_removed", args=[("name", "Kai")]) && r.srv.asked("DELETE", "/team-admin/members/u2") == 2, "taken: closed, said, Kai gone: " + tm_said(r))
+  t.dispose()
+}
+
+// P2-069, P2-135: a member's own picture at the small avatar's size; a row lit under the pointer, over its menu too.
+test "team members: a member with an avatar shows it at the small avatar's size, one without their initial; the row under the pointer is lit, over its menu's button too" {
+  let r = tm_open("owner", [
+    tm_member("u1", "Lin", "owner", "active", avatar="av1"),
+    tm_member("u2", "Kai", "member", "active", avatar="av2"),
+    tm_member("u3", "Ren", "member", "active"),
+  ])
+  let t = r.t
+  // (the pictures read where the page's rows name them: the viewer's own as their profile avatar, a colleague's
+  // through their Team Workspace)
+  let png = comma_icons::comma_app_icon_png(channel="staging")
+  debug_assert(r.srv.host.respond_bytes("GET", "/v1/comma/me/avatar/av1", 200, png) && r.srv.host.respond_bytes("GET", "/v1/comma/workspaces/ws_team/team-colleagues/ws_u2/avatar/av2", 200, png), "both avatars asked of the server")
+  r.step()
+  let small = comma_ui::tw(8.0)
+  let mut pictures = 0
+  for d in t.drawn() {
+    if d.image != None && d.alpha > 0.5 && (d.w - small).abs() < 0.5 && (d.h - small).abs() < 0.5 {
+      pictures += 1
+    }
+  }
+  debug_assert(pictures == 2, "two pictures, each the small avatar's 32: \{pictures}")
+  debug_assert(tm_shows(t, "R") && !tm_shows(t, "K") && !tm_shows(t, "L"), "an initial only where there is no picture: " + tm_words(t))
+  // (the pointer over Kai's name, then over their menu's button: the row keeps `bg-secondary-hover`, `rounded-md`)
+  let lit = fn() -> Bool {
+    let (_, ky) = tm_at(t, "kai@example.com")
+    for d in t.drawn() {
+      if d.ground == comma_ui::colors().bg_secondary_hover && d.radius == comma_tokens::radius_md && d.w > 400.0 && d.y <= ky && d.y + d.h >= ky {
+        return true
+      }
+    }
+    false
+  }
+  debug_assert(!lit(), "not lit before the pointer comes")
+  let (nx, ny) = tm_at(t, "Kai")
+  t.move_to(nx, ny)
+  t.run_shown(200.0)
+  debug_assert(lit(), "the row under the pointer is lit, its corners rounded")
+  let more = t.get(view::Role::Button, label=comma_app::msg("team_settings_member_actions", args=[("name", "Kai")]))
+  t.move_to(more.rect.0 + more.rect.2 / 2.0, more.rect.1 + more.rect.3 / 2.0)
+  t.run_shown(200.0)
+  debug_assert(lit(), "still lit with the pointer over its menu's button")
+  let (lx, ly) = tm_at(t, "lin@example.com")
+  t.move_to(lx, ly)
+  t.run_shown(200.0)
+  debug_assert(!lit(), "not lit once the pointer is on another row")
+  t.dispose()
+}
+
+// P2-261, P2-367: what a plain member sees, and the seats as bought.
+test "team members: a member reads the directory with when each joined, no Invite and no menus; an admin keeps usage; seats show only as bought, with a warning past them" {
+  let people = fn() {
+    [
+      tm_member("u1", "Lin", "member", "active", used=2500000L),
+      tm_member("u2", "Kai", "owner", "active", used=8000000L),
+    ]
+  }
+  let r = tm_open("member", people(), purchased=10, occupied=6)
+  let t = r.t
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("team_settings_invite")).is_none(), "a member is not offered Invite")
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("team_settings_member_actions", args=[("name", "Kai")])).is_none() && t.query(view::Role::Button, label=comma_app::msg("team_settings_member_actions", args=[("name", "Lin")])).is_none(), "nor any member's menu")
+  debug_assert(tm_shows(t, comma_app::msg("team_settings_member_joined_column")) && tm_shows(t, "Mar 2026") && !tm_shows(t, comma_app::msg("team_settings_member_usage_column")), "the last column says when each joined: " + tm_words(t))
+  // (bought 10, taken 6: `seats.occupied_seats` of `seats.purchased_seats`, not the directory's count of the plan's limit)
+  debug_assert(tm_shows(t, comma_app::msg("team_settings_member_seats_fact", args=[("used", "6"), ("total", "10")])), "6 of 10 seats: " + tm_words(t))
+  debug_assert(!tm_shows(t, comma_app::msg("team_settings_seats_over")), "no warning within the seats bought")
+  t.dispose()
+  // (an admin: usage, Invite, the menus)
+  let a = tm_open("admin", people(), purchased=5, occupied=6, console="https://cft.example.test/orgs/acme")
+  debug_assert(tm_shows(a.t, comma_app::msg("team_settings_member_usage_column")) && !tm_shows(a.t, comma_app::msg("team_settings_member_joined_column")) && tm_shows(a.t, comma_app::msg("team_settings_member_usage_value", args=[("used", "$2.50"), ("cap", "$100")])), "an admin's last column is usage: " + tm_words(a.t))
+  debug_assert(a.t.query(view::Role::Button, label=comma_app::msg("team_settings_invite")) is Some(_), "an admin is offered Invite")
+  // (more members than seats bought: the warning, the console beside it)
+  debug_assert(tm_shows(a.t, comma_app::msg("team_settings_member_seats_fact", args=[("used", "6"), ("total", "5")])) && tm_shows(a.t, comma_app::msg("team_settings_seats_over")) && a.t.query(view::Role::Button, label=comma_app::msg("team_settings_open_console")) is Some(_), "6 of 5 seats and the warning: " + tm_words(a.t))
+  a.t.dispose()
+  // (no seats bought, or none sold: no "N of 0 seats")
+  for bought in [0, -1] {
+    let n = tm_open("owner", people(), purchased=bought, occupied=6)
+    let mut seats = ""
+    for d in n.t.drawn() {
+      if d.words.ends_with(" seats") && d.alpha > 0.5 {
+        seats = d.words
+      }
+    }
+    debug_assert(seats == "" && tm_shows(n.t, "kai@example.com"), "no seats said where none are bought (\{bought}): " + seats)
+    n.t.dispose()
+  }
+}

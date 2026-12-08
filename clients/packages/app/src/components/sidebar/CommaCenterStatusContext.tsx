@@ -32,6 +32,9 @@ type CommaCenterStatusPublication = {
   status: CommaCenterStatus;
   // Undefined until canonical history is ready; null means no Router reply yet.
   latestReplyId?: string | null;
+  // Total Router replies in canonical history once ready; lets unread counts
+  // advance by more than one when multiple replies commit while hidden.
+  replyCount?: number;
 };
 
 const idleCommaCenterStatusPublication: CommaCenterStatusPublication = {
@@ -63,8 +66,8 @@ export function useCommaCenterStatus() {
   );
 }
 
-/** One view-local attention mark, fed by the already-retained Home conversation. */
-export function useHomeTabUnread(homeVisible: boolean) {
+/** Unread Router replies since the user last viewed Router, matching iOS RouterBadgeOverlay. */
+export function useHomeTabUnreadCount(homeVisible: boolean): number {
   const publication =
     useContext(CommaCenterStatusContext)?.publication ??
     idleCommaCenterStatusPublication;
@@ -72,33 +75,48 @@ export function useHomeTabUnread(homeVisible: boolean) {
   const viewing = homeVisible && attended;
   const [observed, setObserved] = useState({
     owner: publication.owner,
+    replyCount: publication.replyCount,
     replyId: publication.latestReplyId,
-    unread: false,
+    unreadCount: 0,
   });
 
   if (observed.owner !== publication.owner) {
     setObserved({
       owner: publication.owner,
+      replyCount: publication.replyCount,
       replyId: publication.latestReplyId,
-      unread: false,
+      unreadCount: 0,
     });
-    return false;
+    return 0;
   }
   const replyId = publication.latestReplyId;
+  const replyCount = publication.replyCount;
   if (replyId !== undefined && replyId !== observed.replyId) {
     // The first ready snapshot establishes history, including an empty history.
     // Later committed replies count even while another reply is streaming.
-    const unread =
-      !viewing &&
-      (observed.unread || (observed.replyId !== undefined && replyId !== null));
-    setObserved({ ...observed, replyId, unread });
-    return unread;
+    const isNewReply = observed.replyId !== undefined && replyId !== null;
+    const delta =
+      replyCount !== undefined && observed.replyCount !== undefined
+        ? Math.max(1, replyCount - observed.replyCount)
+        : 1;
+    const unreadCount = viewing
+      ? 0
+      : isNewReply
+        ? observed.unreadCount + delta
+        : observed.unreadCount;
+    setObserved({ ...observed, replyCount, replyId, unreadCount });
+    return unreadCount;
   }
-  if (viewing && observed.unread) {
-    setObserved({ ...observed, unread: false });
-    return false;
+  if (viewing && observed.unreadCount > 0) {
+    setObserved({ ...observed, replyCount, unreadCount: 0 });
+    return 0;
   }
-  return observed.unread;
+  return observed.unreadCount;
+}
+
+/** One view-local attention mark, fed by the already-retained Home conversation. */
+export function useHomeTabUnread(homeVisible: boolean) {
+  return useHomeTabUnreadCount(homeVisible) > 0;
 }
 
 export function CommaCenterStatusOwner() {
@@ -143,8 +161,12 @@ function RetainedCommaCenterConversationStatus({
     }
   }
   const latestReplyId = ready ? currentMark?.published : undefined;
+  const replyCount = useMemo(
+    () => (ready ? serverMessages.filter(isRouterReply).length : undefined),
+    [ready, serverMessages]
+  );
 
-  usePublishCommaCenterStatus(owner, status, latestReplyId);
+  usePublishCommaCenterStatus(owner, status, latestReplyId, replyCount);
   return null;
 }
 
@@ -191,7 +213,8 @@ function isRouterReply(message: ChatMessage) {
 export function usePublishCommaCenterStatus(
   owner: symbol,
   status: CommaCenterStatus,
-  latestReplyId?: string | null
+  latestReplyId?: string | null,
+  replyCount?: number
 ) {
   const context = useContext(CommaCenterStatusContext);
   const setPublication = context?.setPublication;
@@ -201,6 +224,7 @@ export function usePublishCommaCenterStatus(
       if (
         current.owner === owner &&
         current.latestReplyId === latestReplyId &&
+        current.replyCount === replyCount &&
         commaCenterStatusesEqual(current.status, status)
       ) {
         return current;
@@ -209,9 +233,10 @@ export function usePublishCommaCenterStatus(
         owner,
         status,
         ...(latestReplyId !== undefined ? { latestReplyId } : {}),
+        ...(replyCount !== undefined ? { replyCount } : {}),
       };
     });
-  }, [owner, setPublication, status, latestReplyId]);
+  }, [owner, setPublication, status, latestReplyId, replyCount]);
 
   useLayoutEffect(
     () => () => {

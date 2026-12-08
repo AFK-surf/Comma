@@ -34,6 +34,11 @@ pub enum FileSource {
   OrgIcon(String, String)
   // the link preview's ref
   LinkPreviewAvatar(String)
+  // a Public Task Share's attachment, read without credentials: the share's token, the message's seq, its index
+  PublicAttachment(String, Int64, Int)
+  // a picture an Agent's Markdown names by its web address (`![](https://…)`), read without credentials from where it
+  // is (`web_image_address`), never through the API
+  WebImage(String)
 }
 
 fn id_ok(s : String) -> Bool {
@@ -190,6 +195,10 @@ pub fn file_source_path(src : FileSource, member : Bool) -> Option[String] {
       if id_ok(w) && id_ok(r) { Some("/v1/comma/workspaces/" + enc(w) + "/org-icon?v=" + enc(r)) } else { None }
     FileSource::LinkPreviewAvatar(r) =>
       if r != "" && r.length() <= 4096 { Some("/v1/comma/link-preview-avatars/" + enc(r)) } else { None }
+    FileSource::PublicAttachment(t, seq, i) =>
+      if t != "" && t.length() <= 256 && seq >= 0L && i >= 0 { Some(public_share_attachment_path(t, seq, i)) } else { None }
+    // (not an API route: comma_core reads it with `Effect::WebGet`)
+    FileSource::WebImage(_) => None
   }
 }
 
@@ -204,6 +213,103 @@ pub fn file_source_key(src : FileSource) -> String {
     FileSource::TeamIcon(w, r) => "team-icon\u{0}" + w + "\u{0}" + r
     FileSource::OrgIcon(w, r) => "org-icon\u{0}" + w + "\u{0}" + r
     FileSource::LinkPreviewAvatar(r) => "link-preview-avatar\u{0}" + r
+    FileSource::PublicAttachment(t, seq, i) => "public-attachment\u{0}" + t + "\u{0}" + seq.to_string() + "\u{0}" + i.to_string()
+    FileSource::WebImage(u) => "web-image\u{0}" + u
+  }
+}
+
+// --- Pictures on the web ---------------------------------------------------------------------------------------------
+
+// The most bytes a web picture is read to (its host stops at one past it and the read fails `too_large`).
+pub let WEB_IMAGE_MAX : Int = 8388608
+
+// How many web pictures are read at once; the rest wait their turn.
+pub let WEB_IMAGE_CONCURRENCY : Int = 4
+
+// How long a web picture's read may take, and how many redirects it follows.
+pub let WEB_IMAGE_TIMEOUT_MS : Int64 = 30000L
+pub let WEB_IMAGE_REDIRECTS : Int = 3
+
+///|
+/// The address a web picture is read from, or None where it may not be read: `https://` (`http://` only on the API's own
+/// origin `api_base`, the loopback stand-in a test or the dev channel runs), at most 2048 bytes, a host and no user in
+/// it, no space, quote, angle bracket or control character; its fragment dropped.
+pub fn web_image_address(url : String, api_base : String) -> Option[String] {
+  let hash = url.index_of("#")
+  let u = if hash >= 0 { url.slice(0, hash) } else { url }
+  if u.length() == 0 || u.length() > 2048 {
+    return None
+  }
+  for i in 0..<u.length() {
+    let c = u.code_unit_at(i)
+    if c <= 0x20 || c == 0x7F || c == 0x22 || c == 0x3C || c == 0x3E || c == 0x5C || c == 0x60 {
+      return None
+    }
+  }
+  let rest = if u.starts_with("https://") {
+    u.slice(8, u.length())
+  } else if u.starts_with("http://") && api_base.starts_with("http://") && (u == api_base || u.starts_with(api_base + "/")) {
+    u.slice(7, u.length())
+  } else {
+    return None
+  }
+  let mut end = rest.length()
+  for i in 0..<rest.length() {
+    let c = rest.code_unit_at(i)
+    if c == 0x2F || c == 0x3F {
+      end = i
+      break
+    }
+  }
+  let authority = rest.slice(0, end)
+  if authority == "" || authority.contains("@") || authority.starts_with(":") {
+    return None
+  }
+  Some(u)
+}
+
+///|
+/// Where a web picture's redirect `location` leads from `from`, or None where it may not be followed (not https, or
+/// not an address of its own).
+pub fn web_image_redirect(from : String, location : String, api_base : String) -> Option[String] {
+  let loc = location.trim(" ").to_string()
+  if loc.starts_with("https://") || loc.starts_with("http://") {
+    return web_image_address(loc, api_base)
+  }
+  if loc.starts_with("/") && !loc.starts_with("//") {
+    // (on the same origin: the scheme and authority of `from`)
+    let scheme_end = from.index_of("://")
+    if scheme_end < 0 {
+      return None
+    }
+    let after = from.slice(scheme_end + 3, from.length())
+    let slash = after.index_of("/")
+    let origin = if slash >= 0 { from.slice(0, scheme_end + 3 + slash) } else { from }
+    return web_image_address(origin + loc, api_base)
+  }
+  None
+}
+
+///|
+/// The picture type its first bytes say (PNG, JPEG, GIF, WebP, BMP, ICO), "" for anything else: what a web picture must
+/// be to be shown, whatever its `content-type` says.
+pub fn web_image_type(b : Bytes) -> String {
+  let n = b.length()
+  let at = fn(i : Int) -> Int { if i < n { b[i].to_int() & 0xFF } else { -1 } }
+  if n >= 8 && at(0) == 0x89 && at(1) == 0x50 && at(2) == 0x4E && at(3) == 0x47 {
+    "image/png"
+  } else if n >= 3 && at(0) == 0xFF && at(1) == 0xD8 && at(2) == 0xFF {
+    "image/jpeg"
+  } else if n >= 6 && at(0) == 0x47 && at(1) == 0x49 && at(2) == 0x46 && at(3) == 0x38 {
+    "image/gif"
+  } else if n >= 12 && at(0) == 0x52 && at(1) == 0x49 && at(2) == 0x46 && at(3) == 0x46 && at(8) == 0x57 && at(9) == 0x45 && at(10) == 0x42 && at(11) == 0x50 {
+    "image/webp"
+  } else if n >= 2 && at(0) == 0x42 && at(1) == 0x4D {
+    "image/bmp"
+  } else if n >= 6 && at(0) == 0x00 && at(1) == 0x00 && at(2) == 0x01 && at(3) == 0x00 && (at(4) | (at(5) << 8)) >= 1 {
+    "image/x-icon"
+  } else {
+    ""
   }
 }
 
@@ -540,6 +646,40 @@ pub fn decode_skill(v : json::Json, path : String) -> Result[Skill, DecodeError]
     source: opt_str(v, "source", path)?,
     activation: opt_str(v, "activation", path)?,
   })
+}
+
+// One skill's page (`skills.detail`, skills.ts:65; `skillDetailSchema` comma/schemas.ts:1720; GET
+// /v1/comma/workspaces/:workspace_id/skills/:skill_id, router.ex:5182, `Comma.Skills.get` skills.ex:24): its SKILL.md
+// `content` and the paths of its `files` (the server's own order, strings only: skills.ex:102).
+pub struct SkillDetail {
+  pub skill_id : String
+  pub name : String
+  pub content : String
+  pub files : Array[String]
+}
+
+pub fn decode_skill_detail(v : json::Json, path : String) -> Result[SkillDetail, DecodeError] {
+  let s = decode_skill(v, path)?
+  let files : Array[String] = []
+  for f in req_array(v, "files", path)? {
+    match f {
+      json::Json::Str(x) => files.push(x)
+      _ => ()
+    }
+  }
+  Ok(SkillDetail::{ skill_id: s.skill_id, name: s.name, content: req_str(v, "content", path)?, files })
+}
+
+// A file of a skill (`skills.file`, skills.ts:84; `skillFileSchema` comma/schemas.ts:1798; GET
+// /v1/comma/workspaces/:workspace_id/skills/:skill_id/file?path=, router.ex:5169, `Comma.Skills.read_file`
+// skills.ex:60 answers `{"path", "content"}`).
+pub fn skill_file_path(workspace : String, skill : String, file : String) -> String {
+  skills_path(workspace) + "/" + enc(skill) + "/file?path=" + enc(file)
+}
+
+pub fn decode_skill_file(v : json::Json, path : String) -> Result[String, DecodeError] {
+  let _ = obj_of(v, path)?
+  req_str(v, "content", path)
 }
 
 // The `/` typed before the caret, and what follows it (`detectMentionTrigger`: `(^|\s)\/([^\s/]*)$`).
@@ -1203,121 +1343,6 @@ pub fn decode_im_claim_redeem(v : json::Json, path : String) -> Result[ImClaimRe
   })
 }
 
-// --- Worker Session History (`clients/packages/core/src/history.ts`, `schemas.ts:2294-2352`) ----------------------------
-
-pub fn session_history_path(group : String, conversation : String, participant : String, before : Option[String], limit : Int) -> String {
-  let lim = if limit <= 0 { 50 } else if limit > 50 { 50 } else { limit }
-  let base = conversation_path(group, conversation) + "/participants/" + enc(participant) + "/history?limit=" + lim.to_string()
-  match before {
-    Some(b) if b != "" => base + "&before=" + enc(b)
-    _ => base
-  }
-}
-
-#derive(Eq, Debug)
-pub struct HistoryRecord {
-  pub id : String
-  pub kind : String
-  pub summary : String
-  pub input_text : Option[String]
-  pub timestamp_ms : Int64
-  pub lane : Option[String]
-  pub duration_ms : Option[Int64]
-  pub live : Bool
-}
-
-#derive(Eq, Debug)
-pub struct HistoryPage {
-  pub conversation_id : String
-  pub participant_id : String
-  pub records : Array[HistoryRecord]
-  pub has_more : Bool
-  pub next_before : Option[String]
-}
-
-fn history_content_summary(v : json::Json) -> String {
-  match v {
-    json::Json::Str(s) => s
-    json::Json::Object(_) => {
-      match v.get_str("text") {
-        Some(t) if t != "" => return t
-        _ => ()
-      }
-      match v.get_str("summary") {
-        Some(t) if t != "" => return t
-        _ => ()
-      }
-      match v.get_str("tool_name") {
-        Some(t) if t != "" => return t
-        _ => ()
-      }
-      match v.get_str("name") {
-        Some(t) if t != "" => return t
-        _ => ()
-      }
-      let raw = encode(v)
-      if raw.length() > 240 { raw.slice(0, 240) + "…" } else { raw }
-    }
-    json::Json::Null => ""
-    _ => {
-      let raw = encode(v)
-      if raw.length() > 240 { raw.slice(0, 240) + "…" } else { raw }
-    }
-  }
-}
-
-pub fn decode_history_record(v : json::Json, path : String) -> Result[HistoryRecord, DecodeError] {
-  let _ = obj_of(v, path)?
-  let id = req_str_bounded(v, "id", path, 1, 256)?
-  let kind = req_str(v, "kind", path)?
-  let summary = match v.get("content") {
-    Some(c) => history_content_summary(c)
-    None => ""
-  }
-  let input_text = opt_str(v, "input_text", path)?
-  let ts_ms = match nullish_num(v, "timestamp_ms", path)? {
-    Some(ms) => epoch_ms(Some(ms))
-    None =>
-      match v.get("created_at") {
-        Some(json::Json::Int(n)) => epoch_ms(Some(n.to_double()))
-        Some(json::Json::Float(n)) => epoch_ms(Some(n))
-        _ => 0L
-      }
-  }
-  let (lane, duration_ms, live) = match v.get("execution") {
-    Some(ex) =>
-      match ex {
-        json::Json::Object(_) => {
-          let ep = path + ".execution"
-          let l = opt_enum(ex, "lane", ep, ["model", "tool"])?
-          let d = opt_int(ex, "duration_ms", ep)?
-          let lv = opt_bool(ex, "live", ep)?.unwrap_or(false)
-          (l, d, lv)
-        }
-        _ => (None, None, false)
-      }
-    None => (None, None, false)
-  }
-  Ok(HistoryRecord::{ id, kind, summary, input_text, timestamp_ms: ts_ms, lane, duration_ms, live })
-}
-
-pub fn decode_history_page(v : json::Json, path : String) -> Result[HistoryPage, DecodeError] {
-  let _ = obj_of(v, path)?
-  let conversation_id = req_str(v, "conversation_id", path)?
-  let participant_id = req_str(v, "participant_id", path)?
-  let raw_rows = req_array(v, "records", path)?
-  if raw_rows.length() > 50 {
-    return Err(DecodeError::new(path + ".records", "at most 50 records"))
-  }
-  let records : Array[HistoryRecord] = []
-  for i, r in raw_rows {
-    records.push(decode_history_record(r, path + ".records[" + i.to_string() + "]")?)
-  }
-  let has_more = req_bool(v, "has_more", path)?
-  let next_before = nullish_str(v, "next_before", path)?
-  Ok(HistoryPage::{ conversation_id, participant_id, records, has_more, next_before })
-}
-
 // --- Public Task / Document Share (`clients/packages/app/src/components/share/publicShareApi.ts`) -----------------------
 
 pub fn public_share_summary_path(token : String) -> String {
@@ -1446,6 +1471,8 @@ pub struct TaskParticipantEntry {
   pub name : String
   pub actor_role : String
   pub state : String
+  // What it does now, as the server words it for its name ("is thinking...", session_activity.ex:48): no enum.
+  pub status : String
 }
 
 pub fn decode_task_participant_statuses(v : json::Json, path : String) -> Result[(String, Array[TaskParticipantEntry]), DecodeError] {
@@ -1470,7 +1497,8 @@ pub fn decode_task_participant_statuses(v : json::Json, path : String) -> Result
     let name = req_str(p, "name", pp)?
     let actor_role = opt_enum(p, "actor_role", pp, ["router", "worker"])?.unwrap_or("")
     let state = req_enum(p, "state", pp, ["active", "error", "stopped"])?
-    out.push(TaskParticipantEntry::{ conversation_id: conv, participant_id: pid, name, actor_role, state })
+    let status = opt_str(p, "status", pp)?.unwrap_or("")
+    out.push(TaskParticipantEntry::{ conversation_id: conv, participant_id: pid, name, actor_role, state, status })
   }
   Ok((conv, out))
 }

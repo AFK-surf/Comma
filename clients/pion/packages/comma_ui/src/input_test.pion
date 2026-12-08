@@ -208,3 +208,23 @@ test "ai_input: running swaps Send for Stop, disabled blocks editing/attach/send
   debug_assert(f.text() == "Analyze logs" && sends.v == 0, "disabled composer blocks typing and Enter submit")
   t.dispose()
 }
+
+test "input_field_node wraps long hint text across multiple lines within field width" {
+  let f = ui::Field::new()
+  let long_hint = "Enter your workspace webhook URL so Comma can deliver status updates, review alerts, and build notifications without truncation."
+  let t = case(fn(p : view::View) {
+    let _ = input_field_node(p, f, label="Webhook URL", hint=long_hint, placeholder="https://example.com/hook", width=240.0)
+  })
+  t.run_shown(200.0)
+  let mut hint_h = 0.0
+  let mut hint_w = 0.0
+  for d in t.drawn() {
+    if d.words == long_hint {
+      hint_w = d.w
+      hint_h = d.h
+    }
+  }
+  debug_assert(hint_h > comma_tokens::type_small.line * 1.5, "long hint must wrap onto multiple lines (got h=\{hint_h}, single=\{comma_tokens::type_small.line})")
+  debug_assert(hint_w <= 241.0, "wrapped hint stays within input_field_node width (got w=\{hint_w})")
+  t.dispose()
+}

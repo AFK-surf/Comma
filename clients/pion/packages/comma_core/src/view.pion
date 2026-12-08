@@ -23,6 +23,30 @@ pub struct AuthView {
   pub error : Option[String]
   // A CAPTCHA the sign-in waits for (abuse.pion): shown over the sign-in page, answered by `AnswerCaptcha`.
   pub captcha : Option[CaptchaView]
+  // Moves with every error told (the same code twice is two refusals) and every code asked for or gone back to.
+  pub error_rev : Int
+  pub challenge_rev : Int
+  // The address the server said to wait on and until when (the core's clock, `now_ms`).
+  pub cooldown : Option[(String, Int64)]
+}
+
+pub fn Core::is_web_cookie(self : Core) -> Bool {
+  self.snapshot.authority_kind == comma_protocol::AuthorityKind::WebCookie
+}
+
+pub fn Core::guest_available(self : Core) -> Bool {
+  self.guest_available
+}
+
+pub fn Core::guest_imports(self : Core) -> Int {
+  self.guest_imports
+}
+
+pub fn Core::is_guest(self : Core) -> Bool {
+  match self.snapshot.phase {
+    comma_protocol::SessionPhase::SignedIn(p, _) => p.guest
+    _ => false
+  }
 }
 
 pub fn Core::auth(self : Core) -> AuthView {
@@ -32,14 +56,29 @@ pub fn Core::auth(self : Core) -> AuthView {
       kind: match a.kind {
         AttemptKind::Email => "email"
         AttemptKind::Google => "google"
+        AttemptKind::Guest => "guest"
       },
       email: a.email,
       awaiting_code: a.challenge_id.is_some(),
       in_flight: a.in_flight,
       error: self.last_auth_error,
       captcha: self.captcha(),
+      error_rev: self.auth_error_rev,
+      challenge_rev: self.challenge_rev,
+      cooldown: self.email_cooldown,
     }
-    None => AuthView::{ kind: "none", email: "", awaiting_code: false, in_flight: false, error: self.last_auth_error, captcha: None }
+    None =>
+    AuthView::{
+      kind: "none",
+      email: "",
+      awaiting_code: false,
+      in_flight: false,
+      error: self.last_auth_error,
+      captcha: None,
+      error_rev: self.auth_error_rev,
+      challenge_rev: self.challenge_rev,
+      cooldown: self.email_cooldown,
+    }
   }
 }
 
@@ -87,6 +126,8 @@ pub struct ChatView {
   pub reply_to : Option[String]
   // Latest canonical participant status (working / error with issue code / stopped).
   pub participant_status : Option[comma_protocol::ParticipantStatus]
+  // The round's live Activity frame (what the agent does now, for the reader's words).
+  pub activity : Option[comma_protocol::ChatActivity]
 }
 
 // Lightweight O(1) lookup for a conversation's title without allocating ChatView.rows.
@@ -132,6 +173,7 @@ pub fn Core::chat_view(self : Core, conv : String) -> Option[ChatView] {
         history_known: c.history_known,
         reply_to: c.reply_to,
         participant_status: c.participant_status,
+        activity: c.activity,
       })
     }
   }
@@ -159,6 +201,10 @@ pub struct TasksView {
   // A next page is there (`LoadMoreTasks`), and one is being read.
   pub has_more : Bool
   pub loading_more : Bool
+  // The next page's read failed, until it is asked again.
+  pub more_failed : Bool
+  // The workspace's list was read once, now or before on this device (kept): until then it is loading, not empty.
+  pub known : Bool
 }
 
 pub fn Core::tasks_view(self : Core) -> TasksView {
@@ -171,6 +217,11 @@ pub fn Core::tasks_view(self : Core) -> TasksView {
     facets: self.tasks.facets,
     has_more: self.tasks.next_cursor.is_some(),
     loading_more: self.tasks.loading_more,
+    more_failed: self.live.tasks_more_failed,
+    known: match self.current_workspace {
+      Some(ws) => self.kept.contains(self.acct_key("tasks:" + ws))
+      None => false
+    },
   }
 }
 

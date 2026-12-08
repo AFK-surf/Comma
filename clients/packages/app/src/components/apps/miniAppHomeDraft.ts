@@ -4,6 +4,7 @@ import { useWorkspacePreference } from "../activeWorkspace";
 import { useOptionalChatActionRegistry } from "../chat/ChatProvider";
 import { resolveWorkspaceChat } from "../chat/useWorkspaceChat";
 import { prefillDeviceDraft } from "../devices/routerDeviceDraft";
+import { useOptionalRouterChatFloatingActions } from "../router-floating/RouterChatFloatingContext";
 
 /**
  * Puts an app's `chat.draft` text in Home's composer (the Router chat of the Workspace in focus, a guest's own chat
@@ -14,6 +15,7 @@ export function useMiniAppHomeDraft(): ((text: string) => Promise<void>) | undef
   const registry = useOptionalChatActionRegistry();
   const workspaceId = useWorkspacePreference();
   const locale = useCommaLocale();
+  const routerFloating = useOptionalRouterChatFloatingActions();
   const draft = useCallback(
     async (text: string) => {
       if (!registry) throw new Error("No chat here.");
@@ -40,12 +42,15 @@ export function useMiniAppHomeDraft(): ((text: string) => Promise<void>) | undef
             resolved.conversation.id,
             resolved.conversation
           );
+          if (routerFloating?.enabled) {
+            routerFloating.open({ focus: true });
+          }
         });
       } finally {
         attempt.release();
       }
     },
-    [registry, workspaceId, locale]
+    [registry, workspaceId, locale, routerFloating]
   );
   return registry ? draft : undefined;
 }

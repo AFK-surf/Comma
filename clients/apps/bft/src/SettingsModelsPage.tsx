@@ -1,6 +1,10 @@
 import { Button } from "@comma/ui/components/Button";
 import { Checkbox } from "@comma/ui/components/checkbox";
-import { ChevronDownIcon, ChevronRightSmallIcon } from "@comma/ui/components/icons";
+import {
+  ChevronDownIcon,
+  ChevronRightSmallIcon,
+  PlusSmallIcon,
+} from "@comma/ui/components/icons";
 import { InputField } from "@comma/ui/components/input";
 import {
   Menu,
@@ -12,10 +16,11 @@ import {
 } from "@comma/ui/components/menu";
 import { ModelVendorIcon } from "@comma/ui/components/model-icons/ModelVendorIcon";
 import { ScrollArea } from "@comma/ui/components/scroll-area";
+import { Toggle } from "@comma/ui/components/toggle";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { BftModelOption, BftSettingsModels } from "./api";
 import { messages } from "./messages";
-import { AccountsSection } from "./ModelAccounts";
+import { AccountsSection, type AccountStart } from "./ModelAccounts";
 import { useApi } from "./resource";
 import {
   FieldError,
@@ -64,23 +69,6 @@ const planName = (plan: string) =>
 
 const names = (list: string[]) => list.join(", ");
 
-/**
- * What can serve a choice, in a few words. A pay-per-use choice names the
- * key sources that may serve it; the account pool picks one per request.
- */
-const sourceOf = (option: BftModelOption) => {
-  switch (option.served_by) {
-    case "subscription":
-      return t.sources.subscription(names(option.plans.map(planName)));
-    case "api_key":
-      return t.sources.apiKey(names(option.key_sources));
-    case "platform":
-      return t.sources.platform;
-    default:
-      return t.sources.none;
-  }
-};
-
 // The catalog's vendor ids, by display name. An unknown id reads as itself.
 const vendorNames: Record<string, string> = {
   "ant-ling": "Ant Ling",
@@ -113,12 +101,21 @@ const vendorOrder = [
 // Vendors no account serves that stay in view before "More vendors".
 const lockedInView = 4;
 
+// The way to add an account that unlocks a vendor's models.
+const startFor = (vendor: string): AccountStart =>
+  vendor === "anthropic" ? "claude" : vendor === "openai" ? "codex" : "key";
+
 const vendorIdOf = (option: BftModelOption) => option.vendor ?? "other";
 
 const vendorName = (vendor: string) =>
   vendor === "other"
     ? t.vendors.other
     : (vendorNames[vendor] ?? vendor.charAt(0).toUpperCase() + vendor.slice(1));
+
+const vendorRank = (vendor: string) => {
+  const at = vendorOrder.indexOf(vendor);
+  return at < 0 ? vendorOrder.length : at;
+};
 
 // Search ignores case, spaces and punctuation, and splits letters from
 // digits, so "gpt6 astra", "astra6" and "sol 6.1" all find their models.
@@ -130,80 +127,166 @@ const termsOf = (query: string) =>
     .split(/\s+/)
     .flatMap((word) => squash(word).match(/\p{L}+|\p{N}+/gu) ?? []);
 
-const matches = (option: BftModelOption, terms: string[]) => {
-  const text = squash(
-    [
-      option.label,
-      option.vendor ?? "",
-      vendorName(vendorIdOf(option)),
-      String(option.choice.model ?? ""),
-      option.served_by ? sourceOf(option) : "",
-      ...option.key_sources,
-    ].join(" ")
-  );
-  return terms.every((term) => text.includes(term));
+/**
+ * One model of the catalog, whatever serves it: its subscription choice
+ * (`plain`) and its pay-per-use choice (`paid`, `allow_paid`), when the page
+ * knows them. The account pool runs a pay-per-use choice on a subscription
+ * first, then on an API key, request by request.
+ */
+interface Model {
+  /** Its choices' key without `+paid`. */
+  id: string;
+  label: string;
+  vendor: string;
+  plain?: BftModelOption;
+  paid?: BftModelOption;
+  options: BftModelOption[];
+  /** A subscription serves it. */
+  subscription: boolean;
+  /** An API key serves it. */
+  keys: boolean;
+  /** The plans of the subscriptions that serve it. */
+  plans: string[];
+  /** The sources of the keys that serve it. */
+  keySources: string[];
+}
+
+const baseKey = (key: string) => key.replace("+paid", "");
+
+/** The catalog's choices by model. Unknown servability counts as served. */
+const modelsOf = (options: BftModelOption[], known: boolean): Model[] => {
+  const byId = new Map<string, BftModelOption[]>();
+  for (const option of options) {
+    if (option.choice.kind !== "catalog") continue;
+    const id = baseKey(option.key);
+    byId.set(id, [...(byId.get(id) ?? []), option]);
+  }
+  return [...byId].map(([id, choices]) => {
+    const paid = choices.find((option) => option.choice.allow_paid === true);
+    const plain = choices.find((option) => option.choice.allow_paid !== true);
+    const first = plain ?? paid ?? (choices[0] as BftModelOption);
+    // A subscription serves both choices of its model; a key only the paid one.
+    const subscription = choices.find((option) => option.served_by === "subscription");
+    return {
+      id,
+      label: first.label,
+      vendor: vendorIdOf(first),
+      ...(plain ? { plain } : {}),
+      ...(paid ? { paid } : {}),
+      options: choices,
+      subscription: known ? subscription !== undefined : Boolean(plain),
+      keys: known ? paid?.served_by === "api_key" : Boolean(paid),
+      plans: subscription?.plans ?? [],
+      keySources: [...new Set(choices.flatMap((option) => option.key_sources))],
+    };
+  });
+};
+
+const servedModel = (model: Model) => model.subscription || model.keys;
+
+/**
+ * A subscription serves the model and the page knows both of its choices, so
+ * the switch decides which one allows it. A pay-per-use choice stays served
+ * by the subscription after the last key goes, so the switch stays too.
+ */
+const dual = (model: Model) =>
+  model.subscription && model.plain !== undefined && model.paid !== undefined;
+
+/**
+ * The choice that allows `model`: pay-per-use when it has no subscription
+ * choice, or when a subscription serves it too and may hand over to a key
+ * once used up (`fallback`); the subscription choice otherwise.
+ */
+const choiceKey = (model: Model, fallback: boolean) => {
+  if (!model.plain) return (model.paid ?? (model.options[0] as BftModelOption)).key;
+  if (!model.paid) return model.plain.key;
+  return fallback || !model.subscription ? model.paid.key : model.plain.key;
 };
 
 /**
- * What serves a model, under its name, unless its vendor row already says so
- * for all its models. A model of both a subscription and pay-per-use keys is
- * two rows, one per source.
+ * How a model runs, in the same words wherever the page says it: on the
+ * subscription first, then on a key (`paid`, the pay-per-use choice of a
+ * model both serve); on the subscription only; or pay-per-use.
  */
-const hintOf = (option: BftModelOption, said: string[]): { hint?: string } => {
-  const hint =
-    option.served_by === null
-      ? option.choice.allow_paid
-        ? t.sources.apiKey(names(option.key_sources))
-        : undefined
-      : sourceOf(option);
-  return hint && !(said.length === 1 && said[0] === hint) ? { hint } : {};
+const routeOf = (model: Model, paid: boolean, fallback: boolean) => {
+  const plan = names(model.plans.map(planName));
+  const keys = names(model.keySources);
+  if (model.subscription && model.keys)
+    return paid ? t.routes.fallback(keys) : t.routes.subscription(plan);
+  if (model.subscription)
+    return fallback ? t.routes.subscriptionOnly(plan) : t.routes.subscription(plan);
+  if (model.keys || (model.paid && keys)) return t.routes.paid(keys);
+  return t.routes.none;
+};
+
+/** What serves a vendor's models, in a few words. */
+const vendorRoute = (models: Model[], fallback: boolean) => {
+  const plans = [
+    ...new Set(models.filter((m) => m.subscription).flatMap((m) => m.plans)),
+  ];
+  const keyOnly = models.filter((model) => model.keys && !model.subscription);
+  const keys = [...new Set(keyOnly.flatMap((model) => model.keySources))];
+  const handsOver =
+    fallback && models.some((model) => model.subscription && model.keys);
+  return [
+    ...(plans.length > 0
+      ? [
+          [
+            t.routes.subscription(names(plans.map(planName))),
+            handsOver ? t.routes.canFallback : "",
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        ]
+      : []),
+    ...(keys.length > 0 ? [t.routes.paid(names(keys))] : []),
+  ].join(" · ");
+};
+
+const matches = (model: Model, terms: string[]) => {
+  const text = squash(
+    [
+      model.label,
+      model.vendor,
+      vendorName(model.vendor),
+      String(model.options[0]?.choice.model ?? ""),
+      ...model.plans.map(planName),
+      ...model.keySources,
+    ].join(" ")
+  );
+  return terms.every((term) => text.includes(term));
 };
 
 interface Vendor {
   id: string;
   name: string;
   /** Its models, those an account serves first. */
-  options: BftModelOption[];
-  /** The keys of the models an account serves. */
-  served: string[];
-  /** What serves them, in a few words. */
-  sources: string[];
+  models: Model[];
+  /** How many an account serves. */
+  served: number;
 }
 
-/** The catalog's models by vendor: vendors an account serves first. */
-const vendorsOf = (data: BftSettingsModels): Vendor[] => {
-  const known = data.servable_status === "ok";
-  const byVendor = new Map<string, BftModelOption[]>();
-  for (const option of data.catalog) {
-    if (option.choice.kind !== "catalog") continue;
-    const id = vendorIdOf(option);
-    byVendor.set(id, [...(byVendor.get(id) ?? []), option]);
-  }
-  const vendors = [...byVendor].map(([id, options]): Vendor => {
-    const served = known
-      ? options.filter((option) => option.served_by !== null)
-      : options;
-    return {
-      id,
-      name: vendorName(id),
-      options: known
-        ? [...served, ...options.filter((option) => option.served_by === null)]
-        : options,
-      served: keysOf(served),
-      sources: known ? [...new Set(served.map(sourceOf))] : [],
-    };
-  });
-  const rank = (vendor: Vendor) => {
-    const at = vendorOrder.indexOf(vendor.id);
-    return at < 0 ? vendorOrder.length : at;
-  };
-  return vendors.toSorted(
-    (a, b) =>
-      Number(b.served.length > 0) - Number(a.served.length > 0) ||
-      rank(a) - rank(b) ||
-      Number(a.id === "other") - Number(b.id === "other") ||
-      a.name.localeCompare(b.name)
-  );
+/** Models by vendor, in the order an admin looks for them. */
+const vendorsOf = (models: Model[]): Vendor[] => {
+  const byVendor = new Map<string, Model[]>();
+  for (const model of models)
+    byVendor.set(model.vendor, [...(byVendor.get(model.vendor) ?? []), model]);
+  return [...byVendor]
+    .map(([id, all]): Vendor => {
+      const served = all.filter(servedModel);
+      return {
+        id,
+        name: vendorName(id),
+        models: [...served, ...all.filter((model) => !servedModel(model))],
+        served: served.length,
+      };
+    })
+    .toSorted(
+      (a, b) =>
+        vendorRank(a.id) - vendorRank(b.id) ||
+        Number(a.id === "other") - Number(b.id === "other") ||
+        a.name.localeCompare(b.name)
+    );
 };
 
 export function SettingsModelsPage({
@@ -220,9 +303,12 @@ export function SettingsModelsPage({
     data.allowed_models.length > 0 ? "selected" : "all"
   );
   const [defaults, setDefaults] = useState(() => defaultsOf(data));
+  const [fallback, setFallbackState] = useState(() => data.pay_per_use_fallback);
   const [query, setQuery] = useState("");
+  const opener = useRef<((start: AccountStart) => void) | null>(null);
   const write = useWrite();
   const unavailable = data.catalog_status === "unavailable";
+  const known = data.servable_status === "ok";
   // Every choice the page has shown. A choice the server stops offering, such
   // as one whose only key was disabled, keeps its data while it is selected:
   // it is listed as one no account serves, can be unselected, and is saved as
@@ -249,13 +335,29 @@ export function SettingsModelsPage({
         };
   }, [data, allowed, defaults]);
   const byKey = useMemo(() => optionsByKey(shown), [shown]);
-  const vendors = useMemo(() => vendorsOf(shown), [shown]);
+  const models = useMemo(() => modelsOf([...byKey.values()], known), [byKey, known]);
+  const modelOf = useMemo(() => {
+    const byOption = new Map<string, Model>();
+    for (const model of models)
+      for (const option of model.options) byOption.set(option.key, model);
+    return byOption;
+  }, [models]);
+  const vendors = useMemo(() => vendorsOf(models), [models]);
+  const servedCount = models.filter(servedModel).length;
   const empty = mode === "selected" && allowed.length === 0;
   // While every served model is allowed, the list shows them all checked.
   const checked = useMemo(
-    () => (mode === "all" ? vendors.flatMap((vendor) => vendor.served) : allowed),
-    [mode, vendors, allowed]
+    () =>
+      mode === "all"
+        ? models.filter(servedModel).map((model) => choiceKey(model, fallback))
+        : allowed,
+    [mode, models, allowed, fallback]
   );
+  const isOn = (model: Model) => model.options.some(({ key }) => checked.includes(key));
+  // The switch matters only for a model a subscription and a key both serve,
+  // or one whose stored pay-per-use choice now runs on its subscription.
+  const switchable =
+    fallback || models.some((model) => model.subscription && model.keys);
 
   // Retired Settings addresses land on their section.
   useEffect(() => {
@@ -265,28 +367,37 @@ export function SettingsModelsPage({
 
   // A default no enabled account serves: what runs it stops.
   const unserved = (key: string | null) =>
-    data.servable_status === "ok" && key !== null && byKey.get(key)?.served_by === null;
+    known && key !== null && byKey.get(key)?.served_by === null;
 
   const choiceOf = (key: string | null) =>
     key === null ? null : (byKey.get(key)?.choice ?? null);
 
   // Unchecking a model while every served model is allowed starts a list of
   // the ones still checked.
-  const toggle = (keys: string[], on: boolean) => {
+  const toggle = (picked: Model[], on: boolean) => {
+    const keys = new Set(
+      picked.flatMap((model) => model.options.map(({ key }) => key))
+    );
+    const rest = checked.filter((key) => !keys.has(key));
     setMode("selected");
     setAllowed(
-      on
-        ? [...checked, ...keys.filter((key) => !checked.includes(key))]
-        : checked.filter((key) => !keys.includes(key))
+      on ? [...rest, ...picked.map((model) => choiceKey(model, fallback))] : rest
     );
   };
 
-  const setAuto = (on: boolean) => {
-    if (on) setMode("all");
-    else {
-      setAllowed(checked);
-      setMode("selected");
-    }
+  // The stored choices of a model the switch decides follow it. An empty
+  // list stays empty: it allows both choices of every model.
+  const setFallback = (on: boolean) => {
+    const follow = (key: string) => {
+      const model = modelOf.get(key);
+      return model && dual(model) ? choiceKey(model, on) : key;
+    };
+    setFallbackState(on);
+    setAllowed((current) => [...new Set(current.map(follow))]);
+    setDefaults((current) => ({
+      task: current.task && follow(current.task),
+      router: current.router && follow(current.router),
+    }));
   };
 
   const submit = () =>
@@ -301,6 +412,7 @@ export function SettingsModelsPage({
                   return choice ? [choice] : [];
                 }),
           default_task_model: choiceOf(defaults.task),
+          pay_per_use_fallback: fallback,
           // New Routers take the platform Router; the server keeps this one.
           ...(data.platform_router
             ? {}
@@ -311,46 +423,37 @@ export function SettingsModelsPage({
         setAllowed(keysOf(next.allowed_models));
         setMode(next.allowed_models.length > 0 ? "selected" : "all");
         setDefaults(defaultsOf(next));
+        setFallbackState(next.pay_per_use_fallback);
       }
     );
+
+  const servedVendors = vendors.filter((vendor) => vendor.served > 0);
 
   return (
     <>
       <AccountsSection
-        org={org}
+        footer={
+          switchable ? (
+            <div className="bft-model-fallback">
+              <span className="bft-model-fallback-text">
+                <span className="bft-model-fallback-title">{t.fallback}</span>
+                <span className="bft-model-fallback-hint">{t.fallbackHint}</span>
+              </span>
+              <Toggle
+                aria-label={t.fallback}
+                checked={fallback}
+                disabled={unavailable}
+                onChange={(event) => setFallback(event.target.checked)}
+                size="sm"
+              />
+            </div>
+          ) : null
+        }
         // An account change changes what serves each model; unsaved choices stay.
         onChange={() => void api.settingsModels(org).then(setData, () => undefined)}
+        opener={opener}
+        org={org}
       />
-      <FormSection
-        action={
-          unavailable || data.catalog.length === 0 ? null : (
-            <Checkbox
-              checked={mode === "all"}
-              label={t.autoAllow}
-              onChange={(event) => setAuto(event.target.checked)}
-              size="sm"
-            />
-          )
-        }
-        description={t.allowedHint}
-        id="allowed"
-        title={t.allowedTitle}
-      >
-        {unavailable ? (
-          <Unavailable />
-        ) : data.catalog.length === 0 ? (
-          <p className="bft-quiet bft-quiet-inline">{t.catalogEmpty}</p>
-        ) : (
-          <VendorList
-            checked={checked}
-            data={data}
-            onQuery={setQuery}
-            onToggle={toggle}
-            query={query}
-            vendors={vendors}
-          />
-        )}
-      </FormSection>
       <FormSection description={t.defaultsHint} title={t.defaultsTitle}>
         {(["task", "router"] as const).map((role) =>
           role === "router" && data.platform_router ? (
@@ -366,41 +469,90 @@ export function SettingsModelsPage({
               destructive={Boolean(write.fields[fieldOf[role]])}
               disabled={unavailable}
               error={write.fields[fieldOf[role]]}
+              fallback={fallback}
               key={role}
+              locked={role === "task" && known && servedCount === 0}
+              modelOf={modelOf}
               onChange={(value) =>
                 setDefaults((current) => ({ ...current, [role]: value }))
               }
+              optionOf={byKey}
               role={role}
               unserved={unserved(defaults[role])}
               value={defaults[role]}
             />
           )
         )}
-        <FormActions write={write}>
-          {empty ? <p className="bft-form-section-note">{t.pickOne}</p> : null}
-          <SaveButton
-            busy={write.busy}
-            disabled={unavailable || empty}
-            onPress={submit}
-          />
-        </FormActions>
       </FormSection>
+      <FormSection
+        action={
+          unavailable || servedCount === 0 ? null : mode === "all" ? (
+            <span className="bft-model-scope">{t.openAll(servedCount)}</span>
+          ) : (
+            <span className="bft-model-scope">
+              {t.picked(
+                models.filter((model) => servedModel(model) && isOn(model)).length,
+                servedCount
+              )}
+              <Button hierarchy="link-color" onPress={() => setMode("all")} size="xs">
+                {t.restoreAll}
+              </Button>
+            </span>
+          )
+        }
+        description={servedCount === 0 ? t.allowedHintEmpty : t.allowedHint}
+        id="allowed"
+        title={t.allowedTitle}
+      >
+        {unavailable ? (
+          <Unavailable />
+        ) : data.catalog.length === 0 ? (
+          <p className="bft-quiet bft-quiet-inline">{t.catalogEmpty}</p>
+        ) : (
+          <ModelLists
+            data={data}
+            fallback={fallback}
+            isOn={isOn}
+            onAdd={(vendor) => opener.current?.(startFor(vendor))}
+            onQuery={setQuery}
+            onToggle={toggle}
+            query={query}
+            servedVendors={servedVendors}
+            vendors={vendors}
+          />
+        )}
+      </FormSection>
+      <FormActions write={write}>
+        <p className="bft-form-section-note">{empty ? t.pickOne : t.saveNote}</p>
+        <SaveButton
+          busy={write.busy}
+          disabled={unavailable || empty}
+          label={t.saveLabel}
+          onPress={submit}
+        />
+      </FormActions>
     </>
   );
 }
 
-function VendorList({
+function ModelLists({
   data,
   vendors,
-  checked,
+  servedVendors,
+  isOn,
+  fallback,
   onToggle,
+  onAdd,
   query,
   onQuery,
 }: {
   data: BftSettingsModels;
   vendors: Vendor[];
-  checked: string[];
-  onToggle: (keys: string[], on: boolean) => void;
+  servedVendors: Vendor[];
+  isOn: (model: Model) => boolean;
+  fallback: boolean;
+  onToggle: (models: Model[], on: boolean) => void;
+  onAdd: (vendor: string) => void;
   query: string;
   onQuery: (query: string) => void;
 }) {
@@ -409,121 +561,125 @@ function VendorList({
   const searching = terms.length > 0;
   const known = data.servable_status === "ok";
   // A search looks through every vendor and opens those it finds models in.
-  const found = searching
-    ? vendors.flatMap((vendor) => {
-        const options = vendor.options.filter((option) => matches(option, terms));
-        return options.length > 0 ? [{ ...vendor, options }] : [];
-      })
+  const find = (list: Vendor[]) =>
+    searching
+      ? list.flatMap((vendor) => {
+          const models = vendor.models.filter((model) => matches(model, terms));
+          return models.length > 0 ? [{ ...vendor, models }] : [];
+        })
+      : list;
+  // A vendor with a model still checked stays among the unlocked ones.
+  const open = known
+    ? vendors.filter((vendor) => vendor.served > 0 || vendor.models.some(isOn))
     : vendors;
-  // Vendors no account serves wait behind "More vendors", except a few and
-  // any with a model still checked.
-  const inView = (vendor: Vendor, index: number) =>
-    vendor.served.length > 0 ||
-    vendor.options.some((option) => checked.includes(option.key)) ||
-    index < vendors.filter((each) => each.served.length > 0).length + lockedInView;
-  const listed =
-    searching || showAll
-      ? found
-      : found.filter((vendor, index) => inView(vendor, index));
-  const hidden = found.length - listed.length;
-
-  return (
-    <div className="bft-vendors">
-      {known ? null : <p className="bft-form-section-note">{t.servableUnavailable}</p>}
-      <InputField
-        aria-label={t.filter}
-        autoComplete="off"
-        fieldSize="sm"
-        onChange={(event) => onQuery(event.target.value)}
-        placeholder={t.filterHint}
-        type="search"
-        value={query}
-        wrapperClassName="bft-model-filter"
-      />
-      <ul className="bft-vendor-list">
-        <PlatformRow data={data} />
-        {listed.map((vendor) => (
-          <VendorRow
-            checked={checked}
-            // A search opens every vendor it finds models in.
-            key={`${vendor.id}:${searching ? "search" : "browse"}`}
-            locked={known && vendor.served.length === 0}
-            onToggle={onToggle}
-            open={searching ? true : undefined}
-            vendor={vendor}
-          />
-        ))}
-        {searching && found.length === 0 ? (
-          <li className="bft-vendor-foot">{t.noMatches}</li>
-        ) : null}
-        {!searching && (hidden > 0 || showAll) ? (
-          <li className="bft-vendor-foot">
-            <button
-              className="bft-link-button"
-              onClick={() => setShowAll((value) => !value)}
-              type="button"
-            >
-              {showAll ? t.vendors.fewer : t.vendors.more(hidden)}
-            </button>
-          </li>
-        ) : null}
-      </ul>
-    </div>
-  );
-}
-
-/** The platform's own models: listed for what they cost, never allowed or not. */
-function PlatformRow({ data }: { data: BftSettingsModels }) {
-  const labels = [
+  const unlocked = find(open);
+  const lockedAll = find(vendors.filter((vendor) => !open.includes(vendor)));
+  const locked = searching || showAll ? lockedAll : lockedAll.slice(0, lockedInView);
+  const hidden = lockedAll.length - locked.length;
+  const platform = [
     ...new Set(
       [data.platform_defaults.router?.label, data.platform_defaults.task?.label].filter(
         (label): label is string => Boolean(label)
       )
     ),
   ];
-  if (labels.length === 0) return null;
+
   return (
-    <li className="bft-vendor">
-      <div className="bft-vendor-row">
-        <span className="bft-vendor-check" />
-        <span className="bft-vendor-logo" />
-        <span className="bft-vendor-name">{t.vendors.platform}</span>
-        <span className="bft-vendor-meta">
-          {[...labels, t.vendors.platformNote].join(" · ")}
-        </span>
-        <span className="bft-vendor-chevron" />
-      </div>
-    </li>
+    <div className="bft-vendors">
+      {known ? null : <p className="bft-form-section-note">{t.servableUnavailable}</p>}
+      {servedVendors.length > 0 || !known ? (
+        <InputField
+          aria-label={t.filter}
+          autoComplete="off"
+          fieldSize="sm"
+          onChange={(event) => onQuery(event.target.value)}
+          placeholder={t.filterHint}
+          type="search"
+          value={query}
+          wrapperClassName="bft-model-filter"
+        />
+      ) : null}
+      {unlocked.length > 0 ? (
+        <ul className="bft-vendor-list">
+          {unlocked.map((vendor) => (
+            <VendorRow
+              fallback={fallback}
+              isOn={isOn}
+              // A search opens every vendor it finds models in.
+              key={`${vendor.id}:${searching ? "search" : "browse"}`}
+              onToggle={onToggle}
+              open={searching ? true : undefined}
+              vendor={vendor}
+            />
+          ))}
+        </ul>
+      ) : null}
+      {searching && unlocked.length === 0 && lockedAll.length === 0 ? (
+        <p className="bft-quiet bft-quiet-inline">{t.noMatches}</p>
+      ) : null}
+      {platform.length > 0 ? (
+        <div className="bft-model-platform">
+          <span>
+            <strong>{t.vendors.platform}</strong> ·{" "}
+            {t.vendors.platformBody(platform.join(", "))}
+          </span>
+          <span className="bft-model-platform-note">{t.vendors.platformNote}</span>
+        </div>
+      ) : null}
+      {lockedAll.length > 0 ? (
+        <>
+          <p className="bft-vendor-group-title">{t.vendors.lockedTitle}</p>
+          <ul className="bft-vendor-list">
+            {locked.map((vendor) => (
+              <LockedVendorRow
+                key={`${vendor.id}:${searching ? "search" : "browse"}`}
+                onAdd={() => onAdd(vendor.id)}
+                open={searching ? true : undefined}
+                vendor={vendor}
+              />
+            ))}
+            {!searching && (hidden > 0 || showAll) ? (
+              <li className="bft-vendor-foot">
+                <button
+                  className="bft-link-button"
+                  onClick={() => setShowAll((value) => !value)}
+                  type="button"
+                >
+                  {showAll ? t.vendors.fewer : t.vendors.more(hidden)}
+                </button>
+              </li>
+            ) : null}
+          </ul>
+        </>
+      ) : null}
+    </div>
   );
 }
 
 function VendorRow({
   vendor,
-  checked,
-  locked,
+  isOn,
+  fallback,
   onToggle,
   open: forced,
 }: {
   vendor: Vendor;
-  checked: string[];
-  /** No account serves any of its models. */
-  locked: boolean;
-  onToggle: (keys: string[], on: boolean) => void;
+  isOn: (model: Model) => boolean;
+  fallback: boolean;
+  onToggle: (models: Model[], on: boolean) => void;
   open: boolean | undefined;
 }) {
   const [toggled, setOpen] = useState(false);
   const open = forced ?? toggled;
   const bodyId = useId();
-  const keys = vendor.options.map((option) => option.key);
-  const selected = keys.filter((key) => checked.includes(key));
+  const selected = vendor.models.filter(isOn);
   // A model no account serves can only be unchecked.
-  const choosable = [...new Set([...vendor.served, ...selected])].filter((key) =>
-    keys.includes(key)
-  );
-  const all = choosable.length > 0 && choosable.every((key) => checked.includes(key));
+  const choosable = vendor.models.filter((model) => servedModel(model) || isOn(model));
+  const all = choosable.length > 0 && choosable.every(isOn);
+  const served = vendor.models.filter(servedModel);
 
   return (
-    <li className="bft-vendor" data-locked={locked ? true : undefined}>
+    <li className="bft-vendor">
       <div className="bft-vendor-row" data-open={open ? true : undefined}>
         <span className="bft-vendor-check">
           <Checkbox
@@ -550,14 +706,10 @@ function VendorRow({
           </span>
           <span className="bft-vendor-name">
             {vendor.name}
-            <span className="bft-vendor-source">
-              {locked ? t.vendors.locked : vendor.sources.join(" · ")}
-            </span>
+            <span className="bft-vendor-source">{vendorRoute(served, fallback)}</span>
           </span>
           <span className="bft-vendor-meta">
-            {locked
-              ? t.vendors.models(keys.length)
-              : t.vendors.count(selected.length, vendor.served.length)}
+            {t.vendors.count(selected.length, served.length)}
           </span>
           <span className="bft-vendor-chevron" data-open={open ? true : undefined}>
             <ChevronRightSmallIcon />
@@ -572,22 +724,93 @@ function VendorRow({
           viewportClassName="bft-vendor-models-viewport"
         >
           <div className="bft-vendor-models" id={bodyId}>
-            {vendor.options.map((option) => {
-              const on = checked.includes(option.key);
+            {vendor.models.map((model) => {
+              const on = isOn(model);
               return (
-                <Checkbox
-                  checked={on}
-                  disabled={!on && !choosable.includes(option.key)}
-                  {...hintOf(option, vendor.sources)}
-                  key={option.key}
-                  label={option.label}
-                  onChange={(event) => onToggle([option.key], event.target.checked)}
-                  size="sm"
-                />
+                <div className="bft-vendor-model" key={model.id}>
+                  <Checkbox
+                    checked={on}
+                    disabled={!on && !servedModel(model)}
+                    label={model.label}
+                    onChange={(event) => onToggle([model], event.target.checked)}
+                    size="sm"
+                  />
+                  <span className="bft-vendor-model-route">
+                    {routeOf(model, fallback, fallback)}
+                  </span>
+                </div>
               );
             })}
           </div>
         </ScrollArea>
+      ) : null}
+    </li>
+  );
+}
+
+/** A vendor no account serves: its models to preview and a way to unlock them. */
+function LockedVendorRow({
+  vendor,
+  onAdd,
+  open: forced,
+}: {
+  vendor: Vendor;
+  onAdd: () => void;
+  open: boolean | undefined;
+}) {
+  const [toggled, setOpen] = useState(false);
+  const open = forced ?? toggled;
+  const bodyId = useId();
+  const needs = t.vendors.needs[vendor.id] ?? t.vendors.needs.key;
+
+  return (
+    <li className="bft-vendor" data-locked>
+      <div
+        className="bft-vendor-row bft-vendor-row-locked"
+        data-open={open ? true : undefined}
+      >
+        <button
+          aria-controls={bodyId}
+          aria-expanded={open}
+          aria-label={
+            open ? t.vendors.collapse(vendor.name) : t.vendors.expand(vendor.name)
+          }
+          className="bft-vendor-toggle bft-vendor-toggle-locked"
+          onClick={() => setOpen(!open)}
+          type="button"
+        >
+          <span className="bft-vendor-logo">
+            <ModelVendorIcon vendor={vendor.id} />
+          </span>
+          <span className="bft-vendor-name">
+            {vendor.name}
+            <span className="bft-vendor-source">
+              {t.vendors.models(vendor.models.length)}
+            </span>
+          </span>
+        </button>
+        <Button
+          aria-label={t.vendors.addFor(vendor.name)}
+          hierarchy="link-color"
+          iconLeading={<PlusSmallIcon />}
+          onPress={onAdd}
+          size="xs"
+        >
+          {t.vendors.add}
+        </Button>
+        <span className="bft-vendor-chevron" data-open={open ? true : undefined}>
+          <ChevronRightSmallIcon />
+        </span>
+      </div>
+      {open ? (
+        <ul className="bft-vendor-preview" id={bodyId}>
+          {vendor.models.map((model) => (
+            <li key={model.id}>
+              <span>{model.label}</span>
+              <span className="bft-vendor-model-route">{needs}</span>
+            </li>
+          ))}
+        </ul>
       ) : null}
     </li>
   );
@@ -600,18 +823,33 @@ function VendorRow({
  */
 function DefaultModelField({
   data,
+  fallback,
+  modelOf,
+  optionOf,
   role,
   value,
   onChange,
+  locked,
   unserved,
   disabled,
   destructive,
   error,
 }: {
   data: BftSettingsModels;
+  /** Whether pay-per-use takes over a used-up subscription. */
+  fallback: boolean;
+  /**
+   * The page's model of each choice and each choice by key. With an allowed
+   * list the server offers only its stored choices, and the switch can turn a
+   * default into the model's other choice.
+   */
+  modelOf: Map<string, Model>;
+  optionOf: Map<string, BftModelOption>;
   role: Role;
   value: string | null;
   onChange: (value: string | null) => void;
+  /** No account serves a model yet: say how to get more. */
+  locked: boolean;
   unserved: boolean;
   disabled: boolean;
   destructive: boolean;
@@ -625,25 +863,31 @@ function DefaultModelField({
       option.choice.kind !== "platform" &&
       (!known || option.served_by !== null || option.key === value)
   );
-  const byVendor = new Map<string, BftModelOption[]>();
-  for (const option of offered) {
-    const id = vendorIdOf(option);
-    byVendor.set(id, [...(byVendor.get(id) ?? []), option]);
-  }
+  // One row per model: choosing it stores the choice the switch says.
+  const models = [
+    ...new Set(
+      offered.flatMap((option) => {
+        const model = modelOf.get(option.key);
+        return model ? [model] : [];
+      })
+    ),
+  ];
+  const byVendor = new Map<string, Model[]>();
+  for (const model of models)
+    byVendor.set(model.vendor, [...(byVendor.get(model.vendor) ?? []), model]);
   const groups = [...byVendor].toSorted(
     ([a], [b]) =>
-      (vendorOrder.indexOf(a) + 1 || vendorOrder.length + 1) -
-        (vendorOrder.indexOf(b) + 1 || vendorOrder.length + 1) ||
-      vendorName(a).localeCompare(vendorName(b))
+      vendorRank(a) - vendorRank(b) || vendorName(a).localeCompare(vendorName(b))
   );
-  const current =
-    value === null ? null : offered.find((option) => option.key === value);
+  const current = value === null ? undefined : optionOf.get(value);
+  const currentModel = value === null ? undefined : modelOf.get(value);
   const platformLabel = t.platformDefault(data.platform_defaults[role]?.label);
-  const hint = unserved
-    ? t.defaultUnserved[role]
-    : offered.length === 0
-      ? t.defaultsLocked
-      : t.defaultHints[role];
+  const hint = unserved ? t.defaultUnserved[role] : locked ? t.defaultsLocked : null;
+  const route = currentModel
+    ? routeOf(currentModel, current?.choice.allow_paid === true, fallback)
+    : current
+      ? t.routes.none
+      : t.routes.platform;
 
   return (
     <div className="bft-form-field">
@@ -652,8 +896,8 @@ function DefaultModelField({
       </p>
       <MenuTrigger>
         <Button
-          aria-describedby={hintId}
           aria-labelledby={labelId}
+          {...(hint ? { "aria-describedby": hintId } : {})}
           className="bft-model-menu-trigger"
           data-destructive={destructive ? true : undefined}
           hierarchy="secondary-gray"
@@ -666,8 +910,8 @@ function DefaultModelField({
             <span className="bft-model-menu-label">
               {current ? current.label : platformLabel}
             </span>
-            {current && known ? (
-              <span className="bft-model-menu-source">{sourceOf(current)}</span>
+            {known || !current ? (
+              <span className="bft-model-menu-source">{route}</span>
             ) : null}
           </span>
         </Button>
@@ -679,6 +923,7 @@ function DefaultModelField({
           <Menu aria-label={t.defaultLabels[role]}>
             <MenuItem
               id="platform"
+              note={t.routes.platform}
               onAction={() => onChange(null)}
               selected={value === null}
               textValue={platformLabel}
@@ -686,31 +931,33 @@ function DefaultModelField({
               {platformLabel}
             </MenuItem>
             {groups.length > 0 ? <MenuSeparator /> : null}
-            {groups.map(([vendor, options]) => (
+            {groups.map(([vendor, vendorModels]) => (
               <SubmenuTrigger delay={0} key={vendor}>
                 <MenuItem
                   icon={<ModelVendorIcon vendor={vendor} />}
-                  selected={options.some((option) => option.key === value)}
+                  selected={
+                    currentModel !== undefined && vendorModels.includes(currentModel)
+                  }
                   textValue={vendorName(vendor)}
                 >
                   {vendorName(vendor)}
                 </MenuItem>
                 <MenuPopover
-                  className="bft-menu-popover"
+                  className="bft-menu-popover bft-model-submenu"
                   offset={0}
                   placement="right top"
                 >
                   <Menu aria-label={vendorName(vendor)}>
-                    {options.map((option) => (
+                    {vendorModels.map((model) => (
                       <MenuItem
-                        id={option.key}
-                        key={option.key}
-                        {...(known ? { note: sourceOf(option) } : {})}
-                        onAction={() => onChange(option.key)}
-                        selected={option.key === value}
-                        textValue={option.label}
+                        id={model.id}
+                        key={model.id}
+                        {...(known ? { note: routeOf(model, fallback, fallback) } : {})}
+                        onAction={() => onChange(choiceKey(model, fallback))}
+                        selected={model === currentModel}
+                        textValue={model.label}
                       >
-                        {option.label}
+                        {model.label}
                       </MenuItem>
                     ))}
                   </Menu>
@@ -720,13 +967,15 @@ function DefaultModelField({
           </Menu>
         </MenuPopover>
       </MenuTrigger>
-      <p
-        className="bft-field-hint"
-        data-warning={unserved ? true : undefined}
-        id={hintId}
-      >
-        {hint}
-      </p>
+      {hint ? (
+        <p
+          className="bft-field-hint"
+          data-warning={unserved ? true : undefined}
+          id={hintId}
+        >
+          {hint}
+        </p>
+      ) : null}
       <FieldError message={error} />
     </div>
   );

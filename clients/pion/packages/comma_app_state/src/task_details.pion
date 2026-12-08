@@ -1,0 +1,80 @@
+// What a Task's details offer beyond showing it (app/src/components/chat/tasks/TaskDetailsPanel.tsx, TaskRunDialog.tsx,
+// taskRunOptions.ts, taskPanelCollapse.ts): the statuses it can be ended in by hand, what it may run on instead and why
+// a switch was refused, its files opened, and whether the docked details were folded away. No IO.
+
+///|
+/// The statuses a Task can be ended in by hand from its status pill (TaskDetailsPanel.tsx manualStatusTargets): Done
+/// (`completed`) and Cancelled (`cancelled`), but the one it is in, for a Task in progress or in review; none for any
+/// other (`onSetStatus` absent).
+pub fn task_status_targets(state : TaskState) -> Array[(TaskState, String)] {
+  if state != TaskState::InProgress && state != TaskState::NeedsReview {
+    return []
+  }
+  [(TaskState::Done, "completed"), (TaskState::Cancelled, "cancelled")]
+}
+
+///|
+/// A choice of what a Task runs on next (taskRunOptions.ts TaskRunOption): its key, its model's name ("" the place's
+/// default), the place it stands under (`salix` Comma's cloud, else a device's station named), the model's maker, and
+/// what is sent.
+#derive(Eq, Debug)
+pub struct TaskRunOption {
+  pub id : String
+  pub model : String
+  pub place : String
+  pub place_name : String
+  pub vendor : String
+  pub pick : TaskRunPick
+}
+
+///|
+/// What a Task may run on instead (taskRunOptions.ts `taskRunOptions`): Comma's cloud models (`models`, the New task
+/// window's: Comma's built-in one by its place's default), then each still.fail device's station (`devices`) on its
+/// default model. A sandbox Task stays on its sandbox and offers nothing here (its station's models are not read).
+pub fn task_run_options(models : Array[NewTaskModel], devices : Array[NewTaskDevice], run : Option[TaskRunView]) -> Array[TaskRunOption] {
+  match run {
+    Some(r) if r.place == "sandbox" => return []
+    _ => ()
+  }
+  let out : Array[TaskRunOption] = []
+  for m in models {
+    out.push(TaskRunOption::{
+      id: "salix:" + m.id,
+      model: if m.id == "" { "" } else { m.name },
+      place: "salix",
+      place_name: "",
+      vendor: m.vendor,
+      pick: TaskRunPick::{ place: "salix", device_id: "", model_kind: if m.id == "" { "" } else { "catalog" }, model: m.id, provider: "" },
+    })
+  }
+  for d in devices {
+    out.push(TaskRunOption::{
+      id: "station:" + d.id,
+      model: "",
+      place: "station",
+      place_name: d.name,
+      vendor: "",
+      pick: TaskRunPick::{ place: "station", device_id: d.id, model_kind: "", model: "", provider: "" },
+    })
+  }
+  out
+}
+
+///|
+/// The words that say why a switch was refused (TaskRunDialog.tsx `taskRunRefusal`): the i18n key, and the server's
+/// own words where its reason is not one the client knows (`task_run_refused` {why}).
+pub fn task_run_refusal_key(reason : String, words : String) -> (String, String) {
+  match reason {
+    "device_offline" => ("task_run_refused_offline", "")
+    "station_outdated" => ("task_run_refused_outdated", "")
+    "cloud_vm_not_running" => ("task_run_refused_cloud_vm", "")
+    "sandbox_not_running" => ("task_run_refused_sandbox", "")
+    "task_running" => ("task_run_refused_running", "")
+    _ => if reason != "failed" && words != "" { ("task_run_refused", words) } else { ("task_run_failed", "") }
+  }
+}
+
+///|
+/// The device preference that keeps the docked Task details folded away (taskPanelCollapse.ts
+/// `comma.taskDetailsCollapsed`, "1" folded): kept on this device for every window.
+pub let task_details_collapsed_pref : String = "taskDetailsCollapsed"

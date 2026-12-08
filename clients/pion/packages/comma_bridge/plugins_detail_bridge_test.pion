@@ -1,0 +1,332 @@
+// A plugin's page through the bridge and the window, over a `FakeHost` whose answers the test gives (P1-130 to P1-136,
+// P2-216, P2-217, P2-345): a press on the page is the request the server is sent, and its answer is what the page shows.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn pdt_plugin(id : String, name : String, installed : Bool, more~ : String = "", locked~ : Bool = false, mcps~ : String = "", skills~ : String = "") -> String {
+  "{\"id\":\"" + id + "\",\"name\":\"" + name + "\",\"summary\":\"s\",\"category\":\"dev\",\"installed\":" + (if installed { "true" } else { "false" }) + ",\"locked\":" + (if locked { "true" } else { "false" }) + ",\"mcps\":[" + mcps + "],\"skills\":[" + skills + "]" + more + "}"
+}
+
+// Signed in, the window at the plugin's page, the catalog read with `plugin` in it.
+fn pdt_open(plugin : String, id : String) -> (PcbRun, ui::Tester) {
+  let r = pcb_run()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  r.answer("GET", PCB_AT, 200, "{\"data\":[" + plugin + "]}")
+  r.b.act(comma_app_state::AppAction::OpenPlugin(Some(id)))
+  pdt_frame(r, t)
+  (r, t)
+}
+
+// (a frame, what it asked of the core carried out, and the next)
+fn pdt_frame(r : PcbRun, t : ui::Tester) -> Unit {
+  t.run_shown(300.0)
+  (r.settle)()
+  t.run_shown(300.0)
+}
+
+fn pdt_answer(r : PcbRun, t : ui::Tester, method : String, path : String, status : Int, body : String) -> Unit {
+  r.answer(method, path, status, body)
+  pdt_frame(r, t)
+}
+
+fn pdt_click(r : PcbRun, t : ui::Tester, role : view::Role, label : String) -> Unit {
+  t.click(role, label~)
+  pdt_frame(r, t)
+}
+
+fn pdt_shown(t : ui::Tester, words : String) -> Bool {
+  for d in t.drawn() {
+    if d.words == words && d.alpha > 0.5 {
+      return true
+    }
+  }
+  false
+}
+
+// (where `words` are drawn: their top)
+fn pdt_top(t : ui::Tester, words : String) -> Double {
+  for d in t.drawn() {
+    if d.words == words && d.alpha > 0.5 {
+      return d.y
+    }
+  }
+  -1.0
+}
+
+// (the body of the last request to `method path`)
+fn pdt_body(r : PcbRun, method : String, path : String) -> String {
+  let mut out = ""
+  for s in r.h.sent {
+    if s.req.method == method && s.req.path == path {
+      out = s.req.body.unwrap_or("")
+    }
+  }
+  out
+}
+
+fn pdt_stations(rows : Array[String]) -> String {
+  "{\"stations\":[" + rows.join(",") + "]}"
+}
+
+fn pdt_station(id : String, name : String, emoji : String, station : String, connected : Bool) -> String {
+  "{\"id\":\"" + id + "\",\"connected\":" + (if connected { "true" } else { "false" }) + ",\"connected_at\":1765000000000,\"workspace\":{\"name\":\"" + name + "\",\"emoji\":\"" + emoji + "\",\"station\":\"" + station + "\"}}"
+}
+
+let PDT_SF : String = "/v1/comma/workspaces/ws_1/plugins/stillfail"
+
+test "plugins P1-130: still.fail's page lists its workspaces, says none or a failed read, and + connects another" {
+  let (r, t) = pdt_open(pdt_plugin("stillfail", "Monoid", true, more=",\"stations\":true"), "stillfail")
+  debug_assert(r.asks("GET", PDT_SF + "/stillfail-stations") == 1, "its stations read")
+  pdt_answer(r, t, "GET", PDT_SF + "/stillfail-stations", 200, pdt_stations([pdt_station("d1", "Lab", "🧪", "gt1", true), pdt_station("d2", "Garage", "🏠", "mac", true)]))
+  debug_assert(pdt_shown(t, comma_app::msg("plugins_stations")) && pdt_shown(t, "Lab") && pdt_shown(t, "Garage"), "the heading and both")
+  debug_assert(pdt_shown(t, "🧪") && pdt_shown(t, "🏠"), "each its emoji")
+  debug_assert(pdt_shown(t, comma_app::msg("plugins_station_via", args=[("station", "gt1")])) && pdt_shown(t, comma_app::msg("plugins_station_via", args=[("station", "mac")])), "each its station")
+  let mut dots = 0
+  for d in t.drawn() {
+    if d.w == 6.0 && d.h == 6.0 && d.ground == comma_ui::colors().fg_success_primary {
+      dots = dots + 1
+    }
+  }
+  debug_assert(dots == 2, "two 6px dots, online: \{dots}")
+  let plus = t.get(view::Role::Button, label=comma_app::msg("plugins_station_connect_another"))
+  debug_assert(plus.rect.2 == 28.0 && plus.rect.3 == 28.0 && plus.rect.1 < t.get(view::Role::Button, label=comma_app::msg("plugins_station_more", args=[("name", "Lab")])).rect.1, "+ is 28 by 28, at the heading")
+  pdt_click(r, t, view::Role::Button, comma_app::msg("plugins_station_connect_another"))
+  debug_assert(r.asks("POST", PDT_SF + "/install") == 1, "+ asks for another")
+  t.dispose()
+  // None, and a first read that failed.
+  let (e, et) = pdt_open(pdt_plugin("stillfail", "Monoid", true, more=",\"stations\":true"), "stillfail")
+  pdt_answer(e, et, "GET", PDT_SF + "/stillfail-stations", 200, pdt_stations([]))
+  debug_assert(pdt_shown(et, comma_app::msg("plugins_stations_none")), "none")
+  et.dispose()
+  let (f, ft) = pdt_open(pdt_plugin("stillfail", "Monoid", true, more=",\"stations\":true"), "stillfail")
+  pdt_answer(f, ft, "GET", PDT_SF + "/stillfail-stations", 500, "")
+  debug_assert(pdt_shown(ft, comma_app::msg("plugins_stations_load_failed")) && !pdt_shown(ft, comma_app::msg("plugins_stations_none")), "failed")
+  ft.dispose()
+}
+
+test "plugins P1-131: an offline workspace is said under the list; Disconnect is asked first, sends its own DELETE, and a refusal is a toast" {
+  let (r, t) = pdt_open(pdt_plugin("stillfail", "Monoid", true, more=",\"stations\":true"), "stillfail")
+  pdt_answer(r, t, "GET", PDT_SF + "/stillfail-stations", 200, pdt_stations([pdt_station("d1", "Lab", "🧪", "gt1", true), pdt_station("d2", "Garage", "🏠", "mac", false)]))
+  debug_assert(pdt_shown(t, comma_app::msg("plugins_station_offline_banner", args=[("workspaces", "Garage")])), "Garage said offline")
+  pdt_click(r, t, view::Role::Button, comma_app::msg("plugins_station_more", args=[("name", "Garage")]))
+  pdt_click(r, t, view::Role::MenuItem, comma_app::msg("plugins_station_disconnect"))
+  debug_assert(pdt_shown(t, comma_app::msg("plugins_station_disconnect_title", args=[("name", "Garage")])), "asked first, by its name")
+  debug_assert(r.asks("DELETE", PDT_SF + "/stillfail-stations/d2") == 0, "nothing sent yet")
+  pdt_click(r, t, view::Role::Button, comma_app::msg("plugins_station_disconnect"))
+  debug_assert(r.asks("DELETE", PDT_SF + "/stillfail-stations/d2") == 1 && r.asks("DELETE", PDT_SF + "/stillfail-stations/d1") == 0, "its own DELETE alone")
+  pdt_answer(r, t, "DELETE", PDT_SF + "/stillfail-stations/d2", 200, pdt_stations([pdt_station("d1", "Lab", "🧪", "gt1", true)]))
+  debug_assert(pdt_shown(t, "Lab") && !pdt_shown(t, "Garage"), "the other stays")
+  pdt_click(r, t, view::Role::Button, comma_app::msg("plugins_station_more", args=[("name", "Lab")]))
+  pdt_click(r, t, view::Role::MenuItem, comma_app::msg("plugins_station_disconnect"))
+  pdt_click(r, t, view::Role::Button, comma_app::msg("plugins_station_disconnect"))
+  pdt_answer(r, t, "DELETE", PDT_SF + "/stillfail-stations/d1", 500, "")
+  debug_assert(r.toast() == (comma_app::msg("plugins_station_disconnect_failed", args=[("name", "Lab")]), "", true), "refused: " + r.toast().0)
+  t.dispose()
+}
+
+let PDT_PH : String = "/v1/comma/workspaces/ws_1/plugins/posthog"
+
+test "plugins P1-132: PostHog's tool groups under their categories; a switch waits with every other, and a refusal puts it back with a toast" {
+  let (r, t) = pdt_open(pdt_plugin("posthog", "PostHog", true, more=",\"toolGroups\":true"), "posthog")
+  debug_assert(r.asks("GET", PDT_PH + "/tool-groups") == 1, "read")
+  let groups = "{\"groups\":[{\"id\":\"g1\",\"name\":\"Insights\",\"category\":\"Analytics\",\"enabled\":true},{\"id\":\"g2\",\"name\":\"Funnels\",\"category\":\"Analytics\",\"enabled\":false},{\"id\":\"g3\",\"name\":\"Cohorts\",\"category\":\"Analytics\",\"enabled\":true},{\"id\":\"g4\",\"name\":\"Flags\",\"category\":\"Release\",\"enabled\":false},{\"id\":\"g5\",\"name\":\"Experiments\",\"category\":\"Release\",\"enabled\":true}]}"
+  pdt_answer(r, t, "GET", PDT_PH + "/tool-groups", 200, groups)
+  debug_assert(pdt_shown(t, comma_app::msg("plugins_tool_groups")) && pdt_shown(t, "Analytics") && pdt_shown(t, "Release"), "the heading and both categories")
+  let named = fn(n : String) { comma_app::msg("plugins_tool_group_toggle_named", args=[("name", n)]) }
+  debug_assert(t.all(view::Role::Switch).length() == 5, "five switches")
+  for g in [("Insights", true), ("Funnels", false), ("Cohorts", true), ("Flags", false), ("Experiments", true)] {
+    debug_assert(t.get(view::Role::Switch, label=named(g.0)).check == Some(if g.1 { view::Check::On } else { view::Check::Off }), "as read: " + g.0)
+  }
+  pdt_click(r, t, view::Role::Switch, named("Funnels"))
+  debug_assert(r.asks("PUT", PDT_PH + "/tool-groups/g2") == 1 && pdt_body(r, "PUT", PDT_PH + "/tool-groups/g2") == "{\"enabled\":true}", "its write")
+  debug_assert(t.all(view::Role::Switch, disabled=true).length() == 5, "every switch waits")
+  pdt_answer(r, t, "PUT", PDT_PH + "/tool-groups/g2", 500, "")
+  debug_assert(t.get(view::Role::Switch, label=named("Funnels")).check == Some(view::Check::Off) && t.all(view::Role::Switch, disabled=true).length() == 0, "as it was, free")
+  debug_assert(r.toast() == (comma_app::msg("plugins_tool_group_save_failed", args=[("name", "Funnels")]), "", true), "refused: " + r.toast().0)
+  t.dispose()
+}
+
+let PDT_GO : String = "/v1/comma/workspaces/ws_1/plugins/google"
+
+fn pdt_source(kind : String, toolkit : String, id : String, state : String, more~ : String = "") -> String {
+  "{\"connectionId\":\"" + id + "\",\"toolkit\":\"" + toolkit + "\",\"kind\":\"" + kind + "\",\"state\":\"" + state + "\",\"candidates\":[]" + more + "}"
+}
+
+fn pdt_sources(rows : Array[String]) -> String {
+  "{\"pluginId\":\"p\",\"sources\":[" + rows.join(",") + "]}"
+}
+
+// (whether a button at `rect` is secondary-gray: its face edged in `button-secondary-border`; tertiary-gray has none)
+fn pdt_edged(t : ui::Tester, rect : (Double, Double, Double, Double)) -> Bool {
+  let (cx, cy) = (rect.0 + rect.2 / 2.0, rect.1 + rect.3 / 2.0)
+  for d in t.drawn() {
+    if d.edge.1 == comma_ui::colors().button_secondary_border && d.x <= cx && cx <= d.x + d.w && d.y <= cy && cy <= d.y + d.h && (d.w - rect.2).abs() < 2.0 {
+      return true
+    }
+  }
+  false
+}
+
+test "plugins P1-133: Google's sources each a row; one missing a scope says so and reconnects through its page; a failed read says so with Retry" {
+  let (r, t) = pdt_open(pdt_plugin("google", "Google", true), "google")
+  pdt_answer(r, t, "GET", PDT_GO + "/personal-sources", 200, pdt_sources([pdt_source("composio", "gmail", "c-gmail", "needs_reauthorization", more=",\"missingScopes\":[\"x\"]"), pdt_source("composio", "googledrive", "c-drive", "ready")]))
+  debug_assert(pdt_shown(t, "Gmail") && pdt_shown(t, "Google Drive"), "two rows")
+  debug_assert(pdt_shown(t, comma_app::msg("plugins_personal_source_missing_scopes", args=[("scopes", "x")])), "Gmail says what it lacks")
+  let gmail = comma_app::msg("plugins_reconnect_named", args=[("name", "Gmail")])
+  let drive = comma_app::msg("plugins_reconnect_named", args=[("name", "Google Drive")])
+  debug_assert(pdt_edged(t, t.get(view::Role::Button, label=gmail).rect) && !pdt_edged(t, t.get(view::Role::Button, label=drive).rect), "Gmail's Reconnect secondary-gray, Drive's tertiary-gray")
+  pdt_click(r, t, view::Role::Button, gmail)
+  debug_assert(pdt_body(r, "POST", PDT_GO + "/reauthorize").contains("\"connection_id\":\"c-gmail\""), "its connection: " + pdt_body(r, "POST", PDT_GO + "/reauthorize"))
+  debug_assert(t.get(view::Role::Button, label=gmail).disabled, "waits")
+  pdt_answer(r, t, "POST", PDT_GO + "/reauthorize", 200, "{\"plugin\":" + pdt_plugin("google", "Google", true) + ",\"authorization\":{\"authorizationUrl\":\"https://accounts.example/auth\",\"state\":\"ra\"}}")
+  debug_assert(r.opened == ["https://accounts.example/auth"] && t.get(view::Role::Button, label=gmail).disabled, "its page opened, still turning")
+  t.dispose()
+  let (f, ft) = pdt_open(pdt_plugin("google", "Google", true), "google")
+  pdt_answer(f, ft, "GET", PDT_GO + "/personal-sources", 500, "")
+  debug_assert(pdt_shown(ft, comma_app::msg("plugins_personal_source_load_failed")), "failed")
+  pdt_click(f, ft, view::Role::Button, comma_app::msg("common_retry"))
+  debug_assert(f.asks("GET", PDT_GO + "/personal-sources") == 2, "read again")
+  ft.dispose()
+}
+
+test "plugins P1-134: another account of a source is asked about, shown, confirmed, and let go as the page is left" {
+  let ready = fn(selected : String) { pdt_sources([pdt_source("composio", "gmail", "c-gmail", "ready", more=",\"selectedAccountId\":\"" + selected + "\",\"candidates\":[{\"id\":\"acc_a1\"},{\"id\":\"acc_a2\"}]")]) }
+  let (r, t) = pdt_open(pdt_plugin("google", "Google", true), "google")
+  pdt_answer(r, t, "GET", PDT_GO + "/personal-sources", 200, ready("acc_a1"))
+  let to_a2 = comma_app::msg("plugins_personal_source_switch_account", args=[("suffix", "c_a2")])
+  debug_assert(t.query(view::Role::Button, label=to_a2) is Some(_) && t.query(view::Role::Button, label=comma_app::msg("plugins_personal_source_switch_account", args=[("suffix", "c_a1")])) is None, "a switch to the other alone")
+  pdt_click(r, t, view::Role::Button, to_a2)
+  debug_assert(pdt_body(r, "POST", PDT_GO + "/personal-sources/prepare") == "{\"toolkit\":\"gmail\",\"connection_id\":\"acc_a2\"}", "asked: " + pdt_body(r, "POST", PDT_GO + "/personal-sources/prepare"))
+  pdt_answer(r, t, "POST", PDT_GO + "/personal-sources/prepare", 200, "{\"state\":\"pc_1\",\"toolkit\":\"gmail\",\"connectionId\":\"acc_a2\",\"identity\":\"lin@example.com\"}")
+  debug_assert(pdt_shown(t, comma_app::msg("plugins_personal_source_confirmation_note", args=[("identity", "lin@example.com")])), "who it is")
+  pdt_click(r, t, view::Role::Button, comma_app::msg("plugins_personal_source_confirm"))
+  debug_assert(pdt_body(r, "POST", PDT_GO + "/personal-sources/confirm") == "{\"state\":\"pc_1\"}", "confirmed")
+  pdt_answer(r, t, "POST", PDT_GO + "/personal-sources/confirm", 200, "{\"state\":\"ready\",\"toolkit\":\"gmail\",\"connectionId\":\"acc_a2\"}")
+  debug_assert(r.asks("GET", PDT_GO + "/personal-sources") == 2, "read again")
+  pdt_answer(r, t, "GET", PDT_GO + "/personal-sources", 200, ready("acc_a2"))
+  debug_assert(t.query(view::Role::Button, label=to_a2) is None && t.query(view::Role::Button, label=comma_app::msg("plugins_personal_source_switch_account", args=[("suffix", "c_a1")])) is Some(_) && !pdt_shown(t, comma_app::msg("plugins_personal_source_confirmation_note", args=[("identity", "lin@example.com")])), "a2 in use, the panel gone")
+  // Asked about again, and the page left: let go.
+  pdt_click(r, t, view::Role::Button, comma_app::msg("plugins_personal_source_switch_account", args=[("suffix", "c_a1")]))
+  pdt_answer(r, t, "POST", PDT_GO + "/personal-sources/prepare", 200, "{\"state\":\"pc_2\",\"toolkit\":\"gmail\",\"connectionId\":\"acc_a1\",\"identity\":\"lin@example.com\"}")
+  debug_assert(r.asks("POST", PDT_GO + "/personal-sources/cancel") == 0, "open")
+  r.b.act(comma_app_state::AppAction::OpenPlugin(None))
+  pdt_frame(r, t)
+  debug_assert(r.asks("POST", PDT_GO + "/personal-sources/cancel") == 1 && pdt_body(r, "POST", PDT_GO + "/personal-sources/cancel") == "{\"state\":\"pc_2\"}", "let go")
+  t.dispose()
+}
+
+let PDT_LI : String = "/v1/comma/workspaces/ws_1/plugins/linear"
+
+test "plugins P1-135: Linear's MCP its grant authorizes reconnects from its row, waiting while asked" {
+  let (r, t) = pdt_open(pdt_plugin("linear", "Linear", true, mcps="{\"id\":\"linear-mcp\",\"name\":\"Linear tools\"}"), "linear")
+  pdt_answer(r, t, "GET", PDT_LI + "/personal-sources", 200, pdt_sources([pdt_source("native_mcp_oauth", "linear", "c-lin", "ready", more=",\"mcpIds\":[\"linear-mcp\"]")]))
+  let named = comma_app::msg("plugins_reconnect_named", args=[("name", "Linear MCP")])
+  let b = t.get(view::Role::Button, label=named)
+  debug_assert(pdt_shown(t, comma_app::msg("plugins_mcps")) && (b.rect.1 - (pdt_top(t, "Linear tools") - 6.0)).abs() < 12.0, "on the MCP's row")
+  debug_assert(!pdt_shown(t, comma_app::msg("plugins_personal_sources")), "a grant is no personal source")
+  pdt_click(r, t, view::Role::Button, named)
+  debug_assert(pdt_body(r, "POST", PDT_LI + "/reauthorize").contains("\"connection_id\":\"c-lin\"") && t.get(view::Role::Button, label=named).disabled, "asked, waiting")
+  t.dispose()
+}
+
+let PDT_X : String = "/v1/comma/workspaces/ws_1/plugins/x-twitter"
+
+test "plugins P1-136: an API key plugin says its credential, and Update key asks for it in a secret field sent as config_values" {
+  let setup = "{\"key\":\"bearer_token\",\"label\":\"Bearer Token\",\"helpUrl\":\"https://developer.example/keys\"}"
+  let x = pdt_plugin("x-twitter", "X", true, more=",\"credentialSetup\":" + setup, mcps="{\"id\":\"x-mcp\",\"name\":\"X tools\"}")
+  let (r, t) = pdt_open(x, "x-twitter")
+  let said = comma_app::msg("plugins_credentials_description", args=[("name", "X"), ("credential", "Bearer Token")])
+  // (its words as drawn, wrapped over lines: the summary, then what the credential is)
+  let drawn = StringBuilder::new()
+  for d in t.drawn() {
+    drawn.write_string(d.words)
+  }
+  let squeezed = fn(w : String) {
+    let sb = StringBuilder::new()
+    for part in w.split(" ") {
+      sb.write_string(part.to_string())
+    }
+    sb.to_string()
+  }
+  debug_assert(squeezed(drawn.to_string()).contains(squeezed("s " + said)), "its description ends with what the credential is")
+  pdt_click(r, t, view::Role::Button, comma_app::msg("plugins_credentials_update"))
+  debug_assert(pdt_body(r, "POST", PDT_X + "/install") == "{\"contract\":\"unified_v1\"}", "its form asked for")
+  pdt_answer(r, t, "POST", PDT_X + "/install", 200, "{\"plugin\":" + x + ",\"authorization\":null,\"configuration\":" + setup + "}")
+  debug_assert(pdt_shown(t, comma_app::msg("plugins_credentials_update_title", args=[("name", "X")])), "the form")
+  let send = comma_app::msg("plugins_credentials_update")
+  // (the form's, not the row's of the same words)
+  let sends = fn() { t.get(view::Role::Button, label=send, within=t.get(view::Role::Dialog, label=comma_app::msg("plugins_credentials_update_title", args=[("name", "X")]))) }
+  debug_assert(sends().disabled, "nothing typed: waits")
+  t.click(view::Role::TextField, label="Bearer Token")
+  t.type_text("tok 1")
+  pdt_frame(r, t)
+  debug_assert(sends().disabled, "white space: refused")
+  for _i in 0..<5 {
+    t.backspace()
+  }
+  t.type_text("tok_1")
+  pdt_frame(r, t)
+  debug_assert(!sends().disabled, "typed")
+  t.click(view::Role::Button, label=send, within=t.get(view::Role::Dialog, label=comma_app::msg("plugins_credentials_update_title", args=[("name", "X")])))
+  pdt_frame(r, t)
+  debug_assert(r.asks("POST", PDT_X + "/install") == 2 && pdt_body(r, "POST", PDT_X + "/install").contains("\"config_values\":{\"bearer_token\":\"tok_1\"}"), "sent: " + pdt_body(r, "POST", PDT_X + "/install"))
+  pdt_answer(r, t, "POST", PDT_X + "/install", 422, "{\"error\":\"plugin_credential_rejected\"}")
+  debug_assert(pdt_shown(t, comma_app::msg("plugins_credentials_rejected")) && pdt_shown(t, comma_app::msg("plugins_credentials_update_title", args=[("name", "X")])), "refused in the form")
+  t.click(view::Role::Button, label=send, within=t.get(view::Role::Dialog, label=comma_app::msg("plugins_credentials_update_title", args=[("name", "X")])))
+  pdt_frame(r, t)
+  pdt_answer(r, t, "POST", PDT_X + "/install", 200, "{\"plugin\":" + x + ",\"authorization\":null}")
+  t.run_shown(500.0)
+  debug_assert(!pdt_shown(t, comma_app::msg("plugins_credentials_update_title", args=[("name", "X")])), "done: closed")
+  t.dispose()
+}
+
+test "plugins P2-216: a plugin's skills are their own section after its MCPs, each with the cube" {
+  let both = pdt_plugin("kit", "Kit", false, mcps="{\"id\":\"m\",\"name\":\"Alpha MCP\"}", skills="{\"id\":\"s\",\"name\":\"Beta skill\"}")
+  let (r, t) = pdt_open(both, "kit")
+  let at = fn(w : String) { pdt_top(t, w) }
+  debug_assert(at(comma_app::msg("plugins_mcps")) >= 0.0 && at(comma_app::msg("plugins_mcps")) < at("Alpha MCP") && at("Alpha MCP") < at(comma_app::msg("plugins_skills")) && at(comma_app::msg("plugins_skills")) < at("Beta skill"), "MCPs then Skills")
+  let skill_y = at("Beta skill")
+  let mut cube = false
+  for d in t.drawn() {
+    if d.tint == comma_ui::colors().fg_tertiary && d.w == 14.0 && (d.y - skill_y).abs() < 10.0 {
+      cube = true
+    }
+  }
+  debug_assert(cube, "its cube in fg-tertiary")
+  t.dispose()
+  let _ = r
+  let (e, et) = pdt_open(pdt_plugin("kit", "Kit", false, skills="{\"id\":\"s\",\"name\":\"Beta skill\"}"), "kit")
+  debug_assert(!pdt_shown(et, comma_app::msg("plugins_mcps")) && pdt_shown(et, "Beta skill"), "no MCPs heading without MCPs")
+  et.dispose()
+  let _ = e
+}
+
+test "plugins P2-217: a locked plugin installed has no Uninstall" {
+  let (_r, t) = pdt_open(pdt_plugin("core", "Core", true, locked=true), "core")
+  debug_assert(!pdt_shown(t, comma_app::msg("plugins_uninstall")) && pdt_shown(t, comma_app::msg("plugins_try_in_chat")), "Try in Chat alone")
+  t.dispose()
+  let (_u, ut) = pdt_open(pdt_plugin("core", "Core", true), "core")
+  debug_assert(pdt_shown(ut, comma_app::msg("plugins_uninstall")), "unlocked: Uninstall")
+  ut.dispose()
+}
+
+test "plugins P2-345: Colab's Uninstall is asked first, with where its Google access is taken back" {
+  let at = "/v1/comma/workspaces/ws_1/plugins/google-colab"
+  let (r, t) = pdt_open(pdt_plugin("google-colab", "Google Colab", true), "google-colab")
+  pdt_click(r, t, view::Role::Button, comma_app::msg("plugins_uninstall"))
+  debug_assert(pdt_shown(t, comma_app::msg("plugins_colab_uninstall_title")) && r.asks("DELETE", at) == 0, "asked, nothing sent")
+  pdt_click(r, t, view::Role::Button, comma_app::msg("plugins_colab_uninstall_revoke_link"))
+  debug_assert(r.opened.contains("https://myaccount.google.com/permissions"), "Google's permissions page")
+  t.click(view::Role::Button, label=comma_app::msg("plugins_uninstall"), within=t.get(view::Role::Dialog, label=comma_app::msg("plugins_colab_uninstall_title")))
+  pdt_frame(r, t)
+  debug_assert(r.asks("DELETE", at) == 1, "then sent")
+  t.dispose()
+}

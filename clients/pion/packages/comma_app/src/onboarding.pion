@@ -5,18 +5,118 @@ import "comma_app_state"
 import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
+import "hostapi"
 import "paint"
 import "signals"
 import "ui"
+import "ui_svg"
 import "view"
 
-// (a tip: its title and body keys, and its action beside the primary: "" none, "plugins" or "download")
-fn intro_tips() -> Array[(String, String, String)] {
+// (a tip: its title and body keys, and its action beside the primary: "" none, "plugins" or "download"; the desktop
+// app is not offered in the desktop app itself, only where the web's sign-in runs)
+fn intro_tips(web : Bool) -> Array[(String, String, String)] {
   [
     ("web_intro_router_title", "web_intro_router_body", ""),
     ("web_intro_apps_title", "web_intro_apps_body", "plugins"),
-    ("web_intro_desktop_title", "web_intro_desktop_body", "download"),
+    ("web_intro_desktop_title", "web_intro_desktop_body", if web { "download" } else { "" }),
   ]
+}
+
+// --- The record: per account (WebIntroCard `settings.onboardingCompletedUserIds`) ------------------------------------
+
+// (this device's preference holding the accounts that finished the intro, one per line)
+let intro_done_key : String = "onboardingCompletedUserIds"
+
+// (the account signed in now as the record names it: authenticated user_id preferred (P1-5), falling back to
+// trimmed lowercase email for compatibility with legacy email records)
+fn intro_account(m : comma_app_state::AppModel) -> String {
+  ascii_lower(m.account.get().email.trim(" \t\r\n").to_string())
+}
+
+fn intro_account_id(m : comma_app_state::AppModel) -> String {
+  let uid = m.user_id.get().trim(" \t\r\n").to_string()
+  if uid != "" { uid } else { intro_account(m) }
+}
+
+// (the accounts recorded on this device)
+fn intro_done_accounts(m : comma_app_state::AppModel) -> Array[String] {
+  let out : Array[String] = []
+  for p in m.pref(intro_done_key, "").split("\n") {
+    let s = p.to_string()
+    if s != "" {
+      out.push(s)
+    }
+  }
+  out
+}
+
+///|
+/// Whether the account signed in now finished (or closed) the intro on this device (WebIntroCard's / OnboardingHost's
+/// `onboardingCompletedUserIds.includes(userId)`): matches authenticated `user_id` or legacy lowercase email.
+pub fn onboarding_completed(m : comma_app_state::AppModel) -> Bool {
+  let uid = m.user_id.get().trim(" \t\r\n").to_string()
+  let email = intro_account(m)
+  let done = intro_done_accounts(m)
+  (uid != "" && done.contains(uid)) || (email != "" && done.contains(email))
+}
+
+// (the account signed in now recorded as done: added once under user_id when present else email)
+fn record_intro_done(m : comma_app_state::AppModel) -> Unit {
+  let key = signals::untracked(fn() { intro_account_id(m) })
+  let done = signals::untracked(fn() { intro_done_accounts(m) })
+  if key == "" || done.contains(key) {
+    return
+  }
+  done.push(key)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(intro_done_key, done.join("\n")))))
+}
+
+// --- The card ----------------------------------------------------------------------------------------------------------
+
+// (the copy's cell: the card `w-[var(--container-xxs)]` less its `p-md` and the body's `px-md`)
+let intro_copy_w : Double = comma_tokens::width_xxs - 4.0 * comma_tokens::space_md
+
+// (a stacked layer (`.comma-web-intro-layer`) of tip `at` while `index` is on show: where it stands against it (-1 a
+// tip passed, at the start edge; 0 on show; 1 ahead, at the end edge) and how much of it shows, as a pair of looks.
+// The one on show arrives over state-swap-enter once the one leaving is gone (over `leave_ms`, state-swap-exit for the
+// copy), so no frame shows two tips' words in one place; both on calm-out. `first` (a scene not shown before) shows
+// whole at once and only travels in, its own steps building it.)
+struct IntroLayer {
+  seen : comma_ui::Eased
+  side : comma_ui::Eased
+  place : () -> Int
+}
+
+fn intro_place(at : Int, i : Int) -> Int {
+  if at == i { 0 } else if at < i { -1 } else { 1 }
+}
+
+fn intro_layer(v : view::View, at : Int, index : () -> Int, leave_ms~ : Double = comma_tokens::ms_state_swap_exit, first~ : () -> Bool = fn() { false }) -> IntroLayer {
+  // (the layer's own reading of the tip on show: one reader of it a layer, whatever reads the layer's place)
+  let place = v.memo(fn() { intro_place(at, index()) })
+  let now = signals::untracked(place)
+  let l = IntroLayer::{ seen: comma_ui::Eased::new(if now == 0 { 1.0 } else { 0.0 }), side: comma_ui::Eased::new(now.to_double()), place }
+  v.reacts(place, fn(p : Int) -> Unit {
+    if p == 0 {
+      if first() {
+        l.seen.go(v, 1.0, 0.0, comma_tokens::ease_calm_out)
+        l.side.go(v, 0.0, comma_tokens::ms_state_swap_enter, comma_tokens::ease_calm_out)
+      } else {
+        l.seen.go(v, 1.0, comma_tokens::ms_state_swap_enter, comma_tokens::ease_calm_out, delay=leave_ms)
+        l.side.go(v, 0.0, comma_tokens::ms_state_swap_enter, comma_tokens::ease_calm_out, delay=leave_ms)
+      }
+    } else {
+      l.seen.go(v, 0.0, leave_ms, comma_tokens::ease_calm_out)
+      l.side.go(v, p.to_double(), leave_ms, comma_tokens::ease_calm_out)
+    }
+  }, at_start=false)
+  // (`opacity`, `filter: blur(--motion-blur-menu-enter)` while not on show; read out and pressed only on show)
+  let _ = v
+  .alpha(view::Live::By(fn() { l.seen.shown(v) }))
+  .blur(view::Live::By(fn() { (1.0 - l.seen.shown(v)) * comma_tokens::motion_blur_menu_enter }))
+  .points(view::Live::By(fn() { place() == 0 }))
+  .hides(view::Live::By(fn() { place() != 0 }))
+  l
 }
 
 ///|
@@ -25,20 +125,63 @@ fn intro_tips() -> Array[(String, String, String)] {
 /// `--motion-distance-reveal-item` into its corner over toast-enter): the tip's scene, its title (`text-sm
 /// font-medium text-primary`) and body (`text-sm text-tertiary`), the close × (tertiary-gray xs, `-top-sm -right-md`),
 /// the step dots (`size-sm` pills `bg-fg-quinary`, the current one `w-xl bg-fg-secondary`, each a way to its tip), the
-/// tip's action (secondary-gray xs: Open Plugins, Get the desktop app) and Next, Got it on the last. Closing it on any
-/// tip ends it and records it on this device (`onboardingCompleted`).
+/// tip's action (secondary-gray xs: Open Plugins; Download the desktop app on the web only) and Next, Got it on the
+/// last. Every tip's copy shares one cell, every action one cell and Next's two labels one cell, so the card keeps its
+/// tallest tip's height and nothing under the pointer moves from tip to tip. Each opening starts from the first tip.
+/// Closing it on any tip ends it and records it for the account signed in (`onboarding_completed`).
 pub fn onboarding_node(f : Frame) -> Unit {
   let m = f.model
-  let open = fn() { match m.more.onboarding.get() { Some(o) => o.phase != comma_app_state::OnboardingPhase::Exit; None => false } }
-  let index = signals::signal(0)
+  let web_open = fn() {
+    match m.more.onboarding.get() {
+      Some(o) => !o.desktop && o.phase != comma_app_state::OnboardingPhase::Exit
+      None => false
+    }
+  }
+  let desktop_open = fn() {
+    match m.more.onboarding.get() {
+      Some(o) => o.desktop && o.phase != comma_app_state::OnboardingPhase::Exit
+      None => false
+    }
+  }
   let close = fn() {
-    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("onboardingCompleted", "true"))))
+    record_intro_done(m)
     m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingClose))
   }
+  // (P1-240 & P1-5: auto-trigger desktop onboarding once per new principal_id on first desktop login once prefs settle)
+  let auto_shown : Array[String] = []
   let _ = f.layer.node().box(fn(h : view::View) -> Unit {
     let _ = h.over(view::Live::Is(true)).points(view::Live::Is(false))
-    h.show(open, leave=comma_tokens::ms_toast_exit, fn(card : view::View) -> Unit {
-      let e = comma_ui::opening(card, open, comma_tokens::ms_toast_enter, comma_tokens::ms_toast_exit)
+    h.reacts(
+      fn() { (m.prefs_ready.get(), intro_account_id(m)) },
+      fn(state : (Bool, String)) -> Unit {
+        let (ready, acct) = state
+        if !ready || acct == "" {
+          return
+        }
+        if signals::untracked(fn() { m.can(comma_app_state::web_sign_in) }) {
+          return
+        }
+        if signals::untracked(fn() { onboarding_completed(m) }) {
+          return
+        }
+        if auto_shown.contains(acct) {
+          return
+        }
+        if signals::untracked(fn() { m.more.onboarding.get() }) != None {
+          return
+        }
+        auto_shown.push(acct)
+        let mac = m.platform == comma_app_state::Platform::MacOS
+        let has_shortcut = mac && signals::untracked(fn() { m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default) }) != ""
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(mac, has_shortcut)))
+      },
+    )
+    h.show(web_open, leave=comma_tokens::ms_toast_exit, fn(card : view::View) -> Unit {
+      // (made anew with each opening: a replay from Settings starts again from the first tip)
+      let index = signals::signal(0)
+      let at_now = fn() { index.get() }
+      let tips = intro_tips(signals::untracked(fn() { m.can(comma_app_state::web_sign_in) }))
+      let e = comma_ui::opening(card, web_open, comma_tokens::ms_toast_enter, comma_tokens::ms_toast_exit)
       let _ = card
       .over(view::Live::Is(true), edges=(None, None, Some(comma_tokens::space_3xl), Some(comma_tokens::space_8xl)))
       .points(view::Live::Is(true))
@@ -50,33 +193,45 @@ pub fn onboarding_node(f : Frame) -> Unit {
       .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("web_intro_label")))))
       comma_ui::face(card, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
       let words = fn(v : view::View) { let _ = v.alpha(view::Live::By(fn() { comma_ui::words_share(e.shown(card)) })) }
-      // (the stage: `h-[136px] rounded-md bg-secondary`, each scene one centred column `gap-sm px-xl`)
+      // (the stage: `h-[136px] rounded-md bg-secondary`, clipped; every scene a layer over all of it)
       let _ = card.box(fn(stage : view::View) -> Unit {
         words(stage)
         let _ = stage.height(view::Live::Is(Some(136.0))).clips(view::Live::Is(true)).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary })).points(view::Live::Is(false))
-        stage.switch_by(fn() { index.get() }, fn(s : view::View, i : Int) -> Unit {
-          let _ = s.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
-          match i {
-            0 => router_scene(s)
-            1 => apps_scene(s)
-            _ => desktop_scene(s)
-          }
-        })
+        for i in 0..<tips.length() {
+          let at = i
+          let _ = stage.box(fn(s : view::View) -> Unit { intro_scene(s, at, at_now) })
+        }
       })
       // (`flex-col gap-lg px-md pb-md`)
       let _ = card.box(fn(body : view::View) -> Unit {
         words(body)
         let _ = body.gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, comma_tokens::space_md)))
         let _ = body.box(fn(copy : view::View) -> Unit {
-          // (`gap-xxs`; the title `pe-4xl` clear of the ×)
-          copy.switch_by(fn() { index.get() }, fn(c : view::View, i : Int) -> Unit {
-            let (title, text, _) = intro_tips()[i]
-            let _ = c.gap(view::Live::Is(comma_tokens::space_xxs)).says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("web_intro_step", args=[("current", "\{i + 1}"), ("total", "\{intro_tips().length()}")])))))
-            let _ = c.box(fn(t : view::View) -> Unit {
-              let _ = t.padding(view::Live::Is((0.0, 0.0, comma_tokens::space_4xl, 0.0)))
-              let _ = words_node(t, fn() { msg(title) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
-            })
-            let _ = words_node(c, fn() { msg(text) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+          // (every tip's copy in one cell (`grid` `[grid-area:1/1]`): laid side by side, each drawn back over the
+          // first, so the cell is as tall as the tallest; a polite region read out with its step)
+          let _ = copy.box(fn(cell : view::View) -> Unit {
+            let _ = cell
+            .row(view::Live::Is(true))
+            .width(view::Live::Is(Some(intro_copy_w)))
+            .says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=msg("web_intro_step", args=[("current", "\{index.get() + 1}"), ("total", "\{tips.length()}")]))) }))
+            for i, tip in tips {
+              let (title, text, _) = tip
+              let at = i
+              let _ = cell.box(fn(c : view::View) -> Unit {
+                let l = intro_layer(c, at, at_now)
+                let _ = c
+                .width(view::Live::Is(Some(intro_copy_w)))
+                .shrink(view::Live::Is(0.0))
+                .gap(view::Live::Is(comma_tokens::space_xxs))
+                .offset(view::Live::By(fn() { (0.0 - at.to_double() * intro_copy_w + l.side.shown(c) * comma_tokens::motion_distance_reveal_item, 0.0) }))
+                // (the title `pe-4xl` clear of the ×)
+                let _ = c.box(fn(t : view::View) -> Unit {
+                  let _ = t.padding(view::Live::Is((0.0, 0.0, comma_tokens::space_4xl, 0.0)))
+                  let _ = words_node(t, fn() { msg(title) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+                })
+                let _ = words_node(c, fn() { msg(text) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+              })
+            }
           })
           // (the ×: `absolute -top-sm -right-md`)
           let _ = copy.box(fn(x : view::View) -> Unit {
@@ -89,7 +244,7 @@ pub fn onboarding_node(f : Frame) -> Unit {
           let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
           let _ = foot.box(fn(dots : view::View) -> Unit {
             let _ = dots.grow(view::Live::Is(1.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
-            for i, tip in intro_tips() {
+            for i, tip in tips {
               let (title, _, _) = tip
               let at = i
               let _ = plain_button(dots, fn() { msg(title) }, fn() { comma_ui::cause(fn() { index.set(at) }) }, fn(d : view::View) {
@@ -103,183 +258,1295 @@ pub fn onboarding_node(f : Frame) -> Unit {
               })
             }
           })
-          foot.switch_by(fn() { index.get() }, fn(a : view::View, i : Int) -> Unit {
-            let (_, _, action) = intro_tips()[i]
-            if action == "plugins" {
-              let _ = comma_ui::button_node(a, fn() { msg("web_intro_apps_action") }, fn() {
-                m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
-              }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
-            } else if action == "download" {
-              let _ = comma_ui::button_node(a, fn() { msg("desktop_app_get") }, fn() {
-                // (commaDesktopDownloadUrl: the website's download page, its macOS download begun on a Mac)
-                m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(if m.platform == comma_app_state::Platform::MacOS { "https://comma.surf/download?start=mac" } else { "https://comma.surf/download" })))
-              }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+          // (each tip's action in one cell beside the primary (`grid justify-items-end`): the footer keeps its widest
+          // action's width; an action trades places as the primary's label does, a cross-fade through the blur
+          // without travel)
+          let row_h = comma_ui::Size::Xs.height()
+          let _ = foot.box(fn(cell : view::View) -> Unit {
+            let _ = cell.height(view::Live::Is(Some(row_h))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::End)))
+            let mut k = 0
+            for i, tip in tips {
+              let (_, _, action) = tip
+              if action == "" {
+                continue
+              }
+              let at = i
+              let row = k
+              k = k + 1
+              let _ = cell.box(fn(a : view::View) -> Unit {
+                let _ = intro_layer(a, at, at_now)
+                let _ = a.offset(view::Live::Is((0.0, 0.0 - row.to_double() * row_h)))
+                if action == "plugins" {
+                  let _ = comma_ui::button_node(a, fn() { msg("web_intro_apps_action") }, fn() {
+                    m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
+                  }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+                } else {
+                  let _ = comma_ui::button_node(a, fn() { msg("desktop_app_get") }, fn() {
+                    // (commaDesktopDownloadUrl: the website's download page, its macOS download begun on a Mac)
+                    m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(if m.platform == comma_app_state::Platform::MacOS { "https://comma.surf/download?start=mac" } else { "https://comma.surf/download" })))
+                  }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+                }
+              })
             }
           })
-          let last = fn() { index.get() == intro_tips().length() - 1 }
-          let _ = comma_ui::button_node(foot, fn() { if last() { msg("web_intro_done") } else { msg("web_intro_next") } }, fn() {
-            if signals::untracked(last) {
-              close()
-            } else {
-              comma_ui::cause(fn() { index.set(signals::untracked(fn() { index.get() }) + 1) })
+          // (Next and Got it share one cell (OnboardingSwap `justify-items-center`): the primary as wide as its wider
+          // label, its words in its middle; the other label stands in the cell unseen, taking no press and read out by
+          // nothing)
+          let last = fn() { index.get() == tips.length() - 1 }
+          let _ = foot.box(fn(cell : view::View) -> Unit {
+            let _ = cell.height(view::Live::Is(Some(row_h))).shrink(view::Live::Is(0.0))
+            let _ = comma_ui::button_node(cell, fn() { if last() { msg("web_intro_done") } else { msg("web_intro_next") } }, fn() {
+              if signals::untracked(last) {
+                close()
+              } else {
+                comma_ui::cause(fn() { index.set(signals::untracked(fn() { index.get() }) + 1) })
+              }
+            }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, full_width=true)
+            let labels = ["web_intro_next", "web_intro_done"]
+            for j, key in labels {
+              let below = j + 1
+              let _ = cell.box(fn(g : view::View) -> Unit {
+                // (the button's `px-md` and its label's `px-0.5`)
+                let pad = comma_ui::Size::Xs.pad() + comma_ui::tw(0.5)
+                let _ = g
+                .height(view::Live::Is(Some(row_h)))
+                .row(view::Live::Is(true))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .padding(view::Live::Is((pad, 0.0, pad, 0.0)))
+                .offset(view::Live::Is((0.0, 0.0 - below.to_double() * row_h)))
+                .alpha(view::Live::Is(0.0))
+                .points(view::Live::Is(false))
+                .hides(view::Live::Is(true))
+                let _ = words_node(g, fn() { msg(key) }, comma_ui::Size::Xs.type_role(), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+              })
             }
-          }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs)
+          })
         })
       })
+    })
+    // (P1-123: full 6-step desktop onboarding modal flow)
+    h.show(desktop_open, leave=comma_tokens::ms_toast_exit, fn(overlay : view::View) -> Unit {
+      // P2-2: start recommendations (workspace + timezone first GET) at most once per desktop onboarding session.
+      let rec_started = signals::ref_new(false)
+      let start_recs_once = fn() {
+        if rec_started.v {
+          return
+        }
+        for p in signals::untracked(fn() { m.plugins.get() }) {
+          if p.status == comma_app_state::PluginStatus::Connected {
+            rec_started.v = true
+            m.act(comma_app_state::AppAction::StartRecommendations)
+            return
+          }
+        }
+      }
+      let desktop_close = fn() {
+        start_recs_once()
+        close()
+      }
+      desktop_onboarding_view(overlay, m, desktop_close, start_recs_once)
     })
   })
 }
 
-// (a scene's raised surface: `rounded-xl bg-popup-secondary`, a 0.5px border-primary hairline and shadow-xs)
-fn intro_panel(v : view::View, corner : Double) -> Unit {
-  comma_ui::face(v, fn() { corner }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+// --- The scenes (WebIntroMotion) ----------------------------------------------------------------------------------------
+
+// (how long each scene's steps run, its last one ended: the Router's answer, the last app connected, the last wave)
+fn intro_scene_ms(at : Int) -> Double {
+  match at {
+    0 => 3000.0
+    1 => 3500.0
+    _ => 3860.0
+  }
 }
 
-// (a placeholder line of words: `h-[5px] rounded-full`, `share` of its row)
-fn intro_line(parent : view::View, width : Double, ink : () -> Int64) -> Unit {
-  let _ = parent.box(fn(l : view::View) -> Unit {
+// (scene `at` on the stage (`.comma-web-intro-layer.comma-web-intro-canvas`: one centred column, `gap-sm px-xl`, over
+// all of the stage). It plays once, the first time its tip opens, from a clock of its own run once to its end (each
+// step `f(now - start)`, never counted frame by frame; nothing loops, nothing runs once it rests); with motion reduced
+// it is at its end at once. A scene shown for the first time is whole at once and arrives from the edge its tip comes
+// from, its steps starting once the scene leaving is gone; a scene leaves over state-swap-enter.)
+fn intro_scene(s : view::View, at : Int, index : () -> Int) -> Unit {
+  let total = intro_scene_ms(at)
+  let played = signals::ref_new(false)
+  let leave = comma_tokens::ms_state_swap_enter
+  let first = fn() { !played.v }
+  let l = intro_layer(s, at, index, leave_ms=leave, first~)
+  // (where the scene's clock stands, in ms since its start: the one thing its pieces read. Only the hook below reads
+  // the frame's clock, once a frame while the scene plays, and lets go as it reaches its end or the scene goes: the
+  // pieces never follow the frame's clock themselves)
+  let now = signals::signal(0.0)
+  let hook = signals::ref_new(-1)
+  let stop = fn() {
+    if hook.v >= 0 {
+      ui::remove_before_frame(hook.v)
+      hook.v = -1
+    }
+  }
+  let _ = s.owns(stop)
+  // (its clock starts as its tip first opens: at once for the card's first tip, after the leaving scene otherwise;
+  // with motion reduced, at its end at once)
+  s.reacts(fn() { (l.place)() == 0 }, fn(on : Bool) -> Unit {
+    if on && !played.v {
+      played.v = true
+      if ui::reduced_motion() {
+        now.set(total)
+        return
+      }
+      let start = ui::clock_now() + (if signals::untracked(index) == 0 && at == 0 { 0.0 } else { leave })
+      hook.v = ui::on_before_frame(fn() {
+        let ms = ui::clock_now() - start
+        if ms >= total {
+          now.set(total)
+          stop()
+        } else {
+          now.set(if ms < 0.0 { 0.0 } else { ms })
+          hostapi::request_frame()
+        }
+      })
+      hostapi::request_frame()
+    }
+  })
+  let t = fn() { now.get() }
+  let _ = s.over(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+  match at {
+    0 => router_scene(s, t)
+    1 => apps_scene(s, t)
+    _ => mac_scene(s, t)
+  }
+}
+
+// (a step's share done at `t` ms into its scene: from `from` s in, over `ms` on `ease`)
+fn intro_step(t : Double, from : Double, ms : Double, ease : comma_tokens::Bezier) -> Double {
+  let x = (t - from * 1000.0) / ms
+  if x <= 0.0 { 0.0 } else if x >= 1.0 { 1.0 } else { comma_ui::curve(ease)(x) }
+}
+
+// (`a` to `b` by `p`)
+fn intro_lerp(a : Double, b : Double, p : Double) -> Double {
+  a + (b - a) * p
+}
+
+// (`.comma-web-intro-rise` from `at` s: in from opacity 0, `--spacing-sm` lower and `--motion-scale-reveal-item`
+// over 0.45s on smooth-out, about `about`)
+fn intro_rise(v : view::View, t : () -> Double, at : Double, about~ : view::Pivot = view::Pivot::At(0.5, 0.5)) -> Unit {
+  let p = v.memo(fn() { intro_step(t(), at, 450.0, comma_tokens::ease_smooth_out) })
+  let _ = v
+  .alpha(view::Live::By(p))
+  .offset(view::Live::By(fn() { (0.0, comma_tokens::space_sm * (1.0 - p())) }))
+  .scale(view::Live::By(fn() { intro_lerp(comma_tokens::motion_scale_reveal_item, 1.0, p()) }), about~)
+}
+
+// (the product's icon swap from `at` s (`comma-web-intro-icon-in`, reversed for `-out`): opacity, a
+// `--motion-blur-menu-enter` blur and `--motion-scale-action-pressed`, over icon-swap)
+fn intro_swap(v : view::View, t : () -> Double, at : Double, coming : Bool) -> Unit {
+  let p = v.memo(fn() {
+    let s = intro_step(t(), at, comma_tokens::ms_icon_swap, comma_tokens::ease_icon_swap)
+    if coming { s } else { 1.0 - s }
+  })
+  let _ = v
+  .alpha(view::Live::By(p))
+  .blur(view::Live::By(fn() { (1.0 - p()) * comma_tokens::motion_blur_menu_enter }))
+  .scale(view::Live::By(fn() { intro_lerp(comma_tokens::motion_scale_action_pressed, 1.0, p()) }))
+}
+
+// (a spinner's turn, `animate-spin` (one turn a second, linear) four times from its scene's start, then still)
+fn intro_spin(v : view::View, t : () -> Double) -> Unit {
+  let _ = v.turn(view::Live::By(fn() {
+    let x = t() / 1000.0
+    if x >= 4.0 { 0.0 } else { 2.0 * 3.141592653589793 * (x - x.floor()) }
+  }))
+}
+
+// (a raised surface of a scene: `bg-popup-secondary`, a 0.5px border-primary hairline and `shadow`)
+fn intro_panel(v : view::View, corner : Double, shadow~ : (() -> Array[comma_tokens::ShadowLayer], () -> Array[comma_tokens::ShadowLayer]) = (comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs)) -> Unit {
+  comma_ui::face(v, fn() { corner }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(shadow.0, shadow.1) })
+}
+
+// (a placeholder line (`.comma-web-intro-line`: `h-[5px] rounded-full bg-bg-quaternary`), `width` across)
+fn intro_line(parent : view::View, width : Double, ink~ : () -> Int64 = fn() { comma_ui::colors().bg_quaternary }) -> view::View {
+  parent.box(fn(l : view::View) -> Unit {
     let _ = l.width(view::Live::Is(Some(width))).height(view::Live::Is(Some(5.0))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(ink))
   })
 }
 
-// (the links from the Router's mark to its Tasks: WebIntroMotion's `M8 18V{y-5}Q8 {y} 13 {y}H25` for y = 29, 51, 73
-// in a 24 × 82 box, each its own stroke from the branch above (`pathLength=1` with `stroke-dasharray: 1 2`: the whole
-// path drawn once it has run), 1.25 wide with round caps, `--color-fg-quinary`)
-fn intro_links() -> Array[paint::Shape] {
-  let ink = comma_ui::colors().fg_quinary
-  let out : Array[paint::Shape] = []
-  for i in 0..<3 {
-    let y = 29.0 + i.to_double() * 22.0
-    let top = if i == 0 { 18.0 } else { y - 27.0 }
-    let pts : Array[Double] = [8.0, top, 8.0, y - 5.0]
-    // (the corner, the quadratic from (8, y-5) through (8, y) to (13, y))
-    for k in 1..<8 {
-      let t = k.to_double() / 8.0
-      let u = 1.0 - t
-      pts.push(u * u * 8.0 + 2.0 * u * t * 8.0 + t * t * 13.0)
-      pts.push(u * u * (y - 5.0) + 2.0 * u * t * y + t * t * y)
+// (a placeholder line `share` of its row's room (`width: N%`), the rest left empty)
+fn intro_line_share(parent : view::View, share : Double, ink~ : () -> Int64 = fn() { comma_ui::colors().bg_quaternary }) -> Unit {
+  let _ = parent.box(fn(lane : view::View) -> Unit {
+    let _ = lane.grow(view::Live::Is(1.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+    let _ = lane.box(fn(l : view::View) -> Unit {
+      let _ = l.width(view::Live::Is(Some(0.0))).grow(view::Live::Is(share)).height(view::Live::Is(Some(5.0))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(ink))
+    })
+    let _ = lane.box(fn(rest : view::View) -> Unit { let _ = rest.width(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0 - share)) })
+  })
+}
+
+// (words of a scene: `text-micro`, `font-medium` where `medium`)
+fn intro_words(parent : view::View, w : () -> String, ink : () -> Int64, medium~ : Bool = true) -> view::View {
+  words_node(parent, w, comma_tokens::type_micro, ink, weight=if medium { comma_tokens::weight_medium } else { comma_tokens::weight_regular })
+}
+
+// --- Router: the request, the Router handing it out as Tasks to Workers that run side by side, the results coming back
+// up the links, and the Router's answer -------------------------------------------------------------------------------
+
+// (when the Router hands the Tasks out, when the Workers start on them, and when each Worker is done)
+let intro_dispatch : Double = 0.85
+let intro_work : Double = 1.3
+let intro_workers_done : Array[Double] = [2.1, 2.5, 2.3]
+
+// (a polyline's piece from share `a` to share `b` of its length (`pathLength=1`))
+fn intro_piece(pts : Array[Double], a : Double, b : Double) -> Array[Double] {
+  let n = pts.length() / 2
+  let lens : Array[Double] = [0.0]
+  for i in 1..<n {
+    let dx = pts[2 * i] - pts[2 * i - 2]
+    let dy = pts[2 * i + 1] - pts[2 * i - 1]
+    lens.push(lens[i - 1] + (dx * dx + dy * dy).sqrt())
+  }
+  let total = lens[n - 1]
+  let lo = (if a < 0.0 { 0.0 } else { a }) * total
+  let hi = (if b > 1.0 { 1.0 } else { b }) * total
+  let out : Array[Double] = []
+  if hi <= lo {
+    return out
+  }
+  let at = fn(d : Double) -> (Double, Double) {
+    let mut i = 1
+    while i < n - 1 && lens[i] < d {
+      i = i + 1
     }
-    pts.push(13.0)
-    pts.push(y)
-    pts.push(25.0)
-    pts.push(y)
-    out.push(paint::shape_of([(pts, false)], stroke=ink, width=1.25))
+    let seg = lens[i] - lens[i - 1]
+    let k = if seg > 0.0 { (d - lens[i - 1]) / seg } else { 0.0 }
+    (intro_lerp(pts[2 * i - 2], pts[2 * i], k), intro_lerp(pts[2 * i - 1], pts[2 * i + 1], k))
+  }
+  let (x0, y0) = at(lo)
+  out.push(x0)
+  out.push(y0)
+  for i in 1..<(n - 1) {
+    if lens[i] > lo && lens[i] < hi {
+      out.push(pts[2 * i])
+      out.push(pts[2 * i + 1])
+    }
+  }
+  let (x1, y1) = at(hi)
+  out.push(x1)
+  out.push(y1)
+  out
+}
+
+// (WebIntroMotion's `M8 {top}V{y-5}Q8 {y} 13 {y}H25` for Task `i` (y = 29, 51, 73) in a 24 × 82 box, the corner's
+// quadratic in eight pieces)
+fn intro_link_path(i : Int, top : Double) -> Array[Double] {
+  let y = 29.0 + i.to_double() * 22.0
+  let pts : Array[Double] = [8.0, top, 8.0, y - 5.0]
+  for k in 1..<8 {
+    let s = k.to_double() / 8.0
+    let u = 1.0 - s
+    pts.push(u * u * 8.0 + 2.0 * u * s * 8.0 + s * s * 13.0)
+    pts.push(u * u * (y - 5.0) + 2.0 * u * s * y + s * s * y)
+  }
+  pts.push(13.0)
+  pts.push(y)
+  pts.push(25.0)
+  pts.push(y)
+  pts
+}
+
+// (a polyline backwards)
+fn intro_reversed(pts : Array[Double]) -> Array[Double] {
+  let out : Array[Double] = []
+  let n = pts.length() / 2
+  for i in 0..<n {
+    out.push(pts[2 * (n - 1 - i)])
+    out.push(pts[2 * (n - 1 - i) + 1])
   }
   out
 }
 
-// (the Router scene at rest: the request's bubble (`w-[148px] h-3xl self-end px-lg rounded-full bg-brand-solid`, its
-// line 78% `bg-fg-white/80`), then the Router (the product mark, `size-xl`) answering (its line 70%
-// `bg-fg-quaternary`), and its three Tasks (`h-[18px] gap-sm px-[3px] rounded-sm`, `ps-3xl`, `gap-xs` apart): each
-// Worker's mark (`size-lg`), its work done (55%, 42%, 50% `bg-fg-quinary`) and its check (`text-fg-success-primary`))
-fn router_scene(s : view::View) -> Unit {
+// (the links at `t`: each its own stroke from the branch above (`--color-fg-quinary`, 1.25 wide), drawn over 0.3s on
+// calm-out as its Task goes out (`stroke-dasharray: 1 2` from offset 1.01); a 6px bead (`--color-bg-brand-solid`, 1.75
+// wide) riding the whole way down as it goes out and back up when its Worker is done, over 0.4s on soft-in-out
+// (`stroke-dashoffset` from its hiding place before the start to -1.01))
+fn intro_links(t : Double) -> Array[paint::Shape] {
+  let c = comma_ui::colors()
+  let out : Array[paint::Shape] = []
+  for i in 0..<3 {
+    let y = 29.0 + i.to_double() * 22.0
+    let go = intro_dispatch + i.to_double() * 0.08
+    let link = intro_link_path(i, if i == 0 { 18.0 } else { y - 27.0 })
+    let drawn = 1.0 - 1.01 * (1.0 - intro_step(t, go, 300.0, comma_tokens::ease_calm_out))
+    let piece = intro_piece(link, 0.0, drawn)
+    if piece.length() >= 4 {
+      out.push(paint::shape_of([(piece, false)], stroke=c.fg_quinary, width=1.25))
+    }
+    let bead = 6.0 / (y - 23.0 + 7.65 + 12.0)
+    let hide = bead + 0.01
+    let whole = intro_link_path(i, 18.0)
+    let pulses : Array[(Array[Double], Double)] = [(whole, go), (intro_reversed(whole), intro_workers_done[i])]
+    for pulse in pulses {
+      let (path, from) = pulse
+      let p = intro_step(t, from, 400.0, comma_tokens::ease_soft_in_out)
+      let start = 0.0 - intro_lerp(hide, -1.01, p)
+      let bit = intro_piece(path, start, start + bead)
+      if bit.length() >= 4 {
+        out.push(paint::shape_of([(bit, false)], stroke=c.bg_brand_solid, width=1.75))
+      }
+    }
+  }
+  out
+}
+
+// (the Router scene: the request's bubble (`w-[148px] h-3xl self-end px-lg rounded-full bg-brand-solid`, its line 78%
+// `bg-fg-white/80`, rising about its bottom right at 0.05s); the Router's row (`h-xl gap-md`, rising at 0.3s): its
+// mark (`size-xl`) and its status, thinking (a 92px shimmer swept twice over loading-shine from 0.35s) until the
+// results are back at 2.85s, then its answer (70%, `bg-fg-quaternary`, fading in); the links; and the three Tasks
+// (`h-[18px] gap-sm px-[3px] rounded-sm`, `ps-3xl`, `gap-xs` apart), each going out from the Router's side as it is
+// handed out: its Worker's mark (`size-lg`), its work filling in from 1.3s at the Worker's own pace (calm-in-out), its
+// spinner giving way to its check (`text-fg-success-primary`) as it is done)
+fn router_scene(s : view::View, t : () -> Double) -> Unit {
   let _ = s.box(fn(lane : view::View) -> Unit {
-  let _ = lane.fills_across(view::Live::Is(true)).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End))
-  let _ = lane.box(fn(b : view::View) -> Unit {
-    let _ = b.width(view::Live::Is(Some(148.0))).height(view::Live::Is(Some(comma_tokens::space_3xl))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().bg_brand_solid }))
-    intro_line(b, (148.0 - 2.0 * comma_tokens::space_lg) * 0.78, fn() { comma_ui::alpha(comma_ui::colors().fg_white, 0.8) })
-  })
+    let _ = lane.fills_across(view::Live::Is(true)).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End))
+    let _ = lane.box(fn(b : view::View) -> Unit {
+      let _ = b.width(view::Live::Is(Some(148.0))).height(view::Live::Is(Some(comma_tokens::space_3xl))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().bg_brand_solid }))
+      intro_rise(b, t, 0.05, about=view::Pivot::At(1.0, 1.0))
+      let _ = intro_line(b, (148.0 - 2.0 * comma_tokens::space_lg) * 0.78, ink=fn() { comma_ui::alpha(comma_ui::colors().fg_white, 0.8) })
+    })
   })
   let _ = s.box(fn(team : view::View) -> Unit {
     let _ = team.fills_across(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
-    let _ = team.box(fn(links : view::View) -> Unit {
-      let _ = links.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(82.0))).shapes(view::Live::By(fn() { intro_links() }))
-    })
     let _ = team.box(fn(r : view::View) -> Unit {
       let _ = r.row(view::Live::Is(true)).height(view::Live::Is(Some(comma_tokens::space_xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+      intro_rise(r, t, 0.3)
       let _ = comma_ui::product_mark_node(r, side=comma_tokens::space_xl, label="")
       let _ = r.box(fn(st : view::View) -> Unit {
-        let _ = st.grow(view::Live::Is(1.0)).row(view::Live::Is(true))
-        let _ = st.box(fn(l : view::View) -> Unit {
-          let _ = l.width(view::Live::Is(Some(0.0))).grow(view::Live::Is(0.7)).height(view::Live::Is(Some(5.0))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().fg_quaternary }))
+        let _ = st.grow(view::Live::Is(1.0)).row(view::Live::Is(true)).height(view::Live::Is(Some(comma_tokens::space_xl))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        // (the answer, fading in at 2.85s)
+        let _ = st.box(fn(reply : view::View) -> Unit {
+          let _ = reply.grow(view::Live::Is(1.0)).row(view::Live::Is(true)).alpha(view::Live::By(fn() { intro_step(t(), 2.85, 450.0, comma_tokens::ease_smooth_out) }))
+          intro_line_share(reply, 0.7, ink=fn() { comma_ui::colors().fg_quaternary })
         })
-        let _ = st.box(fn(rest : view::View) -> Unit { let _ = rest.width(view::Live::Is(Some(0.0))).grow(view::Live::Is(0.3)) })
+        // (thinking, over the same cell, gone over state-change at 2.85s)
+        let _ = st.box(fn(th : view::View) -> Unit {
+          let _ = th.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let _ = th.alpha(view::Live::By(fn() { 1.0 - intro_step(t(), 2.85, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out) }))
+          let shine_w = 92.0 * 0.4
+          let _ = th.box(fn(bar : view::View) -> Unit {
+            let _ = bar.width(view::Live::Is(Some(92.0))).height(view::Live::Is(Some(5.0))).clips(view::Live::Is(true)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
+            // (the highlight, `w-[40%]` from -100% to 250% of its own width, linear, twice; off the bar at rest)
+            let _ = bar.box(fn(hl : view::View) -> Unit {
+              let _ = hl.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(shine_w))).row(view::Live::Is(true))
+              let _ = hl.offset(view::Live::By(fn() {
+                let x = (t() - 350.0) / comma_tokens::ms_loading_shine
+                let k = if x <= 0.0 || x >= 2.0 { 0.0 } else { x - x.floor() }
+                (shine_w * (-1.0 + 3.5 * k), 0.0)
+              }))
+              let glow = fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_brand_solid, 0.4, c.bg_quaternary) }
+              let halves : Array[Bool] = [true, false]
+              for rising in halves {
+                let _ = hl.box(fn(half : view::View) -> Unit {
+                  let _ = half.grow(view::Live::Is(1.0)).width(view::Live::Is(Some(0.0)))
+                  comma_ui::face(half, fn() { 0.0 }, fn() { 0L }, gradient=fn() {
+                    let g = glow()
+                    let clear = comma_ui::alpha(g, 0.0)
+                    Some(if rising { paint::linear_gradient(from=clear, to=g, angle=90.0) } else { paint::linear_gradient(from=g, to=clear, angle=90.0) })
+                  })
+                })
+              }
+            })
+          })
+        })
       })
+    })
+    let _ = team.box(fn(links : view::View) -> Unit {
+      let _ = links.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(82.0))).shapes(view::Live::By(fn() { intro_links(t()) }))
     })
     let _ = team.box(fn(tasks : view::View) -> Unit {
       let _ = tasks.gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_3xl, 0.0, 0.0, 0.0)))
+      // (a Task's room for its line: the canvas (`px-xl` in the card's `p-md`) less `ps-3xl` and the chip's `px-[3px]`)
+      let task_room = comma_tokens::width_xxs - 2.0 * comma_tokens::space_md - 2.0 * comma_tokens::space_xl - comma_tokens::space_3xl - 6.0
       let workers : Array[(comma_icons::Icon, Double)] = [(comma_icons::filled_anthropic, 0.55), (comma_icons::filled_openai, 0.42), (comma_icons::filled_gemini, 0.5)]
-      for w in workers {
+      for i, w in workers {
         let (mark, share) = w
-        let _ = tasks.box(fn(t : view::View) -> Unit {
-          let _ = t.row(view::Live::Is(true)).height(view::Live::Is(Some(18.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((3.0, 0.0, 3.0, 0.0)))
-          intro_panel(t, comma_tokens::radius_sm)
-          let _ = t.box(fn(av : view::View) -> Unit {
+        let done = intro_workers_done[i]
+        let out_at = intro_dispatch + 0.2 + i.to_double() * 0.08
+        let _ = tasks.box(fn(task : view::View) -> Unit {
+          // (the Task's own reading of the scene's clock, for its pieces)
+          let t = task.memo(t)
+          let _ = task.row(view::Live::Is(true)).height(view::Live::Is(Some(18.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((3.0, 0.0, 3.0, 0.0)))
+          intro_panel(task, comma_tokens::radius_sm)
+          // (`comma-web-intro-dispatch`: in from opacity 0 and `--spacing-sm` towards the Router over 0.45s)
+          let p = task.memo(fn() { intro_step(t(), out_at, 450.0, comma_tokens::ease_smooth_out) })
+          let _ = task.alpha(view::Live::By(p)).offset(view::Live::By(fn() { (0.0 - comma_tokens::space_sm * (1.0 - p()), 0.0) }))
+          let _ = task.box(fn(av : view::View) -> Unit {
             let _ = av.width(view::Live::Is(Some(comma_tokens::space_lg))).height(view::Live::Is(Some(comma_tokens::space_lg))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
             comma_ui::face(av, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
             let _ = comma_ui::icon_node(av, mark, comma_tokens::space_md, fn() { comma_ui::colors().text_primary })
           })
-          let _ = t.box(fn(lane : view::View) -> Unit {
-            let _ = lane.grow(view::Live::Is(1.0)).row(view::Live::Is(true))
-            let _ = lane.box(fn(l : view::View) -> Unit {
-              let _ = l.width(view::Live::Is(Some(0.0))).grow(view::Live::Is(share)).height(view::Live::Is(Some(5.0))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().fg_quinary }))
-            })
-            let _ = lane.box(fn(rest : view::View) -> Unit { let _ = rest.width(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0 - share)) })
+          // (the line, `share` of the chip; its work filling it in from the start)
+          let line_w = task_room * share
+          let line = intro_line(task, line_w)
+          let _ = line.clips(view::Live::Is(true)).row(view::Live::Is(true))
+          let _ = line.box(fn(work : view::View) -> Unit {
+            let _ = work
+            .height(view::Live::Is(Some(5.0)))
+            .radius(view::Live::Is(comma_tokens::radius_full))
+            .ground(view::Live::By(fn() { comma_ui::colors().fg_quinary }))
+            .width(view::Live::By(fn() { Some(line_w * intro_step(t(), intro_work, (done - intro_work) * 1000.0, comma_tokens::ease_calm_in_out)) }))
           })
-          let _ = comma_ui::icon_node(t, ic("CircleCheckIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().fg_success_primary })
+          let _ = spring_node(task)
+          let _ = task.box(fn(swap : view::View) -> Unit {
+            let _ = swap.width(view::Live::Is(Some(comma_tokens::space_lg))).height(view::Live::Is(Some(comma_tokens::space_lg))).shrink(view::Live::Is(0.0))
+            let _ = swap.box(fn(pending : view::View) -> Unit {
+              let _ = pending.over(view::Live::Is(true))
+              intro_swap(pending, t, done, false)
+              let icon = comma_ui::icon_node(pending, ic("LoaderIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().markdown_icon_primary })
+              intro_spin(icon, t)
+            })
+            let _ = swap.box(fn(check : view::View) -> Unit {
+              let _ = check.over(view::Live::Is(true))
+              intro_swap(check, t, done, true)
+              let _ = comma_ui::icon_node(check, ic("CircleCheckIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().fg_success_primary })
+            })
+          })
         })
       }
     })
   })
 }
 
-// (the Apps scene at rest: the plugin rows (`h-9 gap-md px-sm`), each its artwork (`size-3xl rounded-sm
-// bg-popup-secondary`, a 0.5px hairline, the glyph 14), its name `font-medium` over a line, and Connected)
-fn apps_scene(s : view::View) -> Unit {
+// --- Apps: the plugin rows, each connected in turn ---------------------------------------------------------------------
+
+// (the Apps scene: a panel (`rounded-xl p-xs`, fading in) of the plugin rows (`h-9 gap-md px-sm`, rising 0.06s
+// apart): each its artwork (`size-3xl rounded-sm`, a 0.5px hairline, the glyph 14), its name `font-medium` over a line
+// (72%, 58%, 66%), and its action cell (`place-items-center-end`, `font-medium`): Connect (`min-w-[44px] h-[22px]
+// px-md rounded-sm bg-plugin-bg-button`, a hairline and shadow-xs) pressed at 0.8s + 0.9s a row, its label going as a
+// spinner blips in, then giving way at +0.65s to the product's Connected (its check 14, `gap-xs`,
+// `text-success-primary`), which is where it rests)
+fn apps_scene(s : view::View, t : () -> Double) -> Unit {
   let _ = s.box(fn(p : view::View) -> Unit {
     let _ = p.fills_across(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
     intro_panel(p, comma_tokens::radius_xl)
-    let apps : Array[(comma_icons::Icon, String, Double)] = [(comma_icons::outlined_github, "GitHub", 0.72), (comma_icons::outlined_google, "Google", 0.58), (comma_icons::outlined_notion, "Notion", 0.66)]
-    for a in apps {
+    let _ = p.alpha(view::Live::By(fn() { intro_step(t(), 0.0, 450.0, comma_tokens::ease_smooth_out) }))
+    let apps : Array[(String, String, Double)] = [("GoogleBrandIcon", "Google", 0.72), ("GithubBrandIcon", "GitHub", 0.58), ("NotionBrandIcon", "Notion", 0.66)]
+    for i, a in apps {
       let (glyph, name, share) = a
+      let at = 0.8 + i.to_double() * 0.9
       let _ = p.box(fn(r : view::View) -> Unit {
+        // (the row's own reading of the scene's clock, for its pieces)
+        let t = r.memo(t)
         let _ = r.row(view::Live::Is(true)).height(view::Live::Is(Some(36.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
+        intro_rise(r, t, i.to_double() * 0.06)
         let _ = r.box(fn(art : view::View) -> Unit {
           let _ = art.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
           comma_ui::face(art, fn() { comma_tokens::radius_sm }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
-          let _ = comma_ui::icon_node(art, glyph, 14.0, fn() { comma_ui::colors().text_primary })
+          let _ = comma_ui::icon_node(art, ic(glyph), 14.0, fn() { comma_ui::colors().text_primary })
         })
         let _ = r.box(fn(copy : view::View) -> Unit {
           let _ = copy.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xs))
-          let _ = words_node(copy, fn() { name }, comma_tokens::type_micro, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+          let _ = intro_words(copy, fn() { name }, fn() { comma_ui::colors().text_primary })
           let _ = copy.box(fn(lane : view::View) -> Unit {
             let _ = lane.row(view::Live::Is(true))
-            let _ = lane.box(fn(l : view::View) -> Unit {
-              let _ = l.width(view::Live::Is(Some(0.0))).grow(view::Live::Is(share)).height(view::Live::Is(Some(5.0))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
-            })
-            let _ = lane.box(fn(rest : view::View) -> Unit { let _ = rest.width(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0 - share)) })
+            intro_line_share(lane, share)
           })
         })
-        let _ = comma_ui::icon_node(r, ic("CircleCheckIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().fg_success_primary })
+        // (the action cell: Connected in it, Connect over its end)
+        let _ = r.box(fn(cell : view::View) -> Unit {
+          let _ = cell.shrink(view::Live::Is(0.0)).height(view::Live::Is(Some(22.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::End))
+          let _ = cell.box(fn(done : view::View) -> Unit {
+            let _ = done.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+            intro_swap(done, t, at + 0.65, true)
+            let ink = fn() { comma_ui::colors().text_success_primary }
+            let _ = comma_ui::icon_node(done, ic("CheckIcon"), 14.0, ink)
+            let _ = intro_words(done, fn() { msg("onboarding_apps_connected") }, ink)
+          })
+          let _ = cell.box(fn(b : view::View) -> Unit {
+            let _ = b
+            .over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0)))
+            .min_width(view::Live::Is(Some(44.0)))
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Middle))
+            .padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
+            comma_ui::face(b, fn() { comma_tokens::radius_sm }, fn() { comma_ui::colors().plugin_bg_button }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+            // (pressed: in to the pressed scale by 17% on press-travel, held to 50%, back on smooth-out; then gone
+            // as Connected comes, the icon swap's way)
+            let gone = b.memo(fn() { intro_step(t(), at + 0.65, comma_tokens::ms_icon_swap, comma_tokens::ease_icon_swap) })
+            let press = b.memo(fn() {
+              let x = (t() - at * 1000.0) / 300.0
+              let low = comma_tokens::motion_scale_action_pressed
+              if x <= 0.0 || x >= 1.0 {
+                1.0
+              } else if x < 0.17 {
+                intro_lerp(1.0, low, comma_ui::curve(comma_tokens::ease_press_travel)(x / 0.17))
+              } else if x < 0.5 {
+                low
+              } else {
+                intro_lerp(low, 1.0, comma_ui::curve(comma_tokens::ease_smooth_out)((x - 0.5) / 0.5))
+              }
+            })
+            let _ = b
+            .alpha(view::Live::By(fn() { 1.0 - gone() }))
+            .blur(view::Live::By(fn() { gone() * comma_tokens::motion_blur_menu_enter }))
+            .scale(view::Live::By(fn() { press() * intro_lerp(1.0, comma_tokens::motion_scale_action_pressed, gone()) }))
+            // (its label and its spinner in one cell)
+            let _ = b.box(fn(idle : view::View) -> Unit {
+              let _ = idle.alpha(view::Live::By(fn() { 1.0 - intro_step(t(), at, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out) }))
+              let _ = intro_words(idle, fn() { msg("onboarding_apps_connect") }, fn() { comma_ui::colors().text_primary })
+            })
+            let _ = b.box(fn(spin : view::View) -> Unit {
+              let _ = spin.over(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+              // (`comma-web-intro-blip`: in by 15%, out from 85%, over 0.75s)
+              let _ = spin.alpha(view::Live::By(fn() {
+                let x = (t() - at * 1000.0) / 750.0
+                let ease = comma_ui::curve(comma_tokens::ease_smooth_out)
+                if x <= 0.0 || x >= 1.0 { 0.0 } else if x < 0.15 { ease(x / 0.15) } else if x < 0.85 { 1.0 } else { 1.0 - ease((x - 0.85) / 0.15) }
+              }))
+              let icon = comma_ui::icon_node(spin, ic("LoaderIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().fg_tertiary })
+              intro_spin(icon, t)
+            })
+          })
+        })
       })
     }
   })
 }
 
-// (the desktop scene at rest: the composer (`rounded-xl` panel) with its line and the microphone, over the meeting
-// recorder's bar)
-fn desktop_scene(s : view::View) -> Unit {
-  let _ = s.box(fn(p : view::View) -> Unit {
-    let _ = p.fills_across(view::Live::Is(true)).row(view::Live::Is(true)).height(view::Live::Is(Some(36.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_sm, 0.0)))
-    intro_panel(p, comma_tokens::radius_full)
-    let _ = p.box(fn(lane : view::View) -> Unit {
-      let _ = lane.grow(view::Live::Is(1.0)).row(view::Live::Is(true))
-      let _ = lane.box(fn(l : view::View) -> Unit {
-        let _ = l.width(view::Live::Is(Some(0.0))).grow(view::Live::Is(0.6)).height(view::Live::Is(Some(5.0))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
-      })
-      let _ = lane.box(fn(rest : view::View) -> Unit { let _ = rest.width(view::Live::Is(Some(0.0))).grow(view::Live::Is(0.4)) })
+// --- Mac: the meeting recorder, computer use and voice input ----------------------------------------------------------
+
+// (`svg` with `from` put for each `to`)
+fn intro_swapped(svg : String, from : String, to : String) -> String {
+  let parts = svg.split(from)
+  let out = StringBuilder::new()
+  for i, p in parts {
+    if i > 0 {
+      out.write_string(to)
+    }
+    out.write_string(p.to_string())
+  }
+  out.to_string()
+}
+
+// (the macOS pointer in both themes: Cursor1Icon filled `--color-alpha-black-100` over its own outline as a 3px
+// `--color-alpha-white-100` edge, 14 across)
+fn intro_cursor(parent : view::View) -> Unit {
+  let svg = comma_icons::stroke15_cursor_1.svg
+  let filled = intro_swapped(svg, "fill=\"none\"", "fill=\"currentColor\"")
+  let edge = intro_swapped(filled, "stroke-width=\"1.5\"", "stroke-width=\"\{3.0 * 24.0 / 14.0}\"")
+  let body = intro_swapped(filled, "stroke=\"currentColor\"", "stroke=\"none\"")
+  let layers : Array[(String, Int64)] = [(edge, comma_tokens::palette_alpha_white100), (body, comma_tokens::palette_alpha_black100)]
+  for l in layers {
+    let (xml, ink) = l
+    let _ = parent.box(fn(b : view::View) -> Unit {
+      let _ = b.over(view::Live::Is(true))
+      let _ = ui_svg::svg_node(b, view::Live::Is(xml), size=14.0, tint=view::Live::Is(ink))
     })
-    let _ = p.box(fn(mic : view::View) -> Unit {
-      let _ = mic.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().bg_brand_solid })).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-      let _ = comma_ui::icon_node(mic, ic("MicrophoneIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().fg_white })
+  }
+}
+
+// (the recorder: `w-[176px] h-[28px] gap-md ps-lg pe-sm rounded-full`, shadow-sm, rising at 0s: its dot (`size-md
+// bg-fg-error-primary`) pulsing twice once it has landed, its line, its timer and its stop (`w-4xl h-[18px]
+// bg-bg-error-solid`); the window (`w-[132px] gap-xs py-sm px-md rounded-md`, rising at 0.03s): its traffic lights,
+// two lines and its toolbar button (`w-[34px] h-lg rounded-xs`), which the pointer travels up to and clicks at 1.8s;
+// the composer (`h-[30px] self-stretch gap-md ps-lg pe-sm rounded-full`, rising at 0.06s): voice input speaking a few
+// beats from 1s, resting on its waveform, its timer, × and ✓ (14, `mx-[3px] text-fg-tertiary`))
+fn mac_scene(s : view::View, t : () -> Double) -> Unit {
+  let _ = s.box(fn(rec : view::View) -> Unit {
+    let _ = rec.width(view::Live::Is(Some(176.0))).height(view::Live::Is(Some(28.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_sm, 0.0)))
+    intro_panel(rec, comma_tokens::radius_full, shadow=(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm))
+    intro_rise(rec, t, 0.0)
+    let _ = rec.box(fn(d : view::View) -> Unit {
+      let _ = d.width(view::Live::Is(Some(comma_tokens::space_md))).height(view::Live::Is(Some(comma_tokens::space_md))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().fg_error_primary }))
+      // (`comma-web-intro-rec`: to 0.3 and back over 1.4s on calm-in-out, twice from 0.45s)
+      let _ = d.alpha(view::Live::By(fn() {
+        let x = (t() - 450.0) / 1400.0
+        if x <= 0.0 || x >= 2.0 {
+          1.0
+        } else {
+          let k = x - x.floor()
+          let ease = comma_ui::curve(comma_tokens::ease_calm_in_out)
+          if k < 0.5 { intro_lerp(1.0, 0.3, ease(k / 0.5)) } else { intro_lerp(0.3, 1.0, ease((k - 0.5) / 0.5)) }
+        }
+      }))
+    })
+    intro_line_share(rec, 1.0)
+    let _ = intro_words(rec, fn() { "00:12" }, fn() { comma_ui::colors().text_tertiary })
+    let _ = rec.box(fn(stop : view::View) -> Unit {
+      let _ = stop.width(view::Live::Is(Some(comma_tokens::space_4xl))).height(view::Live::Is(Some(18.0))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().bg_error_solid }))
     })
   })
-  let _ = s.box(fn(bar : view::View) -> Unit {
-    let _ = bar.row(view::Live::Is(true)).height(view::Live::Is(Some(comma_tokens::space_3xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
-    intro_panel(bar, comma_tokens::radius_full)
-    let _ = bar.box(fn(d : view::View) -> Unit {
-      let _ = d.width(view::Live::Is(Some(comma_tokens::space_sm))).height(view::Live::Is(Some(comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().fg_error_primary }))
+  let _ = s.box(fn(win : view::View) -> Unit {
+    let room = 132.0 - 2.0 * comma_tokens::space_md
+    let _ = win.width(view::Live::Is(Some(132.0))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+    intro_panel(win, comma_tokens::radius_md)
+    intro_rise(win, t, 0.03)
+    let _ = win.box(fn(lights : view::View) -> Unit {
+      let _ = lights.row(view::Live::Is(true)).height(view::Live::Is(Some(comma_tokens::space_lg))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(3.0))
+      for _ in 0..<3 {
+        let _ = lights.box(fn(d : view::View) -> Unit {
+          let _ = d.width(view::Live::Is(Some(5.0))).height(view::Live::Is(Some(5.0))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
+        })
+      }
     })
-    intro_line(bar, 64.0, fn() { comma_ui::colors().bg_quaternary })
+    let _ = intro_line(win, room * 0.7)
+    let _ = intro_line(win, room * 0.45)
+    // (the toolbar button: `absolute top-sm right-md`, from `bg-bg-quaternary` to brand as it is clicked)
+    let _ = win.box(fn(target : view::View) -> Unit {
+      let _ = target.over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_sm), Some(comma_tokens::space_md), None)).width(view::Live::Is(Some(34.0))).height(view::Live::Is(Some(comma_tokens::space_lg))).radius(view::Live::Is(comma_tokens::radius_xs))
+      let _ = target.ground(view::Live::By(fn() {
+        let c = comma_ui::colors()
+        comma_ui::mix(c.bg_brand_solid, intro_step(t(), 0.03 + 1.8, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out), c.bg_quaternary)
+      }))
+    })
+    // (the pointer: from (30, 24) to its rest at (105, 10) by 60% on spatial-move, pressed to 0.8 by 75% on
+    // press-travel and back on smooth-out, about its tip (2px into its 14px box), over 1.2s from 0.93s)
+    let _ = win.box(fn(cur : view::View) -> Unit {
+      let _ = cur.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).width(view::Live::Is(Some(14.0))).height(view::Live::Is(Some(14.0))).points(view::Live::Is(false))
+      let x = cur.memo(fn() { (t() - 930.0) / 1200.0 })
+      let _ = cur.offset(view::Live::By(fn() {
+        let k = x()
+        if k <= 0.0 {
+          (30.0, 24.0)
+        } else if k >= 0.6 {
+          (105.0, 10.0)
+        } else {
+          let p = comma_ui::curve(comma_tokens::ease_spatial_move)(k / 0.6)
+          (intro_lerp(30.0, 105.0, p), intro_lerp(24.0, 10.0, p))
+        }
+      }))
+      let _ = cur.scale(view::Live::By(fn() {
+        let k = x()
+        if k <= 0.6 || k >= 1.0 {
+          1.0
+        } else if k < 0.75 {
+          intro_lerp(1.0, 0.8, comma_ui::curve(comma_tokens::ease_press_travel)((k - 0.6) / 0.15))
+        } else {
+          intro_lerp(0.8, 1.0, comma_ui::curve(comma_tokens::ease_smooth_out)((k - 0.75) / 0.25))
+        }
+      }), about=view::Pivot::At(2.0 / 14.0, 2.0 / 14.0))
+      intro_cursor(cur)
+    })
+  })
+  let _ = s.box(fn(comp : view::View) -> Unit {
+    let _ = comp.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(30.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_sm, 0.0)))
+    intro_panel(comp, comma_tokens::radius_full)
+    intro_rise(comp, t, 0.06)
+    // (the waveform: 18 bars `w-[2px] rounded-full bg-text-primary` in a 14px row `gap-[3px]`, each resting at its
+    // own level; three beats to 0.3 and back over 0.8s on calm-in-out, 0.08s apart along each six)
+    let _ = comp.box(fn(wave : view::View) -> Unit {
+      let t = wave.memo(t)
+      let _ = wave.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(14.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(3.0))
+      let levels : Array[Double] = [0.5, 0.85, 0.6, 1.0, 0.45, 0.75]
+      for k in 0..<18 {
+        let rest = levels[k % 6]
+        let from = 0.06 + 1.0 + (k % 6).to_double() * 0.08
+        let _ = wave.box(fn(bar : view::View) -> Unit {
+          let _ = bar.width(view::Live::Is(Some(2.0))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().text_primary }))
+          let _ = bar.height(view::Live::By(fn() {
+            let x = (t() - from * 1000.0) / 800.0
+            let level = if x <= 0.0 || x >= 3.0 {
+              rest
+            } else {
+              let f = x - x.floor()
+              let ease = comma_ui::curve(comma_tokens::ease_calm_in_out)
+              if f < 0.5 { intro_lerp(rest, 0.3, ease(f / 0.5)) } else { intro_lerp(0.3, rest, ease((f - 0.5) / 0.5)) }
+            }
+            Some(14.0 * level)
+          }))
+        })
+      }
+    })
+    let _ = intro_words(comp, fn() { "0:08" }, fn() { comma_ui::colors().text_tertiary })
+    let controls : Array[String] = ["XIcon", "CheckIcon"]
+    for name in controls {
+      let _ = comp.box(fn(c : view::View) -> Unit {
+        let _ = c.padding(view::Live::Is((3.0, 0.0, 3.0, 0.0))).shrink(view::Live::Is(0.0))
+        let _ = comma_ui::icon_node(c, ic(name), 14.0, fn() { comma_ui::colors().fg_tertiary })
+      })
+    }
+  })
+}
+
+// --- Desktop 6-step Onboarding (P1-123: OnboardingOverlay / Intro / Apps / Name / Permissions / Shortcut / Welcome) --
+
+fn desktop_step_index(o : comma_app_state::Onboarding) -> (Int, Int) {
+  let total = 2 + o.items.length() + (if o.shortcut { 1 } else { 0 })
+  let current = match o.phase {
+    comma_app_state::OnboardingPhase::Intro => 1
+    comma_app_state::OnboardingPhase::Conversation =>
+      match o.card {
+        Some("apps") => 2
+        Some("name") => 3
+        Some("permissions") => 4
+        _ => 2 + o.results.length()
+      }
+    comma_app_state::OnboardingPhase::Shortcut => 2 + o.items.length()
+    comma_app_state::OnboardingPhase::Welcome => total
+    comma_app_state::OnboardingPhase::Exit => total
+  }
+  (current, total)
+}
+
+fn desktop_onboarding_view(overlay : view::View, m : comma_app_state::AppModel, close : () -> Unit, start_recs_once : () -> Unit) -> Unit {
+  let ob = fn() { m.more.onboarding.get() }
+  let phase = fn() {
+    match ob() {
+      Some(o) => o.phase
+      None => comma_app_state::OnboardingPhase::Exit
+    }
+  }
+  let card_id = fn() {
+    match ob() {
+      Some(o) => o.card.unwrap_or("")
+      None => ""
+    }
+  }
+  let speaker = fn() {
+    match ob() {
+      Some(o) => o.speaker
+      None => comma_app_state::ASSISTANT_BRAND_NAME
+    }
+  }
+  let step_tag = fn() {
+    match phase() {
+      comma_app_state::OnboardingPhase::Intro => "intro"
+      comma_app_state::OnboardingPhase::Conversation => "card:" + card_id()
+      comma_app_state::OnboardingPhase::Shortcut => "shortcut"
+      comma_app_state::OnboardingPhase::Welcome => "welcome"
+      comma_app_state::OnboardingPhase::Exit => "exit"
+    }
+  }
+  // Per-session draft for the Name step (Apps, Permissions, and Shortcut all read live model/host state).
+  let name_field = ui::Field::new(text="")
+  let name_draft : signals::Signal[String] = signals::signal("")
+
+  let _ = overlay
+  .over(view::Live::Is(true))
+  .points(view::Live::Is(true))
+  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+  .lies_along(view::Live::Is(view::Lies::Middle))
+  .padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_3xl, comma_tokens::space_3xl, comma_tokens::space_3xl)))
+  .ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+  .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=msg("onboarding_intro_title")))))
+
+  // Top-right close button (available in Intro, Conversation, Shortcut — skips Welcome and records completion)
+  let _ = overlay.box(fn(corner : view::View) -> Unit {
+    let _ = corner.over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_2xl), Some(comma_tokens::space_2xl), None))
+    corner.show(fn() { phase() != comma_app_state::OnboardingPhase::Welcome && phase() != comma_app_state::OnboardingPhase::Exit }, fn(x : view::View) -> Unit {
+      let _ = comma_ui::icon_button_node(x, ic("XIcon"), fn() { msg("onboarding_close") }, close, size=comma_ui::Size::Sm)
+    })
+  })
+
+  // Centred onboarding stage card
+  let _ = overlay.box(fn(stage : view::View) -> Unit {
+    let _ = stage
+    .width(view::Live::Is(Some(560.0)))
+    .max_width(view::Live::Is(Some(560.0)))
+    .padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_3xl, comma_tokens::space_3xl, comma_tokens::space_3xl)))
+    .gap(view::Live::Is(comma_tokens::space_2xl))
+    comma_ui::face(
+      stage,
+      fn() { comma_tokens::radius_2xl },
+      fn() { comma_ui::colors().bg_popup_secondary },
+      edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
+      shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) },
+    )
+    // Header progress indicator
+    let _ = stage.box(fn(hdr : view::View) -> Unit {
+      let _ = hdr.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+      let _ = comma_mark_node(hdr, comma_tokens::space_2xl, fn() { comma_ui::colors().text_primary })
+      let _ = words_node(hdr, speaker, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+      let _ = spring_node(hdr)
+      let _ = words_node(
+        hdr,
+        fn() {
+          match ob() {
+            Some(o) => {
+              let (cur, tot) = desktop_step_index(o)
+              msg("web_intro_step", args=[("current", cur.to_string()), ("total", tot.to_string())])
+            }
+            None => ""
+          }
+        },
+        comma_tokens::type_scale_text_xs,
+        fn() { comma_ui::colors().text_quaternary },
+      )
+    })
+    // Step body switched cleanly by step_tag
+    stage.switch_by(step_tag, fn(body : view::View, tag : String) -> Unit {
+      let _ = body.gap(view::Live::Is(comma_tokens::space_xl))
+      if tag == "intro" {
+        desktop_step_intro(body, m)
+      } else if tag == "card:apps" {
+        desktop_step_apps(body, m, start_recs_once)
+      } else if tag == "card:name" {
+        desktop_step_name(body, m, name_field, name_draft)
+      } else if tag == "card:permissions" {
+        desktop_step_permissions(body, m, speaker)
+      } else if tag == "shortcut" {
+        desktop_step_shortcut(body, m)
+      } else if tag == "welcome" {
+        desktop_step_welcome(body, m, speaker)
+      }
+    })
+  })
+}
+
+fn desktop_step_intro(body : view::View, m : comma_app_state::AppModel) -> Unit {
+  let _ = body.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, comma_tokens::space_2xl, 0.0, comma_tokens::space_lg)))
+  let _ = comma_mark_node(body, comma_tokens::space_6xl, fn() { comma_ui::colors().text_primary })
+  let _ = body.box(fn(copy : view::View) -> Unit {
+    let _ = copy.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+    let _ = words_node(copy, fn() { msg("onboarding_intro_title") }, comma_tokens::type_scale_display_xs, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+    let _ = words_node(copy, fn() { msg("onboarding_greeting_value") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+  })
+  let _ = comma_ui::button_node(
+    body,
+    fn() { msg("onboarding_intro_start") },
+    fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart)) },
+    hierarchy=comma_ui::Hierarchy::Primary,
+    size=comma_ui::Size::Md,
+  )
+}
+
+fn onboarding_plugin_icon(id : String) -> String {
+  let low = ascii_lower(id)
+  if low.contains("google") {
+    "GoogleBrandIcon"
+  } else if low.contains("github") {
+    "GithubBrandIcon"
+  } else if low.contains("notion") {
+    "NotionBrandIcon"
+  } else if low.contains("slack") {
+    "SlackBrandIcon"
+  } else if low.contains("linear") {
+    "LinearBrandIcon"
+  } else {
+    "GlobeIcon"
+  }
+}
+
+fn onboarding_candidate_plugins(plugins : Array[comma_app_state::Plugin]) -> Array[comma_app_state::Plugin] {
+  let preferred : Array[String] = ["google", "github", "notion", "slack", "linear", "feishu"]
+  let out : Array[comma_app_state::Plugin] = []
+  for pref in preferred {
+    for p in plugins {
+      if !p.locked && ascii_lower(p.id) == pref && out.length() < 6 {
+        out.push(p)
+      }
+    }
+  }
+  for p in plugins {
+    if !p.locked && out.length() < 6 {
+      let mut seen = false
+      for x in out {
+        if x.id == p.id {
+          seen = true
+        }
+      }
+      if !seen {
+        out.push(p)
+      }
+    }
+  }
+  out
+}
+
+// P1-7 & P2-2: Subscribes to real workspace plugin catalog (`m.plugins` & `m.plugins_feed`); never fabricates Connected.
+fn desktop_step_apps(body : view::View, m : comma_app_state::AppModel, start_recs_once : () -> Unit) -> Unit {
+  let _ = words_node(body, fn() { msg("onboarding_greeting_no_group") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+  let _ = words_node(body, fn() { msg("onboarding_question_apps") }, comma_tokens::type_regular, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+  let candidates = fn() { onboarding_candidate_plugins(m.plugins.get()) }
+  let installed_ids = fn() {
+    let out : Array[String] = []
+    for p in m.plugins.get() {
+      if p.status == comma_app_state::PluginStatus::Connected {
+        out.push(p.id)
+      }
+    }
+    out
+  }
+  let _ = body.box(fn(list : view::View) -> Unit {
+    let _ = list.gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))
+    comma_ui::face(list, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+    list.show(fn() { candidates().length() == 0 }, fn(empty : view::View) -> Unit {
+      let _ = empty.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg)))
+      let _ = words_node(empty, fn() { msg("onboarding_apps_none") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+    })
+    list.each(candidates, fn(p : comma_app_state::Plugin) { p.id }, fn(row : view::View, item : signals::Signal[comma_app_state::Plugin]) -> Unit {
+      let pid = signals::untracked(fn() { item.get().id })
+      let is_installed = fn() { item.get().status == comma_app_state::PluginStatus::Connected }
+      let is_authorizing = fn() { item.get().status == comma_app_state::PluginStatus::NeedsSetup }
+      let is_acting = fn() {
+        for a in m.plugins_feed.get().acting {
+          if a.0 == pid {
+            return true
+          }
+        }
+        false
+      }
+      let is_connecting = fn() { !is_installed() && (is_acting() || is_authorizing()) }
+      let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+      let _ = row.box(fn(art : view::View) -> Unit {
+        let _ = art.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        comma_ui::face(art, fn() { comma_tokens::radius_sm }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+        let _ = comma_ui::icon_node(art, ic(onboarding_plugin_icon(pid)), 16.0, fn() { comma_ui::colors().text_primary })
+      })
+      let _ = row.box(fn(txt : view::View) -> Unit {
+        let _ = txt.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = words_node(txt, fn() { item.get().name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+      })
+      row.show(is_connecting, fn(c : view::View) -> Unit {
+        let _ = comma_ui::button_node(
+          c,
+          fn() { msg("plugins_personal_source_cancel") },
+          fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CancelPluginInstall(pid)))) },
+          hierarchy=comma_ui::Hierarchy::TertiaryGray,
+          size=comma_ui::Size::Xs,
+        )
+      })
+      let _ = comma_ui::button_node(
+        row,
+        fn() {
+          if is_installed() {
+            msg("onboarding_apps_connected")
+          } else if is_connecting() {
+            msg("onboarding_apps_connecting")
+          } else {
+            msg("onboarding_apps_connect")
+          }
+        },
+        fn() {
+          if !signals::untracked(is_installed) && !signals::untracked(is_connecting) {
+            m.act(comma_app_state::AppAction::SetPlugin(pid, true))
+          }
+        },
+        hierarchy=comma_ui::Hierarchy::SecondaryGray,
+        size=comma_ui::Size::Xs,
+        disabled=fn() { is_installed() || is_connecting() },
+      )
+    })
+  })
+  let _ = body.box(fn(foot : view::View) -> Unit {
+    let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+    let _ = comma_ui::button_node(foot, fn() { msg("auth_back") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBack)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm)
+    let _ = spring_node(foot)
+    let has_any = fn() { installed_ids().length() > 0 }
+    let _ = comma_ui::button_node(
+      foot,
+      fn() { if has_any() { msg("onboarding_continue") } else { msg("onboarding_skip_for_now") } },
+      fn() {
+        let cur = signals::untracked(installed_ids)
+        let offered = signals::untracked(candidates).length() > 0
+        if cur.length() > 0 {
+          // P2-2: start recommendations once (workspace + timezone first GET) when >=1 app is truly connected.
+          start_recs_once()
+        }
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Apps(cur, offered))))
+      },
+      hierarchy=comma_ui::Hierarchy::Primary,
+      size=comma_ui::Size::Sm,
+    )
+  })
+}
+
+// P1-6: Waits for real PATCH /v1/comma/workspaces/:ws/agents/:agent_id confirmation before advancing.
+fn desktop_step_name(body : view::View, m : comma_app_state::AppModel, field : ui::Field, draft : signals::Signal[String]) -> Unit {
+  let saving = fn() { m.onboarding_name_saving.get() }
+  let err = fn() { m.onboarding_name_error.get() }
+  let _ = words_node(body, fn() { msg("onboarding_question_name") }, comma_tokens::type_regular, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+  let _ = body.box(fn(fld : view::View) -> Unit {
+    let _ = fld.gap(view::Live::Is(comma_tokens::space_sm))
+    let _ = words_node(fld, fn() { msg("onboarding_name_label") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+    let _ = comma_ui::input_node(
+      fld,
+      field,
+      placeholder=msg("onboarding_name_placeholder"),
+      label=msg("onboarding_name_label"),
+      invalid=fn() { err() != "" },
+      disabled=saving,
+      edited=fn(s : String) { comma_ui::cause(fn() { draft.set(s) }) },
+      submitted=fn(s : String) {
+        if !signals::untracked(saving) && s.trim().to_string() != "" {
+          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingSetAssistantName(s)))
+        }
+      },
+    )
+    fld.show(fn() { err() != "" }, fn(e : view::View) -> Unit {
+      let _ = e.says(view::Live::By(fn() { Some(view::said(view::Role::Alert, label=err())) }))
+      let _ = words_node(e, err, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+    })
+  })
+  // Suggestion chips (OnboardingNamePanel: Atlas, Nova, Juno, Otto)
+  let _ = body.box(fn(chips : view::View) -> Unit {
+    let _ = chips.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+    let keys : Array[String] = [
+      "onboarding_name_suggestion_1",
+      "onboarding_name_suggestion_2",
+      "onboarding_name_suggestion_3",
+      "onboarding_name_suggestion_4",
+    ]
+    for k in keys {
+      let key = k
+      let _ = comma_ui::button_node(
+        chips,
+        fn() { msg(key) },
+        fn() {
+          if !signals::untracked(saving) {
+            let chosen = msg(key)
+            field.set(chosen)
+            comma_ui::cause(fn() { draft.set(chosen) })
+          }
+        },
+        hierarchy=comma_ui::Hierarchy::SecondaryGray,
+        size=comma_ui::Size::Xs,
+      )
+    }
+  })
+  let _ = body.box(fn(foot : view::View) -> Unit {
+    let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+    let _ = comma_ui::button_node(foot, fn() { msg("auth_back") }, fn() {
+      if !signals::untracked(saving) {
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBack))
+      }
+    }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm)
+    let _ = spring_node(foot)
+    let has_name = fn() { draft.get().trim().to_string() != "" }
+    foot.show(has_name, fn(sk : view::View) -> Unit {
+      let _ = comma_ui::button_node(sk, fn() { msg("onboarding_skip_for_now") }, fn() {
+        if !signals::untracked(saving) {
+          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingSetAssistantName("")))
+        }
+      }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm)
+    })
+    let _ = comma_ui::button_node(
+      foot,
+      fn() { if has_name() { msg("onboarding_continue") } else { msg("onboarding_skip_for_now") } },
+      fn() {
+        if !signals::untracked(saving) {
+          let cur = signals::untracked(fn() { draft.get() })
+          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingSetAssistantName(cur)))
+        }
+      },
+      hierarchy=comma_ui::Hierarchy::Primary,
+      size=comma_ui::Size::Sm,
+      disabled=saving,
+    )
+  })
+}
+
+fn perm_status_for(hp : comma_app_state::HostPermissions, id : String) -> comma_app_state::PermStatus {
+  match id {
+    "accessibility" => hp.accessibility
+    "screenRecording" => hp.screen_recording
+    _ => hp.notifications
+  }
+}
+
+// P1-8: Reads real host permission status from `m.host_permissions`; clicking requests/opens OS settings and never
+// fabricates Allowed locally.
+fn desktop_step_permissions(body : view::View, m : comma_app_state::AppModel, speaker : () -> String) -> Unit {
+  let _ = words_node(body, fn() { msg("onboarding_question_permissions") }, comma_tokens::type_regular, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+  let rows : Array[(String, String, String)] = [
+    ("accessibility", "onboarding_permissions_accessibility", "onboarding_permissions_accessibility_description"),
+    ("screenRecording", "onboarding_permissions_screen_recording", "onboarding_permissions_screen_recording_description"),
+    ("notifications", "onboarding_permissions_notifications", "onboarding_permissions_notifications_description"),
+  ]
+  let _ = body.box(fn(list : view::View) -> Unit {
+    let _ = list.gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
+    comma_ui::face(list, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+    for r in rows {
+      let (id, title_k, desc_k) = r
+      let st = fn() { perm_status_for(m.host_permissions.get(), id) }
+      let granted = fn() { st() == comma_app_state::PermStatus::PermGranted }
+      let _ = list.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_xs)))
+        let _ = row.box(fn(copy : view::View) -> Unit {
+          let _ = copy.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+          let _ = words_node(copy, fn() { msg(title_k) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+          let _ = words_node(copy, fn() { if id == "notifications" { msg(desc_k, args=[("name", speaker())]) } else { msg(desc_k) } }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+        })
+        let _ = comma_ui::button_node(
+          row,
+          fn() {
+            match st() {
+              comma_app_state::PermStatus::PermGranted => msg("onboarding_permissions_allowed")
+              comma_app_state::PermStatus::PermDenied => msg("onboarding_permissions_open_settings")
+              comma_app_state::PermStatus::PermUnknown => msg("onboarding_permissions_allow")
+            }
+          },
+          fn() {
+            if !signals::untracked(granted) {
+              m.act(comma_app_state::AppAction::RequestHostPermission(id))
+            }
+          },
+          hierarchy=comma_ui::Hierarchy::SecondaryGray,
+          size=comma_ui::Size::Xs,
+          disabled=granted,
+        )
+      })
+    }
+  })
+  let _ = body.box(fn(foot : view::View) -> Unit {
+    let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+    let _ = comma_ui::button_node(foot, fn() { msg("auth_back") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBack)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm)
+    let _ = spring_node(foot)
+    let all_granted = fn() {
+      let hp = m.host_permissions.get()
+      hp.accessibility == comma_app_state::PermStatus::PermGranted &&
+      hp.screen_recording == comma_app_state::PermStatus::PermGranted &&
+      hp.notifications == comma_app_state::PermStatus::PermGranted
+    }
+    let _ = comma_ui::button_node(
+      foot,
+      fn() { if all_granted() { msg("onboarding_continue") } else { msg("onboarding_skip_for_now") } },
+      fn() {
+        let hp = signals::untracked(fn() { m.host_permissions.get() })
+        let mut count = 0
+        let missing : Array[String] = []
+        for k in ["accessibility", "screenRecording", "notifications"] {
+          if perm_status_for(hp, k) == comma_app_state::PermStatus::PermGranted {
+            count = count + 1
+          } else {
+            missing.push(k)
+          }
+        }
+        let cu = hp.accessibility == comma_app_state::PermStatus::PermGranted && hp.screen_recording == comma_app_state::PermStatus::PermGranted
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Permissions(count, 3, cu, missing))))
+      },
+      hierarchy=comma_ui::Hierarchy::Primary,
+      size=comma_ui::Size::Sm,
+    )
+  })
+}
+
+fn key_matches_cap(k : view::Key, cap : String) -> Bool {
+  if cap == "⌥" || cap == "Alt" {
+    return (k.mods / ui::mod_alt) % 2 == 1
+  }
+  if cap == "⌘" || cap == "Meta" || cap == "Cmd" {
+    return (k.mods / ui::mod_cmd) % 2 == 1
+  }
+  if cap == "⌃" || cap == "Ctrl" {
+    return (k.mods / ui::mod_ctrl) % 2 == 1
+  }
+  if cap == "⇧" || cap == "Shift" {
+    return (k.mods / ui::mod_shift_key) % 2 == 1
+  }
+  if cap == "," {
+    return k.code == 1000 + 44
+  }
+  if cap == "Space" {
+    return k.code == 1000 + 32 || k.code == 32
+  }
+  if cap.length() == 1 {
+    let ch = cap.code_unit_at(0)
+    let lower = if ch >= 0x41 && ch <= 0x5A { ch + 32 } else { ch }
+    return k.code == 1000 + lower || k.code == lower
+  }
+  false
+}
+
+// P1-9: Reads the real host Open Comma shortcut (`openCommaShortcut`, default `Alt+,`), listens to real keyboard
+// events, and initializes fresh unlit keycap state on every entry (returning from Welcome never locks Skip).
+fn desktop_step_shortcut(body : view::View, m : comma_app_state::AppModel) -> Unit {
+  let accel = signals::untracked(fn() { m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default) })
+  let caps = comma_app_state::accel_caps(if accel != "" { accel } else { comma_app_state::open_comma_default }, m.platform)
+  let init_lit : Array[Bool] = []
+  for _c in caps {
+    init_lit.push(false)
+  }
+  let lit : signals::Signal[Array[Bool]] = signals::signal(init_lit)
+  let keys_text = caps.join(" + ")
+  let done = fn() {
+    let cur = lit.get()
+    if cur.length() == 0 {
+      return false
+    }
+    for b in cur {
+      if !b {
+        return false
+      }
+    }
+    true
+  }
+  let _ = body
+  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+  .gap(view::Live::Is(comma_tokens::space_lg))
+  let _ = body.on_key_first(fn(k : view::Key) -> Bool {
+    if signals::untracked(done) {
+      return false
+    }
+    let cur = signals::untracked(fn() { lit.get() }).copy()
+    let mut changed = false
+    for i, cap in caps {
+      if i < cur.length() && !cur[i] && key_matches_cap(k, cap) {
+        cur[i] = true
+        changed = true
+      }
+    }
+    if changed {
+      comma_ui::cause(fn() { lit.set(cur) })
+      if signals::untracked(done) {
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingShortcut))
+      }
+      return true
+    }
+    false
+  })
+  let _ = words_node(body, fn() { msg("onboarding_shortcut_eyebrow") }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+  let _ = words_node(body, fn() { if done() { msg("onboarding_shortcut_done_title") } else { msg("onboarding_shortcut_title", args=[("keys", keys_text)]) } }, comma_tokens::type_scale_text_xl, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+  let _ = words_node(body, fn() { if done() { msg("onboarding_shortcut_done_body") } else { msg("onboarding_shortcut_body") } }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+  let _ = body.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((0.0, comma_tokens::space_md, 0.0, comma_tokens::space_md)))
+    for i, cap in caps {
+      let idx = i
+      let label = cap
+      let is_lit = fn() {
+        let cur = lit.get()
+        idx < cur.length() && cur[idx]
+      }
+      let _ = row.box(fn(k : view::View) -> Unit {
+        let _ = k.min_width(view::Live::Is(Some(64.0))).height(view::Live::Is(Some(48.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+        comma_ui::face(
+          k,
+          fn() { comma_tokens::radius_lg },
+          fn() { let c = comma_ui::colors(); if is_lit() { comma_ui::alpha(c.fg_success_primary, 0.14) } else { c.bg_secondary } },
+          edge=fn() { let c = comma_ui::colors(); (comma_tokens::border_width_default, if is_lit() { c.fg_success_primary } else { c.border_primary }) },
+          shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
+        )
+        let _ = words_node(k, fn() { label }, comma_tokens::type_regular, fn() { let c = comma_ui::colors(); if is_lit() { c.text_success_primary } else { c.text_primary } }, weight=comma_tokens::weight_medium)
+      })
+    }
+  })
+  let _ = body.box(fn(foot : view::View) -> Unit {
+    let _ = foot.fills_across(view::Live::Is(true)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+    let _ = comma_ui::button_node(foot, fn() { msg("auth_back") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBack)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm)
+    let _ = spring_node(foot)
+    let _ = comma_ui::button_node(foot, fn() { msg("onboarding_shortcut_skip") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingSkipShortcut)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm, disabled=done)
+  })
+}
+
+fn desktop_step_welcome(body : view::View, m : comma_app_state::AppModel, speaker : () -> String) -> Unit {
+  let _ = body.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((0.0, comma_tokens::space_xl, 0.0, comma_tokens::space_md)))
+  let _ = comma_ui::product_mark_node(body, side=comma_tokens::space_6xl, label="")
+  let _ = body.box(fn(copy : view::View) -> Unit {
+    let _ = copy.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+    let _ = words_node(copy, fn() { msg("onboarding_welcome_title", args=[("name", speaker())]) }, comma_tokens::type_scale_display_xs, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+    let _ = words_node(copy, fn() { msg("onboarding_welcome_body") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+  })
+  let _ = body.box(fn(foot : view::View) -> Unit {
+    let _ = foot.fills_across(view::Live::Is(true)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+    let _ = comma_ui::button_node(foot, fn() { msg("auth_back") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBack)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm)
+    let _ = spring_node(foot)
+    let _ = comma_ui::button_node(
+      foot,
+      fn() { msg("onboarding_welcome_action") },
+      fn() {
+        record_intro_done(m)
+        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingFinish))
+      },
+      hierarchy=comma_ui::Hierarchy::Primary,
+      size=comma_ui::Size::Md,
+    )
   })
 }

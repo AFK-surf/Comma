@@ -209,10 +209,51 @@ const app = useWebApp(
   { records: true }
 );
 
+async function waitForFloatingRouterTransition(page: Parameters<typeof app.open>[0]) {
+  // Let Chromium commit the new data-open/data-expanded styles so all morph
+  // transitions (including delayed stage opacity/transform) exist before
+  // fast-forwarding them deterministically to rest.
+  await testClock().advanceFrames(2);
+  await page.evaluate(() => {
+    const shell = document.querySelector<HTMLElement>(
+      '[data-testid="floating-router-window"]'
+    );
+    if (!shell) return;
+    void shell.getBoundingClientRect();
+    const targets = [
+      shell,
+      document.querySelector<HTMLElement>(".comma-router-trigger-host"),
+    ];
+    for (const target of targets) {
+      if (!target) continue;
+      for (const animation of target.getAnimations()) {
+        if (animation.effect?.getComputedTiming().iterations !== Infinity) {
+          animation.finish();
+        }
+      }
+    }
+  });
+  await testClock().advanceFrames(1);
+}
+
+async function openFloatingRouter(page: Parameters<typeof app.open>[0]) {
+  await page.getByTestId("floating-router-button").click();
+  await expect(page.getByTestId("floating-router-window")).toHaveAttribute(
+    "data-open",
+    "true"
+  );
+  await waitForFloatingRouterTransition(page);
+  // The conversation mounts in a transition after the window frame paints.
+  await expect(
+    page.getByTestId("floating-router-window").locator(".comma-chat-composer")
+  ).toBeVisible();
+}
+
 test("inline tasks reuse independent sidebar tabs and route explicit opens to task details", async ({
   page,
 }) => {
   await app.open(page);
+  await openFloatingRouter(page);
   const main = page.locator('.comma-chat-route[data-variant="home"]');
   await main.getByRole("textbox", { name: "AI prompt" }).fill("Create tasks");
   await main.getByRole("button", { name: "Send", exact: true }).click();
@@ -290,6 +331,12 @@ test("inline tasks reuse independent sidebar tabs and route explicit opens to ta
 
 test("a Loop Task's inline hover card stays at its chip", async ({ page }) => {
   await app.open(page);
+  await openFloatingRouter(page);
+  // Expand the floating window so the inline chip sits away from the right
+  // viewport edge and its hover card aligns directly with the chip rather than
+  // clamping against the window boundary.
+  await page.getByTestId("floating-router-expand").click();
+  await waitForFloatingRouterTransition(page);
   const main = page.locator('.comma-chat-route[data-variant="home"]');
   await main.getByRole("textbox", { name: "AI prompt" }).fill("Create tasks");
   await main.getByRole("button", { name: "Send", exact: true }).click();
@@ -316,6 +363,7 @@ test("archived inline tasks remain visible and inert, and task previews stay out
   page,
 }) => {
   await app.open(page);
+  await openFloatingRouter(page);
   const main = page.locator('.comma-chat-route[data-variant="home"]');
   await main
     .getByRole("textbox", { name: "AI prompt" })
@@ -386,6 +434,7 @@ test("agent-created task docks above the composer, reveals its turn, and opens i
   page,
 }) => {
   await app.open(page);
+  await openFloatingRouter(page);
 
   const content = page.getByRole("region", { name: "Content" });
   const composer = content.locator(".comma-chat-composer");
@@ -492,6 +541,7 @@ test("Quick Chat shows the person's words before a Router reply creates a Task c
   page,
 }) => {
   await app.open(page);
+  await openFloatingRouter(page);
 
   const content = page.getByRole("region", { name: "Content" });
   // The chat's next read brings the spoken words, without creating a Task.
@@ -550,6 +600,7 @@ test("Quick Chat shows the person's words before a Router reply creates a Task c
 
 test("a stored Quick Chat message still opens the Task it names", async ({ page }) => {
   await app.open(page);
+  await openFloatingRouter(page);
   const spoken = page.locator(
     '[data-slot="chat-user-output"][data-message-id="msg-quick-chat"]'
   );
@@ -564,6 +615,7 @@ test("a stored Quick Chat message still opens the Task it names", async ({ page 
 
 test("archive sits with a settled task's reveal actions", async ({ page }) => {
   await app.open(page);
+  await openFloatingRouter(page);
 
   const content = page.getByRole("region", { name: "Content" });
   const composer = content.locator(".comma-chat-composer");
@@ -695,6 +747,7 @@ for (const arrivalMode of ["settled", "in-flight", "reduced-motion"] as const) {
       },
       { taskId: smokeTaskId, pause: arrivalMode === "in-flight" }
     );
+    await openFloatingRouter(page);
     const home = page.locator('.comma-chat-route[data-variant="home"]');
     await home.getByRole("textbox", { name: "AI prompt" }).fill("创建可归档任务");
     await home.getByRole("button", { name: "Send" }).click();
@@ -740,8 +793,14 @@ for (const arrivalMode of ["settled", "in-flight", "reduced-motion"] as const) {
     const ownerReads = (await app
       .stub()
       .call("conversationListRequestCount")) as number;
-    await page.getByRole("link", { name: "Inbox", exact: true }).click();
-    // The list changes while Inbox shows it: the client core reads it again.
+    await page.getByTestId("floating-router-close").click();
+    await waitForFloatingRouterTransition(page);
+    await page.getByRole("link", { name: "Tasks", exact: true }).click();
+    await expect(page.locator('[data-slot="task-view-action"]')).toHaveAttribute(
+      "data-current-view",
+      "inbox"
+    );
+    // The list changes while Split view shows it: the client core reads it again.
     await app.stub().call("invalidateTaskList");
     await eventually(
       async () => (await app.stub().call("conversationListRequestCount")) as number,
@@ -751,8 +810,8 @@ for (const arrivalMode of ["settled", "in-flight", "reduced-motion"] as const) {
     await expect(archive).toHaveCount(1);
     expect(await originalItem!.evaluate((element) => element.isConnected)).toBe(true);
     if (arrivalMode === "in-flight") {
-      // Resume the browser's real CSS animation while Home is hidden. No
-      // synthetic animation events stand in for completion or cancellation.
+      // Resume the browser's real CSS animation while the Router window is hidden.
+      // No synthetic animation events stand in for completion or cancellation.
       await expect(item).toHaveAttribute("data-arriving", "true");
       await page.evaluate(() =>
         (Reflect.get(window, "__commaTaskRevealProbe").animation as Animation).play()
@@ -760,6 +819,7 @@ for (const arrivalMode of ["settled", "in-flight", "reduced-motion"] as const) {
     }
     await expect(item).not.toHaveAttribute("data-arriving");
     await page.getByRole("link", { name: "Home", exact: true }).click();
+    await openFloatingRouter(page);
     await expect(item).toBeVisible();
     await expect(archive).toHaveCount(1);
     expect(
@@ -776,6 +836,7 @@ test("a revealed task turn releases the bounded window after handoff", async ({
   page,
 }) => {
   await app.open(page);
+  await openFloatingRouter(page);
 
   const content = page.getByRole("region", { name: "Content" });
   const composer = content.locator(".comma-chat-composer");
@@ -817,6 +878,7 @@ test("a revealed task turn releases the bounded window after handoff", async ({
 
 test("six tasks keep creation order and scroll inside the panel", async ({ page }) => {
   await app.open(page);
+  await openFloatingRouter(page);
 
   const content = page.getByRole("region", { name: "Content" });
   const composer = content.locator(".comma-chat-composer");
@@ -903,6 +965,7 @@ test("a revealed turn holds while the run keeps working", async ({ page }) => {
   // thinking indicator a second later (COMMA-269); its next message belongs in
   // the unseen pill, and the reader decides when to go back.
   await app.open(page);
+  await openFloatingRouter(page);
 
   const content = page.getByRole("region", { name: "Content" });
   const composer = content.locator(".comma-chat-composer");
@@ -961,6 +1024,13 @@ test("focus returning to a chip the run has scrolled past leaves the reader at t
   // message lands in view instead of in the unseen pill. Focus the reader
   // moved by keyboard still takes the thread with it.
   await app.open(page);
+  // Give the expanded floating Router window (which has its own header and
+  // sits above the bottom-right launcher) enough height and width that the
+  // committed reply fits in one viewport alongside the open task sidebar.
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await openFloatingRouter(page);
+  await page.getByTestId("floating-router-expand").click();
+  await waitForFloatingRouterTransition(page);
 
   const content = page.getByRole("region", { name: "Content" });
   // The pressed chip opens the Task beside the chat, with a composer of its own.

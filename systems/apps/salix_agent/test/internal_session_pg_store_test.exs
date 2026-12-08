@@ -519,6 +519,169 @@ defmodule SalixAgent.InternalSessionPGStoreTest do
     assert length(InternalSession.get(current.state, :messages)) == 1
   end
 
+  test "pre-transaction checkout drop retries with backoff and commits when pool clears", %{
+    agent: agent
+  } do
+    assert {:ok, initial} = PG.create(agent, @session, 1)
+    reporter = Module.concat(__MODULE__, CheckoutRetryReporter)
+
+    start_supervised!(
+      {TelemetryMetricsPrometheus.Core,
+       name: reporter, metrics: Salix.Telemetry.metrics(), start_async: false}
+    )
+
+    {:ok, isolated_repo} =
+      Repo.start_link(
+        Keyword.merge(Repo.config(),
+          name: nil,
+          pool_size: 1,
+          timeout: 30,
+          queue_target: 5,
+          queue_interval: 10
+        )
+      )
+
+    original_repo = Repo.get_dynamic_repo()
+    owner = self()
+    handler = {__MODULE__, :checkout_retry_recover, make_ref()}
+
+    holder =
+      spawn_link(fn ->
+        Repo.put_dynamic_repo(isolated_repo)
+
+        Repo.transaction(
+          fn ->
+            send(owner, :connection_held)
+
+            receive do
+              :release_connection -> :ok
+            end
+          end,
+          timeout: :infinity
+        )
+
+        send(owner, :connection_released)
+      end)
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:salix_agent, :internal_session_store, :pg, :checkout_retry],
+        fn _, measurements, meta, _ ->
+          if self() == owner do
+            send(owner, {:checkout_retry, meta.attempt, measurements.delay_ms})
+
+            if meta.attempt == 1 do
+              send(holder, :release_connection)
+              settle_receive(:connection_released)
+            end
+          end
+        end,
+        nil
+      )
+
+    try do
+      settle_receive(:connection_held)
+      Repo.put_dynamic_repo(isolated_repo)
+
+      assert {:ok, committed} =
+               PG.commit_revision(initial, 1, [
+                 %{"type" => "session_update", "name" => "recovered"}
+               ])
+
+      assert committed.revision == initial.revision + 1
+      assert InternalSession.get(committed.state, :name) == "recovered"
+      assert_received {:checkout_retry, 1, 50}
+      refute_received {:checkout_retry, 2, _}
+
+      scrape = TelemetryMetricsPrometheus.Core.scrape(reporter)
+      assert scrape =~ ~s(salix_session_store_pg_checkout_retries_total{reason="queue_timeout"} 1)
+    after
+      :telemetry.detach(handler)
+      send(holder, :release_connection)
+      Repo.put_dynamic_repo(original_repo)
+      Supervisor.stop(isolated_repo)
+    end
+  end
+
+  test "persistent pre-transaction checkout failure returns unavailable after bounded retries", %{
+    agent: agent
+  } do
+    assert {:ok, initial} = PG.create(agent, @session, 1)
+    reporter = Module.concat(__MODULE__, CheckoutRetryReporter)
+
+    start_supervised!(
+      {TelemetryMetricsPrometheus.Core,
+       name: reporter, metrics: Salix.Telemetry.metrics(), start_async: false}
+    )
+
+    {:ok, isolated_repo} =
+      Repo.start_link(
+        Keyword.merge(Repo.config(),
+          name: nil,
+          pool_size: 1,
+          timeout: 25,
+          queue_target: 5,
+          queue_interval: 10
+        )
+      )
+
+    original_repo = Repo.get_dynamic_repo()
+    owner = self()
+    handler = {__MODULE__, :checkout_retry_exhaust, make_ref()}
+
+    holder =
+      spawn_link(fn ->
+        Repo.put_dynamic_repo(isolated_repo)
+
+        Repo.transaction(
+          fn ->
+            send(owner, :connection_held)
+
+            receive do
+              :release_connection -> :ok
+            end
+          end,
+          timeout: :infinity
+        )
+
+        send(owner, :connection_released)
+      end)
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:salix_agent, :internal_session_store, :pg, :checkout_retry],
+        fn _, measurements, meta, _ ->
+          if self() == owner do
+            send(owner, {:checkout_retry, meta.attempt, measurements.delay_ms})
+          end
+        end,
+        nil
+      )
+
+    try do
+      settle_receive(:connection_held)
+      Repo.put_dynamic_repo(isolated_repo)
+
+      assert {:error, {:unavailable, %DBConnection.ConnectionError{}}} =
+               PG.commit_revision(initial, 1, [
+                 %{"type" => "session_update", "name" => "blocked"}
+               ])
+
+      assert_received {:checkout_retry, 1, 50}
+      assert_received {:checkout_retry, 2, 150}
+      assert_received {:checkout_retry, 3, 300}
+      refute_received {:checkout_retry, 4, _}
+    after
+      :telemetry.detach(handler)
+      send(holder, :release_connection)
+      settle_receive(:connection_released)
+      Repo.put_dynamic_repo(original_repo)
+      Supervisor.stop(isolated_repo)
+    end
+  end
+
   test "a lost archive COMMIT reply settles its directory and body eviction together", %{
     agent: agent
   } do
@@ -796,6 +959,310 @@ defmodule SalixAgent.InternalSessionPGStoreTest do
     assert {:ok, loaded} = PG.read(agent, @session)
     assert loaded.revision == written.revision
     assert Enum.map(InternalSession.get(loaded.state, :messages), & &1.id) == [1, 2, 3, 4]
+  end
+
+  test "incremental archive rebase matches PG.read when archived range has async_result and result_ref",
+       %{agent: agent} do
+    SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
+    start_supervised!(SalixStore.S3.Fake)
+    assert {:ok, initial} = PG.create(agent, @session, 1)
+
+    kept_ref = "trf1_0000000000000000001"
+    dropped_ref = "trf1_0000000000000000002"
+    json = ~s({"ok":true})
+    sha = :crypto.hash(:sha256, json) |> Base.encode16(case: :lower)
+
+    stored = fn ref, call_id ->
+      %{
+        "type" => "tool_result_stored",
+        "session_id" => @session,
+        "result_ref" => ref,
+        "tool_call_id" => call_id,
+        "tool_name" => "lookup",
+        "result_json" => json,
+        "result_bytes" => byte_size(json),
+        "result_chars" => String.length(json),
+        "result_sha256" => sha,
+        "status" => "ok",
+        "is_error" => false,
+        "stored_at_ms" => 1_000
+      }
+    end
+
+    assert {:ok, owned} =
+             PG.commit_revision(initial, 1, [
+               %{"type" => "assistant", "message_id" => 1, "content" => "first"},
+               %{
+                 "type" => "async_tool_call_started",
+                 "tool_call_id" => "call",
+                 "tool_name" => "lookup",
+                 "completion_mode" => "external_callback",
+                 "capability_request_id" => "req-1"
+               },
+               %{
+                 "type" => "async_tool_call_completed",
+                 "tool_call_id" => "call",
+                 "completed_at" => 100,
+                 "result" => %{"content" => "canonical body"}
+               },
+               stored.(kept_ref, "tc-kept"),
+               stored.(dropped_ref, "tc-drop"),
+               %{"type" => "assistant", "message_id" => 2, "content" => "tail"},
+               %{
+                 "type" => "compaction",
+                 "summary" => "keep #{kept_ref}",
+                 "compacted_through" => 1,
+                 "compacted_seq" => 4
+               }
+             ])
+
+    archive = prepare_cut(agent)
+
+    assert {:ok, _} =
+             SalixStore.S3.put(
+               SalixStore.Keys.agent_internal_runtime_session_segment(agent, @session, 1),
+               SalixStore.SealedSegments.encode(
+                 SalixAgent.InternalSessionStore.window_records_shaped(owned.state)
+               )
+             )
+
+    assert {:ok, :archived} = PG.publish_archive(archive)
+    assert count(agent, "salix_session_records") == 0
+
+    assert {:ok, staged} =
+             PG.stage_revision(owned, 1, [
+               %{"type" => "assistant", "message_id" => 3, "content" => "after archive"}
+             ])
+
+    # Incremental rebase must not fall back to PG.read (which would fetch cold
+    # records from S3 for seq 5 and the callback async_result at seq 2).
+    SystemsRuntime.put_env(:salix_store, :s3_backend, UnavailableS3)
+    assert {:ok, written} = staged |> PG.freeze(1) |> PG.execute()
+
+    SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
+    assert {:ok, loaded} = PG.read(agent, @session)
+
+    assert written.revision == loaded.revision
+    assert InternalSession.archived_through(written.state) == 5
+
+    assert InternalSession.get(written.state, :async_tool_calls)["call"]["result"] == %{
+             "content" => "canonical body"
+           }
+
+    refs = InternalSession.get(written.state, :async_result_refs)
+    assert Map.has_key?(refs, kept_ref)
+    refute Map.has_key?(refs, dropped_ref)
+    assert InternalSession.export(written.state) == InternalSession.export(loaded.state)
+  end
+
+  test "incremental archive rebase matches PG.read across two archive publications before one fence",
+       %{agent: agent} do
+    SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
+    start_supervised!(SalixStore.S3.Fake)
+    assert {:ok, initial} = PG.create(agent, @session, 1)
+
+    body = String.duplicate("x", 1_000)
+
+    assert {:ok, owned} =
+             PG.commit_revision(
+               initial,
+               1,
+               for id <- 1..4 do
+                 %{"type" => "assistant", "message_id" => id, "content" => "#{id}-#{body}"}
+               end
+             )
+
+    all_records = SalixAgent.InternalSessionStore.window_records_shaped(owned.state)
+    {first_half, second_half} = Enum.split(all_records, 2)
+
+    cut1 = prepare_cut_with_budget(agent, 2_500)
+    assert cut1.through == 2
+
+    assert {:ok, _} =
+             SalixStore.S3.put(
+               SalixStore.Keys.agent_internal_runtime_session_segment(agent, @session, 1),
+               SalixStore.SealedSegments.encode(first_half)
+             )
+
+    assert {:ok, :archived} = PG.publish_archive(cut1)
+
+    cut2 = prepare_cut_with_budget(agent, 2_500)
+    assert cut2.through == 4
+
+    assert {:ok, _} =
+             SalixStore.S3.put(
+               SalixStore.Keys.agent_internal_runtime_session_segment(agent, @session, 3),
+               SalixStore.SealedSegments.encode(second_half)
+             )
+
+    assert {:ok, :archived} = PG.publish_archive(cut2)
+    assert count(agent, "salix_session_records") == 0
+
+    assert {:ok, staged} =
+             PG.stage_revision(owned, 1, [
+               %{"type" => "assistant", "message_id" => 5, "content" => "response"}
+             ])
+
+    SystemsRuntime.put_env(:salix_store, :s3_backend, UnavailableS3)
+    assert {:ok, written} = staged |> PG.freeze(1) |> PG.execute()
+
+    SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
+    assert {:ok, loaded} = PG.read(agent, @session)
+
+    assert written.revision == owned.revision + 3
+    assert written.revision == loaded.revision
+    assert InternalSession.archived_through(written.state) == 4
+    assert length(InternalSession.get(written.state, :segment_catalog)) == 2
+    assert map_size(InternalSession.get(written.state, :archive_refs)) == 2
+    assert InternalSession.export(written.state) == InternalSession.export(loaded.state)
+  end
+
+  test "an archive publication between execute_storage and finish_storage stays consistent and rebases on the next write",
+       %{agent: agent} do
+    SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
+    start_supervised!(SalixStore.S3.Fake)
+    assert {:ok, initial} = PG.create(agent, @session, 1)
+
+    body = String.duplicate("y", 1_000)
+
+    assert {:ok, owned} =
+             PG.commit_revision(
+               initial,
+               1,
+               for id <- 1..4 do
+                 %{"type" => "assistant", "message_id" => id, "content" => "#{id}-#{body}"}
+               end
+             )
+
+    all_records = SalixAgent.InternalSessionStore.window_records_shaped(owned.state)
+    {first_half, second_half} = Enum.split(all_records, 2)
+
+    cut1 = prepare_cut_with_budget(agent, 2_500)
+    assert cut1.through == 2
+
+    assert {:ok, _} =
+             SalixStore.S3.put(
+               SalixStore.Keys.agent_internal_runtime_session_segment(agent, @session, 1),
+               SalixStore.SealedSegments.encode(first_half)
+             )
+
+    assert {:ok, :archived} = PG.publish_archive(cut1)
+
+    assert {:ok, staged1} =
+             PG.stage_revision(owned, 1, [
+               %{"type" => "assistant", "message_id" => 5, "content" => "first"}
+             ])
+
+    # SQL commit lands at revision owned+2 with archived_through=2.
+    storage_result = staged1 |> PG.freeze(1) |> PG.execute_storage()
+    assert {:storage_rebased, _pending, rebased_rev, 2, [_span1]} = storage_result
+    assert rebased_rev == owned.revision + 2
+
+    # A second archive publication advances PG to revision owned+3, archived_through=4
+    # BEFORE finish_storage runs on the first write.
+    cut2 = prepare_cut_with_budget(agent, 2_500)
+    assert cut2.through == 4
+
+    assert {:ok, _} =
+             SalixStore.S3.put(
+               SalixStore.Keys.agent_internal_runtime_session_segment(agent, @session, 3),
+               SalixStore.SealedSegments.encode(second_half)
+             )
+
+    assert {:ok, :archived} = PG.publish_archive(cut2)
+
+    # finish_storage commits the resident snapshot at revision owned+2 (archived_through=2)
+    # without touching S3.
+    SystemsRuntime.put_env(:salix_store, :s3_backend, UnavailableS3)
+    assert {:ok, written1} = PG.finish_storage(storage_result)
+    assert written1.revision == owned.revision + 2
+    assert InternalSession.archived_through(written1.state) == 2
+
+    # The next owner write rebases cleanly over cut2 (2 -> 4) without touching S3
+    # and matches a full PG.read.
+    assert {:ok, staged2} =
+             PG.stage_revision(written1, 1, [
+               %{"type" => "assistant", "message_id" => 6, "content" => "second"}
+             ])
+
+    assert {:ok, written2} = staged2 |> PG.freeze(1) |> PG.execute()
+
+    SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
+    assert {:ok, loaded} = PG.read(agent, @session)
+
+    assert written2.revision == owned.revision + 4
+    assert written2.revision == loaded.revision
+    assert InternalSession.archived_through(written2.state) == 4
+    assert length(InternalSession.get(written2.state, :segment_catalog)) == 2
+    assert map_size(InternalSession.get(written2.state, :archive_refs)) == 2
+    assert InternalSession.export(written2.state) == InternalSession.export(loaded.state)
+  end
+
+  test "archive rebase emits incremental and fallback counters to the Prometheus scrape",
+       %{agent: agent} do
+    SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
+    start_supervised!(SalixStore.S3.Fake)
+    reporter = Module.concat(__MODULE__, ArchiveRebaseReporter)
+
+    start_supervised!(
+      {TelemetryMetricsPrometheus.Core,
+       name: reporter, metrics: Salix.Telemetry.metrics(), start_async: false}
+    )
+
+    assert {:ok, initial} = PG.create(agent, @session, 1)
+
+    assert {:ok, owned} =
+             PG.commit_revision(initial, 1, [
+               %{"type" => "assistant", "message_id" => 1, "content" => "first"},
+               %{"type" => "assistant", "message_id" => 2, "content" => "second"}
+             ])
+
+    archive = prepare_cut(agent)
+
+    assert {:ok, _} =
+             SalixStore.S3.put(
+               SalixStore.Keys.agent_internal_runtime_session_segment(agent, @session, 1),
+               SalixStore.SealedSegments.encode(
+                 SalixAgent.InternalSessionStore.window_records_shaped(owned.state)
+               )
+             )
+
+    assert {:ok, :archived} = PG.publish_archive(archive)
+
+    assert {:ok, staged} =
+             PG.stage_revision(owned, 1, [
+               %{"type" => "assistant", "message_id" => 3, "content" => "after archive"}
+             ])
+
+    storage_result = staged |> PG.freeze(1) |> PG.execute_storage()
+    assert {:storage_rebased, pending, rebased_rev, 2, [_span]} = storage_result
+
+    # Incremental path.
+    assert {:ok, incremental} = PG.finish_storage(storage_result)
+    assert incremental.revision == rebased_rev
+
+    # Fallback path (empty spans forces PG.read/2).
+    assert {:ok, fallback} = PG.finish_storage({:storage_rebased, pending, rebased_rev, 2, []})
+    assert fallback.revision == rebased_rev
+
+    scrape = TelemetryMetricsPrometheus.Core.scrape(reporter)
+    assert scrape =~ ~s(salix_session_store_pg_archive_rebases_total{outcome="incremental"} 1)
+    assert scrape =~ ~s(salix_session_store_pg_archive_rebases_total{outcome="fallback"} 1)
+
+    # A failing telemetry handler must not alter rebase results.
+    bad_handler = {__MODULE__, :archive_rebase_fail, SystemsRuntime.Proc.make_ref()}
+
+    :ok =
+      SystemsRuntime.Telemetry.attach(
+        bad_handler,
+        [:salix_agent, :internal_session_store, :pg, :archive_rebase],
+        fn _, _, _, _ -> raise "telemetry failure" end,
+        nil
+      )
+
+    on_exit(fn -> SystemsRuntime.Telemetry.detach(bad_handler) end)
+    assert {:ok, resilient} = PG.finish_storage({:storage_rebased, pending, rebased_rev, 2, []})
+    assert resilient.revision == rebased_rev
   end
 
   test "a small archive cut does not fetch later oversized payloads", %{agent: agent} do
@@ -1653,12 +2120,14 @@ defmodule SalixAgent.InternalSessionPGStoreTest do
     count
   end
 
-  defp prepare_cut(agent) do
+  defp prepare_cut(agent), do: prepare_cut_with_budget(agent, 1_000_000)
+
+  defp prepare_cut_with_budget(agent, budget) do
     assert {:ok, head} = PG.archive_head(agent, @session)
-    assert {:ok, window} = PG.archive_window(head, {:error, :not_found}, 1_000_000)
+    assert {:ok, window} = PG.archive_window(head, {:error, :not_found}, budget)
 
     assert {:advance, event} =
-             InternalSession.archive_publication(window.state, 1_000_000, fn
+             InternalSession.archive_publication(window.state, budget, fn
                {:read_segment, _, _, _} ->
                  {:error, :not_found}
 

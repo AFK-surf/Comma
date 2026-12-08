@@ -86,8 +86,8 @@ defmodule Comma.Workers.AccountDeletion do
              :ok <- retire_linear_connections(linear_connection_ids),
              :ok <- scrub_billing_customer_pii(billing_account_ids),
              :ok <- enqueue_pending_avatar_cleanups(operation.owner_id),
-             :ok <- cleanup_analytics_person(operation.owner_id) do
-          enqueue_salix_tenant_erasures(workspaces, collab_groups)
+             :ok <- enqueue_salix_tenant_erasures(workspaces, collab_groups) do
+          cleanup_analytics_person(operation.owner_id, final_attempt?)
         end
       rescue
         exception ->
@@ -99,9 +99,10 @@ defmodule Comma.Workers.AccountDeletion do
       end
 
     case result do
-      :ok ->
+      {:ok, posthog_person_deleted} ->
         case Operations.succeed(operation.operation_id, @generation, operation.owner_id, %{
-               "workspaces" => length(ids)
+               "workspaces" => length(ids),
+               "posthog_person_deleted" => posthog_person_deleted
              }) do
           {:ok, {_kind, succeeded}} -> {:ok, succeeded}
           {:error, reason} -> {:error, reason}
@@ -159,12 +160,25 @@ defmodule Comma.Workers.AccountDeletion do
 
   defp enqueue_pending_avatar_cleanups(_user_id), do: :ok
 
-  defp cleanup_analytics_person(user_id) do
+  defp cleanup_analytics_person(user_id, final_attempt?) do
     if Comma.Analytics.person_deletion_configured?() do
-      Comma.Analytics.delete_person(user_id)
+      case Comma.Analytics.delete_person(user_id) do
+        :ok ->
+          {:ok, true}
+
+        {:error, reason} ->
+          if final_attempt? do
+            # Best-effort anonymized `$identify` fallback before terminal failure
+            # so real email PII does not remain in PostHog if Delete Person stays
+            # unavailable.
+            _ = Comma.Analytics.anonymize_deleted(user_id)
+          end
+
+          {:error, reason}
+      end
     else
       Comma.Analytics.identify(user_id)
-      :ok
+      {:ok, false}
     end
   end
 

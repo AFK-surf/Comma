@@ -13,14 +13,13 @@ import { GuestSignUpBanner } from "./GuestSignUpBanner";
 import { ShellIconButton } from "./ShellIconButton";
 import { ChatSidebarToggle } from "./chat-sidebar/ChatSidebar";
 import { useCommandPalette } from "./search/CommandPaletteContext";
-import { RecentTasksMenu } from "./sidebar/RecentTasksMenu";
 import { useAppShortcutBinding } from "./shortcuts/commaAppShortcuts";
 import { useSettingsPageHistory } from "./settingsOverlay";
 
 /**
  * The row across the top of the window frame: the native traffic lights'
- * slot and history on the left; the recent-tasks menu and the Chat Sidebar
- * toggle on the right; the search hint between them. The two flanks are equal
+ * slot and history on the left; the Chat Sidebar toggle on the right; the
+ * search hint between them. The two flanks are equal
  * grid columns (styles.css) so the hint sits on the window's centre line. The
  * row itself is the window's drag surface; every control in it opts out.
  */
@@ -80,7 +79,6 @@ export function WindowBar() {
       </div>
       {guest ? <GuestSignUpBanner /> : <WindowBarSearch />}
       <div className="comma-window-bar-trailing flex shrink-0 items-center justify-end gap-xs">
-        {guest ? null : <RecentTasksMenu />}
         {guest ? null : <ChatSidebarToggle />}
         {/* Windows draws no window buttons of its own (window-options.ts): the
             bar draws them after a divider. */}

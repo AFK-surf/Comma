@@ -102,12 +102,22 @@ pub fn workspace_collaborations_path(workspace : String) -> String {
   "/v1/comma/workspaces/" + enc(workspace) + "/collaborations"
 }
 
-pub fn start_collaboration_body(key : String, people : Array[String], text : String) -> json::Json {
+pub fn start_collaboration_body(key : String, people : Array[String], text : String, emails~ : Array[String] = []) -> json::Json {
   let ids : Array[json::Json] = []
   for p in people {
     ids.push(jstr(p))
   }
-  jobj([("client_request_id", jstr(key)), ("people", json::Json::Array(ids)), ("content", jstr(text.trim()))])
+  let pairs = [("client_request_id", jstr(key)), ("people", json::Json::Array(ids)), ("content", jstr(text.trim()))]
+  // (people not yet on Comma, by the address they will sign in with: `emails` only when there are some,
+  // task-requests.ts:1018; collaborations.ex:73)
+  if emails.length() > 0 {
+    let es : Array[json::Json] = []
+    for e in emails {
+      es.push(jstr(e))
+    }
+    pairs.push(("emails", json::Json::Array(es)))
+  }
+  jobj(pairs)
 }
 
 pub fn decode_started_collaboration(v : json::Json, path : String) -> Result[StartedTask, DecodeError] {
@@ -194,13 +204,16 @@ pub fn task_matches_facets(t : TaskConversation, f : TaskFacets) -> Bool {
 // `model: {id}`; "": Comma's built-in one named, `model: {kind: platform}`, window_tasks.ex `model/3`); a still.fail
 // device's station (`runs_on {kind: station, device_id, station?}`, #6533: "" is the workspace's own station); or a
 // coding sandbox with a repository checked out (`coding.start`: `{owner, name, base_ref?}`, "" no base: the default
-// branch).
+// branch); or such a sandbox with what runs it (`SandboxPlace`: owner, name, base, the runtime `codex` or `claude`
+// (`model.provider`), its model ("" the runtime's default) and the subscription it runs on (`account_id`, "" none),
+// as NewStationTaskDialog's Create sends them).
 #derive(Eq, Debug)
 pub enum TaskPlace {
   CloudPlace
   CloudModelPlace(String)
   StationPlace(String, String)
   RepoPlace(String, String, String)
+  SandboxPlace(String, String, String, String, String, String)
 }
 
 // `chat.startTask`'s body with its place (a repository Task goes through `coding_start_body`).
@@ -234,6 +247,25 @@ pub fn coding_start_body(key : String, text : String, owner : String, name : Str
   jobj([("client_request_id", jstr(key)), ("text", jstr(text.trim())), ("repo", jobj(repo))])
 }
 
+///|
+/// `coding.start`'s body with what runs the sandbox (coding.ts `coding.start`): `model {provider, model?}` and
+/// `account_id` where a subscription is chosen.
+pub fn coding_start_body_run(key : String, text : String, owner : String, name : String, base_ref : String, provider : String, model : String, account : String) -> json::Json {
+  let repo : Array[(String, json::Json)] = [("owner", jstr(owner)), ("name", jstr(name))]
+  if base_ref != "" {
+    repo.push(("base_ref", jstr(base_ref)))
+  }
+  let run : Array[(String, json::Json)] = [("provider", jstr(provider))]
+  if model != "" {
+    run.push(("model", jstr(model)))
+  }
+  let body : Array[(String, json::Json)] = [("client_request_id", jstr(key)), ("text", jstr(text.trim())), ("repo", jobj(repo)), ("model", jobj(run))]
+  if account != "" {
+    body.push(("account_id", jstr(account)))
+  }
+  jobj(body)
+}
+
 // A place's own bounds (chat.startTask: device and station 1..256; coding.start: owner and name 1..100), else why not.
 pub fn task_place_problem(place : TaskPlace) -> Option[String] {
   match place {
@@ -243,6 +275,8 @@ pub fn task_place_problem(place : TaskPlace) -> Option[String] {
     if device == "" || device.length() > 256 || station.length() > 256 { Some("invalid") } else { None }
     TaskPlace::RepoPlace(owner, name, base) =>
     if owner == "" || owner.length() > 100 || name == "" || name.length() > 100 || base.length() > 256 { Some("invalid") } else { None }
+    TaskPlace::SandboxPlace(owner, name, base, provider, model, account) =>
+    if owner == "" || owner.length() > 100 || name == "" || name.length() > 100 || base.length() > 256 || (provider != "codex" && provider != "claude") || model.length() > 256 || account.length() > 128 { Some("invalid") } else { None }
   }
 }
 
@@ -381,4 +415,499 @@ pub fn decode_task_order(v : json::Json, path : String) -> Result[Array[(String,
     _ => ()
   }
   Ok(out)
+}
+
+// --- A Task's run, its status and labels set by hand, and its run switched (TaskDetailsPanel.tsx, TaskRunDialog.tsx) ---
+
+// Where a Task runs and its model (`commaTaskRunSchema`, api-schemas.ts:301): its place (`salix`, `cloud_vm`,
+// `station` with its device and name, `sandbox` with its state, why, and repository `owner/name`); its model (`platform`
+// Comma's own, `catalog` by name, `runtime` by provider and name; "" none said); the model's maker (`vendor`, `comma`
+// for Comma's own; "" not said).
+#derive(Eq, Debug)
+pub struct TaskRunInfo {
+  pub place : String
+  pub device_id : String
+  pub place_name : String
+  pub sandbox_state : String
+  pub sandbox_reason : String
+  pub repo : String
+  pub model_kind : String
+  pub model_name : String
+  pub model_provider : String
+  pub vendor : String
+  // A sandbox Task's: its repository, branch and where it stands, with what the server kept of its work (task_work.pion).
+  pub sandbox : Option[SandboxInfo]
+}
+
+fn str_in(v : json::Json, key : String) -> String {
+  match v.get(key) {
+    Some(json::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+// A run as the server sends it; one this client cannot read is none (`optionalTaskRunSchema`: `.catch(undefined)`).
+pub fn read_task_run(v : json::Json) -> Option[TaskRunInfo] {
+  let place = match v.get("place") { Some(p) => p; None => return None }
+  let kind = str_in(place, "kind")
+  if !["salix", "cloud_vm", "station", "sandbox"].contains(kind) {
+    return None
+  }
+  if kind == "station" && str_in(place, "device_id") == "" {
+    return None
+  }
+  let repo = match place.get("repo") {
+    Some(r) => if str_in(r, "owner") != "" && str_in(r, "name") != "" { str_in(r, "owner") + "/" + str_in(r, "name") } else { "" }
+    None => ""
+  }
+  let (model_kind, model_name, model_provider, vendor) = match v.get("model") {
+    Some(mo) => {
+      let mk = str_in(mo, "kind")
+      match mk {
+        "platform" => ("platform", "", "", "comma")
+        "catalog" => if str_in(mo, "name") == "" { ("", "", "", "") } else { ("catalog", str_in(mo, "name"), "", str_in(mo, "vendor")) }
+        "runtime" => ("runtime", str_in(mo, "name"), str_in(mo, "provider"), str_in(mo, "vendor"))
+        _ => ("", "", "", "")
+      }
+    }
+    None => ("", "", "", "")
+  }
+  Some(TaskRunInfo::{
+    place: kind,
+    device_id: str_in(place, "device_id"),
+    place_name: str_in(place, "name"),
+    sandbox_state: str_in(place, "state"),
+    sandbox_reason: str_in(place, "reason"),
+    repo,
+    model_kind,
+    model_name,
+    model_provider,
+    vendor,
+    sandbox: read_sandbox(v),
+  })
+}
+
+// A Worker session of a Task several sessions work on (`commaWorkerSessionSchema`, api-schemas.ts:513): its
+// participant, its label, its model and runtime ("" not said), whether it is the primary one, its state (`active`,
+// `waiting`, `error`, `stopped`) and what it does now.
+#derive(Eq, Debug)
+pub struct WorkerSessionInfo {
+  pub participant_id : String
+  pub label : String
+  pub model : String
+  pub runtime : String
+  pub primary : Bool
+  pub state : String
+  pub status : String
+}
+
+// The run and Worker sessions a `task_participant_statuses` event says of its Task (`commaTaskParticipantStatusesSchema`
+// `run`, `worker_sessions`, at most 6): its conversation; none where it is no such event.
+pub fn read_task_run_event(v : json::Json) -> Option[(String, Option[TaskRunInfo], Array[WorkerSessionInfo])] {
+  if str_in(v, "type") != "task_participant_statuses" || str_in(v, "conversation_id") == "" {
+    return None
+  }
+  let run = match v.get("run") { Some(r) => read_task_run(r); None => None }
+  let sessions : Array[WorkerSessionInfo] = []
+  match v.get("worker_sessions") {
+    Some(json::Json::Array(xs)) => {
+      for x in xs {
+        let id = str_in(x, "participant_id")
+        let state = str_in(x, "state")
+        if id == "" || str_in(x, "label") == "" || !["active", "waiting", "error", "stopped"].contains(state) || sessions.length() >= 6 {
+          continue
+        }
+        sessions.push(WorkerSessionInfo::{
+          participant_id: id,
+          label: str_in(x, "label"),
+          model: str_in(x, "model"),
+          runtime: str_in(x, "runtime"),
+          primary: match x.get("is_primary") { Some(json::Json::Bool(b)) => b; _ => false },
+          state,
+          status: str_in(x, "status"),
+        })
+      }
+    }
+    _ => ()
+  }
+  Some((str_in(v, "conversation_id"), run, sessions))
+}
+
+// The run a conversation's answer carries (`commaConversationSchema.run`): a coding Task's, or a Task's whose run was
+// switched (`PUT …/run` answers the Task as read after).
+pub fn conversation_run(v : json::Json) -> Option[TaskRunInfo] {
+  match v.get("run") {
+    Some(r) => read_task_run(r)
+    None => None
+  }
+}
+
+// `taskFiles.list` for one Task (task-files.ts:30, its Files section): the newest 200 files and images its Agents
+// attached (`conversation_id`).
+pub fn task_files_of_path(group : String, conversation : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/task-files?limit=" + TASK_FILES_PAGE.to_string() + "&conversation_id=" + enc(conversation)
+}
+
+// `setTaskStatus` (chat/http.ts:367; router.ex `post …/conversations/:conversation_id/status`): a Task ended by hand,
+// `completed` or `cancelled`, at the version it was read (`expected_updated_at`, conversations.ex
+// `requested_task_status`).
+pub fn task_status_path(group : String, conversation : String) -> String {
+  conversation_path(group, conversation) + "/status?message_limit=" + STREAM_MESSAGE_LIMIT.to_string()
+}
+
+pub fn task_status_body(status : String, version : Int64) -> json::Json {
+  jobj([("status", jstr(status)), ("expected_updated_at", jint(version))])
+}
+
+// `taskLabels.set` (labels.ts:160; router.ex `patch …/conversations/:conversation_id`): the Task's labels replaced,
+// ids of the Group's catalog (conversations.ex `requested_update_labels`).
+pub fn task_labels_path(group : String, conversation : String) -> String {
+  conversation_path(group, conversation)
+}
+
+pub fn task_labels_body(labels : Array[String]) -> json::Json {
+  let arr : Array[json::Json] = []
+  for l in labels {
+    arr.push(jstr(l))
+  }
+  jobj([("labels", json::Json::Array(arr))])
+}
+
+// What a Task runs on next (`ChatTaskRunChoice`): its place (`salix`, `cloud_vm`, `station` with its device,
+// `sandbox`), and its model (`model_kind` "" the place's own default, `catalog` a catalog model with its reasoning
+// effort ("" none), `runtime` a runtime's provider and model ("" its default)).
+#derive(Eq, Debug)
+pub struct TaskRunChoice {
+  pub place : String
+  pub device_id : String
+  pub model_kind : String
+  pub model : String
+  pub provider : String
+  pub effort : String
+}
+
+// `setTaskRun` (chat/http.ts:377; router.ex `put …/conversations/:conversation_id/run`, conversations.ex
+// `requested_task_run`: `runs_on` and `model` alone, a catalog model `allow_paid` as a model named in a message runs).
+pub fn task_run_path(group : String, conversation : String) -> String {
+  conversation_path(group, conversation) + "/run?message_limit=" + STREAM_MESSAGE_LIMIT.to_string()
+}
+
+pub fn task_run_body(c : TaskRunChoice) -> json::Json {
+  let runs_on = if c.place == "station" { jobj([("kind", jstr("station")), ("device_id", jstr(c.device_id))]) } else { jobj([("kind", jstr(c.place))]) }
+  let model = match c.model_kind {
+    "catalog" => {
+      let pairs = [("kind", jstr("catalog")), ("model", jstr(c.model)), ("allow_paid", json::Json::Bool(true))]
+      if c.effort != "" {
+        pairs.push(("reasoning_effort", jstr(c.effort)))
+      }
+      jobj(pairs)
+    }
+    "runtime" => {
+      let pairs = [("kind", jstr("runtime")), ("provider", jstr(c.provider))]
+      if c.model != "" {
+        pairs.push(("model", jstr(c.model)))
+      }
+      jobj(pairs)
+    }
+    _ => json::Json::Null
+  }
+  jobj([("runs_on", runs_on), ("model", model)])
+}
+
+// Why a switch was refused, as the server words it (router.ex `conversation_error(conn, {:task_run_refused, reason,
+// message})`: 422 `{code: "task_run_refused", reason, message}`): (reason, message); none for any other answer.
+pub fn task_run_refusal(body : Option[json::Json]) -> Option[(String, String)] {
+  match body {
+    Some(v) => if str_in(v, "code") == "task_run_refused" { Some((str_in(v, "reason"), str_in(v, "message"))) } else { None }
+    None => None
+  }
+}
+
+// A message whose Task's model cannot start (`task_run_blocked`, its station's): why, as its station said it
+// (`metadata.task_run_blocked.error`; conversationChannel.ts `runBlockedOf`), "" where it said nothing more.
+pub fn run_blocked_error(m : SalixMessage) -> String {
+  match m.raw.get("metadata") {
+    Some(md) =>
+      match md.get("task_run_blocked") {
+        Some(b) => str_in(b, "error")
+        None => ""
+      }
+    None => ""
+  }
+}
+
+// A message's Task milestones (taskActivity.ts `milestonesOfBlocks`): the titles of its `milestone` blocks, and whether
+// the message holds nothing else (one the transcript does not show).
+pub fn message_milestones(m : SalixMessage) -> (Array[String], Bool) {
+  let titles : Array[String] = []
+  let mut only = true
+  match m.raw.get("content") {
+    Some(json::Json::Array(blocks)) => {
+      for b in blocks {
+        if str_in(b, "type") == "milestone" {
+          let t = str_in(b, "title")
+          if t.trim(" ").to_string() != "" {
+            titles.push(t)
+          }
+        } else {
+          only = false
+        }
+      }
+    }
+    _ => ()
+  }
+  (titles, only && titles.length() > 0)
+}
+
+// --- The Task Feed (`taskFeedPageSchema`, core/src/comma/schemas.ts:423-533; router.ex `get …/groups/:group_id/
+// task-feed`, Comma.TaskFeed.list: `limit` 1..50, `cursor`, `attention`) ---------------------------------------------
+
+// A step of a feed entry (`taskFeedMilestoneSchema`): its words, when (epoch ms; 0 not said) and its message ("" none).
+#derive(Eq, Debug)
+pub struct TaskFeedMilestone {
+  pub title : String
+  pub at_ms : Int64
+  pub message_id : String
+}
+
+// A picture or video an entry shows (`taskFeedMediaSchema`).
+#derive(Eq, Debug)
+pub struct TaskFeedMedia {
+  pub attachment_id : String
+  pub mime_type : String
+  pub width : Int
+  pub height : Int
+  pub filename : String
+}
+
+// A file an entry names (`taskFeedFileSchema`).
+#derive(Eq, Debug)
+pub struct TaskFeedFile {
+  pub name : String
+  pub mime_type : String
+}
+
+// A Task Feed entry (`taskFeedEntrySchema` and task-feed.ts `feedEntry`): times in epoch ms (a value under 10^10 read
+// as seconds), the Task's status bucket worked out as `taskStatusBucket` does, `review_version` 0 where none was said.
+#derive(Eq, Debug)
+pub struct TaskFeedEntry {
+  pub id : String
+  pub conversation_id : String
+  pub group_id : String
+  pub trigger_kind : String
+  pub trigger_text : String
+  pub task_title : String
+  pub task_status : String
+  pub bucket : TaskBucket
+  pub task_updated_ms : Int64
+  pub review_version : Int64
+  pub origin : String
+  pub is_loop : Bool
+  pub occurred_ms : Int64
+  pub milestones : Array[TaskFeedMilestone]
+  pub milestone_count : Int
+  pub outcome_message_id : String
+  pub outcome_text : String
+  pub media : Array[TaskFeedMedia]
+  pub files : Array[TaskFeedFile]
+  pub pull : Option[TaskPullRequest]
+}
+
+// A page of the feed: its entries newest first as the server sends them, whether more follow and the cursor to them.
+#derive(Eq, Debug)
+pub struct TaskFeedPage {
+  pub entries : Array[TaskFeedEntry]
+  pub has_more : Bool
+  pub next_cursor : String
+}
+
+// (task-feed.ts LIMIT: entries a page asks for)
+pub let TASK_FEED_LIMIT : Int = 25
+
+// `feedPagePath` (task-feed.ts:172): `GET /v1/comma/groups/:group/task-feed?limit=25[&cursor=…][&attention=1]`.
+pub fn task_feed_path(group : String, attention : Bool, cursor : String) -> String {
+  let mut p = "/v1/comma/groups/" + enc(group) + "/task-feed?limit=" + TASK_FEED_LIMIT.to_string()
+  if cursor != "" {
+    p = p + "&cursor=" + enc(cursor)
+  }
+  if attention {
+    p = p + "&attention=1"
+  }
+  p
+}
+
+// (task-feed.ts `epochMs`: seconds under 10^10 read as milliseconds)
+fn feed_epoch_ms(at : Double) -> Int64 {
+  if at > 0.0 && at < 10000000000.0 { (at * 1000.0).to_int64() } else if at > 0.0 { at.to_int64() } else { 0L }
+}
+
+// (a string field read as zod's `.nullable().optional()`: "" for null, absent or another type; `max` bounds it)
+fn feed_str(v : json::Json, key : String, max : Int) -> Option[String] {
+  match v.get(key) {
+    Some(json::Json::Str(s)) => if s.length() <= max { Some(s) } else { None }
+    Some(json::Json::Null) | None => Some("")
+    Some(_) => None
+  }
+}
+
+fn feed_req_str(v : json::Json, key : String, max : Int) -> Option[String] {
+  match v.get(key) {
+    Some(json::Json::Str(s)) => if s.length() >= 1 && s.length() <= max { Some(s) } else { None }
+    _ => None
+  }
+}
+
+fn feed_num(v : json::Json, key : String) -> Option[Double] {
+  match v.get(key) {
+    Some(json::Json::Int(i)) => Some(i.to_double())
+    Some(json::Json::Float(f)) => Some(f)
+    _ => None
+  }
+}
+
+fn feed_items(v : json::Json, key : String) -> Array[json::Json] {
+  match v.get(key) {
+    Some(json::Json::Array(xs)) => xs
+    _ => []
+  }
+}
+
+fn decode_feed_milestone(v : json::Json) -> Option[TaskFeedMilestone] {
+  let title = feed_req_str(v, "title", 2048)?
+  let at = match v.get("at") {
+    Some(json::Json::Null) | None => 0L
+    _ => feed_epoch_ms(feed_num(v, "at")?)
+  }
+  let message_id = feed_str(v, "message_id", 256)?
+  Some(TaskFeedMilestone::{ title, at_ms: at, message_id })
+}
+
+fn decode_feed_media(v : json::Json) -> Option[TaskFeedMedia] {
+  let attachment_id = feed_req_str(v, "attachment_id", 256)?
+  let dim = fn(key : String) -> Option[Int] {
+    match v.get(key) {
+      Some(json::Json::Int(i)) => if i > 0L { Some(i.to_int()) } else { None }
+      Some(json::Json::Null) | None => Some(0)
+      _ => None
+    }
+  }
+  Some(TaskFeedMedia::{ attachment_id, mime_type: feed_str(v, "mime_type", 256)?, width: dim("width")?, height: dim("height")?, filename: feed_str(v, "filename", 1024)? })
+}
+
+fn decode_feed_file(v : json::Json) -> Option[TaskFeedFile] {
+  Some(TaskFeedFile::{ name: feed_req_str(v, "name", 1024)?, mime_type: feed_str(v, "mime_type", 256)? })
+}
+
+// One entry, or None where it is malformed (the page skips it, as `safeParse` does).
+pub fn decode_task_feed_entry(v : json::Json) -> Option[TaskFeedEntry] {
+  match v {
+    json::Json::Object(_) => ()
+    _ => return None
+  }
+  let id = feed_req_str(v, "id", 256)?
+  let conversation_id = feed_req_str(v, "conversation_id", 256)?
+  let group_id = feed_req_str(v, "group_id", 256)?
+  let _ = feed_req_str(v, "cluster_key", 256)?
+  let trigger_kind = match v.get("trigger_kind") {
+    Some(json::Json::Str(s)) => if s == "brief" || s == "follow_up" || s == "loop_run" || s == "run" { s } else { "unknown" }
+    _ => "unknown"
+  }
+  let task_title = match v.get("task_title") {
+    Some(json::Json::Str(s)) => if s.length() <= 2048 { s } else { return None }
+    _ => return None
+  }
+  let task_status = feed_req_str(v, "task_status", 256)?
+  let review_version = match v.get("review_version") {
+    Some(json::Json::Int(i)) => if i >= 0L { i } else { return None }
+    Some(json::Json::Null) | None => 0L
+    _ => return None
+  }
+  let is_loop = match v.get("is_loop") {
+    Some(json::Json::Bool(b)) => b
+    None => false
+    _ => return None
+  }
+  let milestone_count = match v.get("milestone_count") {
+    Some(json::Json::Int(i)) => if i >= 0L { i.to_int() } else { return None }
+    None => 0
+    _ => return None
+  }
+  let milestones : Array[TaskFeedMilestone] = []
+  for x in feed_items(v, "milestones") {
+    match decode_feed_milestone(x) {
+      Some(m) => milestones.push(m)
+      None => ()
+    }
+  }
+  let media : Array[TaskFeedMedia] = []
+  for x in feed_items(v, "media") {
+    match decode_feed_media(x) {
+      Some(m) => media.push(m)
+      None => ()
+    }
+  }
+  let files : Array[TaskFeedFile] = []
+  for x in feed_items(v, "files") {
+    match decode_feed_file(x) {
+      Some(f) => files.push(f)
+      None => ()
+    }
+  }
+  Some(TaskFeedEntry::{
+    id,
+    conversation_id,
+    group_id,
+    trigger_kind,
+    trigger_text: feed_str(v, "trigger_text", 4096)?,
+    task_title,
+    task_status,
+    bucket: task_status_bucket(task_status, None),
+    task_updated_ms: feed_epoch_ms(feed_num(v, "task_updated_at")?),
+    review_version,
+    origin: feed_str(v, "origin", 256)?,
+    is_loop,
+    occurred_ms: feed_epoch_ms(feed_num(v, "occurred_at")?),
+    milestones,
+    milestone_count,
+    outcome_message_id: feed_str(v, "outcome_message_id", 256)?,
+    outcome_text: feed_str(v, "outcome_text", 16384)?,
+    media,
+    files,
+    // (`taskPullRequestSchema` with `.catch(undefined)`: anything unreadable is no pull request)
+    pull: match v.get("pull_request") { Some(p) => decode_task_pull_request(p); None => None },
+  })
+}
+
+// A page (`taskFeedPageSchema`): at most 200 entries, each malformed one skipped; a next page without its cursor is a
+// bad answer (task-feed.ts:712 "a next feed page without its cursor"), as is an entry of another group.
+pub fn decode_task_feed_page(v : json::Json, path : String, group : String) -> Result[TaskFeedPage, DecodeError] {
+  let _ = obj_of(v, path)?
+  let raw = req_array(v, "entries", path)?
+  if raw.length() > 200 {
+    return Err(DecodeError::new(path + ".entries", "too many entries"))
+  }
+  let entries : Array[TaskFeedEntry] = []
+  for x in raw {
+    match decode_task_feed_entry(x) {
+      Some(e) => {
+        if group != "" && e.group_id != group {
+          return Err(DecodeError::new(path + ".entries", "a task feed entry of another group"))
+        }
+        entries.push(e)
+      }
+      None => ()
+    }
+  }
+  let has_more = match v.get("has_more") {
+    Some(json::Json::Bool(b)) => b
+    _ => false
+  }
+  let next_cursor = match v.get("next_cursor") {
+    Some(json::Json::Str(s)) => if s.length() <= 2048 { s } else { "" }
+    _ => ""
+  }
+  if has_more && next_cursor == "" {
+    return Err(DecodeError::new(path + ".next_cursor", "a next feed page without its cursor"))
+  }
+  Ok(TaskFeedPage::{ entries, has_more, next_cursor })
 }

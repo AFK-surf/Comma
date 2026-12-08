@@ -66,6 +66,7 @@ pub fn decode_drive_tree(v : json::Json, path : String) -> Result[DriveTree, Dec
 }
 
 // `taskFileSchema` (comma/schemas.ts:1696).
+#derive(Eq, Debug)
 pub struct TaskFile {
   pub conversation_id : String
   pub task_title : String

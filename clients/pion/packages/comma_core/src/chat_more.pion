@@ -40,6 +40,10 @@ pub enum ChatMoreCmd {
   // The workspace's skills shown ("" the current workspace); read again.
   OpenSkills(String)
   RefreshSkills
+  // A skill's page in the skills' workspace (its id; "" let go): its SKILL.md and its files' paths read; one of its
+  // files shown (its path; SKILL.md is the page's own words, never read again).
+  OpenSkill(String)
+  OpenSkillFile(String)
   // The Tasks a message in Group `group` can mention.
   MentionTasks(String)
   // Tasks together: the Tasks a Message of workspace `source` can go to; the Message sent (group, task, source group,
@@ -71,6 +75,8 @@ enum PublicReq {
   PublicShareDocument(String)
   // (token, after_seq, append, empty_follows_remaining)
   PublicShareMessages(String, Int64, Bool, Int)
+  // A Public Task Share's attachment read for its picture (the media cache's key)
+  PublicAttachment(String)
 }
 
 #derive(Eq)
@@ -79,6 +85,8 @@ enum ChatXReq {
   Media(String, Bool)
   // (source key, offset, length)
   Span(String, Int64, Int64)
+  // a picture of the web: (source key, the address read now, the redirects followed to it)
+  Web(String, String, Int)
   Link(String)
   // (conversation, query)
   Search(String, String)
@@ -86,6 +94,9 @@ enum ChatXReq {
   PaletteTasks(String)
   PaletteFiles(String)
   Skills(String)
+  // (workspace, skill); (workspace, skill, path)
+  SkillDetail(String, String)
+  SkillFile(String, String, String)
   Mentions(String)
   // (epoch, workspace, memberships | hosted)
   Targets(Int, String, Bool)
@@ -94,7 +105,7 @@ enum ChatXReq {
   Roster(String)
   Removed(String)
   Resend(String)
-  Answer(String)
+  Answer(String, String, String)
   // (token, fallback_provider, workspace_id, replace_existing, attempt)
   ImClaimRedeem(String, String, Option[String], Bool, Int)
   // (history_gen, group, conversation, participant, before)
@@ -127,6 +138,10 @@ pub struct SessionHistoryCoreView {
   pub conversation : String
   pub participant : String
   pub records : Array[comma_protocol::HistoryRecord]
+  pub live_records : Array[comma_protocol::HistoryRecord]
+  pub clock_offset_ms : Int64
+  // "closed" | "connecting" | "reconnecting" | "live"
+  pub stream_status : String
   pub loading : Bool
   pub has_more : Bool
   pub next_before : Option[String]
@@ -196,6 +211,38 @@ pub struct SkillsView {
   pub error : Bool
 }
 
+///|
+/// A skill's file as its page asked for it.
+#derive(Eq, Debug)
+pub enum SkillFileRead {
+  SkillFileReading
+  SkillFileReady(String)
+  SkillFileFailed
+}
+
+///|
+/// The skill page open (SkillDetailPage.tsx): its SKILL.md being read, failed or read (its words and its files, SKILL.md
+/// first however the server lists them), and the file shown (`path`) as it is read.
+#derive(Eq, Debug)
+pub struct SkillPageView {
+  pub skill : String
+  pub reading : Bool
+  pub failed : Bool
+  pub content : String
+  pub files : Array[String]
+  pub path : String
+  pub file : SkillFileRead
+}
+
+///|
+/// The files of the skill open kept at once, and their characters: the least recently shown go first.
+pub let SKILL_FILES_KEPT : Int = 16
+
+pub let SKILL_FILE_CHARS_KEPT : Int = 2000000
+
+// (SkillDetailPage.tsx `entryFilePath`)
+let SKILL_ENTRY : String = "SKILL.md"
+
 #derive(Eq, Debug)
 pub enum SendState {
   Sending
@@ -225,6 +272,15 @@ struct ChatXState {
   mut skills_at : Int64
   mut skills_loading : Bool
   mut skills_error : Bool
+  // The skill page open ("" none): its read under way, what it answered (None: not yet), whether it failed, the file
+  // shown, and the files read for it, least recently shown first (path, how it stands) with their characters.
+  mut skill_open : String
+  mut skill_reading : Bool
+  mut skill_detail : Option[comma_protocol::SkillDetail]
+  mut skill_failed : Bool
+  mut skill_path : String
+  skill_files : Array[(String, SkillFileRead)]
+  mut skill_files_chars : Int
   // Mention lists by Group, least recently shown first: group, until, tasks.
   mentions : Array[(String, Int64, Array[comma_protocol::MentionTask])]
   mentions_reading : Array[String]
@@ -242,12 +298,23 @@ struct ChatXState {
   mut im_claim : Option[ImClaimCoreState]
   mut im_claim_retry : Option[(String, String, Option[String], Bool)]
   mut history_gen : Int
+  mut history_stream_gen : Int
   mut history : Option[SessionHistoryCoreView]
+  mut history_stream_id : Option[Int]
+  mut history_reader : comma_protocol::SseReader
+  mut history_retry : Int
+  mut history_checkpoint : Option[String]
+  mut history_ledger_head : Option[String]
+  mut history_pending_recent : Array[comma_protocol::HistoryRecord]
+  mut history_timer : Option[Int]
   mut public_share_gen : Int
   mut public_share_token : String
   mut public_share : Option[PublicShareCoreState]
   mut public_ver : Int
   mut ver : Int
+  // Web pictures being read (at most `WEB_IMAGE_CONCURRENCY`), and those waiting their turn (key, address), oldest first.
+  mut web_reading : Int
+  web_waiting : Array[(String, String)]
 }
 
 fn new_chatx_state() -> ChatXState {
@@ -270,6 +337,13 @@ fn new_chatx_state() -> ChatXState {
     skills_at: 0L,
     skills_loading: false,
     skills_error: false,
+    skill_open: "",
+    skill_reading: false,
+    skill_detail: None,
+    skill_failed: false,
+    skill_path: SKILL_ENTRY,
+    skill_files: [],
+    skill_files_chars: 0,
     mentions: [],
     mentions_reading: [],
     targets: None,
@@ -285,12 +359,22 @@ fn new_chatx_state() -> ChatXState {
     im_claim: None,
     im_claim_retry: None,
     history_gen: 0,
+    history_stream_gen: 0,
     history: None,
+    history_stream_id: None,
+    history_reader: comma_protocol::SseReader::new(),
+    history_retry: 0,
+    history_checkpoint: None,
+    history_ledger_head: None,
+    history_pending_recent: [],
+    history_timer: None,
     public_share_gen: 0,
     public_share_token: "",
     public_share: None,
     public_ver: 0,
     ver: 0,
+    web_reading: 0,
+    web_waiting: [],
   }
 }
 
@@ -367,6 +451,7 @@ fn Core::forget_chat_more(self : Core) -> Unit {
   let ps_gen = self.chatx.public_share_gen
   let ps_tok = self.chatx.public_share_token
   let ps = self.chatx.public_share
+  self.close_history_stream()
   self.chatx = new_chatx_state()
   self.chatx.epoch = e + 1
   self.chatx.ver = v + 1
@@ -383,8 +468,15 @@ fn Core::forget_chat_more(self : Core) -> Unit {
 fn Core::close_chat_more(self : Core) -> Unit {
   let x = self.chatx
   x.loading.clear()
+  x.web_waiting.clear()
   x.mentions_reading.clear()
   x.skills_loading = false
+  // (a skill page whose read stopped says it could not be read; its files under way are read again when chosen)
+  if x.skill_reading {
+    x.skill_reading = false
+    x.skill_failed = true
+  }
+  self.let_go_skill_reads()
   x.targets_waiting = 0
   // (a download under way stops: the host's request ends, and it is said failed)
   for id in x.download_ids.keys() {
@@ -452,10 +544,10 @@ fn Core::own_group(self : Core, group : String) -> Bool {
   false
 }
 
-// The route of a source; a conversation of a Group the account does not have is read as a member's.
+// The route of a source; a conversation of a Group the account does not have, nor hosts a Task in, is read as a member's.
 fn Core::source_path(self : Core, src : comma_protocol::FileSource) -> Option[String] {
   let member = match src {
-    comma_protocol::FileSource::Attachment(g, _, _, _) => !self.own_group(g)
+    comma_protocol::FileSource::Attachment(g, c, _, _) => !self.own_group(g) && self.listed_task(c) is None
     _ => false
   }
   comma_protocol::file_source_path(src, member)
@@ -561,9 +653,19 @@ fn Core::load_media(self : Core, src : comma_protocol::FileSource) -> Unit {
   if x.loading.contains(key) {
     return
   }
-  match self.source_path(src) {
-    None => x.failed.set(key, "invalid")
-    Some(p) => {
+  match src {
+    comma_protocol::FileSource::WebImage(url) => return self.load_web_image(key, url)
+    _ => ()
+  }
+  match (src, self.source_path(src)) {
+    (_, None) => x.failed.set(key, "invalid")
+    // (a Public Task Share's attachment: read as the share page reads it, without credentials, signed in or out)
+    (comma_protocol::FileSource::PublicAttachment(_, _, _), Some(p)) => {
+      self.public_get(p, x.public_share_gen, PublicReq::PublicAttachment(key), comma_protocol::FILE_READ_TIMEOUT_MS)
+      x.loading.push(key)
+      x.failed.remove(key)
+    }
+    (_, Some(p)) => {
       // (asked as its span to one byte past the bound: a larger one fails without the rest)
       let range = [("range", comma_protocol::range_header(0L, (comma_protocol::FILE_READ_MAX + 1).to_int64()))]
       if self.chatx_request("GET", p, range, None, ChatXReq::Media(key, true), comma_protocol::FILE_READ_TIMEOUT_MS) {
@@ -575,6 +677,104 @@ fn Core::load_media(self : Core, src : comma_protocol::FileSource) -> Unit {
     }
   }
   self.bump_chatx()
+}
+
+// A picture of the web read (`Effect::WebGet`): its address as `web_image_address` lets it be read, else refused
+// `invalid`; read at once while fewer than `WEB_IMAGE_CONCURRENCY` are, else in its turn (at most 64 waiting, the rest
+// refused `busy`). What it read is kept in the media cache as an attachment's bytes are.
+fn Core::load_web_image(self : Core, key : String, url : String) -> Unit {
+  let x = self.chatx
+  match comma_protocol::web_image_address(url, self.config().api_base_url) {
+    None => x.failed.set(key, "invalid")
+    Some(u) =>
+      if x.web_reading < comma_protocol::WEB_IMAGE_CONCURRENCY {
+        x.loading.push(key)
+        x.failed.remove(key)
+        self.web_get(key, u, 0)
+      } else if x.web_waiting.length() < 64 {
+        x.loading.push(key)
+        x.failed.remove(key)
+        x.web_waiting.push((key, u))
+      } else {
+        x.failed.set(key, "busy")
+      }
+  }
+  self.bump_chatx()
+}
+
+fn Core::web_get(self : Core, key : String, url : String, hops : Int) -> Unit {
+  let x = self.chatx
+  x.web_reading = x.web_reading + 1
+  let id = self.fresh_id()
+  self.pending.set(id, Pending::ChatX(self.lease_gen(), x.epoch, ChatXReq::Web(key, url, hops)))
+  let t = self.set_timer(Timer::RequestTimeout(id), comma_protocol::WEB_IMAGE_TIMEOUT_MS)
+  self.timeouts.set(id, t)
+  self.emit(Effect::WebGet(id, url, comma_protocol::WEB_IMAGE_MAX))
+}
+
+// A web picture's read ended: the next waiting one (still asked for) is read.
+fn Core::web_done(self : Core) -> Unit {
+  let x = self.chatx
+  if x.web_reading > 0 {
+    x.web_reading = x.web_reading - 1
+  }
+  while x.web_reading < comma_protocol::WEB_IMAGE_CONCURRENCY && x.web_waiting.length() > 0 {
+    let (key, url) = x.web_waiting[0]
+    let rest : Array[(String, String)] = []
+    for i in 1..<x.web_waiting.length() {
+      rest.push(x.web_waiting[i])
+    }
+    x.web_waiting.clear()
+    for e in rest {
+      x.web_waiting.push(e)
+    }
+    if x.loading.contains(key) {
+      self.web_get(key, url, 0)
+    }
+  }
+}
+
+// A web picture's answer: a redirect followed (https only, `WEB_IMAGE_REDIRECTS` at most); a 2xx body kept when its
+// bytes are a picture (`web_image_type`) within `WEB_IMAGE_MAX`; else why not (`timeout`, `network`, `too_large`,
+// `not_image`, `http_<status>`, `redirect`).
+fn Core::on_web_image(self : Core, key : String, url : String, hops : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  let x = self.chatx
+  if !x.loading.contains(key) {
+    return self.web_done()
+  }
+  let result : Result[comma_protocol::FileSpan, String] = match r {
+    HttpResult::Failed(msg) => Err(if timed_out { "timeout" } else if msg == "too_large" { "too_large" } else { "network" })
+    HttpResult::Answered(status, headers, body) =>
+      if status >= 300 && status < 400 {
+        let next = match comma_protocol::header_value(headers, "location") {
+          Some(l) if hops < comma_protocol::WEB_IMAGE_REDIRECTS => comma_protocol::web_image_redirect(url, l, self.config().api_base_url)
+          _ => None
+        }
+        match next {
+          Some(n) => {
+            // (the same turn goes on to where it leads)
+            x.web_reading = x.web_reading - 1
+            return self.web_get(key, n, hops + 1)
+          }
+          None => Err("redirect")
+        }
+      } else if status >= 200 && status < 300 {
+        if body.length() > comma_protocol::WEB_IMAGE_MAX {
+          Err("too_large")
+        } else {
+          let ty = comma_protocol::web_image_type(body)
+          if ty == "" { Err("not_image") } else { Ok(comma_protocol::FileSpan::{ bytes: body, media_type: ty, size: body.length().to_int64() }) }
+        }
+      } else {
+        Err("http_" + status.to_string())
+      }
+  }
+  drop_from(x.loading, key)
+  match result {
+    Ok(s) => self.cache_put(key, s)
+    Err(e) => x.failed.set(key, e)
+  }
+  self.web_done()
 }
 
 // The source's bytes saved as `name` where downloads go: the host writes them as they arrive, whatever their size (one
@@ -647,7 +847,7 @@ fn Core::load_span(self : Core, src : comma_protocol::FileSource, offset : Int64
 fn Core::media_link_ask(self : Core, src : comma_protocol::FileSource) -> Unit {
   let key = comma_protocol::file_source_key(src)
   let member = match src {
-    comma_protocol::FileSource::Attachment(g, _, _, _) => !self.own_group(g)
+    comma_protocol::FileSource::Attachment(g, c, _, _) => !self.own_group(g) && self.listed_task(c) is None
     _ => false
   }
   match comma_protocol::media_link_path(src, member) {
@@ -805,6 +1005,149 @@ fn Core::open_skills(self : Core, ws : String, force : Bool) -> Unit {
   }
   x.skills_loading = self.chatx_json("GET", comma_protocol::skills_path(w), None, ChatXReq::Skills(w))
   self.bump_chatx()
+}
+
+///|
+/// The skill page open, as it is read (None: none open).
+pub fn Core::skill_page(self : Core) -> Option[SkillPageView] {
+  let x = self.chatx
+  if x.skill_open == "" {
+    return None
+  }
+  let (content, files) = match x.skill_detail {
+    Some(d) => {
+      // (a skill always has its entry file, even where the catalog lists none: SkillDetailPage.tsx:73)
+      let fs = if d.files.contains(SKILL_ENTRY) { d.files.copy() } else { [SKILL_ENTRY] }
+      if !d.files.contains(SKILL_ENTRY) {
+        for f in d.files {
+          fs.push(f)
+        }
+      }
+      (d.content, fs)
+    }
+    None => ("", [])
+  }
+  let file = if x.skill_path == SKILL_ENTRY {
+    if x.skill_detail is Some(_) { SkillFileRead::SkillFileReady(content) } else { SkillFileRead::SkillFileReading }
+  } else {
+    // (a file asked is listed until it is let go: one let go (its read stopped) could not be read)
+    let mut found = SkillFileRead::SkillFileFailed
+    for e in x.skill_files {
+      if e.0 == x.skill_path {
+        found = e.1
+      }
+    }
+    found
+  }
+  Some(SkillPageView::{ skill: x.skill_open, reading: x.skill_reading, failed: x.skill_failed, content, files, path: x.skill_path, file })
+}
+
+// (the reads under way for the skill page stop: their answers are dropped, a file asked again is read again)
+fn Core::let_go_skill_reads(self : Core) -> Unit {
+  let x = self.chatx
+  let keep : Array[(String, SkillFileRead)] = []
+  for e in x.skill_files {
+    if e.1 != SkillFileRead::SkillFileReading {
+      keep.push(e)
+    }
+  }
+  x.skill_files.clear()
+  for e in keep {
+    x.skill_files.push(e)
+  }
+}
+
+fn skill_read_chars(r : SkillFileRead) -> Int {
+  match r {
+    SkillFileRead::SkillFileReady(t) => t.length()
+    _ => 0
+  }
+}
+
+// One skill page at a time: another (or none) lets go of the one before, its files with it.
+fn Core::open_skill(self : Core, id : String) -> Unit {
+  let x = self.chatx
+  if id == x.skill_open && id != "" && (x.skill_reading || x.skill_detail is Some(_)) {
+    return
+  }
+  x.skill_open = id
+  x.skill_reading = false
+  x.skill_detail = None
+  x.skill_failed = false
+  x.skill_path = SKILL_ENTRY
+  x.skill_files.clear()
+  x.skill_files_chars = 0
+  if id != "" {
+    let w = if x.skills_ws != "" { x.skills_ws } else { self.current_workspace.unwrap_or("") }
+    if w != "" {
+      x.skill_reading = self.chatx_json("GET", comma_protocol::skill_detail_path(w, id), None, ChatXReq::SkillDetail(w, id))
+    }
+    x.skill_failed = !x.skill_reading
+  }
+  self.bump_chatx()
+}
+
+// A file of the skill open shown: read once (one request a path), kept while the page is (SKILL_FILES_KEPT,
+// SKILL_FILE_CHARS_KEPT); one that failed is read again when shown again.
+fn Core::open_skill_file(self : Core, path : String) -> Unit {
+  let x = self.chatx
+  if x.skill_open == "" || path == "" {
+    return
+  }
+  x.skill_path = path
+  if path == SKILL_ENTRY {
+    return self.bump_chatx()
+  }
+  let mut kept : Option[(String, SkillFileRead)] = None
+  let rest : Array[(String, SkillFileRead)] = []
+  for e in x.skill_files {
+    if e.0 == path {
+      kept = Some(e)
+    } else {
+      rest.push(e)
+    }
+  }
+  let entry = match kept {
+    Some((_, SkillFileRead::SkillFileFailed)) | None => {
+      let w = if x.skills_ws != "" { x.skills_ws } else { self.current_workspace.unwrap_or("") }
+      let asked = w != "" && self.chatx_json("GET", comma_protocol::skill_file_path(w, x.skill_open, path), None, ChatXReq::SkillFile(w, x.skill_open, path))
+      (path, if asked { SkillFileRead::SkillFileReading } else { SkillFileRead::SkillFileFailed })
+    }
+    Some(e) => e
+  }
+  x.skill_files.clear()
+  for e in rest {
+    x.skill_files.push(e)
+  }
+  x.skill_files.push(entry)
+  self.trim_skill_files()
+  self.bump_chatx()
+}
+
+// (the least recently shown files go first while more are kept than the bounds allow; the one shown stays)
+fn Core::trim_skill_files(self : Core) -> Unit {
+  let x = self.chatx
+  let mut chars = 0
+  for e in x.skill_files {
+    chars += skill_read_chars(e.1)
+  }
+  let n = x.skill_files.length()
+  let mut drop = 0
+  while n - drop > 1 && (n - drop > SKILL_FILES_KEPT || chars > SKILL_FILE_CHARS_KEPT) {
+    chars -= skill_read_chars(x.skill_files[drop].1)
+    drop += 1
+  }
+  if drop > 0 {
+    let keep : Array[(String, SkillFileRead)] = []
+    for i in drop..<n {
+      keep.push(x.skill_files[i])
+    }
+    x.skill_files.clear()
+    for e in keep {
+      x.skill_files.push(e)
+    }
+  }
+  x.skill_files_chars = chars
 }
 
 ///|
@@ -971,6 +1314,8 @@ fn Core::on_chatx_cmd(self : Core, cmd : ChatMoreCmd) -> Unit {
     }
     ChatMoreCmd::OpenSkills(ws) => self.open_skills(ws, false)
     ChatMoreCmd::RefreshSkills => self.open_skills(x.skills_ws, true)
+    ChatMoreCmd::OpenSkill(id) => self.open_skill(id)
+    ChatMoreCmd::OpenSkillFile(path) => self.open_skill_file(path)
     ChatMoreCmd::MentionTasks(group) => self.ask_mention_tasks(group)
     ChatMoreCmd::ForwardTargets(source) => self.ask_forward_targets(source)
     ChatMoreCmd::Forward(group, task, sg, sc, sm, key, attachments) => {
@@ -1028,7 +1373,7 @@ fn Core::on_chatx_cmd(self : Core, cmd : ChatMoreCmd) -> Unit {
       let k = "answer:" + id
       match comma_protocol::collaboration_answer_path(id, answer) {
         Some(p) =>
-          if self.chatx_json("POST", p, Some(comma_protocol::jobj([])), ChatXReq::Answer(k)) {
+          if self.chatx_json("POST", p, Some(comma_protocol::jobj([])), ChatXReq::Answer(k, id, answer)) {
             x.changes.set(k, SendState::Sending)
           }
         None => x.changes.set(k, SendState::SendFailed("invalid"))
@@ -1070,16 +1415,41 @@ fn Core::on_chatx_cmd(self : Core, cmd : ChatMoreCmd) -> Unit {
     ChatMoreCmd::LoadSessionHistory(group, conv, participant, before) => {
       x.history_gen = x.history_gen + 1
       let g = x.history_gen
+      let same_target = match x.history {
+        Some(h) if h.group == group && h.conversation == conv && h.participant == participant => true
+        _ => false
+      }
+      if !same_target {
+        x.history_stream_gen = x.history_stream_gen + 1
+        self.close_history_stream()
+        x.history_retry = 0
+        x.history_checkpoint = None
+        x.history_ledger_head = None
+        x.history_pending_recent = []
+      }
       let cur_records = match (before, x.history) {
-        (Some(_), Some(h)) if h.conversation == conv && h.participant == participant => h.records.copy()
+        (Some(_), Some(h)) if same_target => h.records.copy()
+        (None, Some(h)) if same_target => h.records.copy()
         _ => []
       }
+      let cur_live = match x.history {
+        Some(h) if same_target => h.live_records.copy()
+        _ => []
+      }
+      let cur_offset = match x.history {
+        Some(h) if same_target => h.clock_offset_ms
+        _ => 0L
+      }
+      let cur_stream = match x.history {
+        Some(h) if same_target => h.stream_status
+        _ => "closed"
+      }
       let cur_more = match (before, x.history) {
-        (Some(_), Some(h)) if h.conversation == conv && h.participant == participant => h.has_more
+        (Some(_), Some(h)) if same_target => h.has_more
         _ => false
       }
       let cur_next = match (before, x.history) {
-        (Some(_), Some(h)) if h.conversation == conv && h.participant == participant => h.next_before
+        (Some(_), Some(h)) if same_target => h.next_before
         _ => None
       }
       let path = comma_protocol::session_history_path(group, conv, participant, before, 50)
@@ -1089,17 +1459,26 @@ fn Core::on_chatx_cmd(self : Core, cmd : ChatMoreCmd) -> Unit {
           conversation: conv,
           participant,
           records: cur_records,
+          live_records: cur_live,
+          clock_offset_ms: cur_offset,
+          stream_status: cur_stream,
           loading: true,
           has_more: cur_more,
           next_before: cur_next,
           error: "",
         })
+        if x.history_stream_id.is_none() && x.history_timer.is_none() {
+          self.open_history_stream()
+        }
       } else {
         x.history = Some(SessionHistoryCoreView::{
           group,
           conversation: conv,
           participant,
           records: cur_records,
+          live_records: cur_live,
+          clock_offset_ms: cur_offset,
+          stream_status: cur_stream,
           loading: false,
           has_more: cur_more,
           next_before: cur_next,
@@ -1109,9 +1488,7 @@ fn Core::on_chatx_cmd(self : Core, cmd : ChatMoreCmd) -> Unit {
       self.bump_chatx()
     }
     ChatMoreCmd::ClearSessionHistory => {
-      x.history_gen = x.history_gen + 1
-      x.history = None
-      self.bump_chatx()
+      self.clear_session_history()
     }
     ChatMoreCmd::LoadPublicShare(token) => {
       let t = token.trim(" ").to_string()
@@ -1138,10 +1515,19 @@ fn Core::on_chatx_cmd(self : Core, cmd : ChatMoreCmd) -> Unit {
 
 fn Core::on_chatx_http(self : Core, gen : Int, epoch : Int, req : ChatXReq, r : HttpResult, timed_out : Bool) -> Unit {
   if gen != self.lease_gen() || epoch != self.chatx.epoch {
+    // (a web picture's turn ends whatever became of what asked it)
+    match req {
+      ChatXReq::Web(_, _, _) if epoch == self.chatx.epoch => {
+        self.web_done()
+        self.bump_chatx()
+      }
+      _ => ()
+    }
     return
   }
   match req {
     ChatXReq::Media(_, _) | ChatXReq::Span(_, _, _) => self.on_chatx_raw(req, r, timed_out)
+    ChatXReq::Web(key, url, hops) => self.on_web_image(key, url, hops, r, timed_out)
     _ =>
       self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_chatx_answer(req, Ok(v)) }, fn(e : comma_protocol::ApiError) {
         self.on_chatx_answer(req, Err((e.code, e.status.unwrap_or(0))))
@@ -1279,6 +1665,43 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
         Err(_) => x.skills_error = true
       }
     }
+    ChatXReq::SkillDetail(_, skill) => {
+      if skill != x.skill_open || !x.skill_reading {
+        return
+      }
+      x.skill_reading = false
+      match r {
+        Ok(v) =>
+          match comma_protocol::decode_skill_detail(v, "$") {
+            Ok(d) => x.skill_detail = Some(d)
+            Err(_) => x.skill_failed = true
+          }
+        Err(_) => x.skill_failed = true
+      }
+    }
+    ChatXReq::SkillFile(_, skill, path) => {
+      if skill != x.skill_open {
+        return
+      }
+      let mut waited = false
+      for i, e in x.skill_files {
+        if e.0 == path && e.1 == SkillFileRead::SkillFileReading {
+          waited = true
+          x.skill_files[i] = (path, match r {
+            Ok(v) =>
+              match comma_protocol::decode_skill_file(v, "$") {
+                Ok(t) => SkillFileRead::SkillFileReady(t)
+                Err(_) => SkillFileRead::SkillFileFailed
+              }
+            Err(_) => SkillFileRead::SkillFileFailed
+          })
+        }
+      }
+      if !waited {
+        return
+      }
+      self.trim_skill_files()
+    }
     ChatXReq::Mentions(group) => {
       drop_from(x.mentions_reading, group)
       let tasks = match r {
@@ -1371,8 +1794,65 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
         }
       }
     }
-    ChatXReq::Resend(k) | ChatXReq::Answer(k) =>
+    ChatXReq::Resend(k) =>
       x.changes.set(k, match r { Ok(_) => SendState::Sent; Err(_) => SendState::SendFailed(failed()) })
+    ChatXReq::Answer(k, cid, answer) => {
+      x.changes.set(k, match r { Ok(_) => SendState::Sent; Err(_) => SendState::SendFailed(failed()) })
+      if r is Ok(_) {
+        if answer == "accept" {
+          // Ensure `work.joined` reflects the newly accepted collaboration BEFORE the UI opens the Task,
+          // so the very first history GET hits the member route instead of a stale host group route.
+          self.work_follow()
+          let mut found : Option[comma_protocol::Membership] = None
+          match self.extra.collabs {
+            Some(cs) => {
+              for c in cs {
+                if c.id == cid {
+                  found = Some(comma_protocol::Membership::{
+                    id: c.id,
+                    status: "active",
+                    title: c.title,
+                    task: c.task_id,
+                    group: c.group_id,
+                    workspace: c.workspace_id,
+                    host: None,
+                    members: [],
+                  })
+                  break
+                }
+              }
+            }
+            None => ()
+          }
+          match found {
+            Some(m) => {
+              let next : Array[comma_protocol::Membership] = []
+              match self.work.joined {
+                Some(ms) => {
+                  for cur in ms {
+                    if cur.id != m.id {
+                      next.push(cur)
+                    }
+                  }
+                }
+                None => ()
+              }
+              next.push(m)
+              self.work.joined = Some(next)
+            }
+            None => self.work.joined = None
+          }
+          self.read_memberships(force=true)
+        }
+        match self.extra_ws() {
+          Some((ws, _)) => {
+            self.extra_read("collabs", comma_protocol::collaborations_of_path(ws), ExtraReq::Collabs(ws))
+            self.bump_extra()
+          }
+          None => ()
+        }
+      }
+    }
     ChatXReq::ImClaimRedeem(token, fallback_provider, ws, replace_existing, attempt) => {
       if x.im_claim_token != token {
         return
@@ -1423,9 +1903,10 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
       if hgen != x.history_gen {
         return
       }
-      let existing = match x.history {
-        Some(h) if h.conversation == conv && h.participant == participant => h.records
-        _ => []
+      let (existing, cur_live, cur_offset, cur_stream, cur_more, cur_next) = match x.history {
+        Some(h) if h.group == group && h.conversation == conv && h.participant == participant =>
+          (h.records, h.live_records, h.clock_offset_ms, h.stream_status, h.has_more, h.next_before)
+        _ => return
       }
       match r {
         Ok(v) =>
@@ -1433,29 +1914,27 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
             Ok(page) => {
               let cursor_stuck = page.has_more && (page.next_before.unwrap_or("") == "" || page.next_before == before || page.records.length() == 0)
               if page.conversation_id != conv || page.participant_id != participant || cursor_stuck {
-                x.history = Some(SessionHistoryCoreView::{ group, conversation: conv, participant, records: existing, loading: false, has_more: false, next_before: None, error: "unavailable" })
+                let keep_more = if before.is_some() { cur_more } else { false }
+                let keep_next = if before.is_some() { cur_next } else { None }
+                x.history = Some(SessionHistoryCoreView::{ group, conversation: conv, participant, records: existing, live_records: cur_live, clock_offset_ms: cur_offset, stream_status: cur_stream, loading: false, has_more: keep_more, next_before: keep_next, error: "unavailable" })
               } else {
-                // Merge records (older page prepended before existing, deduplicated by id).
-                let merged : Array[comma_protocol::HistoryRecord] = []
-                let seen : Array[String] = []
-                if before.is_some() {
-                  for rec in page.records {
-                    if !seen.contains(rec.id) {
-                      seen.push(rec.id)
-                      merged.push(rec)
-                    }
+                let mut merged = merge_history_records(existing, page.records)
+                if before.is_none() {
+                  let head = if page.records.length() > 0 { page.records[page.records.length() - 1].id } else { "0" }
+                  if x.history_ledger_head.is_none() {
+                    x.history_ledger_head = Some(head)
                   }
-                  for rec in existing {
-                    if !seen.contains(rec.id) {
-                      seen.push(rec.id)
-                      merged.push(rec)
+                  if x.history_pending_recent.length() > 0 {
+                    let newer : Array[comma_protocol::HistoryRecord] = []
+                    let cmp_head = x.history_ledger_head.unwrap_or(head)
+                    for rec in x.history_pending_recent {
+                      if compare_history_ids(rec.id, cmp_head) > 0 {
+                        newer.push(rec)
+                      }
                     }
-                  }
-                } else {
-                  for rec in page.records {
-                    if !seen.contains(rec.id) {
-                      seen.push(rec.id)
-                      merged.push(rec)
+                    x.history_pending_recent = []
+                    if newer.length() > 0 {
+                      merged = merge_history_records(merged, newer)
                     }
                   }
                 }
@@ -1464,6 +1943,9 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
                   conversation: conv,
                   participant,
                   records: merged,
+                  live_records: cur_live,
+                  clock_offset_ms: cur_offset,
+                  stream_status: cur_stream,
                   loading: false,
                   has_more: page.has_more,
                   next_before: page.next_before,
@@ -1471,15 +1953,21 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
                 })
               }
             }
-            Err(_) => x.history = Some(SessionHistoryCoreView::{ group, conversation: conv, participant, records: existing, loading: false, has_more: false, next_before: None, error: "unavailable" })
+            Err(_) => {
+              let keep_more = if before.is_some() { cur_more } else { false }
+              let keep_next = if before.is_some() { cur_next } else { None }
+              x.history = Some(SessionHistoryCoreView::{ group, conversation: conv, participant, records: existing, live_records: cur_live, clock_offset_ms: cur_offset, stream_status: cur_stream, loading: false, has_more: keep_more, next_before: keep_next, error: "unavailable" })
+            }
           }
         Err((_, status)) => {
           let err = if status == 403 { "forbidden" } else { "unavailable" }
-          x.history = Some(SessionHistoryCoreView::{ group, conversation: conv, participant, records: existing, loading: false, has_more: false, next_before: None, error: err })
+          let keep_more = if before.is_some() { cur_more } else { false }
+          let keep_next = if before.is_some() { cur_next } else { None }
+          x.history = Some(SessionHistoryCoreView::{ group, conversation: conv, participant, records: existing, live_records: cur_live, clock_offset_ms: cur_offset, stream_status: cur_stream, loading: false, has_more: keep_more, next_before: keep_next, error: err })
         }
       }
     }
-    ChatXReq::Media(_, _) | ChatXReq::Span(_, _, _) => ()
+    ChatXReq::Media(_, _) | ChatXReq::Span(_, _, _) | ChatXReq::Web(_, _, _) => ()
   }
 }
 
@@ -1523,6 +2011,27 @@ fn Core::on_im_claim_retry(self : Core, gen : Int, attempt : Int) -> Unit {
 fn Core::on_public_http(self : Core, gen : Int, req : PublicReq, r : HttpResult, _timed_out : Bool) -> Unit {
   let x = self.chatx
   match req {
+    PublicReq::PublicAttachment(key) => {
+      if !x.loading.contains(key) {
+        return
+      }
+      drop_from(x.loading, key)
+      let result = match r {
+        HttpResult::Failed(msg) => Err(if _timed_out { "timeout" } else { comma_protocol::api_network_error(msg).code })
+        HttpResult::Answered(status, headers, body) =>
+          if status >= 200 && status < 300 {
+            comma_protocol::whole_of(status, headers, body)
+          } else {
+            Err(comma_protocol::api_refusal("GET", "", status, comma_protocol::parse_body(body)).code)
+          }
+      }
+      // (a share let go since: its bytes are not kept for the next one)
+      match result {
+        Ok(span) => if gen == x.public_share_gen { self.cache_put(key, span) }
+        Err(e) => x.failed.set(key, e)
+      }
+      self.bump_chatx()
+    }
     PublicReq::ImClaimPreview(token) => {
       if gen != x.im_claim_gen || x.im_claim_token != token {
         return

@@ -36,12 +36,24 @@ defmodule BridgeForTeamsWeb.DashboardAPIDataPolicyTest do
       do:
         called(
           {:departments, group_id, connect_id},
-          {:ok,
-           %{
-             "departments" => Process.get(:departments, []),
-             "complete" => true
-           }}
+          case Process.get(:departments_reply) do
+            nil ->
+              {:ok,
+               %{
+                 "departments" => Process.get(:departments, []),
+                 "complete" => true
+               }}
+
+            reply ->
+              reply
+          end
         )
+
+    def data_policy_pending_requests(_tenant, group_id),
+      do: called({:pending_requests, group_id}, Process.get(:pending, {:ok, []}))
+
+    def data_policy_recent_blocks(_tenant, group_id),
+      do: called({:recent_blocks, group_id}, Process.get(:blocks, {:ok, []}))
 
     # Same argument order as the behaviour and `BridgeForTeams.Salix.Erpc`.
     def update_group(group_id, tenant_id, attrs) when is_binary(tenant_id) and is_map(attrs),
@@ -282,11 +294,12 @@ defmodule BridgeForTeamsWeb.DashboardAPIDataPolicyTest do
                )
              )
 
-      # A person of another connect, invalid deny_external, or no switch, is refused.
+      # A person of another connect, invalid deny_external, invalid switch, or empty patch, is refused.
       for invalid <- [
             %{"restricted" => true, "members" => [%{"connect_id" => "elsewhere", "id" => "ou"}]},
             %{"restricted" => false, "members" => [], "deny_external" => "yes"},
-            %{"members" => []}
+            %{"restricted" => "yes"},
+            %{}
           ] do
         assert conn
                |> patch(policy_path(org, project), %{"inbound_whitelist" => invalid})
@@ -480,6 +493,301 @@ defmodule BridgeForTeamsWeb.DashboardAPIDataPolicyTest do
       user_conn |> get(policy_path(org, project)) |> json_response(200)
       user_conn |> patch(policy_path(org, project), @restrict) |> json_response(200)
       assert_received {:update_group, _, @restrict}
+    end
+  end
+
+  describe "recent inbound blocks" do
+    test "an org owner or admin reads their metadata; a lead who is a plain member does not",
+         %{conn: conn, org: org, user: owner, project: project} do
+      block = %{
+        "at" => 1_795_000_000_000,
+        "first_at" => 1_794_990_000_000,
+        "count" => 3,
+        "provider" => "feishu",
+        "connect_id" => "cnx1",
+        "open_id" => "ou_outsider",
+        "external" => true,
+        "chat_type" => "p2p",
+        "chat_id" => "oc_p2p",
+        "reason" => "external_sender",
+        "decision" => "deny",
+        # Nothing else a record could hold reaches the page.
+        "text" => "a secret question"
+      }
+
+      Process.put(:blocks, {:ok, [block]})
+      path = policy_path(org, project) <> "/recent-blocks"
+
+      assert %{"blocks" => [shown]} = conn |> get(path) |> json_response(200) |> data()
+
+      assert shown ==
+               block
+               |> Map.drop(["text", "open_id", "chat_id"])
+               |> Map.put("id", "ou_outsider")
+
+      assert_received {:recent_blocks, group_id}
+      assert group_id == project.salix_group_id
+
+      [admin, lead] = for _ <- 1..2, do: user_fixture()
+      {:ok, _} = Memberships.put_org_member(org.id, admin.id, "admin")
+      {:ok, _} = Memberships.put_org_member(org.id, lead.id, "member")
+      {:ok, _} = Memberships.put_project_member(project.id, lead.id, "admin")
+
+      assert %{"blocks" => [_]} =
+               build_conn() |> log_in_user(admin) |> get(path) |> json_response(200) |> data()
+
+      assert_received {:recent_blocks, _group}
+
+      # Under strict governance the lead reaches the Data policy, but not this.
+      {:ok, _} = BridgeForTeams.SwarmGovernance.set(org, true, actor_user_id: owner.id)
+      lead_conn = log_in_user(build_conn(), lead)
+      lead_conn |> get(policy_path(org, project)) |> json_response(200)
+
+      assert %{"error" => %{"code" => "project_not_found"}} =
+               lead_conn |> get(path) |> json_response(404)
+
+      refute_received {:recent_blocks, _group}
+    end
+  end
+
+  describe "pending whitelist requests" do
+    test "an org owner reads them with their grade; a lead who is a plain member does not",
+         %{conn: conn, org: org, user: owner, project: project} do
+      request = %{
+        "connect_id" => "cnx1",
+        "id" => "ou_newcomer",
+        "via" => "p2p",
+        "level" => "attention",
+        "reason" => "other_department",
+        "department" => "Field Sales",
+        "created_at" => 1_795_000_000_000,
+        "recipients" => ["ou_lead"]
+      }
+
+      Process.put(:pending, {:ok, [request]})
+      path = policy_path(org, project) <> "/pending-requests"
+
+      assert %{"requests" => [shown]} = conn |> get(path) |> json_response(200) |> data()
+      assert shown == Map.delete(request, "recipients")
+      assert_received {:pending_requests, group_id}
+      assert group_id == project.salix_group_id
+
+      lead = user_fixture()
+      {:ok, _} = Memberships.put_org_member(org.id, lead.id, "member")
+      {:ok, _} = Memberships.put_project_member(project.id, lead.id, "admin")
+      {:ok, _} = BridgeForTeams.SwarmGovernance.set(org, true, actor_user_id: owner.id)
+
+      assert build_conn() |> log_in_user(lead) |> get(path) |> json_response(404)
+      refute_received {:pending_requests, _group}
+    end
+  end
+
+  describe "inbound access audit" do
+    test "each whitelist change is one audit row, and widening emails the org owners once a day",
+         %{conn: conn, org: org, user: owner, project: project} do
+      admin = user_fixture()
+      {:ok, _} = Memberships.put_org_member(org.id, admin.id, "admin")
+
+      rule = %{"connect_id" => "cnx1", "department_id" => "od_eng", "include_children" => true}
+
+      Process.put(
+        :overview,
+        {:ok,
+         Client.overview(project.salix_group_id, %{
+           "inbound_whitelist" => %{
+             "restricted" => true,
+             "members" => ["provider_user|cnx1|ou_kept"],
+             "deny_external" => true,
+             "departments" => []
+           },
+           "connects" => [%{"connect_id" => "cnx1", "provider" => "feishu"}]
+         })}
+      )
+
+      {:ok, _unrelated} =
+        BridgeForTeams.Observability.record_audit(%{
+          org_id: org.id,
+          action: "org.renamed",
+          resource_type: "organization",
+          resource_id: org.id,
+          metadata: %{},
+          redacted_diff: %{}
+        })
+
+      widen = %{
+        "inbound_whitelist" => %{
+          "restricted" => false,
+          "deny_external" => false,
+          "members" => [
+            %{"connect_id" => "cnx1", "id" => "ou_kept"},
+            %{"connect_id" => "cnx1", "id" => "ou_new"}
+          ],
+          "departments" => [rule]
+        }
+      }
+
+      conn |> patch(policy_path(org, project), widen) |> json_response(200)
+
+      rows =
+        BridgeForTeams.Observability.list_audit_logs(org.id, action_prefix: "inbound_whitelist")
+
+      assert rows |> Enum.map(& &1.action) |> Enum.sort() == [
+               "inbound_whitelist.deny_external_disabled",
+               "inbound_whitelist.department_added",
+               "inbound_whitelist.disabled",
+               "inbound_whitelist.member_added"
+             ]
+
+      for row <- rows do
+        assert row.resource_type == "project" and row.resource_id == project.id
+        assert row.actor_user_id == owner.id
+        # Counts and department ids only: no open_id is kept.
+        refute inspect({row.metadata, row.redacted_diff}) =~ "ou_"
+      end
+
+      # The audit list filters by the action prefix.
+      assert %{"entries" => entries} =
+               conn
+               |> get(~p"/dashboard/api/v1/orgs/#{org.slug}/audit?action=inbound_whitelist")
+               |> json_response(200)
+               |> data()
+
+      assert length(entries) == 4
+      assert Enum.all?(entries, &String.starts_with?(&1["action"], "inbound_whitelist."))
+
+      # A narrowing change is audited too, with no email; a second widening
+      # on the same day adds no second email.
+      Process.put(
+        :overview,
+        {:ok,
+         Client.overview(project.salix_group_id, %{
+           "inbound_whitelist" => %{
+             "restricted" => false,
+             "members" => ["provider_user|cnx1|ou_kept", "provider_user|cnx1|ou_new"],
+             "departments" => [rule]
+           },
+           "connects" => [%{"connect_id" => "cnx1", "provider" => "feishu"}]
+         })}
+      )
+
+      conn
+      |> patch(policy_path(org, project), %{
+        "inbound_whitelist" => %{
+          "restricted" => true,
+          "members" => [%{"connect_id" => "cnx1", "id" => "ou_kept"}]
+        }
+      })
+      |> json_response(200)
+
+      actions =
+        org.id
+        |> BridgeForTeams.Observability.list_audit_logs(action_prefix: "inbound_whitelist")
+        |> Enum.map(& &1.action)
+
+      assert "inbound_whitelist.enabled" in actions
+      assert "inbound_whitelist.member_removed" in actions
+
+      # A lead's card decision is audited and widens access too.
+      :ok =
+        BridgeForTeams.InboundAccessAudit.card_decision(project.salix_group_id, %{
+          "decision" => "approved",
+          "provider" => "lark",
+          "connect_id" => "cnx1",
+          "via" => "p2p"
+        })
+
+      assert [%{actor_type: "system", metadata: %{"via" => "p2p"}}] =
+               BridgeForTeams.Observability.list_audit_logs(org.id,
+                 action: "inbound_whitelist.request_approved"
+               )
+
+      import Ecto.Query, only: [from: 2]
+
+      notices =
+        BridgeForTeams.Repo.all(
+          from(n in BridgeForTeams.Schema.OwnerNotification,
+            where: n.project_id == ^project.id and n.kind == "inbound_access_widened"
+          )
+        )
+
+      assert [%{facts: %{"action" => _}}] = notices
+
+      # Only the owners are told, not the admin who may have made the change.
+      assert BridgeForTeams.OwnerNotifications.owner_emails(project, "inbound_access_widened") ==
+               [owner.email]
+
+      {subject, body} =
+        BridgeForTeams.OwnerNotifications.render(hd(notices), project, org, nil)
+
+      assert subject =~ project.name
+      refute body =~ "ou_"
+    end
+
+    test "supports partial inbound_whitelist PATCHes, records inbound_whitelist audit rows, and maps department missing_scope/read errors",
+         %{conn: conn, org: org, project: project} do
+      group_id = project.salix_group_id
+
+      Process.put(
+        :overview,
+        {:ok,
+         Client.overview(group_id, %{
+           "inbound_whitelist" => %{
+             "restricted" => true,
+             "deny_external" => false,
+             "members" => ["provider_user|cnx1|ou_keep"],
+             "departments" => []
+           },
+           "department_principals" => ["provider_user|cnx1|ou_d1"]
+         })}
+      )
+
+      # Partial PATCH toggling deny_external preserves existing restricted + members.
+      assert conn
+             |> patch(policy_path(org, project), %{
+               "inbound_whitelist" => %{"deny_external" => true}
+             })
+             |> json_response(200)
+
+      assert_received {:update_group, ^group_id,
+                       %{
+                         "inbound_whitelist" => %{
+                           "restricted" => true,
+                           "deny_external" => true,
+                           "members" => ["provider_user|cnx1|ou_keep"]
+                         }
+                       }}
+
+      audit_actions =
+        BridgeForTeams.Observability.list_audit_logs(org.id,
+          action_prefix: "inbound_whitelist"
+        )
+        |> Enum.map(& &1.action)
+
+      assert "inbound_whitelist.deny_external_enabled" in audit_actions
+
+      # Missing scope error on GET .../departments returns 422 missing_scope (not 500 write_failed).
+      Process.put(
+        :departments_reply,
+        {:error, {:missing_scope, "contact:department.base:readonly"}}
+      )
+
+      assert %{
+               "error" => %{
+                 "code" => "missing_scope",
+                 "details" => %{"scope" => "contact:department.base:readonly"}
+               }
+             } =
+               conn
+               |> get(connect_path(org, project, "/departments"))
+               |> json_response(422)
+
+      # Generic directory error returns 503 directory_unavailable (not 500 write_failed).
+      Process.put(:departments_reply, {:error, :directory_read_failed})
+
+      assert %{"error" => %{"code" => "directory_unavailable"}} =
+               conn
+               |> get(connect_path(org, project, "/departments"))
+               |> json_response(503)
     end
   end
 

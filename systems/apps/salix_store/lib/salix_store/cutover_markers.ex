@@ -53,4 +53,51 @@ defmodule SalixStore.CutoverMarkers do
       end
     end
   end
+
+  @forwarded_blob_isolation_marker "forwarded_blob_isolation_v1"
+
+  @doc "Marker name gating personal tenant erasure until cross-tenant blobs are isolated."
+  @spec forwarded_blob_isolation_marker() :: String.t()
+  def forwarded_blob_isolation_marker, do: @forwarded_blob_isolation_marker
+
+  @doc "Returns the stored evidence map for marker `name`, or `nil` when absent."
+  @spec get(String.t()) :: map() | nil
+  def get(name) when is_binary(name) and name != "" do
+    case Repo.query!("SELECT evidence FROM salix_cutover_markers WHERE name = $1", [name]) do
+      %{rows: [[evidence]]} when is_map(evidence) -> evidence
+      _ -> nil
+    end
+  end
+
+  @doc """
+  True only when marker `name` reached `phase == "complete"` with zero failures
+  (`(evidence["failed"] || 0) == 0`).
+  """
+  @spec completed_cleanly?(String.t()) :: boolean()
+  def completed_cleanly?(name) when is_binary(name) and name != "" do
+    case get(name) do
+      %{"phase" => "complete"} = evidence -> (evidence["failed"] || 0) == 0
+      _ -> false
+    end
+  end
+
+  @doc """
+  Upserts a marker's evidence map (for explicit single-shot or re-runnable
+  ops backfills such as `ForwardedBlobBackfill`).
+  """
+  @spec record(String.t(), map()) :: :ok
+  def record(name, evidence) when is_binary(name) and name != "" and is_map(evidence) do
+    Repo.query!(
+      """
+      INSERT INTO salix_cutover_markers (name, completed_at, evidence)
+      VALUES ($1, now(), $2)
+      ON CONFLICT (name) DO UPDATE
+      SET completed_at = now(),
+          evidence = EXCLUDED.evidence
+      """,
+      [name, evidence]
+    )
+
+    :ok
+  end
 end

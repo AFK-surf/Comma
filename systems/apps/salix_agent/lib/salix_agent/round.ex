@@ -1192,15 +1192,41 @@ defmodule SalixAgent.Round do
       meter_ctx: meter_ctx,
       activation_delta: pending[:activation_delta],
       source_message_ids: pending[:source_message_ids] || [],
-      guard_tool_config:
-        pending
-        |> Map.take(@guard_config_keys)
-        |> Map.put(:role, pending[:role] || "worker")
-        |> Map.put(:tool_disclosure, pending[:tool_disclosure] || %{}),
+      guard_tool_config: pending_guard_config(pending),
       response: response,
       duration_ms: duration_ms,
       meter_meta: meter_meta
     })
+  end
+
+  defp pending_guard_config(pending) do
+    pending
+    |> Map.take(@guard_config_keys)
+    |> Map.put(:role, pending[:role] || "worker")
+    |> Map.put(:tool_disclosure, pending[:tool_disclosure] || %{})
+  end
+
+  @doc false
+  # A model call that ended without a response (its job died, or the request
+  # time limit killed it) reaches no round, so no round reports it. When it
+  # was the final failure of its input, a Worker's Task gets its report here,
+  # as after a final model failure. `context` holds the revision that
+  # recorded the lost call.
+  def report_lost_call(context, pending, detail) do
+    session = loop_state(context)
+
+    if InternalSession.query(session, :runtime_failure_reason) == "model" do
+      SalixAgent.WorkerTaskFailureReport.maybe_send(
+        session,
+        pending_guard_config(pending),
+        context,
+        pending[:source_message_ids] || [],
+        :model,
+        detail
+      )
+    else
+      :skipped
+    end
   end
 
   @doc false

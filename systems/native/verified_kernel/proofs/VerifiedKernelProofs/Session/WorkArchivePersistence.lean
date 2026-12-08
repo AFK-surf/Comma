@@ -15,11 +15,11 @@ theorem parse_valid_entry {value : Term} (valid : validSegment value = true) : L
   · cases valid
 
 def catalogFold (acc : List Term) (value : Term) : KernelM (List Term) :=
-  pure (if Lifecycle.parseEntry value then acc ++ [value] else acc)
+  pure (if Lifecycle.parseEntry value then value :: acc else acc)
 
 theorem catalog_fold_exact {records initial result : List Term} {j r : List Term}
     (valid : ∀ value ∈ records, validSegment value = true)
-    (h : records.foldlM catalogFold initial j = .ok (result, r)) : result = initial ++ records := by
+    (h : records.foldlM catalogFold initial j = .ok (result, r)) : result = records.reverse ++ initial := by
   induction records generalizing initial j with
   | nil => simpa using pure_ok h
   | cons value rest ih =>
@@ -29,7 +29,7 @@ theorem catalog_fold_exact {records initial result : List Term} {j r : List Term
     simp only [catalogFold, parsed, ↓reduceIte] at step
     have nextEq := pure_ok step
     subst next
-    simpa [List.append_assoc] using ih (fun value member => valid value (List.mem_cons_of_mem _ member)) h
+    simpa [List.reverse_cons, List.append_assoc] using ih (fun value member => valid value (List.mem_cons_of_mem _ member)) h
 
 theorem segmentCatalog_preserves {records : List Term} {result : Term} {j r : List Term}
     (valid : ∀ value ∈ records, validSegment value = true)
@@ -38,8 +38,8 @@ theorem segmentCatalog_preserves {records : List Term} {result : Term} {j r : Li
   obtain ⟨kept, _, folded, h⟩ := bind_ok h
   obtain ⟨items, folding, enumerated⟩ := enumFold_ok folded
   rw [enumerated _ rfl] at folding
-  have same : kept = records := by simpa using catalog_fold_exact valid folding
-  rw [pure_ok h, same]
+  have same : kept = records.reverse := by simpa using catalog_fold_exact valid folding
+  rw [pure_ok h, same, List.reverse_reverse]
 
 theorem normalize_archive_fields {s t : Term} {catalog : List Term} {base : Int} {j r : List Term}
     (read : s.get (a "segment_catalog") = list catalog)

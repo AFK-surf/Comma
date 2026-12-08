@@ -1,0 +1,140 @@
+// The floating Comma Router (packages/app router-floating/RouterChatFloatingContext.tsx, FloatingRouterChat.tsx,
+// home/floatingLayoutPreference.ts): Router Chat in a window of its own over every page's bottom-right corner, its
+// 44px launcher beside it. Whether it is open is kept in memory only (a cold start opens collapsed, so Home and the
+// Router chat are never both made at launch); whether it is expanded is this device's preference. With the floating
+// layout turned off (`floating_layout_pref`), Router Chat lives in Home as before and nothing floats.
+
+import "json"
+import "signals"
+
+///|
+/// The preference that turns the floating layout off on this device (`comma.layout.floating-router.v1`: on unless
+/// `"false"` or legacy `"0"`).
+pub let floating_layout_pref : String = "floatingLayout"
+
+///|
+/// Legacy web/Electron preference key for the floating layout flag (`"0"` disables).
+pub let floating_layout_legacy_pref : String = "comma.layout.floating-router.v1"
+
+///|
+/// The preference that keeps the floating Router expanded (RouterChatFloatingContext.tsx `isExpanded`, kept).
+pub let router_expanded_pref : String = "routerFloatingExpanded"
+
+///|
+/// Legacy React preference key (`comma.router.floating.v1`: JSON `{"expanded":true}`; `open` is ignored).
+pub let router_floating_legacy_pref : String = "comma.router.floating.v1"
+
+///|
+/// router-floating.css: the launcher's side (`--router-fab-size`), the windows' sizes (compact and expanded) and
+/// their inset from the route's corner (`--router-edge-inset`: `spacing-xl`).
+pub let router_fab_size : Double = 44.0
+
+///|
+/// The compact window (`--router-compact-width` × `--router-compact-height`).
+pub let router_compact_size : (Double, Double) = (420.0, 620.0)
+
+///|
+/// The expanded window (`--router-expanded-width` × `--router-expanded-height`).
+pub let router_expanded_size : (Double, Double) = (740.0, 860.0)
+
+///|
+/// Whether the floating layout is on (AppLayout.tsx `floatingRouterEnabled`): Router Chat floats, Home is the
+/// Decision Desk. Off for guest sessions and when disabled by `floatingLayout` or legacy `comma.layout.floating-router.v1="0"`.
+pub fn AppModel::floating_router_on(self : AppModel) -> Bool {
+  if self.login.get() != LoginStage::SignedIn {
+    return false
+  }
+  if self.pref(floating_layout_legacy_pref, "") == "0" {
+    return false
+  }
+  self.pref_on(floating_layout_pref, true)
+}
+
+///|
+/// Whether the floating Router's window is open now.
+pub fn AppModel::router_open(self : AppModel) -> Bool {
+  self.ui.router_open.get() && self.floating_router_on()
+}
+
+///|
+/// Parse legacy `comma.router.floating.v1` JSON (`{"expanded": true}`) via standard `json::parse`: only boolean `true`
+/// for `expanded` counts, `open` is ignored, and any malformed JSON falls back to compact (`false`).
+pub fn legacy_router_expanded(raw : String) -> Bool {
+  if raw == "" {
+    return false
+  }
+  match json::parse(raw) {
+    Ok(json::Json::Object(obj)) =>
+      match obj.get("expanded") {
+        Some(json::Json::Bool(true)) => true
+        _ => false
+      }
+    _ => false
+  }
+}
+
+///|
+/// Whether the floating Router's window is expanded (740 × 860) rather than compact (420 × 620).
+pub fn AppModel::router_expanded(self : AppModel) -> Bool {
+  let own = self.pref(router_expanded_pref, "")
+  if own == "true" {
+    return true
+  }
+  if own == "false" {
+    return false
+  }
+  legacy_router_expanded(self.pref(router_floating_legacy_pref, ""))
+}
+
+///|
+/// Whether Router Chat is in front of the person now, so its unread replies are read (useHomeTabUnreadCount's
+/// `isOpen && !settingsOpen`): the floating window open with Settings closed; with the floating layout off, Home shown.
+pub fn AppModel::router_chat_shown(self : AppModel) -> Bool {
+  if self.floating_router_on() {
+    self.ui.router_open.get() && self.settings.get() == None
+  } else {
+    self.route.get() == Route::Home
+  }
+}
+
+///|
+/// The window's size for `expanded` in a route `room_w` × `room_h` (router-floating.css: `min(<size>, 100% - inset * 2)`).
+pub fn router_window_size(expanded : Bool, room_w : Double, room_h : Double, inset : Double) -> (Double, Double) {
+  let (w, h) = if expanded { router_expanded_size } else { router_compact_size }
+  let fit = fn(want : Double, room : Double) {
+    let most = room - inset * 2.0
+    let c = if want < most { want } else { most }
+    if c < 0.0 { 0.0 } else { c }
+  }
+  (fit(w, room_w), fit(h, room_h))
+}
+
+///|
+/// The launcher's badge (RouterBadgeOverlay: the unread replies, capped at `99+`; "" none).
+pub fn router_badge_text(n : Int64) -> String {
+  if n > 99L {
+    "99+"
+  } else if n > 0L {
+    n.to_string()
+  } else {
+    ""
+  }
+}
+
+// (the window opened or closed: `actions.open` / `actions.close`; none while the floating layout is off)
+fn AppModel::set_router_open(self : AppModel, on : Bool) -> Unit {
+  let now = signals::untracked(fn() { self.ui.router_open.get() })
+  let next = on && signals::untracked(fn() { self.floating_router_on() })
+  if now != next {
+    self.ui.router_open.set(next)
+  }
+  if next {
+    // (re-focus the composer even when already open, and clear the local unread badge synchronously so an offline
+    // close-immediately cycle never resurrects the old count)
+    self.ui.router_focus_req.set(signals::untracked(fn() { self.ui.router_focus_req.get() }) + 1)
+    self.ui.router_interact_rev.set(signals::untracked(fn() { self.ui.router_interact_rev.get() }) + 1)
+    if signals::untracked(fn() { self.settings.get() }) == None && signals::untracked(fn() { self.router_unread.get() }) > 0L {
+      self.router_unread.set(0L)
+    }
+  }
+}

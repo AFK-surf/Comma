@@ -82,8 +82,13 @@ defmodule CommaWeb.PluginConnectionsTest do
       reads = SystemsRuntime.get_env(:comma_web, :plugin_connection_mailbox_reads, [])
       SystemsRuntime.put_env(:comma_web, :plugin_connection_mailbox_reads, reads ++ [id])
 
-      {:ok,
-       %{"status" => 200, "data" => %{"emailAddress" => mailboxes[id] || "member@example.com"}}}
+      case mailboxes[id] do
+        :unauthorized ->
+          {:ok, %{"status" => 401, "data" => %{"error" => "invalid_grant"}}}
+
+        email ->
+          {:ok, %{"status" => 200, "data" => %{"emailAddress" => email || "member@example.com"}}}
+      end
     end
 
     def proxy_execute(_settings, "session-" <> id, _request, _opts) do
@@ -894,11 +899,137 @@ defmodule CommaWeb.PluginConnectionsTest do
 
     assert finished["plugin"]["installed"] == true
     assert finished["authorization"] == nil
+    assert finished["reauthorized"] == true
 
     assert consented_id(workspace["id"], user["id"], "slack") ==
              "ca_new"
 
     assert_received {:deleted_connected_account, "ca_old"}
+  end
+
+  test "reauthorization replaces an expired grant via stored subject and exposes account labels" do
+    {:ok, user} =
+      Comma.Accounts.create_user(%{
+        "email" =>
+          "reauthorize-subject-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
+      })
+
+    workspace = create_composio_workspace!(user, "gmail")
+    group = workspace["default_group_id"]
+
+    expired = %{
+      "id" => "ca_expired",
+      "user_id" => group,
+      "toolkit" => %{"slug" => "gmail"},
+      "status" => "ACTIVE",
+      "created_at" => "2026-09-01T00:00:00Z"
+    }
+
+    SystemsRuntime.put_env(:comma_web, :plugin_connection_accounts, [expired])
+    SystemsRuntime.put_env(:comma_web, :plugin_connection_link_id, "ca_fresh")
+
+    SystemsRuntime.put_env(:comma_web, :plugin_connection_mailboxes, %{
+      "ca_expired" => :unauthorized,
+      "ca_fresh" => "lin@example.com"
+    })
+
+    SystemsRuntime.put_env(:comma_web, :plugin_connection_mailbox_reads, [])
+    assert {:ok, _} = Comma.Plugins.install(user, %{}, workspace["id"], composio_plugin_id())
+
+    assert {:ok, :ok} =
+             Comma.MemberSourceConsents.record(
+               user,
+               %{},
+               workspace["id"],
+               "gmail",
+               "ca_expired",
+               %{"provider_mailbox" => "lin@example.com"}
+             )
+
+    assert {:ok, started} =
+             PluginConnections.reauthorize(user, %{}, workspace["id"], composio_plugin_id(), %{
+               "connection_id" => "gmail-composio"
+             })
+
+    SystemsRuntime.put_env(:comma_web, :plugin_connection_accounts, [
+      expired,
+      %{
+        "id" => "ca_fresh",
+        "user_id" => group,
+        "toolkit" => %{"slug" => "gmail"},
+        "status" => "ACTIVE",
+        "created_at" => "2026-09-02T00:00:00Z"
+      }
+    ])
+
+    assert {:ok, finished} =
+             PluginConnections.reauthorize(user, %{}, workspace["id"], composio_plugin_id(), %{
+               "verify_only" => true,
+               "authorization_state" => started["authorization"]["state"]
+             })
+
+    assert finished["reauthorized"] == true
+    assert_received {:deleted_connected_account, "ca_expired"}
+
+    # Retrying verify_only with the same completed state (e.g. if the first response
+    # was lost on the wire) still reports reauthorized: true for the initiator.
+    assert {:ok, retried} =
+             PluginConnections.reauthorize(user, %{}, workspace["id"], composio_plugin_id(), %{
+               "verify_only" => true,
+               "authorization_state" => started["authorization"]["state"]
+             })
+
+    assert retried["authorization"] == nil
+    assert retried["reauthorized"] == true
+
+    # Stored subject matched the expired grant without a live identify call against it,
+    # and the new receipt kept the provider subject for future reconnections and display.
+    assert SystemsRuntime.get_env(:comma_web, :plugin_connection_mailbox_reads) == ["ca_fresh"]
+
+    assert Comma.MemberSourceConsents.toolkit_subjects(workspace["id"], user["id"], "gmail") == [
+             {"ca_fresh", %{"provider_mailbox" => "lin@example.com"}}
+           ]
+
+    assert {:ok, %{"sources" => [source]}} =
+             PluginConnections.personal_sources(user, %{}, workspace["id"], composio_plugin_id())
+
+    assert source["state"] == "ready"
+    assert source["selectedAccountId"] == "ca_fresh"
+    assert source["accountLabels"] == ["lin@example.com"]
+
+    # Starting a new reauthorization supersedes the completed receipt so the old state
+    # no longer reports reauthorized, and cancelling the new attempt also omits it.
+    assert {:ok, next} =
+             PluginConnections.reauthorize(user, %{}, workspace["id"], composio_plugin_id(), %{
+               "connection_id" => "gmail-composio"
+             })
+
+    assert {:ok, superseded} =
+             PluginConnections.reauthorize(user, %{}, workspace["id"], composio_plugin_id(), %{
+               "verify_only" => true,
+               "authorization_state" => started["authorization"]["state"]
+             })
+
+    assert superseded["authorization"] == nil
+    refute Map.has_key?(superseded, "reauthorized")
+
+    assert {:ok, :ok} =
+             PluginConnections.cancel_operation(
+               user,
+               %{},
+               workspace["id"],
+               composio_plugin_id(),
+               next["authorization"]["state"]
+             )
+
+    assert {:ok, cancelled} =
+             PluginConnections.reauthorize(user, %{}, workspace["id"], composio_plugin_id(), %{
+               "verify_only" => true,
+               "authorization_state" => next["authorization"]["state"]
+             })
+
+    assert cancelled["authorization"] == nil
+    refute Map.has_key?(cancelled, "reauthorized")
   end
 
   # A product-owned Composio plugin exercises account consent and replacement.

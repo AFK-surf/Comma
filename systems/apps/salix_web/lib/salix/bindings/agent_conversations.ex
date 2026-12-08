@@ -917,7 +917,9 @@ defmodule Salix.Bindings.AgentConversations do
   # A device that reports no `tasks` capability runs the old connector
   # (`salix-connect`), which runs no Task: its user installs the Comma station
   # (`device_needs_station`); an older `tasks` is a station to update
-  # (`station_outdated`). See `SalixStore.StationReadiness`.
+  # (`station_outdated`). A computer below Full Device Access reports no
+  # `tasks` either: its user raises Access (`device_needs_access`). See
+  # `SalixStore.StationReadiness`.
   #
   # The capabilities are those of the device's last connection, which its
   # record keeps while it is offline. A device that cannot take Tasks is
@@ -927,7 +929,7 @@ defmodule Salix.Bindings.AgentConversations do
   defp connected_station(device) do
     capabilities = get_in(device, ["meta", "capabilities"])
 
-    case {SalixStore.StationReadiness.check(capabilities), online(device)} do
+    case {SalixStore.StationReadiness.check_with_access(capabilities), online(device)} do
       {:ready, online} -> online
       {_unknown, {:error, _} = offline} when not is_map(capabilities) -> offline
       {refusal, _online} -> {:error, refusal}

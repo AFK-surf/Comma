@@ -21,11 +21,15 @@ pub fn Layer::new() -> Layer {
   Layer::{ at: signals::ref_new(None) }
 }
 
+// (where the layer is among what the window's root holds: over all of it but the toasts, which are over all else
+// (toaster_node), so what is modal in the layer keeps nothing from them)
+let layer_stack : Int = 1
+
 ///|
-/// The layer in `parent`, the window's root: over all of the window, taking no press itself.
+/// The layer in `parent`, the window's root: over all of the window but its toasts, taking no press itself.
 pub fn layer_node(parent : view::View, layer : Layer) -> Unit {
   let _ = parent.box(fn(l : view::View) -> Unit {
-    let _ = l.over(view::Live::Is(true)).over_all(view::Live::Is(true))
+    let _ = l.over(view::Live::Is(true)).stacked(view::Live::Is(layer_stack))
     layer.at.v = Some(l)
   })
 }
@@ -61,6 +65,33 @@ pub fn opening(n : view::View, open : () -> Bool, in_ms : Double, out_ms : Doubl
     }
   })
   e
+}
+
+///|
+/// An opacity-only fade-in from 0 to 1 over `ms` on `ease` that keeps its full duration even when reduced motion is on
+/// (for surfaces that replace transform motion with a gentle opacity fade under `prefers-reduced-motion: reduce`).
+pub fn fade_in_always(n : view::View, ms : Double, ease : comma_tokens::Bezier) -> Eased {
+  let e = Eased::new(0.0)
+  let _ = n.at_moment(0.0, fn() {
+    e.inner.go_by(n, 1.0, motion::tween_to(duration=ms, ease=curve(ease)))
+  })
+  e
+}
+
+// (how the press-outside catcher of something that floats is read out: "Close" and its name, in the app's language
+// once the app says how (`set_close_label`))
+let close_label_said : signals::Ref[(String) -> String] = signals::ref_new(fn(label : String) { "Close " + label })
+
+///|
+/// How the press-outside catcher of a floating `label` is named from now on (the app's "Close" in its language).
+pub fn set_close_label(f : (String) -> String) -> Unit {
+  close_label_said.v = f
+}
+
+///|
+/// The name of the press-outside catcher of a floating `label`: "Close Menu", or as `set_close_label` says.
+pub fn close_label(label : String) -> String {
+  (close_label_said.v)(label)
 }
 
 ///|

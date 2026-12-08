@@ -1,0 +1,105 @@
+// A picture an Agent's Markdown names by its web address (`![](https://…)`), read by the core through `Effect::WebGet`:
+// no credential, a byte bound, a picture's bytes only, a few at a time, kept in the media cache.
+
+import "comma_protocol"
+
+fn web_src(u : String) -> comma_protocol::FileSource {
+  comma_protocol::FileSource::WebImage(u)
+}
+
+fn web_failed(h : FakeHost, u : String) -> String {
+  match h.core.media(web_src(u)) {
+    MediaRead::MediaFailed(c) => c
+    _ => ""
+  }
+}
+
+fn web_asked(h : FakeHost, u : String) -> Int {
+  let mut n = 0
+  for s in h.sent {
+    if s.req.path == u {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn png_bytes() -> Bytes {
+  let b = Bytes::new(10)
+  for i, x in [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x78, 0x79] {
+    b[i] = x.to_byte()
+  }
+  b
+}
+
+test "web pictures: read with no credential from their own origin, kept once, a second ask from the cache" {
+  let h = wx_host()
+  let u = "https://images.example.com/chart.png"
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadMedia(web_src(u))))
+  match h.find("GET", u) {
+    Some(r) => debug_assert(r.req.lease.is_none() && r.authorization.is_none() && r.req.headers.length() == 0, "no lease, no bearer, no header from the core")
+    None => debug_assert(false, "asked of its address")
+  }
+  match h.core.media(web_src(u)) {
+    MediaRead::MediaLoading => ()
+    _ => debug_assert(false, "loading")
+  }
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadMedia(web_src(u))))
+  debug_assert(web_asked(h, u) == 1, "single flight")
+  debug_assert(h.respond_bytes("GET", u, 200, png_bytes()), "answered")
+  match h.core.media(web_src(u)) {
+    MediaRead::MediaReady(s) => debug_assert(s.media_type == "image/png" && s.bytes.length() == 10, "the picture, typed by its bytes")
+    _ => debug_assert(false, "ready")
+  }
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadMedia(web_src(u))))
+  debug_assert(web_asked(h, u) == 1, "served from the cache")
+}
+
+test "web pictures: not https, too large, not a picture, or a redirect off https are refused" {
+  let h = wx_host()
+  let before = h.sent.length()
+  for bad in ["http://images.example.com/a.png", "https://user@images.example.com/a.png", "https:///a.png", "javascript:alert(1)", "https://e.com/a b.png"] {
+    h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadMedia(web_src(bad))))
+    debug_assert(web_failed(h, bad) == "invalid", "refused before anything is asked: " + bad)
+  }
+  debug_assert(h.sent.length() == before, "nothing asked")
+  let big = "https://images.example.com/big.png"
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadMedia(web_src(big))))
+  debug_assert(h.fail("GET", big, "too_large"), "its host stopped past the bound")
+  debug_assert(web_failed(h, big) == "too_large", "past the bound")
+  let text = "https://images.example.com/page.html"
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadMedia(web_src(text))))
+  debug_assert(h.respond("GET", text, 200, "<html>not a picture</html>"), "answered")
+  debug_assert(web_failed(h, text) == "not_image", "only a picture's bytes are kept")
+  let moved = "https://images.example.com/moved.png"
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadMedia(web_src(moved))))
+  debug_assert(h.respond_with("GET", moved, 302, [("location", "http://plain.example.com/a.png")], ""), "redirected")
+  debug_assert(web_failed(h, moved) == "redirect", "never to plain http")
+  let hop = "https://images.example.com/hop.png"
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadMedia(web_src(hop))))
+  debug_assert(h.respond_with("GET", hop, 301, [("location", "/real.png")], ""), "redirected on its origin")
+  debug_assert(h.respond_bytes("GET", "https://images.example.com/real.png", 200, png_bytes()), "followed")
+  debug_assert(h.core.media(web_src(hop)) is MediaRead::MediaReady(_), "read where it led")
+}
+
+test "web pictures: at most four read at once, the rest in their turn" {
+  let h = wx_host()
+  let us : Array[String] = []
+  for i in 0..<6 {
+    us.push("https://images.example.com/p" + i.to_string() + ".png")
+  }
+  for u in us {
+    h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadMedia(web_src(u))))
+  }
+  let mut reading = 0
+  for u in us {
+    reading = reading + web_asked(h, u)
+  }
+  debug_assert(reading == comma_protocol::WEB_IMAGE_CONCURRENCY, "four asked")
+  debug_assert(!h.has_request("GET", us[4]), "the fifth waits")
+  debug_assert(h.respond_bytes("GET", us[0], 200, png_bytes()), "one done")
+  debug_assert(h.has_request("GET", us[4]) && !h.has_request("GET", us[5]), "the fifth goes in its turn")
+  h.advance(comma_protocol::WEB_IMAGE_TIMEOUT_MS + 1L)
+  debug_assert(web_failed(h, us[1]) == "timeout", "given up after its time")
+  debug_assert(h.has_request("GET", us[5]), "the last goes once the slots free")
+}

@@ -1,0 +1,186 @@
+// Settings › Meeting (AppSettingsRoute.tsx `meeting` + useMeetingRecordingRecovery.tsx):
+// - Recording preferences: Start recording (`reminder` / `auto`), Hide recorder notch (macOS only),
+//   and Smart summary toggle.
+// - Local recordings & recovery: Open local recordings folder (repairs crash-interrupted WAV headers and toasts
+//   `settings_meeting_recovery_repaired_toast`), and pending/failed sync queue with localized upload vs post-upload
+//   archive status badges (`#6831`) and actions (Check summary, Send to current workspace, Retry, Show in Drive /
+//   Open folder, Remove).
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "view"
+
+fn recovery_status(item : comma_app_state::MeetingPendingSync) -> (String, comma_ui::Tone) {
+  if item.status == "uploading" {
+    let label = if item.total_parts > 0 {
+      msg("settings_meeting_recovery_status_uploading", args=[("done", item.uploaded_parts.to_string()), ("total", item.total_parts.to_string())])
+    } else {
+      msg("settings_meeting_recovery_status_pending")
+    }
+    return (label, comma_ui::Tone::Brand)
+  }
+  if item.archive == "missing" {
+    return (msg("settings_meeting_recovery_status_archive_missing"), comma_ui::Tone::Warning)
+  }
+  if item.archive == "pending" {
+    return (msg("settings_meeting_recovery_status_archive_pending"), comma_ui::Tone::Warning)
+  }
+  if item.archive == "error" {
+    return (msg("settings_meeting_recovery_status_archive_error"), comma_ui::Tone::Error)
+  }
+  if item.status == "error" {
+    return (msg("settings_meeting_recovery_status_error"), comma_ui::Tone::Error)
+  }
+  (msg("settings_meeting_recovery_status_pending"), comma_ui::Tone::Warning)
+}
+
+///|
+/// Settings › Meeting category: recording preferences + Local recordings & recovery section.
+fn settings_meeting_category(c : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let is_mac = m.platform == comma_app_state::Platform::MacOS
+  section(c, msg("settings_meeting"), fn(card : view::View) {
+    row(card, msg("settings_meeting_start"), msg("settings_meeting_start_description"), fn(x : view::View) {
+      let _ = choice(
+        x,
+        f.layer,
+        msg("settings_meeting_start"),
+        fn() {
+          [
+            ("reminder", msg("settings_meeting_reminder")),
+            ("auto", msg("settings_meeting_auto")),
+          ]
+        },
+        fn() {
+          let cur = m.pref("meetingStartRecording", "reminder")
+          if cur == "auto" { "auto" } else { "reminder" }
+        },
+        fn(id : String) { act_do(m, comma_app_state::SettingsCmd::SetPref("meetingStartRecording", id)) },
+      )
+    })
+    if is_mac {
+      row(card, msg("settings_meeting_hide"), msg("settings_meeting_hide_description"), fn(x : view::View) {
+        pref_toggle(x, m, "meetingHideRecorder", false, msg("settings_meeting_hide"))
+      })
+    }
+    row(card, msg("settings_meeting_summary"), msg("settings_meeting_summary_description"), fn(x : view::View) {
+      pref_toggle(x, m, "meetingSmartSummary", true, msg("settings_meeting_summary"))
+    }, last=true)
+  })
+
+  // Local recordings & recovery (useMeetingRecordingRecovery.tsx + #6831).
+  let _ = c.box(fn(col : view::View) -> Unit {
+    col.switch_by(fn() { (m.more.meeting_pending_syncs.get(), m.ui.workspace_id.get(), locale()) }, fn(s : view::View, k : (Array[comma_app_state::MeetingPendingSync], String, comma_i18n::Locale)) -> Unit {
+      let (items, active_ws, _) = k
+      section(s, msg("settings_meeting_recovery_section"), fn(card : view::View) {
+        row(card, msg("settings_meeting_recovery_folder_title"), msg("settings_meeting_recovery_folder_description"), fn(x : view::View) {
+          let _ = comma_ui::button_node(
+            x,
+            fn() { msg("settings_meeting_recovery_open_folder") },
+            fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenRecordingsFolder))) },
+            hierarchy=comma_ui::Hierarchy::SecondaryGray,
+            size=comma_ui::Size::Sm,
+            leading=ic("FolderIcon"),
+            disabled=fn() { m.more.meeting_folder_opening.get() },
+          )
+        }, last=items.length() == 0)
+
+        for i, item in items {
+          let is_last = i == items.length() - 1
+          let (badge_label, badge_tone) = recovery_status(item)
+          let ws_label = if item.workspace_kind == "personal" {
+            msg("workspace_personal_label")
+          } else {
+            item.workspace_name
+          }
+          let desc = if ws_label != "" {
+            ws_label + " · " + item.file_name
+          } else {
+            item.file_name
+          }
+          let id = item.id
+          let task_id = item.task_id
+          let cloud_path = item.cloud_path
+          let err_msg = item.error
+          let is_uploading = item.status == "uploading"
+          let title = if item.title != "" { item.title } else { item.file_name }
+          let ws_mismatch = item.archive == "" && active_ws != "" && item.workspace_id != "" && item.workspace_id != active_ws
+          // Recovery item row (useMeetingRecordingRecovery.tsx): leading MicrophoneIcon, workspace · file description,
+          // separate error message line in text-error-primary, status badge, and actions menu.
+          let _ = card.box(fn(r : view::View) -> Unit {
+            let _ = r
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(comma_tokens::space_lg))
+            .min_height(view::Live::Is(Some(comma_tokens::space_7xl + comma_tokens::space_lg)))
+            .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl + (if is_last { 0.0 } else { comma_tokens::border_width_0_5 }))))
+            let _ = r.box(fn(lead : view::View) -> Unit {
+              let _ = lead.shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+              let _ = comma_ui::icon_node(lead, ic("MicrophoneIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_quaternary })
+            })
+            let _ = r.box(fn(copy : view::View) -> Unit {
+              let _ = copy.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+              let _ = words_node(copy, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+              let _ = words_node(copy, fn() { desc }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true, max_lines=2)
+              if err_msg != "" {
+                let _ = words_node(copy, fn() { err_msg }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true, max_lines=2)
+              }
+            })
+            let _ = r.box(fn(x : view::View) -> Unit {
+              let _ = x.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
+              let _ = comma_ui::badge_node(x, fn() { badge_label }, tone=badge_tone, size=comma_ui::BadgeSize::BadgeSm, dot=is_uploading)
+              let open = signals::signal(false)
+              let more = comma_ui::button_node(
+                x,
+                fn() { msg("settings_meeting_cloud_bot_actions") },
+                fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) },
+                hierarchy=comma_ui::Hierarchy::TertiaryGray,
+                size=comma_ui::Size::Xs,
+                leading=ic("MoreHorizontalIcon"),
+                icon_only=true,
+              )
+              comma_ui::menu_node(f.layer, more, open, fn() {
+                let rows : Array[comma_ui::MenuRow] = []
+                if task_id != "" {
+                  rows.push(comma_ui::menu_item(msg("recording_check_summary"), fn() {
+                    m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+                    m.act(comma_app_state::AppAction::SelectTask(Some(task_id)))
+                  }))
+                }
+                if ws_mismatch {
+                  rows.push(comma_ui::menu_item(msg("settings_meeting_recovery_send_to_current"), fn() {
+                    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RetryPendingSync(id, true))))
+                  }))
+                }
+                rows.push(comma_ui::menu_item(msg("common_retry"), fn() {
+                  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RetryPendingSync(id, false))))
+                }))
+                if cloud_path != "" {
+                  rows.push(comma_ui::menu_item(msg("ui_meeting_recorder_show_in_drive"), fn() {
+                    m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+                  }))
+                } else {
+                  rows.push(comma_ui::menu_item(msg("settings_meeting_recovery_open_folder"), fn() {
+                    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenRecordingsFolder)))
+                  }))
+                }
+                rows.push(comma_ui::menu_item(msg("settings_meeting_recovery_dismiss"), fn() {
+                  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DiscardPendingSync(id))))
+                }, danger=true, divided=true))
+                rows
+              }, label=msg("settings_meeting_cloud_bot_actions"), along=view::Along::End, width=comma_ui::tw(52.0))
+            })
+            if !is_last {
+              let _ = r.box(fn(rule : view::View) -> Unit {
+                let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+              })
+            }
+          })
+        }
+      })
+    })
+  })
+}

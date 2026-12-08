@@ -30,6 +30,9 @@ const taskMoreButtonClassName =
 const taskMoreButtonOverlayRevealClassName =
   "opacity-0 group-hover/task-actions:opacity-100 data-[focus-visible]:opacity-100 aria-expanded:opacity-100";
 
+const taskMoreButtonSidebarRevealClassName =
+  "pointer-events-none opacity-0 hover:bg-quaternary-hover aria-expanded:bg-quaternary-hover group-hover/task-actions:pointer-events-auto group-hover/task-actions:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 aria-expanded:pointer-events-auto aria-expanded:opacity-100";
+
 const taskMoreButtonClusterClassName = "[&_svg]:size-3";
 const taskMoreIconClusterClassName = "size-3";
 const taskMoreIconOverlayClassName = "size-4";
@@ -45,7 +48,10 @@ const taskMoreIconOverlayClassName = "size-4";
  * and makes the title leave it room (task-board.css); `overlay="task-list-item"`
  * centres it vertically at a wrapped TaskListItem's end and reserves a quiet
  * slot in the row's trailing padding so revealing it on hover never covers the
- * trailing date or shifts the row; the default keeps it in the corner.
+ * trailing date or shifts the row; `overlay="sidebar-item"` aligns the button
+ * over the trailing edge of a compact sidebar TaskListItem without reserving
+ * width, revealing it on hover/focus while the row's timestamp fades out; the
+ * default keeps it in the corner.
  */
 export function TaskArchiveMenu({
   action: taskAction,
@@ -58,7 +64,7 @@ export function TaskArchiveMenu({
   children: TaskArchiveMenuChildren;
   inline?: boolean;
   openExternalAction?: TaskOpenExternalAction | undefined;
-  overlay?: "corner" | "task-card" | "task-list-item" | "context-menu";
+  overlay?: "corner" | "task-card" | "task-list-item" | "sidebar-item" | "context-menu";
 }) {
   const action = taskAction?.disabledReason ? undefined : taskAction;
   const hasMenu = Boolean(action || openExternalAction);
@@ -95,7 +101,9 @@ export function TaskArchiveMenu({
         className={
           placeTrigger
             ? taskMoreButtonClusterClassName
-            : taskMoreButtonOverlayRevealClassName
+            : overlay === "sidebar-item"
+              ? taskMoreButtonSidebarRevealClassName
+              : taskMoreButtonOverlayRevealClassName
         }
         iconClassName={
           placeTrigger ? taskMoreIconClusterClassName : taskMoreIconOverlayClassName
@@ -119,6 +127,10 @@ export function TaskArchiveMenu({
       data-task-list-action={
         overlay === "task-list-item" && !placeTrigger ? "" : undefined
       }
+      data-task-sidebar-action={
+        overlay === "sidebar-item" && hasMenu && !placeTrigger ? "" : undefined
+      }
+      data-menu-open={open ? "true" : undefined}
       className={`group/task-actions relative min-w-0${inline ? " inline-block" : ""}`}
       onContextMenu={(event) => {
         if (hasMenu) {
@@ -145,7 +157,9 @@ export function TaskArchiveMenu({
               ? "comma-task-card-action"
               : overlay === "task-list-item"
                 ? "comma-task-list-action"
-                : "absolute right-0.5 top-0.5"
+                : overlay === "sidebar-item"
+                  ? "comma-task-sidebar-action"
+                  : "absolute right-0.5 top-0.5"
           }
         >
           {trigger}

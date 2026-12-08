@@ -1,4 +1,5 @@
-// The account's workspaces as the server lists them beyond what `Workspace` carries (each one's kind and organization),
+// The account's workspaces as the server lists them beyond what `Workspace` carries (each one's kind, organization and
+// its icon's revision),
 // and the workspace worked in lost (`clients/packages/core/src/workspaces.ts` `#noteLost`, `lost`): when a new list no
 // longer has the workspace the app works in and that one recovers by itself no more (a Team Workspace the person left
 // or was removed from; any kind but a person's own or a guest's), the core works in no workspace and remembers the lost
@@ -28,7 +29,7 @@ pub fn Core::lost_workspace(self : Core) -> Option[LostWorkspaceInfo] {
 /// person's own), team, guest, or another it may add.
 pub fn Core::workspace_kind(self : Core, id : String) -> String {
   match self.ws_meta.get(id) {
-    Some((k, _)) => if k == "" { "standard" } else { k }
+    Some((k, _, _)) => if k == "" { "standard" } else { k }
     None => "standard"
   }
 }
@@ -37,7 +38,17 @@ pub fn Core::workspace_kind(self : Core, id : String) -> String {
 /// A workspace's organization's name ("" none).
 pub fn Core::workspace_org_name(self : Core, id : String) -> String {
   match self.ws_meta.get(id) {
-    Some((_, o)) => o
+    Some((_, o, _)) => o
+    None => ""
+  }
+}
+
+///|
+/// A Team Workspace's org icon's revision (`org_icon_hash`, "" none): its face's picture, read as
+/// `FileSource::OrgIcon(id, revision)`.
+pub fn Core::workspace_org_icon_hash(self : Core, id : String) -> String {
+  match self.ws_meta.get(id) {
+    Some((_, _, h)) => h
     None => ""
   }
 }
@@ -47,14 +58,14 @@ fn recovers(kind : String) -> Bool {
   kind == "" || kind == "standard" || kind == "guest"
 }
 
-// Each listed workspace's kind and organization name, from the list's JSON.
-fn meta_of(v : json::Json) -> Map[String, (String, String)] {
-  let m : Map[String, (String, String)] = Map::new()
+// Each listed workspace's kind, organization name and org icon revision, from the list's JSON.
+fn meta_of(v : json::Json) -> Map[String, (String, String, String)] {
+  let m : Map[String, (String, String, String)] = Map::new()
   match v.get("data") {
     Some(json::Json::Array(rows)) => {
       for r in rows {
         match r.get_str("id") {
-          Some(id) => m.set(id, (r.get_str("kind").unwrap_or(""), r.get_str("org_name").unwrap_or("")))
+          Some(id) => m.set(id, (r.get_str("kind").unwrap_or(""), r.get_str("org_name").unwrap_or(""), r.get_str("org_icon_hash").unwrap_or("")))
           None => ()
         }
       }
@@ -119,7 +130,7 @@ fn Core::note_lost(self : Core, v : json::Json, after : Array[comma_protocol::Wo
         Some(id) =>
           match self.workspace(id) {
             Some(w) =>
-              if !listed(id) && !recovers(match self.ws_meta.get(id) { Some((k, _)) => k; None => "" }) {
+              if !listed(id) && !recovers(match self.ws_meta.get(id) { Some((k, _, _)) => k; None => "" }) {
                 self.lost_ws = Some(LostWorkspaceInfo::{ id, name: w.name, org_name: self.workspace_org_name(id) })
                 self.current_workspace = None
                 self.keep_lost()

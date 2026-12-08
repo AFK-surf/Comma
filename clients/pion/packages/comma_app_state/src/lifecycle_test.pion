@@ -61,7 +61,7 @@ test "routes: the claim previews signed out, an app link, a Task together's app 
   debug_assert(document_window_version(3, Some((1, 3))) == 1 && document_window_version(4, Some((1, 3))) == 3, "the chosen version until a newer one comes")
 }
 
-test "preview tabs: one per file, at most 32 (the oldest dropped), closing moves to the tab before" {
+test "preview tabs: one per file, at most 32 (the oldest dropped), closing the last moves to the tab before" {
   let mut t = PreviewTabs::new().open("f")
   t = t.open("f")
   debug_assert(t.tabs == ["f"], "deduplicated")

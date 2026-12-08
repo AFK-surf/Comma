@@ -21,6 +21,11 @@ import {
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { CommaAuthContext, type CommaAuthContextValue } from "../../auth-context";
+import {
+  ChatSidebarProvider,
+  peopleSidebarHost,
+  useChatSidebar,
+} from "../../chat-sidebar/ChatSidebarContext";
 import { TaskSequenceNavigator } from "../../tasks/TaskSequenceNavigator";
 import { PersonTasks } from "../PersonTasks";
 
@@ -65,6 +70,17 @@ const authValue = {
   userDisplayName: "Me",
   signOut: vi.fn(),
 } as unknown as CommaAuthContextValue;
+
+/** The Tasks the right sidebar holds for People. */
+function SidebarChats() {
+  const sidebar = useChatSidebar();
+  const chats = sidebar.getSessionForHost?.(peopleSidebarHost("w_me"))?.chats ?? [];
+  return (
+    <span data-testid="sidebar-chats">
+      {chats.map((chat) => chat.conversationId).join(",")}
+    </span>
+  );
+}
 
 function TaskDetailPage() {
   const { conversationId } = useParams({ strict: false }) as { conversationId: string };
@@ -125,6 +141,7 @@ function renderPersonTasks(
     received?: TaskRequestIncoming[];
     tasks?: ProductInboxItem[];
     collaborations?: Collaboration[];
+    sidebar?: boolean;
   } = {}
 ) {
   const core = createScriptedCore({
@@ -175,7 +192,15 @@ function renderPersonTasks(
       createRoute({
         getParentRoute: () => root,
         path: "/",
-        component: () => <PersonTasks person={person} />,
+        component: () =>
+          options.sidebar ? (
+            <ChatSidebarProvider>
+              <PersonTasks person={person} />
+              <SidebarChats />
+            </ChatSidebarProvider>
+          ) : (
+            <PersonTasks person={person} />
+          ),
       }),
       createRoute({
         getParentRoute: () => root,
@@ -378,5 +403,19 @@ describe("PersonTasks", () => {
 
     expect(screen.getByTestId("opened-task-id")).toHaveTextContent("cnv_t1");
     expect(screen.getByTestId("task-sequence-position")).toHaveTextContent("1 / 2");
+  });
+
+  it("opens a Task in the right sidebar, staying on the person", async () => {
+    const { router } = renderPersonTasks([], {
+      sidebar: true,
+      tasks: [hostedTask({ conversationId: "cnv_side", title: "Side task" })],
+    });
+    await flush();
+
+    await user().click(screen.getByText("Side task"));
+    await flush();
+
+    expect(screen.getByTestId("sidebar-chats")).toHaveTextContent("cnv_side");
+    expect(router.state.location.pathname).toBe("/");
   });
 });

@@ -1,0 +1,609 @@
+// Notifications popover beside the icon rail's bell (packages/app/src/components/notifications/
+// NotificationsPopover.tsx, NotificationsPopoverContext.tsx, notifications-popover.css).
+//
+// - Lazy-mounted on first open; kept alive afterwards (hidden and non-interactive when closed).
+// - Every open refreshes taskRequests & collaborations (`OpenArea("incoming_requests")`).
+// - Positioned beside the rail bell: x = max(12, round(rail.right + 6)), y = max(12, round(bell.top)),
+//   fallback (12, 56) when unanchored / rail folded; w = min(380, vw - x - 8), h = min(680, vh - y - 8).
+// - Carries an 8px full-height transparent hover bridge on the left edge across the 6px rail gap.
+// - Enter: opacity 0 / x -4 / scale 0.98 -> 1 / 0 / 1, 200ms surface-smooth-out; Exit: 150ms ease-out;
+//   reduced motion: opacity-only fade.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// Shared controller wiring the left rail's bell, the popover panel, hover timers, and portaled
+/// descendant menus (Filter, `...`, row menus).
+pub struct NotificationsPopoverHost {
+  model : comma_app_state::AppModel
+  host : view::View
+  bell : signals::Ref[Option[view::View]]
+  rail : signals::Ref[Option[view::View]]
+  anchor_rev : signals::Signal[Int]
+  bell_inside : signals::Ref[Bool]
+  panel_inside : signals::Ref[Bool]
+  open_timer : signals::Ref[Option[() -> Unit]]
+  close_timer : signals::Ref[Option[() -> Unit]]
+  menus : signals::Ref[Array[(Int, () -> Bool, () -> Unit)]]
+  next_menu_id : signals::Ref[Int]
+}
+
+///|
+/// Creates a Notifications popover host bound to `host` (the frame root view) and `model`.
+pub fn NotificationsPopoverHost::new(
+  host : view::View,
+  model : comma_app_state::AppModel,
+) -> NotificationsPopoverHost {
+  let h = NotificationsPopoverHost::{
+    model,
+    host,
+    bell: signals::ref_new(None),
+    rail: signals::ref_new(None),
+    anchor_rev: signals::signal(0),
+    bell_inside: signals::ref_new(false),
+    panel_inside: signals::ref_new(false),
+    open_timer: signals::ref_new(None),
+    close_timer: signals::ref_new(None),
+    menus: signals::ref_new([]),
+    next_menu_id: signals::ref_new(0),
+  }
+  let _ = host.owns(fn() { h.clear_timers() })
+  h
+}
+
+fn NotificationsPopoverHost::cancel_open(self : NotificationsPopoverHost) -> Unit {
+  match self.open_timer.v {
+    Some(cancel) => {
+      self.open_timer.v = None
+      cancel()
+    }
+    None => ()
+  }
+}
+
+fn NotificationsPopoverHost::cancel_close(self : NotificationsPopoverHost) -> Unit {
+  match self.close_timer.v {
+    Some(cancel) => {
+      self.close_timer.v = None
+      cancel()
+    }
+    None => ()
+  }
+}
+
+///|
+/// Cancels any pending hover open/close timers.
+pub fn NotificationsPopoverHost::clear_timers(self : NotificationsPopoverHost) -> Unit {
+  self.cancel_open()
+  self.cancel_close()
+}
+
+///|
+/// Whether any descendant portaled menu (Filter, `...`, row menu) is currently open.
+pub fn NotificationsPopoverHost::has_open_menu(self : NotificationsPopoverHost) -> Bool {
+  for entry in self.menus.v {
+    if signals::untracked(entry.1) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Registers a descendant menu's `(is_open, close)` pair; returns an unregister callback.
+pub fn NotificationsPopoverHost::register_menu(
+  self : NotificationsPopoverHost,
+  is_open : () -> Bool,
+  close : () -> Unit,
+) -> () -> Unit {
+  let id = self.next_menu_id.v + 1
+  self.next_menu_id.v = id
+  self.menus.v.push((id, is_open, close))
+  fn() {
+    let kept : Array[(Int, () -> Bool, () -> Unit)] = []
+    for entry in self.menus.v {
+      if entry.0 != id {
+        kept.push(entry)
+      }
+    }
+    self.menus.v = kept
+  }
+}
+
+///|
+/// Dismisses any open descendant menus when the parent popover closes (up to 3 levels deep).
+pub fn NotificationsPopoverHost::dismiss_menus(self : NotificationsPopoverHost) -> Unit {
+  let mut depth = 0
+  while depth < 3 {
+    let mut any = false
+    let snapshot = self.menus.v.copy()
+    for entry in snapshot {
+      if signals::untracked(entry.1) {
+        any = true
+        (entry.2)()
+      }
+    }
+    if !any {
+      break
+    }
+    depth += 1
+  }
+}
+
+///|
+/// Pointer entered the bell, the popover panel, the 8px bridge, or a descendant menu opened.
+pub fn NotificationsPopoverHost::hover_start(self : NotificationsPopoverHost) -> Unit {
+  if !signals::untracked(fn() { self.model.notifications_popover_enabled() }) {
+    return
+  }
+  self.cancel_close()
+  let mode = signals::untracked(fn() { self.model.notifications_popover.get() })
+  if mode != comma_app_state::NotificationsPopoverMode::Closed || self.open_timer.v is Some(_) {
+    return
+  }
+  self.open_timer.v = Some(
+    ui::after(self.host, comma_app_state::notifications_hover_open_ms, fn() {
+      self.open_timer.v = None
+      self.model.act(
+        comma_app_state::AppAction::NotificationsPopover(
+          comma_app_state::NotificationsPopoverAct::OpenHover,
+        ),
+      )
+    }),
+  )
+}
+
+///|
+/// Pointer left the bell or the popover panel, or a descendant menu closed.
+pub fn NotificationsPopoverHost::hover_end(self : NotificationsPopoverHost) -> Unit {
+  self.cancel_open()
+  let mode = signals::untracked(fn() { self.model.notifications_popover.get() })
+  if mode != comma_app_state::NotificationsPopoverMode::Hover {
+    return
+  }
+  if self.bell_inside.v || self.panel_inside.v || self.has_open_menu() {
+    return
+  }
+  self.cancel_close()
+  self.close_timer.v = Some(
+    ui::after(self.host, comma_app_state::notifications_hover_close_ms, fn() {
+      self.close_timer.v = None
+      if !self.bell_inside.v && !self.panel_inside.v && !self.has_open_menu() {
+        self.model.act(
+          comma_app_state::AppAction::NotificationsPopover(
+            comma_app_state::NotificationsPopoverAct::CloseHover,
+          ),
+        )
+      }
+    }),
+  )
+}
+
+///|
+/// Bell pointer enter/leave handler (suppressed while dragging rail order: D01).
+pub fn NotificationsPopoverHost::bell_hover(
+  self : NotificationsPopoverHost,
+  inside : Bool,
+  dragging : Bool,
+) -> Unit {
+  self.bell_inside.v = inside && !dragging
+  if inside {
+    if !dragging {
+      // Warm taskRequests & collaborations immediately on bell hover (SidebarChrome.tsx:690, D06).
+      if signals::untracked(fn() { self.model.notifications_popover_enabled() }) {
+        self.model.act(
+          comma_app_state::AppAction::Settings(
+            comma_app_state::SettingsAction::Do(
+              comma_app_state::SettingsCmd::OpenArea("incoming_requests"),
+            ),
+          ),
+        )
+      }
+      self.hover_start()
+    }
+  } else {
+    self.hover_end()
+  }
+}
+
+///|
+/// Bell press / `G I` / `View -> Notifications`: pins closed/hover popover, closes pinned one.
+pub fn NotificationsPopoverHost::toggle_pinned(self : NotificationsPopoverHost) -> Unit {
+  self.clear_timers()
+  self.model.act(
+    comma_app_state::AppAction::NotificationsPopover(
+      comma_app_state::NotificationsPopoverAct::TogglePinned,
+    ),
+  )
+}
+
+///|
+/// Closes the popover immediately.
+pub fn NotificationsPopoverHost::close(self : NotificationsPopoverHost) -> Unit {
+  self.clear_timers()
+  self.model.act(
+    comma_app_state::AppAction::NotificationsPopover(
+      comma_app_state::NotificationsPopoverAct::Close,
+    ),
+  )
+}
+
+///|
+/// Escape pressed while focus is inside the popover or on the bell: closes the popover and
+/// returns keyboard focus to the bell button (D04).
+pub fn NotificationsPopoverHost::handle_escape(self : NotificationsPopoverHost) -> Bool {
+  let mode = signals::untracked(fn() { self.model.notifications_popover.get() })
+  if mode == comma_app_state::NotificationsPopoverMode::Closed {
+    return false
+  }
+  if self.has_open_menu() {
+    return false
+  }
+  self.close()
+  match self.bell.v {
+    Some(b) => if b.alive() { let _ = b.ask_focus(visible=true) }
+    None => ()
+  }
+  true
+}
+
+///|
+/// Called when a row inside the popover is clicked. `opening == true` for the 4 opening row kinds
+/// (task notification, incoming request, sent request, collaboration invite); `false` for
+/// `people_joined`. Closes only in `Hover` mode; `Pinned` stays open (D05).
+pub fn NotificationsPopoverHost::on_row_open(
+  self : NotificationsPopoverHost,
+  opening : Bool,
+) -> Unit {
+  if !opening {
+    return
+  }
+  let mode = signals::untracked(fn() { self.model.notifications_popover.get() })
+  if mode == comma_app_state::NotificationsPopoverMode::Hover {
+    self.close()
+  }
+}
+
+///|
+/// Called when a descendant portaled menu opens or closes (D05).
+pub fn NotificationsPopoverHost::on_menu_open(
+  self : NotificationsPopoverHost,
+  is_open : Bool,
+) -> Unit {
+  let mode = signals::untracked(fn() { self.model.notifications_popover.get() })
+  if mode != comma_app_state::NotificationsPopoverMode::Hover {
+    return
+  }
+  if is_open {
+    self.hover_start()
+  } else if !self.bell_inside.v && !self.panel_inside.v && !self.has_open_menu() {
+    self.hover_end()
+  }
+}
+
+///|
+/// Registers the bell button node and attaches Escape handling when the bell holds focus.
+pub fn NotificationsPopoverHost::set_bell(
+  self : NotificationsPopoverHost,
+  node : view::View,
+) -> Unit {
+  self.bell.v = Some(node)
+  self.anchor_rev.set(signals::untracked(fn() { self.anchor_rev.get() }) + 1)
+  let _ = node.on_key(fn(k : view::Key) -> Bool {
+    if k.code == ui::key_escape && k.mods == 0 {
+      self.handle_escape()
+    } else {
+      false
+    }
+  })
+}
+
+///|
+/// Registers the left rail body container for right-edge measurement.
+pub fn NotificationsPopoverHost::set_rail(
+  self : NotificationsPopoverHost,
+  node : view::View,
+) -> Unit {
+  self.rail.v = Some(node)
+  self.anchor_rev.set(signals::untracked(fn() { self.anchor_rev.get() }) + 1)
+}
+
+fn popover_place(
+  host : NotificationsPopoverHost,
+  m : comma_app_state::AppModel,
+) -> (Double, Double, Double, Double) {
+  let _ = host.anchor_rev.get()
+  let (vw, vh) = m.window.get()
+  let rail_shown = m.rail_shown()
+  if !rail_shown {
+    return comma_app_state::notifications_popover_rect(vw, vh, 0.0, 0.0, false)
+  }
+  match host.bell.v {
+    Some(b) =>
+      if b.alive() {
+        let _ = b.laid_size_told()
+        let (bx, by, bw, _) = b.laid_window_now()
+        if bw > 0.0 {
+          let rail_right = match host.rail.v {
+            Some(r) =>
+              if r.alive() {
+                let _ = r.laid_size_told()
+                let (rx, _, rw, _) = r.laid_window_now()
+                if rw > 0.0 { rx + rw } else { bx + bw }
+              } else {
+                bx + bw
+              }
+            None => bx + bw
+          }
+          comma_app_state::notifications_popover_rect(vw, vh, rail_right, by, true)
+        } else {
+          comma_app_state::notifications_popover_rect(vw, vh, 0.0, 0.0, false)
+        }
+      } else {
+        comma_app_state::notifications_popover_rect(vw, vh, 0.0, 0.0, false)
+      }
+    None => comma_app_state::notifications_popover_rect(vw, vh, 0.0, 0.0, false)
+  }
+}
+
+// Smooth enter (200ms surface-smooth-out) and exit (150ms CSS ease-out), matching `floating_router.pion`:
+// starts at 1.0 when already open at mount, and animates on every open/close transition with velocity-
+// preserving reversal on mid-flight interrupts.
+fn popover_progress(n : view::View, open : () -> Bool) -> motion::NodeWay {
+  let css_ease_out = motion::cubic_bezier(0.0, 0.0, 0.58, 1.0)
+  let e = motion::NodeWay::new(
+    if signals::untracked(open) { 1.0 } else { 0.0 },
+  )
+  n.reacts(open, fn(now : Bool) -> Unit {
+    let to = if now { 1.0 } else { 0.0 }
+    let ms = if now { comma_tokens::ms_spatial_move } else { comma_tokens::ms_state_change }
+    let ease = if now { comma_ui::curve(comma_tokens::ease_surface_smooth_out) } else { css_ease_out }
+    if ui::reduced_motion() {
+      e.go(n, to, motion::tween_to(duration=1.0, ease=ease))
+    } else if signals::untracked(fn() { e.goes(n) }) {
+      let w = 9.2 / (ms / 1000.0)
+      e.go(n, to, motion::spring(ratio=1.0, stiffness=w * w, threshold=0.001), marks_turn=true)
+    } else {
+      e.go(n, to, motion::tween_to(duration=ms, ease=ease))
+    }
+  }, at_start=false)
+  e
+}
+
+fn point_in_rect(px : Double, py : Double, r : (Double, Double, Double, Double)) -> Bool {
+  px >= r.0 && px <= r.0 + r.2 && py >= r.1 && py <= r.1 + r.3
+}
+
+///|
+/// Mounts the Notifications popover overlay in `root` (z40 above main content and rail, below
+/// `f.layer` portaled menus). Lazy-mounts the list on first open and removes closed controls from
+/// the accessibility tree once the exit transition settles (180ms).
+pub fn notifications_popover_node(
+  root : view::View,
+  f : Frame,
+  host : NotificationsPopoverHost,
+) -> Unit {
+  let m = f.model
+  let is_open = fn() {
+    m.notifications_popover_enabled() &&
+      m.notifications_popover.get() != comma_app_state::NotificationsPopoverMode::Closed
+  }
+  let mounted = signals::signal(false)
+  let settled_closed = signals::signal(true)
+  let settle_timer : signals::Ref[Option[() -> Unit]] = signals::ref_new(None)
+  let cancel_settle = fn() {
+    match settle_timer.v {
+      Some(c) => {
+        settle_timer.v = None
+        c()
+      }
+      None => ()
+    }
+  }
+  let _ = root.owns(cancel_settle)
+  let was_open = signals::ref_new(false)
+  let rect = signals::computed(fn(_) {
+    let _ = is_open()
+    popover_place(host, m)
+  })
+  root.reacts(is_open, fn(now : Bool) -> Unit {
+    if now {
+      cancel_settle()
+      if !signals::untracked(fn() { mounted.get() }) {
+        mounted.set(true)
+      }
+      if signals::untracked(fn() { settled_closed.get() }) {
+        settled_closed.set(false)
+      }
+      if !was_open.v {
+        // Every open triggers taskRequests & collaborations refresh (D06, InboxView.tsx:144-149).
+        m.act(
+          comma_app_state::AppAction::Settings(
+            comma_app_state::SettingsAction::Do(
+              comma_app_state::SettingsCmd::OpenArea("incoming_requests"),
+            ),
+          ),
+        )
+      }
+    } else if was_open.v {
+      host.panel_inside.v = false
+      host.dismiss_menus()
+      cancel_settle()
+      settle_timer.v = Some(
+        ui::after(root, comma_app_state::notifications_settle_ms, fn() {
+          settle_timer.v = None
+          if !signals::untracked(is_open) {
+            settled_closed.set(true)
+          }
+        }),
+      )
+    }
+    was_open.v = now
+  })
+  // (#6870 / D04: non-consuming outside pointerdown observer via `window_downs()` so clicking a
+  // WindowBar button or page control closes the popover AND activates the target on the first click!)
+  root.reacts(fn() { root.window_downs() }, fn(_n : Int) -> Unit {
+    if !signals::untracked(is_open) || host.has_open_menu() {
+      return
+    }
+    if signals::untracked(fn() { m.settings.get().is_some() || m.palette.get().is_some() || m.new_task.get().is_some() }) {
+      return
+    }
+    let (px, py) = root.window_down_point()
+    let pop_r = signals::untracked(fn() { rect.get() })
+    if point_in_rect(px, py, pop_r) {
+      return
+    }
+    match host.bell.v {
+      Some(b) => if b.alive() && point_in_rect(px, py, b.laid_window_now()) { return }
+      None => ()
+    }
+    host.close()
+  }, at_start=false)
+  let _ = root.box(fn(slot : view::View) -> Unit {
+    let _ = slot
+    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+    .points(view::Live::Is(false))
+    // Global Escape handler (runs only after any portaled child menu in `f.layer` has closed: D05).
+    comma_ui::escape_closes(
+      slot,
+      fn() {
+        is_open() &&
+          !host.has_open_menu() &&
+          m.settings.get().is_none() &&
+          m.new_task.get().is_none() &&
+          m.palette.get().is_none()
+      },
+      fn() { let _ = host.handle_escape() },
+    )
+    slot.show(fn() { m.notifications_popover_enabled() }, at_once=true, fn(wrap : view::View) -> Unit {
+      let _ = wrap
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      .points(view::Live::Is(false))
+      let _ = wrap.box(fn(shell : view::View) -> Unit {
+        let bridge_w = comma_app_state::notifications_bridge_width
+        let _ = shell
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+        .row(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .offset(view::Live::By(fn() {
+          let (x, y, _, _) = rect.get()
+          (x - bridge_w, y)
+        }))
+        .width(view::Live::By(fn() {
+          let (_, _, w, _) = rect.get()
+          Some(w + bridge_w)
+        }))
+        .height(view::Live::By(fn() {
+          let (_, _, _, h) = rect.get()
+          Some(h)
+        }))
+        // Pointer tracking covers both the 8px transparent bridge and the panel body (D03, D04).
+        shell.reacts(fn() { shell.pointed_in() }, fn(inside : Bool) -> Unit {
+          host.panel_inside.v = inside
+          if inside {
+            host.hover_start()
+          } else {
+            host.hover_end()
+          }
+        }, at_start=false)
+        // 8px full-height transparent hover bridge across the 6px rail gap (D03).
+        let _ = shell.box(fn(bridge : view::View) -> Unit {
+          let _ = bridge
+          .width(view::Live::Is(Some(bridge_w)))
+          .height(view::Live::By(fn() { Some(rect.get().3) }))
+          .shrink(view::Live::Is(0.0))
+          .points(view::Live::By(is_open))
+        })
+        // Popover panel surface (D03, D06).
+        let _ = shell.box(fn(panel : view::View) -> Unit {
+          let progress = popover_progress(panel, is_open)
+          let shown = fn() {
+            let s = progress.shown(panel)
+            if s < 0.0 { 0.0 } else if s > 1.0 { 1.0 } else { s }
+          }
+          let _ = panel
+          .width(view::Live::By(fn() { Some(rect.get().2) }))
+          .height(view::Live::By(fn() { Some(rect.get().3) }))
+          .shrink(view::Live::Is(0.0))
+          .points(view::Live::By(is_open))
+          .says(view::Live::By(fn() {
+            if is_open() {
+              Some(view::said(view::Role::Region, label=msg("notifications_title")))
+            } else {
+              None
+            }
+          }))
+          // Ground opacity leads words opacity (`ground_share` / `words_share`) so words never
+          // draw over underlying page words while entering or exiting at 120Hz (F10/D06).
+          .alpha(view::Live::By(fn() { comma_ui::ground_share(shown()) }))
+          .offset(view::Live::By(fn() {
+            if ui::reduced_motion() {
+              (0.0, 0.0)
+            } else {
+              (-4.0 * (1.0 - shown()), 0.0)
+            }
+          }))
+          .scale(
+            view::Live::By(fn() {
+              if ui::reduced_motion() {
+                1.0
+              } else {
+                0.98 + 0.02 * shown()
+              }
+            }),
+            about=view::Pivot::At(0.0, 0.0),
+          )
+          .on_key(fn(k : view::Key) -> Bool {
+            if k.code == ui::key_escape && k.mods == 0 {
+              host.handle_escape()
+            } else {
+              false
+            }
+          })
+          comma_ui::face(
+            panel,
+            fn() { comma_app_state::notifications_radius },
+            fn() {
+              let c = comma_ui::colors()
+              if comma_ui::is_dark() { c.bg_popup_secondary } else { c.bg_popup_primary }
+            },
+            shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xl, comma_tokens::shadow_dark_xl) },
+          )
+          // Unmount accessibility subtree once exit animation settles (180ms), keeping all state in AppModel (D06).
+          let _ = panel.box(fn(stage : view::View) -> Unit {
+            let _ = stage
+            .fill()
+            .radius(view::Live::Is(comma_app_state::notifications_radius))
+            .clips(view::Live::Is(true))
+            .alpha(view::Live::By(fn() { comma_ui::words_share(shown()) }))
+            stage.show(fn() { mounted.get() && (is_open() || !settled_closed.get()) }, at_once=true, fn(body : view::View) -> Unit {
+              let _ = body.fill()
+              let _ = inbox_rail(
+                body,
+                f,
+                popover=true,
+                on_row_open=fn(opening : Bool) { host.on_row_open(opening) },
+                on_menu_open=fn(o : Bool) { host.on_menu_open(o) },
+                register_menu=fn(io : () -> Bool, cl : () -> Unit) { host.register_menu(io, cl) },
+              )
+            })
+          })
+          let _ = panel.box(fn(ring : view::View) -> Unit {
+            let _ = ring
+            .over(view::Live::Is(true))
+            .points(view::Live::Is(false))
+            .radius(view::Live::Is(comma_app_state::notifications_radius))
+            .edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }))
+          })
+        })
+      })
+    })
+  })
+}

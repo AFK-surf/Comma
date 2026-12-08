@@ -5,6 +5,7 @@ version = "0.1.0"
 [dependencies]
 comma_protocol = { path = "../comma_protocol" }
 comma_core = { path = "../comma_core" }
+comma_i18n = { path = "../comma_i18n" }
 comma_store = { path = "../comma_store" }
 json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }
 url = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "url-v0.1.2", subdir = "packages/url" }

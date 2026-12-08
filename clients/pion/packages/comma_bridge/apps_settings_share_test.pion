@@ -1,0 +1,387 @@
+// An app's settings, its link, its management and a running app's actions through the bridge, over a `FakeHost`
+// whose answers the test gives (MiniAppSettingsDialog, MiniAppLinkField, MiniAppChrome's menu and Report): the dialog
+// and its groups (P1-085), who can open it (P1-086), the link (P1-082), disable, enable and delete (P1-087), backend
+// secrets (P2-161), screenshots and a Version's line (P2-162), Report and who made it (P2-163), a rollback refused
+// (P2-290), and the strip's New tab beside a running app (P1-184).
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+let AS_LIST : String = "/v1/comma/workspaces/ws_1/apps"
+
+// (an app as the server answers it, with its Versions: `shots` screenshot URLs, `secrets` and `versions` as JSON)
+fn as_app(id : String, name : String, ws~ : String = "ws_1", visibility~ : String = "workspace", status~ : String = "active", secrets~ : String = "[]", shots~ : Int = 0, versions~ : String = "[]") -> String {
+  let urls = StringBuilder::new()
+  for i in 0..<shots {
+    if i > 0 {
+      urls.write_string(",")
+    }
+    urls.write_string("\"/v1/comma/apps/" + id + "/screenshots/" + i.to_string() + "?v=2\"")
+  }
+  "{\"id\":\"" + id + "\",\"slug\":\"" + id + "\",\"workspace_id\":\"" + ws + "\",\"name\":\"" + name + "\",\"description\":\"About " + name + "\",\"visibility\":\"" + visibility + "\",\"status\":\"" + status +
+  "\",\"live_version\":3,\"latest_version\":3,\"icon_url\":null,\"cover_url\":null,\"screenshot_urls\":[" + urls.to_string() + "],\"author\":{\"name\":\"Lin\"},\"capabilities\":[\"identity.basic\"],\"grants\":[],\"secrets\":" + secrets +
+  ",\"storage\":[],\"has_backend\":false,\"versions\":" + versions + "}"
+}
+
+let AS_VERSIONS : String = "[{\"number\":3,\"state\":\"ready\",\"live\":true,\"commit\":\"abcdef123\",\"notes\":\"Fix\"},{\"number\":2,\"state\":\"ready\",\"live\":false},{\"number\":1,\"state\":\"ready\",\"live\":false}]"
+
+fn as_list(apps : Array[String]) -> String {
+  let sb = StringBuilder::new()
+  for i, a in apps {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(a)
+  }
+  "{\"data\":[" + sb.to_string() + "]}"
+}
+
+// (signed in at Apps, its list answered; the page drawn at `w`)
+fn as_page(apps : Array[String], w~ : Double = 1440.0) -> (PcbRun, ui::Tester) {
+  let r = pcb_run()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  ui::set_pointing(None)
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+  (r.settle)()
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=w, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  r.answer("GET", AS_LIST, 200, as_list(apps))
+  t.run_shown(300.0)
+  (r, t)
+}
+
+fn as_shows(t : ui::Tester, words : String) -> Bool {
+  for d in t.drawn() {
+    if d.words == words && d.alpha > 0.5 {
+      return true
+    }
+  }
+  false
+}
+
+fn as_body(r : PcbRun, method : String, path : String) -> String {
+  let mut out = ""
+  for s in r.h.sent {
+    if s.req.method == method && s.req.path == path {
+      out = s.req.body.unwrap_or("")
+    }
+  }
+  out
+}
+
+fn as_said(r : PcbRun) -> String {
+  match r.b.model.ui.notice.get() {
+    Some(n) => n.said
+    None => ""
+  }
+}
+
+// (an entry's More, then App settings; its settings read: `detail` (the app with its Versions) and `link` answered)
+fn as_settings(r : PcbRun, t : ui::Tester, id : String, detail~ : String = "", status~ : Int = 200, link~ : String = "{\"link\":null}") -> Unit {
+  let card = t.get(view::Role::Group, label="apps-card:" + id)
+  t.move_to(card.rect.0 + card.rect.2 / 2.0, card.rect.1 + 40.0)
+  t.run_shown(200.0)
+  t.click(view::Role::Button, label=comma_app::msg("mini_app_actions"), within=t.get(view::Role::Group, label="apps-card:" + id))
+  t.run_shown(300.0)
+  t.click(view::Role::MenuItem, label=comma_app::msg("mini_app_settings"))
+  (r.settle)()
+  t.run_shown(300.0)
+  if detail != "" || status != 200 {
+    r.answer("GET", AS_LIST + "/" + id, status, if status == 200 { detail } else { "{\"error\":\"boom\"}" })
+    if status == 200 && r.h.has_request("GET", AS_LIST + "/" + id + "/link") {
+      r.answer("GET", AS_LIST + "/" + id + "/link", 200, link)
+    }
+  }
+  t.run_shown(400.0)
+}
+
+// (the dropdown of who can open the app: "Who can open: <value>")
+fn as_visibility(t : ui::Tester) -> Option[ui::SemNode] {
+  for n in t.all(view::Role::Button) {
+    if n.label.starts_with(comma_app::msg("mini_app_visibility") + ": ") {
+      return Some(n)
+    }
+  }
+  None
+}
+
+fn as_visibility_label(t : ui::Tester) -> String {
+  match as_visibility(t) {
+    Some(n) => n.label
+    None => ""
+  }
+}
+
+test "apps P1-085: App settings from a card's menu: a preview-wide dialog titled with the app, access, Versions and Manage; not read: why" {
+  let (r, t) = as_page([as_app("a_one", "One", versions=AS_VERSIONS), as_app("a_two", "Two")])
+  as_settings(r, t, "a_one", detail=as_app("a_one", "One", versions=AS_VERSIONS))
+  debug_assert(r.b.model.app_running.get() == None, "the app does not run for its settings")
+  let d = t.get(view::Role::Dialog, label="One")
+  debug_assert((d.rect.2 - comma_tokens::dialog_width_preview).abs() < 1.0, "w-dialog-preview: \{d.rect.2}")
+  debug_assert(as_visibility(t) is Some(_), "access: who can open it")
+  debug_assert(as_shows(t, comma_app::msg("mini_app_versions")) && as_shows(t, comma_app::msg("mini_app_version", args=[("version", "2")])), "its Versions")
+  debug_assert(as_shows(t, comma_app::msg("mini_app_danger")) && t.query(view::Role::Button, label=comma_app::msg("mini_app_disable")) is Some(_) && t.query(view::Role::Button, label=comma_app::msg("mini_app_delete")) is Some(_), "Manage")
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  as_settings(r, t, "a_two", status=500)
+  debug_assert(as_shows(t, comma_app::msg("mini_apps_load_failed")) && as_visibility(t) is None, "not read: why, nothing else")
+  t.dispose()
+}
+
+test "apps P1-086: who can open it: the owner's dropdown at the app's value; Anyone with the link updates it, then makes the link" {
+  let (r, t) = as_page([as_app("a_one", "One"), as_app("a_far", "Far", ws="ws_2")])
+  as_settings(r, t, "a_one", detail=as_app("a_one", "One"))
+  match as_visibility(t) {
+    Some(n) => debug_assert(n.label == comma_app::msg("mini_app_visibility") + ": " + comma_app::msg("mini_app_visibility_workspace"), "its value: " + n.label)
+    None => debug_assert(false, "the dropdown")
+  }
+  t.click(view::Role::Button, label=as_visibility_label(t))
+  t.run_shown(300.0)
+  t.click(view::Role::MenuItemRadio, label=comma_app::msg("mini_app_visibility_link"))
+  (r.settle)()
+  debug_assert(as_body(r, "PATCH", AS_LIST + "/a_one").contains("\"visibility\":\"link\""), "PATCH visibility link: " + as_body(r, "PATCH", AS_LIST + "/a_one"))
+  debug_assert(r.asks("PUT", AS_LIST + "/a_one/link") == 0, "the link after the update")
+  r.answer("PATCH", AS_LIST + "/a_one", 200, as_app("a_one", "One", visibility="link"))
+  debug_assert(r.asks("PUT", AS_LIST + "/a_one/link") == 1, "then the link made")
+  r.answer("PUT", AS_LIST + "/a_one/link", 200, "{\"token\":\"tok_1\",\"url\":\"https://comma.example/apps/link/tok_1\",\"created_at\":\"\"}")
+  t.run_shown(300.0)
+  debug_assert(t.get(view::Role::TextField, label=comma_app::msg("mini_app_share_link_label")).value == "https://comma.example/apps/link/tok_1", "its link")
+  t.dispose()
+}
+
+test "apps P1-086: a team Workspace's dropdown has no link and says why; another Workspace's app shows no access" {
+  let (r, t) = as_page([as_app("a_one", "One"), as_app("a_far", "Far", ws="ws_2")])
+  r.b.model.settings_feed.set(comma_app_state::SettingsFeed::{ ..r.b.model.settings_feed.get(), team: true })
+  as_settings(r, t, "a_one", detail=as_app("a_one", "One"))
+  debug_assert(as_shows(t, comma_app::msg("team_workspace_public_link_unavailable")), "why there is no link")
+  t.click(view::Role::Button, label=as_visibility_label(t))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::MenuItemRadio, label=comma_app::msg("mini_app_visibility_workspace")) is Some(_) && t.query(view::Role::MenuItemRadio, label=comma_app::msg("mini_app_visibility_link")) is None, "no Anyone with the link")
+  t.key(ui::key_escape)
+  t.run_shown(300.0)
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  as_settings(r, t, "a_far", detail=as_app("a_far", "Far", ws="ws_2"))
+  debug_assert(as_visibility(t) is None && t.query(view::Role::Button, label=comma_app::msg("mini_app_remove")) is Some(_), "not the owner's: no access, Remove")
+  t.dispose()
+}
+
+test "apps P1-082: the link made, copied, reset and stopped; a refusal said" {
+  let (r, t) = as_page([as_app("a_one", "One", visibility="link")])
+  as_settings(r, t, "a_one", detail=as_app("a_one", "One", visibility="link"))
+  debug_assert(as_shows(t, comma_app::msg("mini_app_share_unshared")), "not shared yet")
+  t.click(view::Role::Button, label=comma_app::msg("mini_app_share_create"))
+  (r.settle)()
+  r.answer("PUT", AS_LIST + "/a_one/link", 200, "{\"token\":\"tok_1\",\"url\":\"https://comma.example/apps/link/tok_1\",\"created_at\":\"\"}")
+  t.run_shown(300.0)
+  let url = t.get(view::Role::TextField, label=comma_app::msg("mini_app_share_link_label")).value
+  debug_assert(url == "https://comma.example/apps/link/tok_1", "the link read-only: " + url)
+  t.click(view::Role::Button, label=comma_app::msg("mini_app_share_copy"))
+  t.run_shown(200.0)
+  debug_assert(t.clipboard() == url && as_said(r) == "mini_app_share_copied", "copied, and said: " + as_said(r))
+  t.click(view::Role::Button, label=comma_app::msg("mini_app_actions"), within=t.get(view::Role::Group, label="mini-app-link"))
+  t.run_shown(300.0)
+  t.click(view::Role::MenuItem, label=comma_app::msg("mini_app_share_reset"))
+  (r.settle)()
+  r.answer("POST", AS_LIST + "/a_one/link/reset", 200, "{\"token\":\"tok_2\",\"url\":\"https://comma.example/apps/link/tok_2\",\"created_at\":\"\"}")
+  t.run_shown(300.0)
+  debug_assert(t.get(view::Role::TextField, label=comma_app::msg("mini_app_share_link_label")).value == "https://comma.example/apps/link/tok_2", "a new link")
+  t.click(view::Role::Button, label=comma_app::msg("mini_app_actions"), within=t.get(view::Role::Group, label="mini-app-link"))
+  t.run_shown(300.0)
+  t.click(view::Role::MenuItem, label=comma_app::msg("mini_app_share_stop"))
+  (r.settle)()
+  r.answer("DELETE", AS_LIST + "/a_one/link", 200, "{\"link\":null}")
+  t.run_shown(300.0)
+  debug_assert(as_shows(t, comma_app::msg("mini_app_share_unshared")) && t.query(view::Role::TextField, label=comma_app::msg("mini_app_share_link_label")) is None, "not shared again")
+  t.click(view::Role::Button, label=comma_app::msg("mini_app_share_create"))
+  (r.settle)()
+  r.answer("PUT", AS_LIST + "/a_one/link", 500, "{\"error\":\"internal\"}")
+  t.run_shown(300.0)
+  debug_assert(as_said(r) == "mini_app_share_failed", "refused: " + as_said(r))
+  t.dispose()
+}
+
+test "apps P1-087: disable puts Disabled first on its card and offers Enable; delete asks first, then the card goes and the running panel closes" {
+  let (r, t) = as_page([as_app("a_one", "One")])
+  // (it runs beside the page)
+  t.click(view::Role::Button, label="One")
+  (r.settle)()
+  t.run_shown(300.0)
+  debug_assert(r.b.model.app_running.get() == Some("a_one"), "running")
+  as_settings(r, t, "a_one", detail=as_app("a_one", "One"))
+  t.click(view::Role::Button, label=comma_app::msg("mini_app_disable"))
+  (r.settle)()
+  debug_assert(r.asks("POST", AS_LIST + "/a_one/disable") == 1, "POST disable")
+  r.answer("POST", AS_LIST + "/a_one/disable", 200, as_app("a_one", "One", status="disabled"))
+  t.run_shown(300.0)
+  let mut line = ""
+  for d in t.drawn() {
+    if d.words.starts_with(comma_app::msg("mini_apps_disabled_badge") + " · ") {
+      line = d.words
+    }
+  }
+  debug_assert(line != "", "the card's line starts with Disabled")
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("mini_app_enable")) is Some(_), "Enable offered")
+  t.click(view::Role::Button, label=comma_app::msg("mini_app_delete"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=comma_app::msg("mini_app_delete_title", args=[("name", "One")])) is Some(_) && r.asks("DELETE", AS_LIST + "/a_one") == 0, "asked first, nothing sent")
+  t.click(view::Role::Button, label=comma_app::msg("mini_app_delete_confirm"))
+  (r.settle)()
+  debug_assert(r.asks("DELETE", AS_LIST + "/a_one") == 1, "DELETE")
+  r.answer("DELETE", AS_LIST + "/a_one", 200, "{\"status\":\"deleted\"}")
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Group, label="apps-card:a_one") is None, "its card gone")
+  debug_assert(r.b.model.app_running.get() == None, "the running panel closed")
+  t.dispose()
+}
+
+test "apps P2-161: a backend secret set through a password field (Save off while empty) and deleted" {
+  let (r, t) = as_page([as_app("a_one", "One", secrets="[\"KEY\"]")])
+  as_settings(r, t, "a_one", detail=as_app("a_one", "One", secrets="[\"KEY\"]"))
+  debug_assert(as_shows(t, comma_app::msg("mini_app_secrets")) && as_shows(t, "KEY"), "its secrets and KEY")
+  t.click(view::Role::Button, label=comma_app::msg("mini_app_secret_set"))
+  t.run_shown(300.0)
+  t.click(view::Role::MenuItem, label=comma_app::msg("mini_app_secret_set"))
+  t.run_shown(400.0)
+  let title = comma_app::msg("mini_app_secret_value", args=[("name", "KEY")])
+  debug_assert(t.query(view::Role::Dialog, label=title) is Some(_), "its value asked for")
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("mini_app_save"), disabled=true) is Some(_), "Save off while empty")
+  t.click(view::Role::TextField, label=title)
+  t.type_text("s3cret")
+  t.run_shown(200.0)
+  t.click(view::Role::Button, label=comma_app::msg("mini_app_save"))
+  (r.settle)()
+  debug_assert(as_body(r, "PUT", AS_LIST + "/a_one/secrets/KEY").contains("\"value\":\"s3cret\""), "PUT the secret")
+  r.answer("PUT", AS_LIST + "/a_one/secrets/KEY", 200, "{\"secrets\":[\"KEY\"]}")
+  t.run_shown(400.0)
+  t.click(view::Role::Button, label=comma_app::msg("mini_app_secret_set"))
+  t.run_shown(300.0)
+  t.click(view::Role::MenuItem, label=comma_app::msg("mini_app_secret_delete"))
+  (r.settle)()
+  debug_assert(r.asks("DELETE", AS_LIST + "/a_one/secrets/KEY") == 1, "DELETE the secret")
+  t.dispose()
+}
+
+test "apps P2-162: six of eight screenshots 240 high in a row that scrolls across; a Version's line is its short commit and notes" {
+  let (r, t) = as_page([as_app("a_one", "One", shots=8, versions=AS_VERSIONS)])
+  as_settings(r, t, "a_one", detail=as_app("a_one", "One", shots=8, versions=AS_VERSIONS))
+  let mut read = 0
+  for i in 0..<8 {
+    match r.h.find("GET", "/v1/comma/apps/a_one/screenshots/" + i.to_string()) {
+      Some(q) => {
+        r.h.answer_id(q.id, 200, [("content-type", "image/png")], as_png())
+        read = read + 1
+      }
+      None => ()
+    }
+  }
+  (r.settle)()
+  t.run_shown(300.0)
+  debug_assert(read == 6, "six read: \{read}")
+  let shots : Array[ui::SemNode] = []
+  for i in 1..=8 {
+    match t.query(view::Role::Image, label="One · " + i.to_string()) {
+      Some(n) => shots.push(n)
+      None => ()
+    }
+  }
+  debug_assert(shots.length() == 6, "six shown: \{shots.length()}")
+  for s in shots {
+    debug_assert((s.rect.3 - 240.0).abs() < 1.0, "h-60: \{s.rect.3}")
+  }
+  let d = t.get(view::Role::Dialog, label="One")
+  debug_assert(shots[5].rect.0 + shots[5].rect.2 > d.rect.0 + d.rect.2, "past the dialog's edge: it scrolls across")
+  debug_assert(as_shows(t, "abcdef1 · Fix"), "the Version's line")
+  t.dispose()
+}
+
+fn as_png() -> Bytes {
+  let b = Bytes::new(8)
+  for i, x in [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
+    b[i] = x.to_byte()
+  }
+  b
+}
+
+// (the app `id` run from the page and open, its bundle read)
+fn as_run(r : PcbRun, t : ui::Tester, id : String, name : String) -> Unit {
+  t.click(view::Role::Button, label=name)
+  (r.settle)()
+  r.answer("POST", "/v1/comma/apps/" + id + "/open", 200, "{\"app\":" + as_app(id, name) + ",\"version\":3,\"digest\":\"sha256:" + id + "\",\"viewer\":{\"id\":\"u_1\",\"name\":\"Lin\"},\"guest\":false}")
+  t.run_shown(300.0)
+}
+
+test "apps P2-163: the running app's menu ends with Report (destructive) over who made it; Report asks why (Send off while empty) and is said sent" {
+  let (r, t) = as_page([as_app("a_one", "One")])
+  as_run(r, t, "a_one", "One")
+  t.click(view::Role::Button, label=comma_app::msg("mini_app_actions"), within=t.get(view::Role::Group, label="mini-app-chrome:a_one"))
+  t.run_shown(300.0)
+  let rows = t.all(view::Role::MenuItem)
+  debug_assert(rows.length() >= 2 && rows[rows.length() - 1].label == comma_app::msg("mini_app_report"), "Report last")
+  debug_assert(t.query(view::Role::Group, label="mini-app-made-by") is Some(_) && as_shows(t, comma_app::msg("mini_app_made_by")) && as_shows(t, "Lin"), "who made it at the foot")
+  t.click(view::Role::MenuItem, label=comma_app::msg("mini_app_report"))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=comma_app::msg("mini_app_report_title", args=[("name", "One")])) is Some(_), "why asked")
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("mini_app_report_send"), disabled=true) is Some(_), "Send off while empty")
+  t.click(view::Role::TextField, label=comma_app::msg("mini_app_report_reason"))
+  t.type_text("Spam")
+  t.run_shown(200.0)
+  t.click(view::Role::Button, label=comma_app::msg("mini_app_report_send"))
+  (r.settle)()
+  debug_assert(as_body(r, "POST", AS_LIST + "/a_one/report").contains("\"reason\":\"Spam\""), "POST report")
+  r.answer("POST", AS_LIST + "/a_one/report", 200, "{\"status\":\"reported\"}")
+  t.run_shown(200.0)
+  debug_assert(as_said(r) == "mini_app_report_sent", "sent: " + as_said(r))
+  t.dispose()
+}
+
+test "apps P2-290: a rollback refused leaves the live Version and says so; every rollback is off while it is asked; another Workspace's app has none" {
+  let (r, t) = as_page([as_app("a_one", "One", versions=AS_VERSIONS), as_app("a_far", "Far", ws="ws_2", versions=AS_VERSIONS)])
+  as_settings(r, t, "a_one", detail=as_app("a_one", "One", versions=AS_VERSIONS))
+  let backs = t.all(view::Role::Button, label=comma_app::msg("mini_app_rollback"))
+  debug_assert(backs.length() == 2, "two to roll back to: \{backs.length()}")
+  let first = backs[0].rect
+  t.tap(first.0 + first.2 / 2.0, first.1 + first.3 / 2.0)
+  (r.settle)()
+  t.run_shown(100.0)
+  debug_assert(r.asks("POST", AS_LIST + "/a_one/rollback") == 1, "POST rollback")
+  for b in t.all(view::Role::Button, label=comma_app::msg("mini_app_rollback")) {
+    debug_assert(b.disabled, "off while it is asked")
+  }
+  r.answer("POST", AS_LIST + "/a_one/rollback", 409, "{\"error\":\"version_not_ready\"}")
+  t.run_shown(300.0)
+  debug_assert(as_said(r) == "mini_app_change_failed", "said: " + as_said(r))
+  debug_assert(r.asks("GET", AS_LIST + "/a_one") == 1, "the Versions not read again: the live one stays")
+  for b in t.all(view::Role::Button, label=comma_app::msg("mini_app_rollback")) {
+    debug_assert(!b.disabled, "on again")
+  }
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  as_settings(r, t, "a_far", detail=as_app("a_far", "Far", ws="ws_2", versions=AS_VERSIONS))
+  debug_assert(!as_shows(t, comma_app::msg("mini_app_rollback")) && t.query(view::Role::Button, label=comma_app::msg("mini_app_rollback")) is None, "no rollback")
+  t.dispose()
+}
+
+test "apps P1-184: New tab beside a running app adds a tab and leaves the app running" {
+  let (r, t) = as_page([as_app("a_one", "One")])
+  as_run(r, t, "a_one", "One")
+  let key = r.b.mini_app_key("a_one").unwrap_or("")
+  let closes = r.asks("POST", "/v1/comma/apps/a_one/open")
+  t.click(view::Role::Button, label=comma_app::msg("chat_browser_new_tab"))
+  (r.settle)()
+  t.run_shown(300.0)
+  debug_assert(r.b.model.app_running.get() == Some("a_one"), "still running")
+  match r.b.mini_app_session("a_one") {
+    Some(s) => debug_assert(s.status == comma_core::MiniAppSessionStatus::SessionOpen && s.key == key, "its session open as it was")
+    None => debug_assert(false, "its session")
+  }
+  debug_assert(r.asks("POST", "/v1/comma/apps/a_one/open") == closes, "not opened again")
+  debug_assert(t.query(view::Role::Tab, label=comma_app::msg("chat_browser_new_tab")) is Some(_) && t.query(view::Role::Tab, label="One") is Some(_), "a new tab beside the app's")
+  t.dispose()
+}

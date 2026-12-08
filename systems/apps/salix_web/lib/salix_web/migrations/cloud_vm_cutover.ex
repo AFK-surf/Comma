@@ -67,7 +67,8 @@ defmodule SalixWeb.Migrations.CloudVMCutover do
     Keys,
     RuntimeIds,
     S3,
-    StationTaskSessions
+    StationTaskSessions,
+    Stations
   }
 
   @marker "cloud_vm_cutover_v1"
@@ -194,7 +195,12 @@ defmodule SalixWeb.Migrations.CloudVMCutover do
              tenant_id: opts[:tenant]
            ) do
       {changed, failed} =
-        count(Enum.filter(records, &running?/1), "Workload", & &1["group_id"], &stop/1)
+        count(
+          Enum.filter(records, &cloudflare_workload?/1),
+          "Workload",
+          & &1["group_id"],
+          &retire_cloudflare_workload/1
+        )
 
       {:ok, changed, failed, next}
     end
@@ -446,6 +452,36 @@ defmodule SalixWeb.Migrations.CloudVMCutover do
       "{owner, name} to work in a repository, or {kind: default}, and tell the requester. " <>
       "A schedule of this Task ends with it."
   end
+
+  defp cloudflare_workload?(%{"provider" => "cloudflare"}), do: true
+  defp cloudflare_workload?(_record), do: false
+
+  defp retire_cloudflare_workload(record) do
+    if running?(record) do
+      with {:ok, true} <- stop(record) do
+        remove_retired_cloudflare_station(record)
+        {:ok, true}
+      end
+    else
+      remove_retired_cloudflare_station(record)
+      {:ok, false}
+    end
+  end
+
+  defp remove_retired_cloudflare_station(%{
+         "provider" => "cloudflare",
+         "tenant_id" => tenant_id,
+         "group_id" => group_id,
+         "station_id" => station_id
+       })
+       when is_binary(tenant_id) and is_binary(group_id) and is_binary(station_id) do
+    if Stations.remove_cloud_station(tenant_id, group_id, station_id) == :removed do
+      Stations.Events.station_removed(station_id)
+      Stations.Events.roster_changed(group_id)
+    end
+  end
+
+  defp remove_retired_cloudflare_station(_record), do: :ok
 
   defp running?(record),
     do:

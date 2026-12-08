@@ -7,8 +7,9 @@
 // - A navigation of the app's own pages leaves only for an origin on their list.
 // - Cookies exported from another browser (a `cookies.txt` in Netscape's format, or the JSON array browser extensions
 //   export) are read, and those of a page's site that a page's own script may set (not HttpOnly, not expired, Secure
-//   only over HTTPS) are put in by a script run before the page's own. An HttpOnly cookie no script can set is said
-//   left out, never claimed imported.
+//   only over HTTPS) are what a script run before the page's own could put in; an HttpOnly cookie no script can set is
+//   said left out, never claimed imported. No host imports yet: the browser's web view runs nothing of the app's in a
+//   page and takes no cookie from it (comma_desktop browser_host.pion), so Settings offers no import.
 
 import "json"
 

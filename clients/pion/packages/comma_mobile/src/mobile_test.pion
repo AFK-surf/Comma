@@ -5,6 +5,7 @@
 
 import "comma_app"
 import "comma_app_state"
+import "comma_i18n"
 import "comma_tokens"
 import "comma_ui"
 import "lg"
@@ -372,14 +373,14 @@ test "Inbox W11: the filter sheet narrows to Unread only and a status, and the a
   t.run_shown(600.0)
   t.click(view::Role::Button, label="Needs review")
   t.run_shown(300.0)
-  debug_assert(m.inbox_filter.get() == Some(comma_app_state::TaskState::NeedsReview), "needs review")
+  debug_assert(m.inbox_status() == Some(comma_app_state::TaskState::NeedsReview), "needs review")
   for r in m.inbox_shown() {
     debug_assert(r.state == comma_app_state::TaskState::NeedsReview, "needs review row " + r.id)
   }
   need(t, ["Applied filters"], "the applied status")
   t.click(view::Role::Button, label="Remove Status filter")
   t.run_shown(300.0)
-  debug_assert(m.inbox_filter.get() == None, "the status removed")
+  debug_assert(m.inbox_status() == None, "the status removed")
   holds(t, ph, "inbox filter sheet")
   t.dispose()
 }
@@ -480,8 +481,8 @@ test "Router and Task composers restore drafts when the workspace changes" {
   let m = mobile_model(w=ph.w, h=ph.h)
   let nav = MobileNav::new()
   let spaces = [
-    comma_app_state::WorkspaceRef::{ id: "first", name: "First workspace" },
-    comma_app_state::WorkspaceRef::{ id: "second", name: "Second workspace" },
+    comma_app_state::WorkspaceRef::{ id: "first", name: "First workspace", kind: "standard", org_name: "", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "second", name: "Second workspace", kind: "standard", org_name: "", icon_hash: "" },
   ]
   let switch_workspace = fn(id : String) {
     m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(spaces, id)))
@@ -519,7 +520,7 @@ test "Inbox: Mark all as read includes unread tasks outside the loaded page" {
   for row in mobile_tasks() {
     if row.id == "t-smoke" { page.push(row) }
   }
-  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows: page, unread, has_more: true, loading_more: false }))
+  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows: page, unread, has_more: true, loading_more: false, more_error: "" }))
   let t = on_phone(ph, false, m, MobileNav::new())
   t.click(view::Role::Tab, label="Inbox")
   t.run_shown(600.0)
@@ -668,6 +669,8 @@ test "Login: a refused code remains editable and a retry resubmits the same code
   t.run_shown(600.0)
   debug_assert(effects == [comma_app_state::Effect::VerifyCode("lin@example.com", "042317")], "retry submits the same code exactly once")
   debug_assert(!shows(t, "Verification is temporarily unavailable."), "retry clears the visible error")
+  // (refused again: the code is free to change)
+  m.act(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::CodeRejected("Verification is temporarily unavailable.")))
   m.act(comma_app_state::AppAction::TypeCode("04231"))
   t.run_shown(300.0)
   m.act(comma_app_state::AppAction::RetryCode)
@@ -803,8 +806,8 @@ test "Settings: Shared heading is localized, Router API keys opens InboundApi, S
   let effects : Array[comma_app_state::Effect] = []
   m.on_effect(fn(e : comma_app_state::Effect) { effects.push(e) })
   m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
-    comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal" },
-    comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme Team" },
+    comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme Team", kind: "standard", org_name: "", icon_hash: "" },
   ], "ws-personal")))
   let nav = MobileNav::new(tab=Tab::Settings)
   let t = on_phone(ph, false, m, nav)
@@ -813,10 +816,10 @@ test "Settings: Shared heading is localized, Router API keys opens InboundApi, S
   debug_assert(t.query(view::Role::Heading, label=comma_app::msg("settings_shared")) is Some(_), "Shared section heading is localized")
   // Language row displays "English" in En and "简体中文" in ZhCn (never "English" in ZhCn).
   debug_assert(shows(t, "English"), "Settings Language row displays English in En")
-  comma_app::choose_language(m, "zh-CN")
+  comma_app::set_locale(comma_i18n::Locale::ZhCn)
   t.run_shown(250.0)
   debug_assert(shows(t, "简体中文") && !shows(t, "English"), "Settings Language row displays 简体中文 in ZhCn")
-  comma_app::choose_language(m, "en")
+  comma_app::set_locale(comma_i18n::Locale::En)
   t.run_shown(250.0)
   // Version row renders "1.0 (1)" bundle version (never leaks internal "-pion" tag)
   debug_assert(shows(t, "1.0 (1)") && !shows(t, "0.1.0-pion"), "Settings Version row displays bundle version 1.0 (1)")

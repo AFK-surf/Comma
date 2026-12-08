@@ -1,0 +1,82 @@
+// Dictation's batch transcription (Wave E-18D P1-197): the WAV the desktop records goes as an MP4 holding its PCM
+// unchanged, the one type the server takes (`audio/mp4`); the answer's first `transcription` event read.
+
+// (the bytes of hex `h`)
+fn dict_hex(h : String) -> Bytes {
+  let digit = fn(c : Int) { if c <= 0x39 { c - 0x30 } else { c - 0x61 + 10 } }
+  let out = Bytes::new(h.length() / 2)
+  for i in 0..<(h.length() / 2) {
+    out[i] = (digit(h.code_unit_at(2 * i)) * 16 + digit(h.code_unit_at(2 * i + 1))).to_byte()
+  }
+  out
+}
+
+fn dict_wav(pcm : Array[Int]) -> ImmArray[Byte] {
+  dict_wav_at(16000, pcm)
+}
+
+fn dict_wav_at(rate : Int, pcm : Array[Int]) -> ImmArray[Byte] {
+  let out : Array[Byte] = []
+  let put = fn(v : Int, n : Int) {
+    for i in 0..<n {
+      out.push((v / (1 << (8 * i)) % 256).to_byte())
+    }
+  }
+  let ascii = fn(s : String) {
+    for i in 0..<s.length() {
+      out.push(s.code_unit_at(i).to_byte())
+    }
+  }
+  ascii("RIFF")
+  put(36 + 2 * pcm.length(), 4)
+  ascii("WAVEfmt ")
+  put(16, 4)
+  put(1, 2)
+  put(1, 2)
+  put(rate, 4)
+  put(rate * 2, 4)
+  put(2, 2)
+  put(16, 2)
+  ascii("data")
+  put(2 * pcm.length(), 4)
+  for v in pcm {
+    put(if v < 0 { v + 65536 } else { v }, 2)
+  }
+  out.to_imm()
+}
+
+test "dictation: a 16-bit WAV as an MP4 of its PCM, box for box the file ffprobe reads as pcm_s16le 16 kHz mono" {
+  // (the layout checked with ffprobe/ffmpeg: a 3 s file of it reads as `pcm_s16le`, 16000 Hz, 1 channel, 3.000 s, and
+  // re-encodes to the MP3 chunks the server's AudioChunker makes)
+  let want = dict_hex("0000001c667479704d344120000000004d3441206d70343269736f6d000002016d6f6f760000006c6d76686400000000000000000000000000003e800000000400010000010000000000000000000000000100000000000000000000000000000001000000000000000000000000000040000000000000000000000000000000000000000000000000000000000000020000018d7472616b0000005c746b6864000000030000000000000000000000010000000000000004000000000000000000000000010000000001000000000000000000000000000000010000000000000000000000000000400000000000000000000000000001296d646961000000206d64686400000000000000000000000000003e800000000455c400000000002d68646c720000000000000000736f756e000000000000000000000000536f756e6448616e646c657200000000d46d696e6600000010736d686400000000000000000000002464696e660000001c6472656600000000000000010000000c75726c2000000001000000987374626c0000003473747364000000000000000100000024736f77740000000000000001000000000000000000010010000000003e8000000000001873747473000000000000000100000004000000010000001c737473630000000000000001000000010000000400000001000000147374737a000000000000000200000004000000147374636f000000000000000100000225000000106d6461740100ffff000100ff")
+  match m4a_of_wav(dict_wav([1, -1, 256, -256])) {
+    Some(got) => debug_assert(got == want, "the boxes (\{got.length()} bytes, want \{want.length()})")
+    None => debug_assert(false, "a WAV muxed")
+  }
+  debug_assert(m4a_of_wav(dict_wav([])) == None, "no frames: none")
+}
+
+test "dictation: a 44.1 kHz microphone's WAV keeps its rate in the sound entry (16.16 fixed, no overflow)" {
+  match m4a_of_wav(dict_wav_at(44100, [1, -1, 256, -256])) {
+    Some(got) => {
+      let mut at = -1
+      for i in 0..<(got.length() - 4) {
+        if at < 0 && got[i] == 0x73.to_byte() && got[i + 1] == 0x6f.to_byte() && got[i + 2] == 0x77.to_byte() && got[i + 3] == 0x74.to_byte() {
+          at = i
+        }
+      }
+      // ("sowt", 6 reserved, the data reference, 8 reserved, channels, bits, 2 more, then the rate)
+      let r = at + 28
+      debug_assert(at >= 0 && got[r] == 0xAC.to_byte() && got[r + 1] == 0x44.to_byte() && got[r + 2] == 0x00.to_byte() && got[r + 3] == 0x00.to_byte(), "the rate 0xAC44.0000 at \{r}")
+    }
+    None => debug_assert(false, "a 44.1 kHz WAV muxed")
+  }
+}
+
+test "dictation: the answer's first transcription event: its words, the server's error, none" {
+  let ok = dictation_answer(": transcribing\n\nevent: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"你好\",\"duration_seconds\":3,\"chunks\":[]}}\n\n".to_bytes())
+  debug_assert(ok == DictationAnswer::Transcript("你好"), "its words")
+  let err = dictation_answer("event: transcription\ndata: {\"status\":\"error\",\"reason\":\"Transcription timed out.\"}\n\n".to_bytes())
+  debug_assert(err == DictationAnswer::TranscriptFailed("server", "Transcription timed out."), "the server's reason")
+  debug_assert(dictation_answer(": transcribing\n\n".to_bytes()) == DictationAnswer::TranscriptFailed("interrupted", ""), "a stream with none: interrupted")
+}

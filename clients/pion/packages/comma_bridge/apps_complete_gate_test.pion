@@ -1,0 +1,289 @@
+// The Apps page and its running apps end to end, over a `FakeHost` whose answers the test gives: a gallery entry's line
+// (P2-002), the gallery kept as apps open beside it (P2-088), apps as tabs with at most three running (P2-289), a
+// grant's whole ask (P2-293), grants asked in turn (P2-294), a Mini App link's Add and Remix (P1-088), a collaboration's
+// app (P1-183), an App's run address (P1-191) and a link that does not resolve (P1-192).
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "comma_tokens"
+import "ui"
+import "view"
+
+fn cg_app(id : String, name : String, desc~ : String = "", ws~ : String = "ws_1", installed~ : Bool = false, caps~ : String = "[\"identity.basic\"]", egress~ : String = "[]") -> String {
+  "{\"id\":\"" + id + "\",\"slug\":\"" + id + "\",\"workspace_id\":\"" + ws + "\",\"name\":\"" + name + "\",\"description\":\"" + desc + "\",\"visibility\":\"workspace\",\"status\":\"active\",\"live_version\":2,\"latest_version\":2,\"icon_url\":null,\"cover_url\":null" +
+  ",\"author\":{\"name\":\"Lin\"},\"capabilities\":" + caps + ",\"egress\":" + egress + ",\"grants\":[\"identity.basic\"],\"storage\":[],\"has_backend\":false,\"installed\":" + (if installed { "true" } else { "false" }) + "}"
+}
+
+fn cg_opened(app : String, guest~ : Bool = false, digest~ : String = "x2") -> String {
+  "{\"app\":" + app + ",\"version\":2,\"digest\":\"sha256:" + digest + "\",\"viewer\":{\"id\":\"u_1\",\"name\":\"Lin\"},\"guest\":" + (if guest { "true" } else { "false" }) + "}"
+}
+
+// (the app `id` opened with `app` and its bundle read through the Workspace)
+fn cg_open(r : PcbRun, t : ui::Tester, id : String, app : String) -> Unit {
+  r.answer("POST", "/v1/comma/apps/" + id + "/open", 200, cg_opened(app, digest=id))
+  debug_assert(r.h.respond_bytes("GET", "/v1/comma/workspaces/ws_1/apps/" + id + "/versions/2/bundle", 200, comma_protocol::mini_app_pack([("index.html", "<p>" + id + "</p>")])), "the bundle of " + id)
+  (r.settle)()
+  t.run_shown(300.0)
+}
+
+fn cg_said(r : PcbRun) -> String {
+  match r.b.model.ui.notice.get() {
+    Some(n) => n.said
+    None => ""
+  }
+}
+
+fn cg_opens(r : PcbRun, id : String) -> Int {
+  r.asks("POST", "/v1/comma/apps/" + id + "/open")
+}
+
+test "apps P2-002: an entry's line is its description, else who made it, led by Added for an app added from elsewhere" {
+  let (r, t) = ag_run()
+  r.answer("GET", AG_LIST, 200, ag_list([cg_app("a_trip", "Trip", desc="Trip costs"), cg_app("a_bare", "Bare"), cg_app("a_got", "Got", desc="Shared", ws="ws_9", installed=true)]))
+  t.run_shown(300.0)
+  let apps = r.b.model.apps.get()
+  debug_assert(apps[0].state == "" && apps[0].about == "Trip costs", "own and live: its description alone")
+  debug_assert(apps[1].about == comma_app::msg("mini_app_by_author", args=[("author", "Lin")]), "no description: who made it")
+  debug_assert(apps[2].state == comma_app::msg("mini_apps_installed_badge"), "added from elsewhere: Added first")
+  debug_assert(ag_shows(t, "Trip costs") && ag_shows(t, comma_app::msg("mini_apps_installed_badge") + " · Shared"), "as the cards show them")
+  t.dispose()
+}
+
+// (where the gallery's title is drawn, up the window; None: not drawn)
+fn cg_title_y(t : ui::Tester) -> Option[Double] {
+  for d in t.drawn() {
+    if d.words == comma_app::msg("mini_apps_title") && d.alpha > 0.5 && d.x > 60.0 {
+      return Some(d.y)
+    }
+  }
+  None
+}
+
+test "apps P2-088: the gallery scrolled stays where it was as an app opens beside it and closes" {
+  let (r, t) = ag_run(h=600.0)
+  let apps : Array[String] = []
+  for i in 0..<16 {
+    apps.push(cg_app("a_\{i}", "App \{i}"))
+  }
+  r.answer("GET", AG_LIST, 200, ag_list(apps))
+  t.run_shown(300.0)
+  let top = cg_title_y(t).unwrap_or(-1.0)
+  debug_assert(top > 0.0, "the title at the top: \{top}")
+  let g = t.get(view::Role::Group, label="apps-gallery").rect
+  t.wheel(g.0 + g.2 / 2.0, g.1 + g.3 / 2.0, 600.0)
+  t.run_shown(600.0)
+  let scrolled = cg_title_y(t)
+  debug_assert(scrolled is None || scrolled.unwrap_or(0.0) < top - 300.0, "scrolled down")
+  let gallery = t.get(view::Role::Group, label="apps-gallery").id
+  r.b.act(comma_app_state::AppAction::RunApp(Some("a_0")))
+  (r.settle)()
+  t.run_shown(400.0)
+  debug_assert(t.get(view::Role::Group, label="apps-gallery").id == gallery, "the same gallery")
+  let after = cg_title_y(t)
+  debug_assert(after is None || after.unwrap_or(0.0) < top - 300.0, "still scrolled, not back at the top")
+  // (its tab's ×, as the page's close asks it)
+  r.b.mini_close_tab("a_0")
+  (r.settle)()
+  t.run_shown(400.0)
+  debug_assert(r.b.model.app_running.get() == None && t.get(view::Role::Group, label="apps-gallery").id == gallery, "closed, the same gallery")
+  let closed = cg_title_y(t)
+  debug_assert(closed is None || closed.unwrap_or(0.0) < top - 300.0, "still scrolled after it closed")
+  t.dispose()
+}
+
+test "apps P2-088, P2-289: the gallery is kept as apps open beside it; two apps are two tabs; a fourth stops the first, which resumes" {
+  let (r, t) = ag_run()
+  let mounted : Array[String] = []
+  comma_app::set_web_views(Some(fn(_s : view::View, what : comma_app::WebSlot) {
+    match what {
+      comma_app::WebSlot::MiniAppSlot(id) => mounted.push(id)
+      _ => ()
+    }
+    false
+  }))
+  let apps = [cg_app("a_1", "One"), cg_app("a_2", "Two"), cg_app("a_3", "Three"), cg_app("a_4", "Four")]
+  r.answer("GET", AG_LIST, 200, ag_list(apps))
+  t.run_shown(300.0)
+  let gallery = t.get(view::Role::Group, label="apps-gallery")
+  t.click(view::Role::Button, label="One")
+  (r.settle)()
+  cg_open(r, t, "a_1", apps[0])
+  debug_assert(t.get(view::Role::Group, label="apps-gallery").id == gallery.id, "the gallery not made again as an app opens beside it")
+  t.click(view::Role::Button, label="Two")
+  (r.settle)()
+  cg_open(r, t, "a_2", apps[1])
+  debug_assert(t.all(view::Role::Tab).length() >= 2 && t.query(view::Role::Tab, label="One") is Some(_) && t.query(view::Role::Tab, label="Two", selected=true) is Some(_), "two tabs, Two shown")
+  let key1 = r.b.mini_app_key("a_1").unwrap_or("")
+  debug_assert(key1 != "" && r.b.mini_app_key("a_2") is Some(_), "both run")
+  let mounts = mounted.length()
+  t.click(view::Role::Tab, label="One")
+  (r.settle)()
+  t.run_shown(300.0)
+  debug_assert(r.b.model.app_running.get() == Some("a_1") && r.b.mini_app_key("a_1") == Some(key1) && cg_opens(r, "a_1") == 1, "back on One: its session, not opened again")
+  debug_assert(mounted.length() == mounts, "its page kept, not mounted again (what was typed in it stays)")
+  // (three run; a fourth stops the one shown longest ago)
+  t.click(view::Role::Button, label="Three")
+  (r.settle)()
+  cg_open(r, t, "a_3", apps[2])
+  t.click(view::Role::Button, label="Four")
+  (r.settle)()
+  cg_open(r, t, "a_4", apps[3])
+  debug_assert(r.b.mini_app_key("a_2").is_none() && r.b.mini_app_key("a_1") is Some(_), "Two, shown longest ago, stopped")
+  t.click(view::Role::Tab, label="Two")
+  (r.settle)()
+  t.run_shown(300.0)
+  debug_assert(ag_shows(t, comma_app::msg("mini_app_stopped_title")), "Two says it stopped")
+  let opens = cg_opens(r, "a_2")
+  t.click(view::Role::Button, label=comma_app::msg("mini_app_resume"))
+  (r.settle)()
+  debug_assert(cg_opens(r, "a_2") == opens + 1 && r.b.mini.order.length() == 3, "resumed, another stopped for it")
+  comma_app::set_web_views(None)
+  t.dispose()
+}
+
+test "apps P2-293, P2-294: a grant names the app and the ask, lists what it may use and where data goes; two asks in turn" {
+  let caps = "[\"identity.basic\",\"ai.chat\",\"tasks.create\"]"
+  let (r, t) = ag_run()
+  let app = cg_app("a_1", "One", caps=caps, egress="[\"api.x.com\"]")
+  r.answer("GET", AG_LIST, 200, ag_list([app]))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label="One")
+  (r.settle)()
+  cg_open(r, t, "a_1", app)
+  let key = r.b.mini_app_key("a_1").unwrap_or("")
+  r.b.mini_app_invoke(key, "1", "ai.chat", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")
+  r.b.mini_app_invoke(key, "2", "viewer", "{}")
+  r.b.mini_app_invoke(key, "3", "tasks.propose", "{\"text\":\"x\"}")
+  let _ = r.b.mini_app_take(key)
+  t.run_shown(300.0)
+  let ai = comma_app::msg("mini_app_capability_ai_chat")
+  debug_assert(ag_shows(t, comma_app::msg("mini_app_grant_title", args=[("name", "One"), ("capability", ai)])), "titled with the app and the ask")
+  let list = t.get(view::Role::Group, label="mini-app-grant-capabilities")
+  let mut bold : Array[String] = []
+  let mut listed = 0
+  for d in t.drawn() {
+    if d.words == ai || d.words == comma_app::msg("mini_app_capability_tasks_create") || d.words == comma_app::msg("mini_app_capability_identity_basic") {
+      if d.y >= list.rect.1 && d.y < list.rect.1 + list.rect.3 {
+        listed = listed + 1
+        if d.words_look.weight == comma_tokens::weight_semibold {
+          bold.push(d.words)
+        }
+      }
+    }
+  }
+  debug_assert(listed == 3 && bold == [ai], "all three listed, the one asked for in semibold: \{listed}")
+  debug_assert(t.query(view::Role::Group, label="mini-app-grant-egress") is Some(_) && ag_shows(t, comma_app::msg("mini_app_grant_egress", args=[("hosts", "api.x.com")])), "where data goes")
+  // (the second ask waits its turn, then shows)
+  debug_assert(r.b.mini.queue.length() == 1, "tasks.create waits")
+  t.click(view::Role::Button, label=comma_app::msg("mini_app_grant_allow"))
+  (r.settle)()
+  t.run_shown(300.0)
+  match r.b.mini_app_prompt() {
+    Some(p) => debug_assert(p.call == "3", "the second asked once the first is answered")
+    None => debug_assert(false, "the second not asked")
+  }
+  comma_app::set_web_views(None)
+  t.dispose()
+}
+
+test "apps P1-088: a linked app offers Remix and Add to a registered viewer; Add adds it, Remix opens its Task; a guest sees neither" {
+  let (r, t) = ag_run()
+  r.answer("GET", AG_LIST, 200, ag_list([]))
+  let shared = cg_app("a_s", "Shared", desc="From Kai", ws="ws_9")
+  let token = "tok_shared_0000000000000000000000000000000"
+  r.b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkMiniApp(token)))
+  r.answer("GET", "/v1/comma/apps/links/" + token, 200, "{\"app\":" + shared + ",\"version\":2}")
+  t.run_shown(300.0)
+  debug_assert(ag_header(r, "/v1/comma/apps/a_s/open", "x-comma-app-via") == "link/" + token, "run through the link")
+  r.answer("POST", "/v1/comma/apps/a_s/open", 200, cg_opened(shared))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Group, label="mini-app-link-actions:a_s") is Some(_), "Remix and Add shown")
+  t.click(view::Role::Button, label=comma_app::msg("mini_app_add"))
+  (r.settle)()
+  debug_assert(r.asks("POST", "/v1/comma/workspaces/ws_1/apps/install") == 1, "install asked")
+  r.answer("POST", "/v1/comma/workspaces/ws_1/apps/install", 200, cg_app("a_s", "Shared", desc="From Kai", ws="ws_9", installed=true))
+  t.run_shown(300.0)
+  debug_assert(cg_said(r) == "mini_app_added", "added, said")
+  r.answer("GET", AG_LIST, 200, ag_list([cg_app("a_s", "Shared", desc="From Kai", ws="ws_9", installed=true)]))
+  t.run_shown(300.0)
+  match comma_app_state::find_app(r.b.model.apps.get(), "a_s") {
+    Some(a) => debug_assert(a.state == comma_app::msg("mini_apps_installed_badge"), "in the gallery, marked added")
+    None => debug_assert(false, "not in the gallery")
+  }
+  debug_assert(t.query(view::Role::Group, label="mini-app-link-actions:a_s") is None, "the Workspace's now: no Add")
+  t.dispose()
+  // Remix: its Task opened.
+  let (r2, t2) = ag_run()
+  r2.answer("GET", AG_LIST, 200, ag_list([]))
+  r2.b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkMiniApp(token)))
+  r2.answer("GET", "/v1/comma/apps/links/" + token, 200, "{\"app\":" + shared + ",\"version\":2}")
+  r2.answer("POST", "/v1/comma/apps/a_s/open", 200, cg_opened(shared))
+  t2.run_shown(300.0)
+  t2.click(view::Role::Button, label=comma_app::msg("mini_app_remix"))
+  (r2.settle)()
+  r2.answer("POST", "/v1/comma/workspaces/ws_1/apps/remix", 200, "{\"app\":" + cg_app("a_r", "Shared remix") + ",\"task\":{\"group_id\":\"g_1\",\"conversation_id\":\"c_remix\"}}")
+  t2.run_shown(300.0)
+  match r2.b.model.route.get() {
+    comma_app_state::Route::Tasks(_, _, Some(task)) => debug_assert(task == "c_remix", "its Task")
+    _ => debug_assert(false, "not its Task")
+  }
+  t2.dispose()
+  // A guest: neither.
+  let (r3, t3) = ag_run()
+  r3.answer("GET", AG_LIST, 200, ag_list([]))
+  r3.b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkMiniApp(token)))
+  r3.answer("GET", "/v1/comma/apps/links/" + token, 200, "{\"app\":" + shared + ",\"version\":2}")
+  r3.answer("POST", "/v1/comma/apps/a_s/open", 200, cg_opened(shared, guest=true))
+  t3.run_shown(300.0)
+  debug_assert(t3.query(view::Role::Group, label="mini-app-link-actions:a_s") is None && r3.b.mini_app_key("a_s") is Some(_), "the guest's app runs, without Remix or Add")
+  t3.dispose()
+}
+
+test "apps P1-192: a link resolving says so; one that does not resolve says the app is unavailable and why" {
+  let (r, t) = ag_run()
+  r.answer("GET", AG_LIST, 200, ag_list([]))
+  let token = "tok_gone_000000000000000000000000000000000"
+  r.b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkMiniApp(token)))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Status, label=comma_app::msg("mini_app_link_loading")) is Some(_), "resolving")
+  r.answer("GET", "/v1/comma/apps/links/" + token, 404, "{\"error\":\"not_found\"}")
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Group, label="app-link-invalid") is Some(_), "the invalid page")
+  debug_assert(ag_shows(t, comma_app::msg("mini_app_unavailable_title")) && ag_shows(t, comma_app::msg("mini_app_link_invalid")), "unavailable, and why")
+  t.dispose()
+}
+
+test "apps P1-183: a collaboration's app opens through that collaboration; gone, it says the viewer cannot open it" {
+  let (r, t) = ag_run()
+  r.answer("GET", AG_LIST, 200, ag_list([]))
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute("/collaborations/g1/t1/apps/a1")))
+  (r.settle)()
+  t.run_shown(300.0)
+  debug_assert(r.b.model.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Apps) && r.b.model.app_running.get() == Some("a1"), "Apps, the app run")
+  debug_assert(ag_header(r, "/v1/comma/apps/a1/open", "x-comma-app-via") == "collaboration/g1/t1", "through the collaboration")
+  r.answer("POST", "/v1/comma/apps/a1/open", 404, "{\"error\":\"not_found\"}")
+  t.run_shown(300.0)
+  debug_assert(ag_shows(t, comma_app::msg("mini_app_unavailable_title")) && ag_shows(t, comma_app::msg("collab_mini_app_unavailable")), "unavailable to this viewer")
+  t.dispose()
+}
+
+test "apps P1-191: an App's run address in a chat opens the app here, not in the browser; one that is gone says so" {
+  let (r, t) = ag_run()
+  r.answer("GET", AG_LIST, 200, ag_list([cg_app("a_1", "One")]))
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  (r.settle)()
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal("https://app.comma.surf/#/apps/ws_1/a_1/run")))
+  (r.settle)()
+  t.run_shown(300.0)
+  debug_assert(r.opened.length() == 0, "not handed to the browser")
+  debug_assert(r.b.model.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Apps) && r.b.model.ui.workspace_id.get() == "ws_1" && r.b.model.app_running.get() == Some("a_1"), "Apps in ws_1, a_1 run")
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal("https://app.comma.surf/#/apps/ws_1/a_gone/run")))
+  (r.settle)()
+  r.answer("POST", "/v1/comma/apps/a_gone/open", 404, "{\"error\":\"not_found\"}")
+  t.run_shown(300.0)
+  debug_assert(cg_said(r) == "mini_app_unavailable_title" && r.opened.length() == 0, "unavailable, said")
+  debug_assert(r.b.model.app_running.get() != Some("a_gone"), "its tab let go")
+  t.dispose()
+}

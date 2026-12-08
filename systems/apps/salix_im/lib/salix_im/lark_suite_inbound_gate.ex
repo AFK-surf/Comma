@@ -69,6 +69,8 @@ defmodule SalixIM.LarkSuiteInboundGate do
 
   A denied event is answered like any ignored one (HTTP 200, or an answered
   event on the long connection), so the platform does not send it again.
+  Its metadata, and that of an observed-only event, is kept for the Data
+  policy page (`SalixIM.LarkSuiteInboundBlocks`), never what it said.
   """
 
   alias SalixIM.GroupDirectory
@@ -78,7 +80,7 @@ defmodule SalixIM.LarkSuiteInboundGate do
 
   # Categories whose event is a person's act: the inbound whitelist decides
   # them. A meeting invitation is one too (`actor_required?/1`).
-  @actor_categories [:message, :card_action, :bot_menu, :chat_join]
+  @actor_categories [:message, :card_action, :bot_menu, :chat_join, :reaction]
 
   @typedoc "What one verified callback is about."
   @type category ::
@@ -88,6 +90,7 @@ defmodule SalixIM.LarkSuiteInboundGate do
           | :meeting
           | :chat_join
           | :chat_presence
+          | :reaction
           | :other
 
   @typedoc "The event the rule decides on."
@@ -120,8 +123,31 @@ defmodule SalixIM.LarkSuiteInboundGate do
   @spec admit(String.t(), map(), map()) :: decision()
   def admit(provider, connect, envelope)
       when provider in ["feishu", "lark"] and is_map(connect) and is_map(envelope) do
-    decide(connect, event(provider, envelope))
+    event = event(provider, envelope)
+    decision = decide(connect, event)
+    # What was refused or only observed is kept as metadata for the Data
+    # policy page (`SalixIM.LarkSuiteInboundBlocks`); it never changes the
+    # answer.
+    SalixIM.LarkSuiteInboundBlocks.record(
+      connect,
+      event,
+      external_actor?(connect, event),
+      decision
+    )
+
+    decision
   end
+
+  @doc """
+  Whether the actor of a verified callback is from outside the connect's
+  tenant, by the rule `inbound_whitelist.deny_external` applies: an event
+  whose schema carries the actor's tenant key is external when the key is
+  missing or differs from the app's tenant key.
+  """
+  @spec external?(String.t(), map(), map()) :: boolean()
+  def external?(provider, connect, envelope)
+      when provider in ["feishu", "lark"] and is_map(connect) and is_map(envelope),
+      do: external_actor?(connect, event(provider, envelope))
 
   @doc """
   Decides whether the history of `connect` may be read and kept: the mirror
@@ -144,6 +170,74 @@ defmodule SalixIM.LarkSuiteInboundGate do
         error
     end
   end
+
+  @doc """
+  Decides whether the history of `connect` may be read and kept, and whether
+  external-tenant items must be excluded when `inbound_whitelist.deny_external`
+  is `true`.
+  """
+  @spec backfill_policy(map()) ::
+          {:ok, %{deny_external: boolean()}} | {:deny, atom()} | {:error, term()}
+  def backfill_policy(connect) when is_map(connect) do
+    case group(connect) do
+      {:ok, group} ->
+        case group_kind(group) do
+          "standard" -> {:ok, %{deny_external: deny_external?(group)}}
+          kind when kind in @restricted_kinds -> {:deny, :restricted_project}
+          _unknown -> {:deny, :unknown_project_kind}
+        end
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  @doc """
+  Whether one `/im/v1/messages` history item may be written to the message
+  mirror under `policy` (from `backfill_policy/1`). When `deny_external` is
+  `true`, fails closed unless both the connect's installation `tenant_key` and
+  `item.sender.tenant_key` are non-empty and match.
+  """
+  @spec admit_history_item?(map(), %{deny_external: boolean()}, map()) :: boolean()
+  def admit_history_item?(_connect, %{deny_external: false}, _item), do: true
+
+  def admit_history_item?(connect, %{deny_external: true}, item)
+      when is_map(connect) and is_map(item) do
+    app_tenant = text(connect["tenant_key"])
+    sender_tenant = text(at(item, ["sender", "tenant_key"]))
+    app_tenant != "" and sender_tenant != "" and sender_tenant == app_tenant
+  end
+
+  def admit_history_item?(_connect, _policy, _item), do: false
+
+  @doc """
+  When an external actor adds the bot to a chat under `deny_external: true` and
+  the Group also has `strict_governance: true`, silently blocks the chat under
+  `SalixIM.SwarmGovernance` without recording chat presence, posting a welcome,
+  or notifying leads.
+  """
+  @spec block_external_chat_join_if_strict(map(), map()) :: :ok
+  def block_external_chat_join_if_strict(connect, envelope)
+      when is_map(connect) and is_map(envelope) do
+    if text(at(envelope, ["header", "event_type"])) == SalixIM.LarkChatJoin.event_type() do
+      chat_id = chat_id(envelope)
+      actor = text(at(envelope, ["event", "operator_id", "open_id"]))
+
+      with true <- chat_id != "",
+           {:ok, group} <- group(connect),
+           "standard" <- group_kind(group),
+           true <- SalixAgent.SwarmGovernance.strict?(group) do
+        _ = SalixIM.SwarmGovernance.block(connect, chat_id, actor)
+        :ok
+      else
+        _ -> :ok
+      end
+    else
+      :ok
+    end
+  end
+
+  def block_external_chat_join_if_strict(_connect, _envelope), do: :ok
 
   @doc "The category, type and actor of a verified callback."
   @spec event(String.t(), map()) :: event()
@@ -183,8 +277,8 @@ defmodule SalixIM.LarkSuiteInboundGate do
           else: {:deny, :restricted_project}
 
       kind when kind in @known_kinds ->
-        with :pass <- decide_governance(connect, group, kind, event),
-             :pass <- decide_external(connect, group, event) do
+        with :pass <- decide_external(connect, group, event),
+             :pass <- decide_governance(connect, group, kind, event) do
           decide_whitelist(connect, group, kind, event)
         end
 
@@ -416,6 +510,7 @@ defmodule SalixIM.LarkSuiteInboundGate do
       String.starts_with?(event_type, "vc.bot.") -> :meeting
       event_type == SalixIM.LarkChatJoin.event_type() -> :chat_join
       event_type in SalixIM.ChatPresence.LarkSuite.leave_events() -> :chat_presence
+      event_type == "im.message.reaction.created_v1" -> :reaction
       true -> :other
     end
   end
@@ -443,6 +538,9 @@ defmodule SalixIM.LarkSuiteInboundGate do
 
       event_type == SalixIM.LarkChatJoin.event_type() ->
         text(at(envelope, ["event", "operator_id", "open_id"]))
+
+      event_type == "im.message.reaction.created_v1" ->
+        text(at(envelope, ["event", "user_id", "open_id"]))
 
       true ->
         ""
@@ -480,10 +578,18 @@ defmodule SalixIM.LarkSuiteInboundGate do
       event_type == SalixIM.LarkChatJoin.event_type() ->
         text(at(envelope, ["event", "operator_tenant_key"]))
 
+      event_type == "im.message.reaction.created_v1" ->
+        first_non_empty([
+          text(at(envelope, ["event", "user_id", "tenant_key"])),
+          text(at(envelope, ["event", "tenant_key"]))
+        ])
+
       true ->
         ""
     end
   end
+
+  defp first_non_empty(list), do: Enum.find(list, "", &(&1 != ""))
 
   defp at(value, []), do: value
   defp at(%{} = map, [key | rest]), do: at(Map.get(map, key), rest)

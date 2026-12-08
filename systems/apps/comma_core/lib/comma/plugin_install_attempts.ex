@@ -224,4 +224,18 @@ defmodule Comma.PluginInstallAttempts do
     })
     |> Repo.update()
   end
+
+  # Keeps a short-lived completion receipt for the same initiator and state so
+  # retrying a lost `verify_only` response still sees `reauthorized: true`,
+  # while any cancel, new authorization, or uninstall supersedes it immediately.
+  def complete_reauthorization_locked(%PluginInstallAttempt{} = attempt) do
+    attempt
+    |> Ecto.Changeset.change(%{
+      provider_state: nil,
+      operation_kind: "reauthorize_completed",
+      operation_data: nil,
+      expires_at: DateTime.add(SystemsClock.utc_now(), 120, :second)
+    })
+    |> Repo.update()
+  end
 end

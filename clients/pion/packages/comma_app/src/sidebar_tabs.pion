@@ -1,0 +1,585 @@
+// The Chat Sidebar's tabs that are no file, session history or web page (app chat-sidebar/ChatSidebar.tsx): a Task's
+// conversation (ChatSidebarConversation), a Mini App (SidebarMiniApp), a computer's screen (DeviceScreenPanel), a coding
+// Task's changes (coding_session.pion), a still.fail chat (StillfailPreviewPanel) and an email (MailPreviewPanel): each
+// one's icon and name in the strip, and its panel.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+// --- In the strip ------------------------------------------------------------------------------------------------------
+
+///|
+/// A tab's name (ChatSidebar.tsx `kindOrderedTabs`): a Task's title as it is now, an app's name, Screen, Changes with
+/// their branch, a link's title once it is read (else still.fail, or its provider's name).
+pub fn side_tab_name(m : comma_app_state::AppModel, t : comma_app_state::SideTab) -> String {
+  let first = fn(a : String, b : String) -> String { if a.trim(" ").to_string() != "" { a } else { b } }
+  match t {
+    comma_app_state::SideTab::Task(x) => first(match comma_app_state::find_task(m.tasks.get(), x.task) { Some(i) => i.title; None => x.title }, msg("chat_ref_task"))
+    comma_app_state::SideTab::App(a) => first(a.name, app_name(m, a.app))
+    comma_app_state::SideTab::Screen(_) => msg("remote_screen_tab")
+    comma_app_state::SideTab::Changes(c) => if c.branch != "" { msg("coding_changes") + " · " + c.branch } else { msg("coding_changes") }
+    comma_app_state::SideTab::Link(l) => first(l.title, if l.kind == "stillfail" { "still.fail" } else { comma_app_state::mail_provider(l.href).1 })
+  }
+}
+
+fn link_logo(parent : view::View, kind : String, href : String, side : Double) -> Unit {
+  let name = if kind == "stillfail" { "StillfailProviderLogo" } else if comma_app_state::mail_provider(href).0 == "gmail" { "GmailProviderLogo" } else { "OutlookProviderLogo" }
+  let _ = comma_ui::brand_logo_node(parent, name, side, ink=fn() { comma_ui::colors().text_primary })
+}
+
+// (a tab's 20 icon: a Task's status glyph, a link's provider at 16 in it)
+fn side_tab_icon(g : view::View, m : comma_app_state::AppModel, t : comma_app_state::SideTab, ink : () -> Int64) -> Unit {
+  let side = comma_tokens::space_2xl
+  match t {
+    comma_app_state::SideTab::Task(x) =>
+      g.switch_by(fn() { match comma_app_state::find_task(m.tasks.get(), x.task) { Some(i) => Some(i.state); None => None } }, fn(v : view::View, st : Option[comma_app_state::TaskState]) -> Unit {
+        match st {
+          Some(s) => { let _ = status_glyph_node(v, s, side, spins=true) }
+          None => { let _ = comma_ui::icon_node(v, ic("CircleDashedIcon"), side, ink) }
+        }
+      })
+    comma_app_state::SideTab::App(_) => { let _ = comma_ui::icon_node(g, ic("SquareGridCircleIcon"), side, ink) }
+    comma_app_state::SideTab::Screen(_) => { let _ = comma_ui::icon_node(g, ic("MacbookIcon"), side, ink) }
+    comma_app_state::SideTab::Changes(_) => { let _ = comma_ui::icon_node(g, ic("BranchIcon"), side, ink) }
+    comma_app_state::SideTab::Link(l) => {
+      let _ = g.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      link_logo(g, l.kind, l.href, comma_tokens::space_xl)
+    }
+  }
+}
+
+// (what makes its panel anew: not its title, nor what it was opened at)
+fn side_tab_named(t : comma_app_state::SideTab) -> comma_app_state::SideTab {
+  match t {
+    comma_app_state::SideTab::Task(x) => comma_app_state::SideTab::Task(comma_app_state::TaskTab::{ ..x, title: "" })
+    comma_app_state::SideTab::Changes(c) => comma_app_state::SideTab::Changes(comma_app_state::ChangesTab::{ task: c.task, branch: "", base: "", repo: "", file: "", revision: 0 })
+    comma_app_state::SideTab::Link(l) => comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ ..l, title: "" })
+    x => x
+  }
+}
+
+///|
+/// The panel of tab `t` of `host`'s sidebar (`now` the tab as it is: its title and what it shows first change under it).
+pub fn side_tab_panel(p : view::View, f : Frame, t : comma_app_state::SideTab, now : () -> comma_app_state::SideTab) -> Unit {
+  match t {
+    comma_app_state::SideTab::Task(x) => side_task_panel(p, f, x.task)
+    comma_app_state::SideTab::App(a) => side_app_panel(p, f, a)
+    comma_app_state::SideTab::Screen(s) => side_screen_panel(p, f.model, s)
+    comma_app_state::SideTab::Changes(c) => coding_changes_panel(p, f, fn() { match now() { comma_app_state::SideTab::Changes(x) => x; _ => c } })
+    comma_app_state::SideTab::Link(l) => {
+      let title = fn() { match now() { comma_app_state::SideTab::Link(x) => x.title; _ => l.title } }
+      if l.kind == "stillfail" { stillfail_panel(p, f.model, l.href, title) } else { mail_panel(p, f.model, l.href, title) }
+    }
+  }
+}
+
+// --- A Task's conversation ----------------------------------------------------------------------------------------------
+
+// (ConversationView `rail`: the conversation and its composer, a reply sent from here; over its top end Open task (its own
+// page, its tab closed) and Show task details (TaskPanelBody's `floatingTrigger`))
+fn side_task_panel(p : view::View, f : Frame, id : String) -> Unit {
+  let m = f.model
+  let thread = fn() { m.thread_messages(id) }
+  let ts = thread_scroll()
+  let held = signals::signal(false)
+  let _ = p.box(fn(page : view::View) -> Unit {
+    chat_in_sidebar.provide(page, view::Live::Is(true))
+    let _ = page.fill().says(view::Live::By(fn() { Some(view::said(view::Role::Group, label="chat-sidebar-conversation-" + id)) }))
+    let _ = comma_ui::file_drop(page, held, fn(pick : ui::Pick) { take_drop(page, m, id, pick) })
+    let _ = page.at_moment(0.0, fn() { m.ask_work(comma_app_state::WorkCmd::ReadTask(id)) })
+    let _ = page.box(fn(conv : view::View) -> Unit {
+      let _ = conv.fill()
+      conv.switch_by(fn() { thread().length() == 0 && m.more.work.side_loading.get() }, fn(tv : view::View, loading : Bool) -> Unit {
+        let _ = tv.fill()
+        if loading {
+          let _ = thread_loading(tv)
+        } else {
+          followed_thread_node(tv, thread, m, id, ts, sender=true, tails=false)
+        }
+      })
+    })
+    task_run_blocked_card(page, f, id)
+    let _ = composer_zone(page, fn(s : String) {
+      follow_foot(ts)
+      m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SendTask(id, s)))
+    }, above=fn(v : view::View) { coding_pull_prompt(v, f, id) }, model=m, thread=id)
+    // (`absolute top-md right-lg gap-xs`, over the conversation)
+    let _ = page.box(fn(acts : view::View) -> Unit {
+      let _ = acts.over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_md), Some(comma_tokens::space_lg), None)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+      .padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs))).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+      let _ = browser_tool_button(acts, fn() { ic("Expand45Icon") }, fn() { msg("chat_task_open") }, fn() { m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::ExpandTask(id))) })
+      task_details_toggle(acts, f, id)
+    })
+    let _ = page.box(fn(ov : view::View) -> Unit {
+      let _ = ov.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
+      let _ = comma_ui::drop_overlay_node(ov, fn() { held.get() }, fn() { msg("ui_ai_drop_anything_here") }, fn() { en_zh("They go with your next message", "它们会随下一条消息发送") })
+    })
+  })
+}
+
+// --- A Mini App ---------------------------------------------------------------------------------------------------------
+
+// (SidebarMiniApp: the app run in its isolated web view under its own head, its settings and Report as on the Apps page)
+fn side_app_panel(p : view::View, f : Frame, a : comma_app_state::AppTab) -> Unit {
+  let m = f.model
+  let settings_open = signals::signal(false)
+  let settings_for = signals::signal(a.app)
+  app_settings_dialog(f.layer, m, settings_open, settings_for)
+  let report = report_dialog(f.layer, m)
+  let app = match comma_app_state::find_app(signals::untracked(fn() { m.apps.get() }), a.app) {
+    Some(x) => x
+    None => comma_app_state::MiniApp::{ id: a.app, name: a.name, state: "", about: "", runnable: true }
+  }
+  let _ = p.at_moment(0.0, fn() {
+    if signals::untracked(fn() { m.app_running.get() }) != Some(a.app) {
+      m.act(comma_app_state::AppAction::RunApp(Some(a.app)))
+    }
+  })
+  let _ = p.box(fn(v : view::View) -> Unit {
+    let _ = v.fill()
+    app_body(v, m, app, signals::signal(false), Some(f.layer), Some(fn(id : String) {
+      open_app_settings(id)
+      comma_ui::cause(fn() { settings_open.set(true) })
+    }), Some(report))
+  })
+}
+
+// (an app whose tab closed stops: the host ends its session)
+fn side_apps_closed(m : comma_app_state::AppModel, act : () -> Unit) -> Unit {
+  let open = fn() -> Array[String] {
+    let out : Array[String] = []
+    for t in signals::untracked(fn() { m.sidebar.tabs.get() }) {
+      match t {
+        comma_app_state::SideTab::App(a) => out.push(a.app)
+        _ => ()
+      }
+    }
+    out
+  }
+  let was = open()
+  act()
+  let left = open()
+  for id in was {
+    if !left.contains(id) {
+      close_app_tab(m, id)
+    }
+  }
+}
+
+// --- A computer's screen --------------------------------------------------------------------------------------------------
+
+///|
+/// How a computer's screen stands in its host's view (ScreenStreamStage.tsx `state`).
+#derive(Eq, Debug)
+pub enum ScreenNow {
+  ScreenConnecting
+  ScreenLive
+  // Why, as the host knows it (`screenFailure.ts`): "" not known.
+  ScreenFailed(String)
+}
+
+///|
+/// A host that can show a computer's screen: `mount(slot, device, task)` shows it in `slot` and says whether it did,
+/// `now(device)` how it stands, `retry(device)` connects it again. None gives it yet: the panel says the screen cannot be
+/// shown here.
+pub struct ScreenPort {
+  mount : (view::View, String, String) -> Bool
+  now : (String) -> ScreenNow
+  retry : (String) -> Unit
+}
+
+let screen_port : signals::Ref[Option[ScreenPort]] = signals::ref_new(None)
+
+///|
+/// How the host shows a computer's screen in the sidebar; None where it has no screen stream.
+pub fn set_screen_view(port : Option[ScreenPort]) -> Unit {
+  screen_port.v = port
+}
+
+// (screenFailure.ts `screenFailureDetail`)
+fn screen_failure_words(why : String) -> String {
+  match why {
+    "upstream_unavailable" | "unreachable" | "disconnected" | "unavailable" => msg("remote_screen_failure_unreachable")
+    "forbidden" | "unauthorized" | "screen_refused" => msg("remote_screen_failure_refused")
+    _ => ""
+  }
+}
+
+// (the stage: the host's picture, over it how it stands while there is none)
+fn side_screen_panel(p : view::View, m : comma_app_state::AppModel, s : comma_app_state::ScreenTab) -> Unit {
+  let _ = p.box(fn(stage : view::View) -> Unit {
+    let _ = stage.fill().ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg })).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("remote_screen_tab")))))
+    let mounted = match screen_port.v { Some(port) => (port.mount)(stage, s.device, s.task); None => false }
+    let now = fn() { match screen_port.v { Some(port) if mounted => (port.now)(s.device); _ => ScreenNow::ScreenFailed("no_transport") } }
+    stage.switch_by(fn() { (now(), locale()) }, fn(v : view::View, k : (ScreenNow, comma_i18n::Locale)) -> Unit {
+      if k.0 == ScreenNow::ScreenLive {
+        return
+      }
+      let _ = v.over(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+      match k.0 {
+        ScreenNow::ScreenFailed(why) => {
+          // (no host here has a screen stream: what it needs is said, and no Try again that could never work)
+          let none = why == "no_transport"
+          let detail = if none { en_zh("This version of Comma cannot show a computer's screen yet. Open the Task in the current Comma app to see it.", "这个版本的 Comma 还不能显示电脑屏幕。请在现有的 Comma 应用中打开该任务查看。") } else { screen_failure_words(why) }
+          let _ = v.says(view::Live::Is(Some(view::said(view::Role::Alert, label=msg("remote_screen_failed")))))
+          let _ = words_node(v, fn() { msg("remote_screen_failed") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+          if detail != "" {
+            let _ = words_node(v, fn() { detail }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+          }
+          if !none {
+            let _ = comma_ui::button_node(v, fn() { msg("remote_screen_retry") }, fn() { match screen_port.v { Some(port) => (port.retry)(s.device); None => () } }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+          }
+        }
+        _ => { let _ = words_node(v, fn() { msg("remote_screen_connecting") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }) }
+      }
+    })
+  })
+  let _ = m
+}
+
+// --- A link's panel (styles.css `.comma-stillfail-*`) ----------------------------------------------------------------------
+
+// (`.comma-stillfail-header`: 40, `gap-md px-lg` over a 0.5px border-primary foot; its provider's mark at 16, its title
+// `text-sm font-medium`, what stands after it, then Refresh and Open outside)
+fn link_head(parent : view::View, kind : String, href : String, title : () -> String, middle : (view::View) -> Unit, refresh : () -> Unit, out_label : () -> String, out : () -> Unit) -> Unit {
+  let _ = parent.box(fn(h : view::View) -> Unit {
+    let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).height(view::Live::Is(Some(browser_toolbar_height))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+    let _ = h.box(fn(w : view::View) -> Unit {
+      let _ = w.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      link_logo(w, kind, href, comma_tokens::space_xl)
+      let _ = w.box(fn(t : view::View) -> Unit {
+        let _ = t.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = words_node(t, title, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+      })
+      middle(w)
+    })
+    let _ = h.box(fn(a : view::View) -> Unit {
+      let _ = a.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
+      let _ = browser_tool_button(a, fn() { ic("ReloadIcon") }, fn() { msg("stillfail_preview_refresh") }, refresh)
+      let _ = browser_tool_button(a, fn() { ic("ArrowUpRightIcon") }, out_label, out)
+    })
+    let _ = h.box(fn(rule : view::View) -> Unit {
+      let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+    })
+  })
+}
+
+// (`.comma-stillfail-station`: at most 120, `text-xs text-quaternary`)
+fn link_station(parent : view::View, words : String) -> Unit {
+  let _ = parent.box(fn(s : view::View) -> Unit {
+    let _ = s.max_width(view::Live::Is(Some(120.0))).shrink(view::Live::Is(0.0))
+    let _ = words_node(s, fn() { words }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+  })
+}
+
+// (`.comma-stillfail-notice`: `gap-md rounded-xl bg-tertiary px-xl py-lg text-sm text-secondary`)
+fn link_notice(parent : view::View, words : String, out? : (String, () -> Unit)) -> Unit {
+  let _ = parent.box(fn(n : view::View) -> Unit {
+    let _ = n.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg))).radius(view::Live::Is(comma_tokens::radius_xl)).ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
+    let _ = words_node(n, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+    match out {
+      Some((label, go)) => {
+        let _ = n.box(fn(r : view::View) -> Unit {
+          let _ = r.row(view::Live::Is(true))
+          let _ = comma_ui::button_node(r, fn() { label }, go, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, trailing=ic("ArrowUpRightIcon"))
+        })
+      }
+      None => ()
+    }
+  })
+}
+
+fn link_loading(parent : view::View, label : String) -> Unit {
+  let _ = parent.box(fn(l : view::View) -> Unit {
+    let _ = l.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, comma_tokens::space_4xl, 0.0, comma_tokens::space_4xl))).says(view::Live::Is(Some(view::said(view::Role::Status, label~))))
+    spins(comma_ui::icon_node(l, ic("LoadingCircleIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().text_quaternary }))
+  })
+}
+
+// (a panel's scroll `pad` in, `gap` between)
+fn link_inset(s : view::View, top : Double, side : Double, foot : Double, gap : Double) -> Unit {
+  let _ = s.padding(view::Live::Is((side, top, side, foot))).gap(view::Live::Is(gap))
+}
+
+// (MailPreviewPanel: the email's subject, who sent it to whom and when, and its words, its links opened outside)
+fn mail_panel(p : view::View, m : comma_app_state::AppModel, href : String, title : () -> String) -> Unit {
+  let provider = comma_app_state::mail_provider(href).1
+  let out_label = fn() { msg("mail_preview_open_in", args=[("provider", provider)]) }
+  let read = fn() { m.link_view(href) }
+  let _ = p.at_moment(0.0, fn() { m.ask_work(comma_app_state::WorkCmd::ReadLink(href, "", false)) })
+  let _ = p.box(fn(v : view::View) -> Unit {
+    let _ = v.fill().says(view::Live::Is(Some(view::said(view::Role::Group, label="mail-preview-panel"))))
+    let shown_title = fn() { match read() { Some(comma_app_state::LinkView::LinkMail(x)) => x.title; _ => if title() != "" { title() } else { provider } } }
+    link_head(v, "mail", href, shown_title, fn(w : view::View) { link_station(w, provider) }, fn() { m.ask_work(comma_app_state::WorkCmd::ReadLink(href, "", true)) }, out_label, fn() {
+      open_outside(m, match signals::untracked(read) { Some(comma_app_state::LinkView::LinkMail(x)) if x.href != "" => x.href; _ => href })
+    })
+    let _ = comma_ui::scroll_area_node(v, fn(s : view::View) {
+      s.switch_by(fn() { (read(), locale()) }, fn(b : view::View, k : (Option[comma_app_state::LinkView], comma_i18n::Locale)) -> Unit {
+        match k.0 {
+          Some(comma_app_state::LinkView::LinkMail(x)) => mail_reader(b, m, x)
+          None | Some(comma_app_state::LinkView::LinkLoading) => link_loading(b, signals::untracked(shown_title))
+          _ => {
+            link_inset(b, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_lg)
+            link_notice(b, msg("mail_preview_unavailable"), out=(signals::untracked(out_label), fn() { open_outside(m, href) }))
+          }
+        }
+      })
+    }, label=provider)
+  })
+}
+
+// (`.comma-mail-reader`)
+fn mail_reader(b : view::View, m : comma_app_state::AppModel, x : comma_app_state::MailView) -> Unit {
+  link_inset(b, comma_tokens::space_2xl, comma_tokens::space_xl, comma_tokens::space_4xl, comma_tokens::space_xl)
+  let _ = b.box(fn(meta : view::View) -> Unit {
+    let _ = meta.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_lg)))
+    let _ = words_node(meta, fn() { x.title }, comma_tokens::type_regular, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, wrap=true)
+    let _ = meta.box(fn(fs : view::View) -> Unit {
+      let _ = fs.gap(view::Live::Is(comma_tokens::space_xs))
+      for e in [("mail_preview_from", x.sender), ("mail_preview_to", x.recipients)] {
+        if e.1 != "" {
+          let _ = fs.box(fn(r : view::View) -> Unit {
+            let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
+            let _ = r.box(fn(l : view::View) -> Unit {
+              let _ = l.shrink(view::Live::Is(0.0))
+              let _ = words_node(l, fn() { msg(e.0) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary })
+            })
+            let _ = r.box(fn(w : view::View) -> Unit {
+              let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let _ = words_node(w, fn() { e.1 }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true)
+            })
+          })
+        }
+      }
+      if x.at_ms > 0L {
+        let _ = words_node(fs, fn() { comma_app_state::short_date(x.at_ms) + " " + comma_app_state::clock_time(x.at_ms, zh_now()) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary })
+      }
+    })
+    let _ = meta.box(fn(rule : view::View) -> Unit {
+      let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+    })
+  })
+  if x.body.length() == 0 {
+    link_notice(b, msg("mail_preview_empty"))
+    return
+  }
+  // (`.comma-mail-body`: `gap-lg text-sm`, its lines 1.65 high)
+  let role = comma_tokens::TypeRole::{ ..comma_tokens::type_small, line: comma_tokens::type_small.size * 1.65 }
+  for paragraph in x.body {
+    let _ = b.box(fn(pv : view::View) -> Unit {
+      for line in paragraph {
+        let (item, parts) = line
+        let runs : Array[text::Run] = []
+        for r in parts {
+          runs.push(text::Run::{ ..text::plain(r.text), link: r.href })
+        }
+        let _ = pv.box(fn(l : view::View) -> Unit {
+          let _ = l.padding(view::Live::Is((if item { comma_tokens::space_lg } else { 0.0 }, 0.0, 0.0, 0.0)))
+          if item {
+            let _ = l.box(fn(dot : view::View) -> Unit {
+              let _ = dot.over(view::Live::Is(true), edges=(Some(comma_tokens::space_xxs), Some(0.0), None, None))
+              let _ = words_node(dot, fn() { "•" }, role, fn() { comma_ui::colors().text_primary })
+            })
+          }
+          let _ = l.box(fn(w : view::View) -> Unit {
+            let _ = w.words_runs(view::Live::Is(runs), look=comma_ui::words_in(role, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_primary })).runs_look(view::Live::By(fn() { let c = comma_ui::colors(); view::RunsLook::{ link: c.markdown_text_link, pressed: c.markdown_text_link, code_ink: c.text_primary, code_ground: 0L, code_scale: 1.0, words: false, cjk: None, code_cjk: None } }))
+            let _ = ui::runs_links(w, fn() { runs }, fn(u : String) { open_outside(m, u) })
+          })
+        })
+      }
+    })
+  }
+}
+
+// (how a still.fail chat stands: its glyph, words, ground and ink (`.comma-stillfail-status[data-status]`))
+fn stillfail_status(parent : view::View, status : String) -> Unit {
+  let (icon, key) = match status {
+    "need" => ("CircleInfoIcon", "stillfail_preview_status_need")
+    "running" => ("LoaderIcon", "stillfail_preview_status_running")
+    "done" => ("CircleCheckIcon", "stillfail_preview_status_done")
+    "failed" => ("CircleXIcon", "stillfail_preview_status_failed")
+    _ => return
+  }
+  let look = fn() -> (Int64, Int64) {
+    let c = comma_ui::colors()
+    match status {
+      "need" => (c.bg_warning_primary, c.text_warning_primary)
+      "running" => (c.bg_tertiary, c.text_secondary)
+      "done" => (c.bg_success_primary, c.text_success_primary)
+      _ => (c.bg_error_primary, c.text_error_primary)
+    }
+  }
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    // (`padding: 2px md`)
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xxs, comma_tokens::space_md, comma_tokens::space_xxs))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { look().0 }))
+    let g = comma_ui::icon_node(b, ic(icon), comma_tokens::space_lg, fn() { look().1 })
+    if status == "running" {
+      spins(g)
+    }
+    let _ = words_node(b, fn() { msg(key) }, comma_tokens::type_mini, fn() { look().1 }, weight=comma_tokens::weight_medium)
+  })
+}
+
+///|
+/// How often a still.fail chat shown is read again, in ms: while its agent runs, and while it waits for the person (no
+/// more once it is done or failed).
+pub let stillfail_running_poll_ms : Double = 4000.0
+
+pub let stillfail_need_poll_ms : Double = 10000.0
+
+// (StillfailPreviewPanel: the chat's newest messages as they come, the person's in the brand's bubble; offline, what was
+// read stays with a banner; followed at its end as it grows)
+fn stillfail_panel(p : view::View, m : comma_app_state::AppModel, href : String, title : () -> String) -> Unit {
+  let read = fn() { m.link_view(href) }
+  let again = fn() { m.ask_work(comma_app_state::WorkCmd::ReadLink(href, "", true)) }
+  let _ = p.at_moment(0.0, again)
+  // (what is shown: an answer without its messages (the station away), or none at all, keeps those read before)
+  let kept : signals::Signal[Option[comma_app_state::StillfailView]] = signals::signal(None)
+  p.reacts(read, fn(v : Option[comma_app_state::LinkView]) {
+    let was = signals::untracked(fn() { kept.get() })
+    match (v, was) {
+      (Some(comma_app_state::LinkView::LinkStillfail(x)), Some(w)) if x.offline && x.messages.length() == 0 => kept.set(Some(comma_app_state::StillfailView::{ ..x, messages: w.messages }))
+      (Some(comma_app_state::LinkView::LinkStillfail(x)), _) => kept.set(Some(x))
+      (Some(comma_app_state::LinkView::LinkGone), Some(w)) => kept.set(Some(comma_app_state::StillfailView::{ ..w, offline: true }))
+      _ => ()
+    }
+  })
+  let status = fn() { match kept.get() { Some(x) => x.status; None => "" } }
+  let _ = p.box(fn(v : view::View) -> Unit {
+    let _ = v.fill().says(view::Live::Is(Some(view::said(view::Role::Group, label="stillfail-preview-panel"))))
+    let shown_title = fn() { match kept.get() { Some(x) => x.title; None => if title() != "" { title() } else { "still.fail" } } }
+    let out = fn() { open_outside(m, match signals::untracked(fn() { kept.get() }) { Some(x) if x.href != "" => x.href; _ => href }) }
+    link_head(v, "stillfail", href, shown_title, fn(w : view::View) {
+      w.switch_by(fn() { (status(), match kept.get() { Some(x) => x.station; None => "" }, locale()) }, fn(s : view::View, k : (String, String, comma_i18n::Locale)) -> Unit {
+        let _ = s.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(0.0))
+        stillfail_status(s, k.0)
+        if k.1 != "" {
+          link_station(s, k.1)
+        }
+      })
+    }, again, fn() { msg("stillfail_preview_open_external") }, out)
+    // (read again while it runs or waits)
+    v.switch_by(status, fn(t : view::View, st : String) -> Unit {
+      let every = match st { "running" => stillfail_running_poll_ms; "need" => stillfail_need_poll_ms; _ => return }
+      let next : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+      next.v = fn() {
+        again()
+        let _ = ui::after(t, every, fn() { (next.v)() })
+      }
+      let _ = ui::after(t, every, fn() { (next.v)() })
+    })
+    let scroll = view::Scroll::new()
+    let _ = comma_ui::scroll_area_node(v, fn(s : view::View) {
+      link_inset(s, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_lg)
+      // (at its end as it opens, and from there as it grows; read further up it stays)
+      let follows = signals::ref_new(true)
+      let was = signals::ref_new(0.0)
+      s.reacts(fn() { scroll.drawn(s.tree) }, fn(at : Double) { follows.v = was.v - at <= 48.0 }, at_start=false)
+      s.reacts(fn() { scroll.reach() }, fn(end : Double) {
+        if follows.v {
+          scroll.put(end)
+        }
+        was.v = end
+      })
+      s.switch_by(fn() { match kept.get() { Some(_) => 2; None => match read() { Some(comma_app_state::LinkView::LinkGone) => 1; Some(comma_app_state::LinkView::LinkMail(_)) => 1; _ => 0 } } }, fn(b : view::View, kind : Int) -> Unit {
+        if kind == 0 {
+          link_loading(b, signals::untracked(shown_title))
+          return
+        }
+        if kind == 1 {
+          link_notice(b, msg("stillfail_preview_unavailable"), out=(msg("stillfail_preview_open_external"), out))
+          return
+        }
+        b.switch_by(fn() { (kept.get(), locale()) }, fn(list : view::View, k : (Option[comma_app_state::StillfailView], comma_i18n::Locale)) -> Unit {
+          let x = match k.0 { Some(x) => x; None => return }
+          let _ = list.gap(view::Live::Is(comma_tokens::space_lg))
+          stillfail_thread(list, m, x)
+        })
+      })
+    }, label="still.fail", scroll~)
+  })
+}
+
+fn stillfail_thread(list : view::View, m : comma_app_state::AppModel, x : comma_app_state::StillfailView) -> Unit {
+  if x.offline {
+    let _ = list.box(fn(b : view::View) -> Unit {
+      let _ = b.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
+      let _ = words_node(b, fn() { msg("stillfail_preview_offline") + (if x.note != "" { " · " + x.note } else { "" }) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true)
+    })
+  }
+  let shown : Array[comma_app_state::StillfailRow] = []
+  for r in x.messages {
+    if r.text.trim(" \t\r\n").to_string() != "" || r.card is Some(_) {
+      shown.push(r)
+    }
+  }
+  if shown.length() == 0 {
+    link_notice(list, if x.note != "" { x.note } else { msg("stillfail_preview_empty") })
+    return
+  }
+  for n, r in shown {
+    // (its time over the first, and over one written five minutes or more after the one before)
+    if r.at_ms > 0L && (n == 0 || shown[n - 1].at_ms <= 0L || r.at_ms - shown[n - 1].at_ms >= 300000L) {
+      let _ = list.box(fn(t : view::View) -> Unit {
+        let _ = t.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, comma_tokens::space_xs)))
+        let _ = words_node(t, fn() { relative_words(r.at_ms, m.clock.get() / 60000L * 60000L) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary })
+      })
+    }
+    let _ = list.box(fn(row : view::View) -> Unit {
+      let _ = row.row(view::Live::Is(true)).lies_along(view::Live::Is(if r.person { view::Lies::End } else { view::Lies::Start }))
+      // (at most 85% of the row for the person, 94% for the agent)
+      let most = fn() { match row.laid_size_told() { Some((w, _)) => Some(w * (if r.person { 0.85 } else { 0.94 })); None => None } }
+      let _ = row.box(fn(b : view::View) -> Unit {
+        let _ = b.max_width(view::Live::By(most)).min_width(view::Live::Is(Some(50.0))).shrink(view::Live::Is(1.0)).padding(view::Live::Is((user_bubble_pad_x, user_bubble_pad_y, user_bubble_pad_x, user_bubble_pad_y))).radius(view::Live::Is(comma_tokens::radius_3xl)).ground(view::Live::By(fn() { let c = comma_ui::colors(); if r.person { c.bg_brand_solid } else { c.markdown_bg_message } }))
+        if r.text != "" {
+          if r.person {
+            let runs = plain_url_runs(r.text)
+            let _ = b.box(fn(w : view::View) -> Unit {
+              let ink = fn() { comma_ui::colors().text_white }
+              let _ = w.words_runs(view::Live::Is(runs), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(ink)).runs_look(view::Live::By(fn() { let c = ink(); view::RunsLook::{ link: c, pressed: c, code_ink: c, code_ground: comma_ui::alpha(c, 0.18), code_scale: 0.92, words: false, cjk: None, code_cjk: None } }))
+              let _ = ui::runs_links(w, fn() { runs }, fn(u : String) { open_outside(m, u) })
+            })
+          } else {
+            let _ = comma_ui::markdown_block_node(b, r.text, loc=locale())
+          }
+        }
+        match r.card {
+          Some(c) => stillfail_card(b, c)
+          None => ()
+        }
+      })
+    })
+  }
+}
+
+// (`.comma-stillfail-card-footer`: what was answered, that it is closed, or what it offers, under a 0.5px rule)
+fn stillfail_card(b : view::View, card : (String, Bool, Array[String])) -> Unit {
+  let (choice, closed, options) = card
+  let chips = if choice != "" { [msg("stillfail_preview_card_answered", args=[("choice", choice)])] } else if closed { [msg("stillfail_preview_card_closed")] } else { options }
+  if chips.length() == 0 {
+    return
+  }
+  let _ = b.box(fn(foot : view::View) -> Unit {
+    let _ = foot.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_sm))).gap(view::Live::Is(comma_tokens::space_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).margin(view::Live::Is((0.0, comma_tokens::space_md, 0.0, 0.0))).padding(view::Live::Is((0.0, comma_tokens::space_md, 0.0, 0.0)))
+    let _ = foot.box(fn(rule : view::View) -> Unit {
+      let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+    })
+    for words in chips {
+      let _ = foot.box(fn(c : view::View) -> Unit {
+        let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs)))
+        comma_ui::face(c, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+        if choice != "" {
+          let _ = comma_ui::icon_node(c, ic("CircleCheckIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().text_brand_tertiary })
+        }
+        let _ = words_node(c, fn() { words }, comma_tokens::type_mini, fn() { let k = comma_ui::colors(); if choice != "" { k.text_primary } else { k.text_secondary } }, weight=comma_tokens::weight_medium)
+      })
+    }
+  })
+}

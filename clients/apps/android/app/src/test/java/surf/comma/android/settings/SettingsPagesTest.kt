@@ -643,23 +643,29 @@ class SettingsPagesTest {
 
     @Config(qualifiers = "en-w360dp-h740dp-xxhdpi")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    @Test fun descriptionsBesideAValueAreShownWhole() {
+    @Test fun profileNameRowMatchesEmailRowWithoutIconOrSubtitle() {
         val profile = show(ProfilePage(ctx))
         waitFor { account.state.value.profile != null }
         renders.forEach { it() }
-        val row = find(profile, R.id.settings_name) as SettingsRow
-        assertTrue("the name row has a description", row.detail.isVisible)
+        val nameRow = find(profile, R.id.settings_name) as SettingsRow
+        val emailRow = find(profile, R.id.settings_email) as SettingsRow
+        assertFalse("the name row has no leading icon", nameRow.icon.isVisible)
+        assertFalse("the name row has no subtitle", nameRow.detail.isVisible)
+        nameRow.value("haowen@cue.surf", chevron = true)
+        emailRow.value("haowen@cue.surf", chevron = true)
         // The width a row gets in its card on a 360 dp screen.
         val width = activity.resources.displayMetrics.widthPixels - (32 * activity.resources.displayMetrics.density).toInt()
-        row.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY), View.MeasureSpec.UNSPECIFIED)
-        row.layout(0, 0, row.measuredWidth, row.measuredHeight)
-        for (text in listOf(row.title, row.detail, row.value).filter { it.visibility == View.VISIBLE }) {
-            val layout = text.layout
-            assertNotNull("${text.text} is laid out", layout)
-            val cut = (0 until layout.lineCount).sumOf { layout.getEllipsisCount(it) }
-            assertEquals("\"${text.text}\" is cut short", 0, cut)
+        for (row in listOf(nameRow, emailRow)) {
+            row.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY), View.MeasureSpec.UNSPECIFIED)
+            row.layout(0, 0, row.measuredWidth, row.measuredHeight)
+            assertEquals(1, row.value.lineCount)
+            for (text in listOf(row.title, row.value).filter { it.visibility == View.VISIBLE }) {
+                val layout = text.layout
+                assertNotNull("${text.text} is laid out", layout)
+                val cut = (0 until layout.lineCount).sumOf { layout.getEllipsisCount(it) }
+                assertEquals("\"${text.text}\" is cut short", 0, cut)
+            }
         }
-        assertTrue("at most three lines", row.detail.lineCount <= 3)
     }
 
     @Test fun settingsPageLayoutZeroesOverlayBottomMarginWhileFooterIsVisible() {

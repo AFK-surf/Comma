@@ -2822,3 +2822,193 @@ it("falls back to exact request lookup when registration correlation hits a fenc
   expect(account.state().desiredEnabled).toBe(false);
   expect(authRequestIds).toHaveLength(2);
 });
+
+it("disconnects back to not_set after uninstall with reset when the helper is absent", async () => {
+  const f = await fixture();
+  let hostInstalled = true;
+  f.owner.cancelRequest = vi.fn(async () => ({
+    registrationId: "reg-tombstone",
+    hostBound: false,
+  }));
+  const baseObserve = f.adapter.observe;
+  const baseReceipt = f.adapter.receipt!;
+  const baseRemove = f.adapter.remove;
+  f.adapter.observe = vi.fn(
+    async (registrationId, requestId): Promise<ComputeNodeRuntimeObservation> => {
+      if (!hostInstalled) {
+        return registrationId
+          ? {
+              host: "absent",
+              connector: "absent",
+              readability: "unreadable",
+              salix: "unregistered",
+              registration: "unreadable",
+              reason: "helper_missing",
+            }
+          : {
+              host: "absent",
+              connector: "absent",
+              readability: "readable",
+              salix: "unregistered",
+              reason: "helper_missing",
+            };
+      }
+      return baseObserve(registrationId, requestId);
+    }
+  );
+  f.adapter.receipt = vi.fn(async (requestId, registrationId) => {
+    if (!hostInstalled)
+      throw Object.assign(new Error("helper absent"), { code: "ENOENT" });
+    return baseReceipt(requestId, registrationId);
+  });
+  f.adapter.remove = vi.fn(async (requestId, registrationId) => {
+    if (!hostInstalled)
+      throw Object.assign(new Error("helper absent"), { code: "ENOENT" });
+    return baseRemove(requestId, registrationId);
+  });
+
+  const service = await ComputeNodeService.open({
+    filePath: f.filePath,
+    adapter: f.adapter,
+    installAuthorization: f.owner,
+    hostInstallation: async () => (hostInstalled ? "installed" : "not_installed"),
+    platform: "darwin",
+    arch: "arm64",
+    clock: f.clock,
+  });
+  await service.configure({ desiredEnabled: true, workspaceId: "workspace" });
+  expect(service.state().status).toBe("ready");
+
+  hostInstalled = false;
+  await service.hostUninstalled(true);
+  expect(service.state()).toMatchObject({
+    status: "action_required",
+    problem: "host_uninstalled",
+    bindingWorkspaceId: "workspace",
+  });
+  expect(service.state().bindingRegistrationId).toBeUndefined();
+
+  const beforeDisconnect = service.state();
+  const disconnected = await service.remove({
+    workspaceId: beforeDisconnect.bindingWorkspaceId!,
+    registrationId: beforeDisconnect.bindingRegistrationId ?? null,
+    bindingRevision: beforeDisconnect.bindingRevision!,
+    confirmationId: beforeDisconnect.confirmationId,
+  });
+  expect(f.owner.cancelRequest).toHaveBeenCalledTimes(1);
+  expect(disconnected).toMatchObject({
+    status: "not_set",
+    desiredEnabled: false,
+  });
+  expect(disconnected.problem).toBeUndefined();
+  expect(disconnected.bindingWorkspaceId).toBeUndefined();
+  expect(disconnected.bindingRegistrationId).toBeUndefined();
+
+  const refreshed = await service.refresh();
+  expect(refreshed).toMatchObject({
+    status: "not_set",
+    desiredEnabled: false,
+  });
+  expect(refreshed.problem).toBeUndefined();
+  expect(refreshed.bindingWorkspaceId).toBeUndefined();
+});
+
+it("disconnects back to not_set after preserve uninstall once cloud revocation succeeds, and surfaces removal_failed if cloud revocation fails", async () => {
+  const f = await fixture();
+  let hostInstalled = true;
+  let failRevoke = true;
+  f.owner.revoke = vi.fn(async () => {
+    if (failRevoke) throw new Error("network down");
+    return "removed" as const;
+  });
+  const baseObserve = f.adapter.observe;
+  const baseReceipt = f.adapter.receipt!;
+  const baseRemove = f.adapter.remove;
+  f.adapter.observe = vi.fn(
+    async (registrationId, requestId): Promise<ComputeNodeRuntimeObservation> => {
+      if (!hostInstalled) {
+        return registrationId
+          ? {
+              host: "absent",
+              connector: "absent",
+              readability: "unreadable",
+              salix: "unregistered",
+              registration: "unreadable",
+              reason: "helper_missing",
+            }
+          : {
+              host: "absent",
+              connector: "absent",
+              readability: "readable",
+              salix: "unregistered",
+              reason: "helper_missing",
+            };
+      }
+      return baseObserve(registrationId, requestId);
+    }
+  );
+  f.adapter.receipt = vi.fn(async (requestId, registrationId) => {
+    if (!hostInstalled)
+      throw Object.assign(new Error("helper absent"), { code: "ENOENT" });
+    return baseReceipt(requestId, registrationId);
+  });
+  f.adapter.remove = vi.fn(async (requestId, registrationId) => {
+    if (!hostInstalled)
+      throw Object.assign(new Error("helper absent"), { code: "ENOENT" });
+    return baseRemove(requestId, registrationId);
+  });
+
+  const service = await ComputeNodeService.open({
+    filePath: f.filePath,
+    adapter: f.adapter,
+    installAuthorization: f.owner,
+    hostInstallation: async () => (hostInstalled ? "installed" : "not_installed"),
+    platform: "darwin",
+    arch: "arm64",
+    clock: f.clock,
+  });
+  await service.configure({ desiredEnabled: true, workspaceId: "workspace" });
+  expect(service.state().status).toBe("ready");
+
+  hostInstalled = false;
+  await service.hostUninstalled(false);
+  expect(service.state()).toMatchObject({
+    status: "action_required",
+    problem: "host_uninstalled",
+    bindingWorkspaceId: "workspace",
+    bindingRegistrationId: "reg-1",
+  });
+
+  const beforeDisconnect = service.state();
+  const failed = await service.remove({
+    workspaceId: beforeDisconnect.bindingWorkspaceId!,
+    registrationId: beforeDisconnect.bindingRegistrationId ?? null,
+    bindingRevision: beforeDisconnect.bindingRevision!,
+    confirmationId: beforeDisconnect.confirmationId,
+  });
+  expect(failed).toMatchObject({
+    status: "action_required",
+    problem: "removal_failed",
+    primaryAction: "continue",
+    bindingWorkspaceId: "workspace",
+    bindingRegistrationId: "reg-1",
+  });
+
+  failRevoke = false;
+  const disconnected = await service.continue();
+  expect(disconnected).toMatchObject({
+    status: "not_set",
+    desiredEnabled: false,
+  });
+  expect(disconnected.problem).toBeUndefined();
+  expect(disconnected.bindingWorkspaceId).toBeUndefined();
+  expect(disconnected.bindingRegistrationId).toBeUndefined();
+
+  const refreshed = await service.refresh();
+  expect(refreshed).toMatchObject({
+    status: "not_set",
+    desiredEnabled: false,
+  });
+  expect(refreshed.problem).toBeUndefined();
+  expect(refreshed.bindingWorkspaceId).toBeUndefined();
+});

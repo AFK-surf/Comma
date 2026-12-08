@@ -236,7 +236,7 @@ private def directReady (state : Term) : KernelM Term := do
 
 def roundPresentation (state : Term) : KernelM Term := do
   let error := fun reason => Term.tuple [a "error", .tuple [a "visible_reply_authorization_retry", a reason]]
-  let candidate ← ReplyQuery.derive state (← ReplyQuery.commaSources state)
+  let candidate ← ReplyQuery.activationCandidate state
   let scope ← field state "visible_reply_activation_scope"
   let phase ← ReplyQuery.phase state
   let guard ← ReplyQuery.guard state
@@ -287,8 +287,7 @@ def retireActivation (state session args : Term) : KernelM Term := do
   commitActivation state session args events details nil
 
 def installActivation (state session args candidate checkpoint : Term) : KernelM Term := do
-  let result ← ReplyQuery.activationStart session (.tuple [candidate,
-    ← ReplyQuery.currentSourceMessageIds session, ← field state "session_id",
+  let result ← ReplyQuery.activationStart session (.tuple [candidate, ← field state "session_id",
     i (integerValue (← observe (a "time")) / 1000)])
   match result with
   | .tuple [.atom "ok", events, _, details] => commitActivation state session args events details checkpoint
@@ -308,7 +307,7 @@ def authorizedActivation (state session args candidate : Term) : KernelM Term :=
 
 def activate (state args checkpoint : Term) : KernelM Term := do
   let session ← projected state args
-  match ← ReplyQuery.derive session (← ReplyQuery.commaSources session) with
+  match ← ReplyQuery.activationCandidate session with
   | .tuple [.atom "ok", candidate] =>
     if checkpoint.isMap && (← ReplyQuery.scopesEquivalent (.tuple [checkpoint, candidate])).truthy then
       authorizedActivation state session args checkpoint

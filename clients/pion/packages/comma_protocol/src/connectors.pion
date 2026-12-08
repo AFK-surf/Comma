@@ -100,6 +100,10 @@ pub let CHANNEL_CHECK_MS : Int64 = 3000L
 pub let LOGIN_CHECK_MS : Int64 = 1500L
 pub let LOGIN_MAX_CHECKS : Int = 200
 pub let LINEAR_MAX_FAILED_CHECKS : Int = 3
+// How many times a waiting channel is read again without the person asking, whatever its expiry says: a code lives ten
+// minutes (200 reads at 3 s), and a Tailscale node may wait an hour for an admin.
+pub let CHANNEL_MAX_CHECKS : Int = 220
+pub let TAILNET_MAX_CHECKS : Int = 1200
 
 pub fn integration_path(workspace : String, channel : String) -> String {
   "/v1/comma/workspaces/" + enc(workspace) + "/integrations/" + channel
@@ -268,7 +272,7 @@ pub fn imessage_start_body(handle : Option[String]) -> json::Json {
   }
 }
 
-// `imessage.cancel` and `line.cancel`: the attempt's code.
+// `imessage.cancel`: the attempt's code (`line.cancel` names none, line.ts:109).
 pub fn cancel_code_body(code : String) -> json::Json {
   jobj([("code", jstr(code))])
 }
@@ -422,6 +426,7 @@ pub struct LinearInstallation {
   pub id : String
   pub organization_id : String
   pub organization_name : Option[String]
+  pub organization_url_key : Option[String]
   pub installer : Bool
   pub revoked : Bool
 }
@@ -469,6 +474,7 @@ pub fn decode_linear(v : json::Json, path : String) -> Result[LinearIntegration,
         id: req_str_bounded(i, "id", p, 1, 1000000)?,
         organization_id: req_str_bounded(i, "organization_id", p, 1, 1000000)?,
         organization_name: nullish_str(i, "organization_name", p)?,
+        organization_url_key: nullish_str(i, "organization_url_key", p)?,
         installer: req_bool(i, "installer", p)?,
         revoked: req_bool(i, "revoked", p)?,
       })
@@ -532,6 +538,8 @@ pub struct TailnetStatus {
   pub tailnet : Option[String]
   pub node_name : Option[String]
   pub addresses : Array[String]
+  // When the node's key ends (ISO 8601; None: never).
+  pub key_expiry : Option[String]
   pub error_code : Option[String]
   pub error_message : Option[String]
   pub settings : TailnetSettings
@@ -543,6 +551,8 @@ pub struct TailnetPeer {
   pub ips : Array[String]
   pub os : Option[String]
   pub online : Bool
+  // The subnets it routes.
+  pub routes : Array[String]
 }
 
 fn str_array_or_empty(v : json::Json, key : String) -> Array[String] {
@@ -604,6 +614,7 @@ pub fn decode_tailnet_status(v : json::Json, path : String) -> Result[TailnetSta
     tailnet: nullish_str(v, "tailnet", path)?,
     node_name: nullish_str(v, "node_name", path)?,
     addresses: str_array_or_empty(v, "addresses"),
+    key_expiry: text_or_none(v, "key_expiry"),
     error_code,
     error_message,
     settings: TailnetSettings::{
@@ -626,6 +637,7 @@ pub fn decode_tailnet_peers(v : json::Json, path : String) -> Result[Array[Tailn
       ips: str_array_or_empty(r, "ips"),
       os: nullish_str(r, "os", p)?,
       online: match r.get("online") { Some(json::Json::Bool(b)) => b; _ => false },
+      routes: str_array_or_empty(r, "routes"),
     })
   }
   Ok(out)

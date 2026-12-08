@@ -1,0 +1,52 @@
+// New app (AppsRoute `useNewApp`): Home with the request in its composer, the field focused with the caret at the
+// request's end (what is typed goes after it), the composer's acceptance wave played once and ended by the first key,
+// and never played where motion is reduced (P2-397).
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn new_app_from_apps(reduced~ : Bool = false) -> (comma_app_state::AppModel, ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Apps))
+  let t = page(m)
+  if reduced {
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("reducedMotion", "true"))))
+  }
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("mini_apps_new"))
+  t.run_shown(32.0)
+  (m, t)
+}
+
+test "apps P2-397: New app goes Home focused at the request's end, its wave once, ended by the first key" {
+  ui::set_reduced_motion(Some(false))
+  let (m, t) = new_app_from_apps()
+  let prompt = msg("mini_apps_new_prompt")
+  debug_assert(m.route.get() == comma_app_state::Route::Home, "Home")
+  match t.focused() {
+    Some(f) => debug_assert(f.role == view::Role::TextField, "the composer focused")
+    None => debug_assert(false, "nothing focused")
+  }
+  debug_assert(t.field_words() == prompt, "the request in it: \{t.field_words()}")
+  debug_assert(t.query(view::Role::Group, label="composer-glint") is Some(_), "the wave plays")
+  t.type_text("x")
+  t.run_shown(32.0)
+  debug_assert(t.field_words() == prompt + "x", "typed after the request: \{t.field_words()}")
+  debug_assert(t.query(view::Role::Group, label="composer-glint") is None, "the key ended the wave")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "apps P2-397: the wave ends by itself, and with motion reduced it never plays" {
+  ui::set_reduced_motion(Some(false))
+  let (_, t) = new_app_from_apps()
+  t.run_shown(2000.0)
+  debug_assert(t.query(view::Role::Group, label="composer-glint") is None, "over by itself")
+  t.dispose()
+  ui::set_reduced_motion(Some(true))
+  let (_, t2) = new_app_from_apps(reduced=true)
+  debug_assert(t2.field_words() == msg("mini_apps_new_prompt"), "the request in the focused composer")
+  debug_assert(t2.query(view::Role::Group, label="composer-glint") is None, "no wave with motion reduced")
+  t2.dispose()
+  ui::set_reduced_motion(None)
+}

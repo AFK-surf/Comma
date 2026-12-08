@@ -6,7 +6,7 @@
 // moves on every change. Main's gate (`Effect::Gate`) is told before anything acts on a change.
 //
 // The abuse-protection challenge of a protected request is abuse.pion's. Not in this wave (each a later port of the
-// same file): accounts kept signed in (add/switch/forget), Sign in with Apple, guest sessions.
+// same file): Sign in with Apple, guest sessions. Accounts kept signed in (add, switch, sign one out) are below.
 
 import "comma_protocol"
 import "json"
@@ -142,10 +142,47 @@ fn retryable(e : comma_protocol::OpError, verify : Bool) -> Bool {
 
 fn Core::start_session(self : Core) -> Unit {
   self.reprobe_idx = 0
+  self.guest_handoff_in_flight = false
   let epoch = self.next_epoch()
+  if self.is_web_cookie() {
+    self.web_cookie_reconcile_in_flight = true
+    let _ = self.auth_request(
+      "GET",
+      comma_protocol::AUTH_SESSION_PATH,
+      None,
+      None,
+      Pending::Probe(epoch, ""),
+      expected_session=Some(comma_protocol::EXPECTED_SESSION_UNKNOWN),
+    )
+    return
+  }
   let id = self.fresh_id()
   self.vault_pending.set(id, VaultPending::Startup(epoch))
   self.emit(Effect::ReadVault(id))
+}
+
+fn Core::start_web_cookie_reconcile(
+  self : Core,
+  code : comma_protocol::ProblemCode,
+  op : comma_protocol::ProblemOperation,
+) -> Unit {
+  if !self.is_web_cookie() {
+    return
+  }
+  self.attempt = None
+  self.active_ref = None
+  self.guest_handoff_in_flight = false
+  self.web_cookie_reconcile_in_flight = true
+  self.publish_problem(code, op)
+  let epoch = self.next_epoch()
+  let _ = self.auth_request(
+    "GET",
+    comma_protocol::AUTH_SESSION_PATH,
+    None,
+    None,
+    Pending::Probe(epoch, ""),
+    expected_session=Some(comma_protocol::EXPECTED_SESSION_UNKNOWN),
+  )
 }
 
 fn Core::on_vault_read(self : Core, id : Int, r : Result[BearerVault, String]) -> Unit {
@@ -167,7 +204,10 @@ fn Core::on_vault_read(self : Core, id : Int, r : Result[BearerVault, String]) -
     }
     VaultPending::DrainRead =>
     match r {
-      Ok(BearerVault::Readable(_, pending)) => self.drain_with(pending)
+      Ok(BearerVault::Readable(_, pending, kept)) => {
+        self.note_kept(kept)
+        self.drain_with(pending)
+      }
       _ => self.draining = false
     }
     _ => ()
@@ -178,7 +218,8 @@ fn Core::on_vault_read(self : Core, id : Int, r : Result[BearerVault, String]) -
 fn Core::reconcile_with(self : Core, epoch : Int, v : BearerVault) -> Unit {
   match v {
     BearerVault::Indeterminate(code) => self.publish_problem(code, comma_protocol::ProblemOperation::Reconcile)
-    BearerVault::Readable(active, pending) => {
+    BearerVault::Readable(active, pending, kept) => {
+      self.note_kept(kept)
       let origin = self.config.api_base_url
       let foreign = match active {
         Some(a) => a.audience != origin
@@ -233,6 +274,9 @@ fn Core::on_probe(self : Core, epoch : Int, ref_ : String, r : HttpResult) -> Un
   if epoch != self.epoch {
     return
   }
+  if self.is_web_cookie() {
+    self.web_cookie_reconcile_in_flight = false
+  }
   match auth_answer(r) {
     Ok(v) =>
     match comma_protocol::decode_session_projection(v, "$") {
@@ -241,16 +285,37 @@ fn Core::on_probe(self : Core, epoch : Int, ref_ : String, r : HttpResult) -> Un
         // A probe's answer must never carry a credential.
         Some(_) => self.publish_problem(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::Reconcile)
         None =>
-        self.vault_change(
-          VaultChange::Adopt(ref_, p.session_id, p.user_id, p.email, p.expires_at),
-          VaultPending::Adopt(epoch, p),
-        )
+        if self.is_web_cookie() {
+          self.reprobe_idx = 0
+          self.publish_signed_in(p)
+          if !p.guest {
+            self.redeem_guest_import()
+          }
+        } else {
+          self.vault_change(
+            VaultChange::Adopt(ref_, p.session_id, p.user_id, p.email, p.expires_at),
+            VaultPending::Adopt(epoch, p),
+          )
+        }
       }
       Err(_) => self.publish_problem(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::Reconcile)
     }
     Err(e) =>
     if e.unauthorized {
-      self.vault_change(VaultChange::Invalidate(ref_), VaultPending::Invalidate(epoch, comma_protocol::SignedOutReason::Unauthorized))
+      if self.is_web_cookie() {
+        self.active_ref = None
+        let reason = if self.guest_handoff_uncertain {
+          comma_protocol::SignedOutReason::GuestHandoff
+        } else if self.lease().is_some() {
+          comma_protocol::SignedOutReason::Unauthorized
+        } else {
+          comma_protocol::SignedOutReason::NoSession
+        }
+        self.publish_signed_out(reason)
+        self.check_guest_availability()
+      } else {
+        self.vault_change(VaultChange::Invalidate(ref_), VaultPending::Invalidate(epoch, comma_protocol::SignedOutReason::Unauthorized))
+      }
     } else {
       match e.error {
         comma_protocol::OpError::ProtocolMismatchErr =>
@@ -278,10 +343,14 @@ fn Core::on_reprobe(self : Core, epoch : Int, idx : Int) -> Unit {
   if epoch != self.epoch {
     return
   }
+  ignore(idx)
+  if self.is_web_cookie() {
+    self.start_web_cookie_reconcile(comma_protocol::ProblemCode::SessionProbeUnavailable, comma_protocol::ProblemOperation::Reconcile)
+    return
+  }
   match self.active_ref {
     Some(ref_) => {
       // The next re-probe is scheduled only if this one also finds no server (`on_probe`).
-      ignore(idx)
       let _ = self.auth_request("GET", comma_protocol::AUTH_SESSION_PATH, None, Some(ref_), Pending::Probe(epoch, ref_))
     }
     None => ()
@@ -324,6 +393,9 @@ fn Core::start_attempt(self : Core, kind : AttemptKind) -> Option[Attempt] {
   if !(self.phase_is("signed_out") || self.phase_is("authenticating")) {
     return None
   }
+  if self.is_web_cookie() && (self.web_cookie_auth_in_flight > 0 || self.web_cookie_reconcile_in_flight) {
+    return None
+  }
   self.retire_attempt()
   let a = Attempt::{
     kind,
@@ -348,9 +420,18 @@ fn Core::current_attempt(self : Core, epoch : Int) -> Option[Attempt] {
   }
 }
 
-fn Core::request_email_code(self : Core, email : String) -> Unit {
+// A sign-in error told to the page (the same code again is another refusal: `auth_error_rev` moves).
+fn Core::told_auth_error(self : Core, code : String) -> Unit {
+  self.last_auth_error = Some(code)
+  self.auth_error_rev = self.auth_error_rev + 1
+  self.ver_session = self.ver_session + 1
+}
+
+// `requestEmailLogin`: an address whose code is under way goes back to that code (lifecycle.ts `resumable`), unless
+// another is asked for (`resend`); an address the server said to wait on is refused here until then (`#emailWait`).
+fn Core::request_email_code(self : Core, email : String, resend : Bool) -> Unit {
   let normalized = comma_protocol::ascii_lower(email.trim())
-  let resend = match self.attempt {
+  let live = match self.attempt {
     Some(a) =>
     match a.kind {
       AttemptKind::Email => a.email == normalized && a.challenge_id.is_some()
@@ -358,7 +439,21 @@ fn Core::request_email_code(self : Core, email : String) -> Unit {
     }
     None => false
   }
-  let a = if resend {
+  if live && !resend {
+    self.last_auth_error = None
+    self.challenge_rev = self.challenge_rev + 1
+    self.ver_session = self.ver_session + 1
+    return
+  }
+  match self.email_cooldown {
+    Some((e, until)) =>
+    if e == normalized && until > self.now {
+      self.told_auth_error("rate_limited")
+      return
+    }
+    None => ()
+  }
+  let a = if live {
     match self.attempt {
       Some(a) => if a.in_flight { return } else { a }
       None => return
@@ -367,8 +462,8 @@ fn Core::request_email_code(self : Core, email : String) -> Unit {
     match self.start_attempt(AttemptKind::Email) {
       Some(a) => a
       None => {
-        self.last_auth_error = Some("conflict")
-        self.ver_session = self.ver_session + 1
+        // (another sign-in or a sign-out holds the session: `auth_attempt_stale`)
+        self.told_auth_error("conflict")
         return
       }
     }
@@ -394,11 +489,20 @@ fn Core::on_email_login(self : Core, epoch : Int, answer : Result[json::Json, co
     match comma_protocol::decode_email_challenge(v, "$") {
       Ok(c) => {
         a.challenge_id = Some(c.challenge_id)
+        self.challenge_rev = self.challenge_rev + 1
+        self.email_cooldown = None
         self.ver_session = self.ver_session + 1
       }
       Err(_) => self.settle_auth_error(a, comma_protocol::remote_of(comma_protocol::OpError::ProtocolMismatchErr), false)
     }
-    Err(e) => self.settle_auth_error(a, e, a.challenge_id.is_some())
+    Err(e) => {
+      // (a 429's `retry-after`: this address waits till then)
+      match e.retry_after_ms {
+        Some(ms) => self.email_cooldown = Some((a.email, self.now + ms))
+        None => ()
+      }
+      self.settle_auth_error(a, e, a.challenge_id.is_some())
+    }
   }
 }
 
@@ -406,8 +510,7 @@ fn Core::on_email_login(self : Core, epoch : Int, answer : Result[json::Json, co
 fn Core::settle_auth_error(self : Core, a : Attempt, e : comma_protocol::RemoteError, keep_retryable : Bool) -> Unit {
   let code = if e.unauthorized { comma_protocol::OpError::UnknownErr } else { e.error }
   let verify = a.challenge_id.is_some()
-  self.last_auth_error = Some(code.code())
-  self.ver_session = self.ver_session + 1
+  self.told_auth_error(code.code())
   if retryable(code, verify) && keep_retryable {
     return
   }
@@ -423,6 +526,7 @@ fn Core::verify_code(self : Core, code : String, link : Bool) -> Unit {
   let kind_ok = match a.kind {
     AttemptKind::Email => !link
     AttemptKind::Google => link
+    AttemptKind::Guest => false
   }
   let challenge = match a.challenge_id {
     Some(c) => c
@@ -449,16 +553,68 @@ fn Core::verify_code(self : Core, code : String, link : Bool) -> Unit {
   )
 }
 
+fn Core::finish_web_cookie_auth_flight(self : Core) -> Unit {
+  if self.is_web_cookie() && self.web_cookie_auth_in_flight > 0 {
+    self.web_cookie_auth_in_flight = self.web_cookie_auth_in_flight - 1
+  }
+}
+
+fn Core::reconcile_late_web_cookie_auth(self : Core, may_have_set_cookie : Bool) -> Unit {
+  if !self.is_web_cookie() || !may_have_set_cookie || self.phase_is("signed_in") {
+    return
+  }
+  self.start_web_cookie_reconcile(comma_protocol::ProblemCode::CredentialMutationUncertain, comma_protocol::ProblemOperation::Authenticate)
+}
+
 fn Core::on_verify(self : Core, epoch : Int, r : HttpResult, _link : Bool) -> Unit {
+  self.finish_web_cookie_auth_flight()
   let answer = auth_answer(r)
   match self.current_attempt(epoch) {
     None => {
+      if self.is_web_cookie() {
+        let uncertain = match r {
+          HttpResult::Failed(_) => true
+          HttpResult::Answered(status, _, _) => status >= 200 && status < 300
+        }
+        self.reconcile_late_web_cookie_auth(uncertain)
+        return
+      }
       // A retired attempt's issued credential is no one's: queued for revocation (`#quarantine`).
       self.quarantine_issued(answer)
       return
     }
     Some(a) => {
       a.in_flight = false
+      if self.is_web_cookie() {
+        match r {
+          HttpResult::Failed(_) => {
+            // Browser may have received Set-Cookie before the response read dropped: reconcile true Cookie state.
+            self.start_web_cookie_reconcile(comma_protocol::ProblemCode::CredentialMutationUncertain, comma_protocol::ProblemOperation::Authenticate)
+            return
+          }
+          HttpResult::Answered(status, _, _) if status >= 200 && status < 300 =>
+            match answer {
+              Ok(v) =>
+                match comma_protocol::decode_session_projection(v, "$") {
+                  Ok(p) => {
+                    self.commit_issued(a, p)
+                    return
+                  }
+                  Err(_) => {
+                    // 2xx with unparseable/missing session payload: Set-Cookie may have succeeded -> reconcile via expected=unknown.
+                    self.start_web_cookie_reconcile(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::Authenticate)
+                    return
+                  }
+                }
+              Err(_) => {
+                // 2xx with invalid JSON body: Set-Cookie may have succeeded -> reconcile via expected=unknown.
+                self.start_web_cookie_reconcile(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::Authenticate)
+                return
+              }
+            }
+          _ => ()
+        }
+      }
       match answer {
         Ok(v) =>
         match comma_protocol::decode_session_projection(v, "$") {
@@ -489,7 +645,21 @@ fn Core::quarantine_issued(self : Core, answer : Result[json::Json, comma_protoc
 }
 
 // `#commitIssued`: the issued credential becomes the active one, then the session is signed in.
+// In Web Cookie mode, the session lives in an HttpOnly Cookie and never carries a bearer `credential` ref.
 fn Core::commit_issued(self : Core, a : Attempt, p : comma_protocol::SessionProjection) -> Unit {
+  if self.is_web_cookie() {
+    match p.credential {
+      Some(_) => self.settle_auth_error(a, comma_protocol::remote_of(comma_protocol::OpError::ProtocolMismatchErr), false)
+      None => {
+        self.attempt = None
+        self.publish_signed_in(p)
+        if !p.guest {
+          self.redeem_guest_import()
+        }
+      }
+    }
+    return
+  }
   match p.credential {
     None => self.settle_auth_error(a, comma_protocol::remote_of(comma_protocol::OpError::ProtocolMismatchErr), false)
     Some(ref_) => {
@@ -501,12 +671,11 @@ fn Core::commit_issued(self : Core, a : Attempt, p : comma_protocol::SessionProj
 
 fn Core::sign_in_with_google(self : Core) -> Unit {
   if !self.info.google {
-    self.last_auth_error = Some("unsupported")
-    self.ver_session = self.ver_session + 1
+    self.told_auth_error("unsupported")
     return
   }
   match self.start_attempt(AttemptKind::Google) {
-    None => ()
+    None => self.told_auth_error("conflict")
     Some(a) => {
       a.in_flight = true
       let _ = self.auth_request(
@@ -532,7 +701,7 @@ fn Core::on_google_attempt(self : Core, epoch : Int, r : HttpResult) -> Unit {
         a.google = Some(g)
         let w = self.fresh_id()
         a.google_window = Some(w)
-        self.emit(Effect::GoogleSignIn(w, g.client_id, g.nonce))
+        self.emit(Effect::GoogleSignIn(w, g.client_id, g.nonce, self.page_locale))
       }
       Err(_) => {
         a.in_flight = false
@@ -592,9 +761,18 @@ fn Core::google_window_done(self : Core, epoch : Int, ok : Bool) -> Unit {
 }
 
 fn Core::on_google_complete(self : Core, epoch : Int, answer : Result[json::Json, comma_protocol::RemoteError]) -> Unit {
+  self.finish_web_cookie_auth_flight()
   match self.current_attempt(epoch) {
     None => {
       self.google_window_done(epoch, false)
+      if self.is_web_cookie() {
+        let uncertain = match answer {
+          Ok(_) => true
+          Err(e) => e.error == comma_protocol::OpError::NetworkUnavailable || e.error == comma_protocol::OpError::ProtocolMismatchErr
+        }
+        self.reconcile_late_web_cookie_auth(uncertain)
+        return
+      }
       self.quarantine_issued(answer)
     }
     Some(a) => {
@@ -602,6 +780,16 @@ fn Core::on_google_complete(self : Core, epoch : Int, answer : Result[json::Json
       match answer {
         Err(e) => {
           self.google_window_done(epoch, false)
+          if self.is_web_cookie() {
+            if e.error == comma_protocol::OpError::NetworkUnavailable {
+              self.start_web_cookie_reconcile(comma_protocol::ProblemCode::CredentialMutationUncertain, comma_protocol::ProblemOperation::Authenticate)
+              return
+            }
+            if e.error == comma_protocol::OpError::ProtocolMismatchErr {
+              self.start_web_cookie_reconcile(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::Authenticate)
+              return
+            }
+          }
           self.settle_auth_error(a, e, false)
         }
         Ok(v) =>
@@ -610,6 +798,7 @@ fn Core::on_google_complete(self : Core, epoch : Int, answer : Result[json::Json
             // The Google account links to an existing one by an emailed code (`otp_required`).
             a.challenge_id = Some(challenge)
             a.email = email
+            self.challenge_rev = self.challenge_rev + 1
             self.ver_session = self.ver_session + 1
             self.google_window_done(epoch, true)
           }
@@ -619,6 +808,10 @@ fn Core::on_google_complete(self : Core, epoch : Int, answer : Result[json::Json
           }
           Err(_) => {
             self.google_window_done(epoch, false)
+            if self.is_web_cookie() {
+              self.start_web_cookie_reconcile(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::Authenticate)
+              return
+            }
             self.quarantine_issued(answer)
             self.settle_auth_error(a, comma_protocol::remote_of(comma_protocol::OpError::ProtocolMismatchErr), false)
           }
@@ -638,7 +831,7 @@ fn Core::cancel_sign_in(self : Core) -> Unit {
 
 // --- Signing out ---------------------------------------------------------------------------------------------------
 
-// `#signOut`: the gate closes now, the credential is queued for revocation, then revoked.
+// `#signOut`: the gate closes now, the credential is queued for revocation, then revoked (or Cookie logout on Web).
 fn Core::sign_out(self : Core) -> Unit {
   if self.phase_is("signed_out") {
     return
@@ -646,10 +839,104 @@ fn Core::sign_out(self : Core) -> Unit {
   if !(self.phase_is("signed_in") || self.phase_is("authenticating") || self.phase_is("indeterminate")) {
     return
   }
+  let expected_sid = match self.lease() {
+    Some(l) => Some(l.session_id)
+    None => None
+  }
   self.retire_attempt()
   self.active_ref = None
+  self.guest_handoff_in_flight = false
   self.publish_transient(comma_protocol::TransientPhase::SigningOut)
+  if self.is_web_cookie() {
+    self.guest_import_in_flight = false
+    match expected_sid {
+      Some(sid) => {
+        let _ = self.auth_request(
+          "POST",
+          comma_protocol::AUTH_LOGOUT_PATH,
+          Some(comma_protocol::jobj([])),
+          None,
+          Pending::CookieSignOut(self.epoch),
+          expected_session=Some(sid),
+        )
+      }
+      None => {
+        // No active session_id (e.g. signing out from indeterminate): reconcile true Cookie state instead of sending an invalid precondition.
+        let _ = self.auth_request(
+          "GET",
+          comma_protocol::AUTH_SESSION_PATH,
+          None,
+          None,
+          Pending::Probe(self.epoch, ""),
+          expected_session=Some(comma_protocol::EXPECTED_SESSION_UNKNOWN),
+        )
+      }
+    }
+    return
+  }
   self.vault_change(VaultChange::SignOut, VaultPending::SignOutChange(self.epoch))
+}
+
+fn Core::on_cookie_sign_out(self : Core, epoch : Int, r : HttpResult) -> Unit {
+  if epoch != self.epoch {
+    return
+  }
+  match r {
+    HttpResult::Failed(_) => {
+      self.publish_problem(comma_protocol::ProblemCode::CredentialMutationUncertain, comma_protocol::ProblemOperation::SignOut)
+      let _ = self.auth_request(
+        "GET",
+        comma_protocol::AUTH_SESSION_PATH,
+        None,
+        None,
+        Pending::Probe(epoch, ""),
+        expected_session=Some(comma_protocol::EXPECTED_SESSION_UNKNOWN),
+      )
+    }
+    HttpResult::Answered(status, _headers, body) => {
+      let parsed = comma_protocol::parse_body(body)
+      if status >= 200 && status < 300 {
+        let ok = match parsed {
+          Some(v) => v.get_bool("signed_out") == Some(true)
+          None => false
+        }
+        if ok {
+          self.clear_guest_import_marker()
+          self.publish_signed_out(comma_protocol::SignedOutReason::UserSignedOut)
+          self.check_guest_availability()
+        } else {
+          self.publish_problem(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::SignOut)
+          let _ = self.auth_request(
+            "GET",
+            comma_protocol::AUTH_SESSION_PATH,
+            None,
+            None,
+            Pending::Probe(epoch, ""),
+            expected_session=Some(comma_protocol::EXPECTED_SESSION_UNKNOWN),
+          )
+        }
+      } else if status == 401 {
+        self.clear_guest_import_marker()
+        self.publish_signed_out(comma_protocol::SignedOutReason::Unauthorized)
+        self.check_guest_availability()
+      } else {
+        let code = if status >= 500 {
+          comma_protocol::ProblemCode::SessionProbeUnavailable
+        } else {
+          comma_protocol::ProblemCode::ProtocolMismatch
+        }
+        self.publish_problem(code, comma_protocol::ProblemOperation::SignOut)
+        let _ = self.auth_request(
+          "GET",
+          comma_protocol::AUTH_SESSION_PATH,
+          None,
+          None,
+          Pending::Probe(epoch, ""),
+          expected_session=Some(comma_protocol::EXPECTED_SESSION_UNKNOWN),
+        )
+      }
+    }
+  }
 }
 
 // --- A product request refused -------------------------------------------------------------------------------------
@@ -657,6 +944,15 @@ fn Core::sign_out(self : Core) -> Unit {
 // `productUnauthorized`: a 401 for the current lease invalidates the session.
 fn Core::product_unauthorized(self : Core) -> Unit {
   if !self.phase_is("signed_in") || self.lease().is_none() {
+    return
+  }
+  if self.is_web_cookie() {
+    self.active_ref = None
+    self.guest_import_in_flight = false
+    self.guest_handoff_in_flight = false
+    let _ = self.next_epoch()
+    self.publish_signed_out(comma_protocol::SignedOutReason::Unauthorized)
+    self.check_guest_availability()
     return
   }
   let ref_ = self.active_ref
@@ -669,9 +965,14 @@ fn Core::product_unauthorized(self : Core) -> Unit {
   }
 }
 
-// `productSessionChanged`: another session took this one's place; ask the server again (the lease stays meanwhile).
+// `productSessionChanged`: another session took this one's place; on Web Cookie, revoke old lease immediately and
+// reconcile with expected=unknown so the server adopts the new Cookie identity instead of rejecting expected=old.
 fn Core::product_session_changed(self : Core) -> Unit {
   if !self.phase_is("signed_in") {
+    return
+  }
+  if self.is_web_cookie() {
+    self.start_web_cookie_reconcile(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::Reconcile)
     return
   }
   match self.active_ref {
@@ -780,6 +1081,62 @@ fn Core::on_vault_changed(self : Core, id : Int, a : VaultAnswer) -> Unit {
         }
       }
     }
+    VaultPending::KeepChange(epoch) => {
+      if epoch != self.epoch {
+        return
+      }
+      match a {
+        VaultAnswer::Vault(v) => {
+          self.took(v)
+          self.active_ref = None
+          self.publish_signed_out(comma_protocol::SignedOutReason::NoSession)
+        }
+        VaultAnswer::Unchanged => self.account_said("add_failed", "")
+        _ => self.publish_problem(comma_protocol::ProblemCode::CredentialMutationUncertain, comma_protocol::ProblemOperation::Reconcile)
+      }
+    }
+    VaultPending::ActivateChange(epoch, email) => {
+      if epoch != self.epoch {
+        return
+      }
+      match a {
+        VaultAnswer::Vault(v) if active_of(v) is Some(_) => {
+          let active = match active_of(v) { Some(a) => a; None => return }
+          self.took(v)
+          self.active_ref = Some(active.ref_)
+          // (shown signed in as its stored identity at once; the server confirms it after, as a startup does)
+          self.publish_signed_in(comma_protocol::SessionProjection::{
+            expires_at: active.expires_at,
+            session_id: active.session_id,
+            user_id: active.user_id,
+            email: active.email,
+            name: None,
+            guest: false,
+            credential: None,
+          })
+          self.account_said("switched", active.email)
+          let probe = self.next_epoch()
+          let _ = self.auth_request("GET", comma_protocol::AUTH_SESSION_PATH, None, Some(active.ref_), Pending::Probe(probe, active.ref_))
+        }
+        VaultAnswer::Failed(_) =>
+          self.publish_problem(comma_protocol::ProblemCode::CredentialMutationUncertain, comma_protocol::ProblemOperation::Reconcile)
+        _ => {
+          self.account_said("switch_failed", email)
+          // (a sign-in given up for a switch that did not happen: back at the sign-in)
+          if self.phase_is("authenticating") && self.attempt.is_none() {
+            self.publish_signed_out(comma_protocol::SignedOutReason::NoSession)
+          }
+        }
+      }
+    }
+    VaultPending::ForgetChange(email) =>
+      match a {
+        VaultAnswer::Vault(v) => {
+          self.took(v)
+          self.start_drain()
+        }
+        _ => self.account_said("sign_out_failed", email)
+      }
     VaultPending::Revoked => ()
     VaultPending::Release => ()
     VaultPending::DrainRead => ()
@@ -799,7 +1156,10 @@ fn Core::resolve_issued(self : Core, ref_ : String) -> Unit {
 
 fn Core::took(self : Core, v : BearerVault) -> Unit {
   match v {
-    BearerVault::Readable(_, pending) => self.publish_cleanup(pending.length())
+    BearerVault::Readable(_, pending, kept) => {
+      self.note_kept(kept)
+      self.publish_cleanup(pending.length())
+    }
     BearerVault::Indeterminate(_) => ()
   }
 }
@@ -880,4 +1240,432 @@ fn Core::on_revoke(self : Core, ref_ : String, r : HttpResult) -> Unit {
     self.vault_change(VaultChange::Revoked(ref_), VaultPending::Revoked)
   }
   self.next_revocation()
+}
+
+// --- Accounts kept signed in (electron-lifecycle.ts:827-976) ---------------------------------------------------------
+
+// What the store last said of the kept accounts; Settings shows them, so a change of them is Settings' too.
+fn Core::note_kept(self : Core, kept : Array[BearerCredential]) -> Unit {
+  let mut same = kept.length() == self.kept_accounts.length()
+  if same {
+    for i, k in kept {
+      let o = self.kept_accounts[i]
+      if k.ref_ != o.ref_ || k.user_id != o.user_id || k.email != o.email || k.audience != o.audience {
+        same = false
+      }
+    }
+  }
+  if !same {
+    self.kept_accounts = kept
+    self.bump_extra()
+  }
+}
+
+fn Core::account_said(self : Core, what : String, email : String) -> Unit {
+  self.account_note = (self.account_note.0 + 1, what, email)
+  self.bump_extra()
+}
+
+///|
+/// The accounts this device keeps signed in besides the one in use, of this server (core-session-host-controller.ts:132
+/// `accounts`): (user id, email).
+pub fn Core::other_accounts(self : Core) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for k in self.kept_accounts {
+    if k.audience == self.config.api_base_url {
+      out.push((k.user_id, k.email))
+    }
+  }
+  out
+}
+
+///|
+/// What the last account change said: (its turn, switched | add_failed | switch_failed | sign_out_failed, its email).
+pub fn Core::account_note(self : Core) -> (Int, String, String) {
+  self.account_note
+}
+
+fn Core::kept_of(self : Core, user_id : String) -> Option[BearerCredential] {
+  for k in self.kept_accounts {
+    if k.user_id == user_id && k.audience == self.config.api_base_url {
+      return Some(k)
+    }
+  }
+  None
+}
+
+// `addAccount`: the account in use set aside, still signed in; signed out for the next sign-in. At most
+// `MAX_KEPT_CREDENTIALS` are kept.
+fn Core::add_account(self : Core) -> Unit {
+  if !self.phase_is("signed_in") || self.kept_accounts.length() >= MAX_KEPT_CREDENTIALS {
+    self.account_said("add_failed", "")
+    return
+  }
+  let epoch = self.next_epoch()
+  self.vault_change(VaultChange::Keep, VaultPending::KeepChange(epoch))
+}
+
+// `switchAccount`: a kept account made the one in use without signing in again (a sign-in under way given up).
+fn Core::switch_account(self : Core, user_id : String) -> Unit {
+  let ok_phase = self.phase_is("signed_in") || self.phase_is("signed_out") || self.phase_is("authenticating")
+  match self.kept_of(user_id) {
+    Some(k) =>
+      if ok_phase {
+        self.retire_attempt()
+        self.vault_change(VaultChange::Activate(k.ref_), VaultPending::ActivateChange(self.epoch, k.email))
+      } else {
+        self.account_said("switch_failed", k.email)
+      }
+    None => self.account_said("switch_failed", "")
+  }
+}
+
+// `signOutAccount`: a kept account signed out of this device (its credential queued for revocation, then revoked).
+fn Core::sign_out_account(self : Core, user_id : String) -> Unit {
+  match self.kept_of(user_id) {
+    Some(k) => self.vault_change(VaultChange::Forget(k.ref_), VaultPending::ForgetChange(k.email))
+    None => self.account_said("sign_out_failed", "")
+  }
+}
+
+fn active_of(v : BearerVault) -> Option[BearerCredential] {
+  match v {
+    BearerVault::Readable(a, _, _) => a
+    BearerVault::Indeterminate(_) => None
+  }
+}
+
+// --- Web Guest Mode (P2-207, 1:1 with web-lifecycle.ts) ------------------------------------------------------------
+
+fn Core::guest_marker_key(self : Core) -> String {
+  comma_protocol::guest_import_marker_key(self.config.api_base_url)
+}
+
+fn Core::write_guest_import_marker(self : Core, expires_at_epoch_seconds : Int64) -> Unit {
+  let key = self.guest_marker_key()
+  let encoded = comma_protocol::encode_guest_import_marker(expires_at_epoch_seconds)
+  self.kept.set(key, encoded)
+  self.emit(Effect::StorePut(key, encoded))
+}
+
+fn Core::clear_guest_import_marker(self : Core) -> Unit {
+  self.guest_handoff_uncertain = false
+  let key = self.guest_marker_key()
+  if self.kept.get(key).is_some() {
+    self.kept.remove(key)
+  }
+  self.emit(Effect::StoreDelete(key))
+}
+
+fn Core::read_guest_import_marker(self : Core) -> Option[Int64] {
+  match self.kept.get(self.guest_marker_key()) {
+    Some(raw) => comma_protocol::decode_guest_import_marker(raw)
+    None => None
+  }
+}
+
+fn Core::check_guest_availability(self : Core) -> Unit {
+  if !self.is_web_cookie() {
+    return
+  }
+  let _ = self.auth_request("GET", comma_protocol::AUTH_GUEST_PATH, None, None, Pending::GuestAvailability)
+}
+
+fn Core::on_guest_availability(self : Core, r : HttpResult) -> Unit {
+  let enabled = match auth_answer(r) {
+    Ok(v) =>
+      match comma_protocol::decode_guest_availability(v, "$") {
+        Ok(a) => a.enabled
+        Err(_) => false
+      }
+    Err(_) => false
+  }
+  if self.guest_available != enabled {
+    self.guest_available = enabled
+    self.ver_session = self.ver_session + 1
+  }
+}
+
+fn Core::start_guest_session(self : Core) -> Unit {
+  if !self.is_web_cookie() {
+    self.told_auth_error("unsupported")
+    return
+  }
+  match self.start_attempt(AttemptKind::Guest) {
+    None => self.told_auth_error("conflict")
+    Some(a) => {
+      a.in_flight = true
+      let _ = self.auth_request("GET", comma_protocol::AUTH_GUEST_PATH, None, None, Pending::GuestChallenge(a.epoch, 0))
+    }
+  }
+}
+
+fn Core::on_guest_challenge(self : Core, epoch : Int, round : Int, r : HttpResult) -> Unit {
+  let a = match self.current_attempt(epoch) {
+    Some(a) => a
+    None => return
+  }
+  match auth_answer(r) {
+    Err(e) => {
+      a.in_flight = false
+      self.settle_auth_error(a, e, false)
+    }
+    Ok(v) =>
+      match comma_protocol::decode_guest_availability(v, "$") {
+        Err(_) => {
+          a.in_flight = false
+          self.settle_auth_error(a, comma_protocol::remote_of(comma_protocol::OpError::ProtocolMismatchErr), false)
+        }
+        Ok(avail) => {
+          if !avail.enabled {
+            self.guest_available = false
+            a.in_flight = false
+            self.settle_auth_error(a, comma_protocol::remote_of(comma_protocol::OpError::Unsupported), false)
+            return
+          }
+          match avail.pow {
+            None => {
+              a.in_flight = false
+              self.settle_auth_error(a, comma_protocol::remote_of(comma_protocol::OpError::Unsupported), false)
+            }
+            Some(pow) => self.on_guest_pow_step(a.epoch, round, pow, 0)
+          }
+        }
+      }
+  }
+}
+
+fn Core::on_guest_pow_step(
+  self : Core,
+  epoch : Int,
+  round : Int,
+  pow : comma_protocol::GuestPowChallenge,
+  start_nonce : Int,
+) -> Unit {
+  let a = match self.current_attempt(epoch) {
+    Some(a) => a
+    None => return
+  }
+  if self.now / 1000L >= pow.expires_at {
+    if round == 0 {
+      let _ = self.auth_request("GET", comma_protocol::AUTH_GUEST_PATH, None, None, Pending::GuestChallenge(a.epoch, 1))
+    } else {
+      a.in_flight = false
+      self.settle_auth_error(a, comma_protocol::remote_of(comma_protocol::OpError::InvalidChallenge), false)
+    }
+    return
+  }
+  match comma_protocol::solve_guest_pow_range(pow.challenge, pow.difficulty, start_nonce, comma_protocol::GUEST_POW_BATCH_SIZE) {
+    Some(sol) => {
+      let body = comma_protocol::guest_start_body(sol, self.info.client_kind, self.info.client.platform)
+      let _ = self.auth_request(
+        "POST",
+        comma_protocol::AUTH_GUEST_PATH,
+        Some(body),
+        None,
+        Pending::GuestCreate(a.epoch, round),
+      )
+    }
+    None => {
+      let next_nonce = start_nonce + comma_protocol::GUEST_POW_BATCH_SIZE
+      if next_nonce >= comma_protocol::GUEST_POW_MAX_ATTEMPTS {
+        a.in_flight = false
+        self.settle_auth_error(a, comma_protocol::remote_of(comma_protocol::OpError::UnknownErr), false)
+      } else {
+        // Yield back to the host event loop / next frame so PoW never freezes the main thread.
+        let _ = self.set_timer(Timer::GuestPowStep(epoch, round, pow, next_nonce), 1L)
+      }
+    }
+  }
+}
+
+fn Core::on_guest_create(self : Core, epoch : Int, round : Int, r : HttpResult) -> Unit {
+  self.finish_web_cookie_auth_flight()
+  let a = match self.current_attempt(epoch) {
+    Some(a) => a
+    None => {
+      let uncertain = match r {
+        HttpResult::Failed(_) => true
+        HttpResult::Answered(status, _, _) => status >= 200 && status < 300
+      }
+      self.reconcile_late_web_cookie_auth(uncertain)
+      return
+    }
+  }
+  match r {
+    HttpResult::Failed(_) => {
+      // Server may have set a guest Cookie before the connection dropped: close gate & reconcile via /auth/session.
+      self.start_web_cookie_reconcile(comma_protocol::ProblemCode::CredentialMutationUncertain, comma_protocol::ProblemOperation::Authenticate)
+    }
+    HttpResult::Answered(status, _headers, body) => {
+      let parsed = comma_protocol::parse_body(body)
+      if status >= 200 && status < 300 {
+        a.in_flight = false
+        match parsed {
+          Some(v) =>
+            match comma_protocol::decode_session_projection(v, "$") {
+              Ok(p) => self.commit_issued(a, p)
+              Err(_) =>
+                if self.is_web_cookie() {
+                  self.start_web_cookie_reconcile(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::Authenticate)
+                } else {
+                  self.settle_auth_error(a, comma_protocol::remote_of(comma_protocol::OpError::ProtocolMismatchErr), false)
+                }
+            }
+          None =>
+            if self.is_web_cookie() {
+              self.start_web_cookie_reconcile(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::Authenticate)
+            } else {
+              self.settle_auth_error(a, comma_protocol::remote_of(comma_protocol::OpError::ProtocolMismatchErr), false)
+            }
+        }
+      } else if round == 0 && comma_protocol::is_guest_pow_rejection(status, parsed) {
+        // Retry once with a fresh challenge if the challenge expired or difficulty changed.
+        let _ = self.auth_request("GET", comma_protocol::AUTH_GUEST_PATH, None, None, Pending::GuestChallenge(a.epoch, 1))
+      } else {
+        a.in_flight = false
+        let err = comma_protocol::guest_start_refusal(status, parsed)
+        if err.code() == "unsupported" {
+          self.guest_available = false
+        }
+        self.settle_auth_error(a, comma_protocol::remote_of(err), false)
+      }
+    }
+  }
+}
+
+fn Core::begin_guest_sign_up(self : Core) -> Unit {
+  if !self.is_web_cookie() || !self.is_guest() || !self.phase_is("signed_in") {
+    self.told_auth_error("conflict")
+    return
+  }
+  if self.guest_handoff_in_flight {
+    return
+  }
+  let expected_sid = match self.lease() {
+    Some(l) => l.session_id
+    None => {
+      self.told_auth_error("conflict")
+      return
+    }
+  }
+  self.guest_handoff_in_flight = true
+  let epoch = self.next_epoch()
+  // Written first: a lost answer may still have set the claim Cookie; a refused redemption clears it.
+  self.write_guest_import_marker(self.now / 1000L + comma_protocol::GUEST_CLAIM_FALLBACK_S)
+  let _ = self.auth_request(
+    "POST",
+    comma_protocol::AUTH_GUEST_HANDOFF_PATH,
+    Some(comma_protocol::jobj([])),
+    None,
+    Pending::GuestHandoff(epoch),
+    expected_session=Some(expected_sid),
+  )
+}
+
+fn Core::on_guest_handoff(self : Core, epoch : Int, r : HttpResult) -> Unit {
+  self.guest_handoff_in_flight = false
+  if epoch != self.epoch {
+    return
+  }
+  match r {
+    HttpResult::Failed(_) => {
+      // Server may already have revoked the guest Cookie and issued the claim Cookie: preserve marker, close gate & reconcile.
+      self.guest_handoff_uncertain = true
+      self.start_web_cookie_reconcile(comma_protocol::ProblemCode::CredentialMutationUncertain, comma_protocol::ProblemOperation::SignOut)
+    }
+    HttpResult::Answered(status, _headers, body) => {
+      let parsed = comma_protocol::parse_body(body)
+      if status >= 200 && status < 300 {
+        self.guest_handoff_uncertain = false
+        match parsed {
+          Some(v) =>
+            match comma_protocol::decode_guest_handoff(v, "$") {
+              Ok(h) => self.write_guest_import_marker(h.expires_at)
+              Err(_) => ()
+            }
+          None => ()
+        }
+        self.publish_signed_out(comma_protocol::SignedOutReason::GuestHandoff)
+      } else if status >= 500 {
+        // Server state uncertain after 5xx: preserve marker, close gate & reconcile.
+        self.guest_handoff_uncertain = true
+        self.start_web_cookie_reconcile(comma_protocol::ProblemCode::SessionProbeUnavailable, comma_protocol::ProblemOperation::SignOut)
+      } else if status == 401 {
+        if self.guest_handoff_uncertain {
+          // A prior uncertain handoff may have already issued the claim Cookie: keep the marker for redemption on sign-in.
+          self.publish_signed_out(comma_protocol::SignedOutReason::GuestHandoff)
+        } else {
+          self.clear_guest_import_marker()
+          self.publish_signed_out(comma_protocol::SignedOutReason::Unauthorized)
+        }
+      } else {
+        if !self.guest_handoff_uncertain {
+          self.clear_guest_import_marker()
+        }
+        let code = if status == 429 {
+          "rate_limited"
+        } else if status == 403 {
+          "conflict"
+        } else {
+          "unknown"
+        }
+        self.told_auth_error(code)
+      }
+    }
+  }
+}
+
+fn Core::redeem_guest_import(self : Core) -> Unit {
+  if !self.is_web_cookie() || self.guest_import_in_flight || self.is_guest() {
+    return
+  }
+  let gen = self.lease_gen()
+  if gen <= 0 {
+    return
+  }
+  let expires_at = match self.read_guest_import_marker() {
+    Some(ts) => ts
+    None => return
+  }
+  if expires_at * 1000L <= self.now {
+    self.clear_guest_import_marker()
+    return
+  }
+  self.guest_import_in_flight = true
+  let _ = self.api_request(
+    "POST",
+    comma_protocol::GUEST_IMPORTS_PATH,
+    Some(comma_protocol::jobj([])),
+    Pending::GuestImport(gen),
+  )
+}
+
+fn Core::on_guest_import(self : Core, gen : Int, r : HttpResult) -> Unit {
+  self.guest_import_in_flight = false
+  if gen != self.lease_gen() {
+    return
+  }
+  match r {
+    HttpResult::Failed(_) => ()
+    HttpResult::Answered(status, _headers, body) => {
+      if status >= 200 && status < 300 {
+        self.clear_guest_import_marker()
+        match comma_protocol::parse_body(body) {
+          Some(v) =>
+            match comma_protocol::decode_guest_import(v, "$") {
+              Ok(_) => {
+                self.guest_imports = self.guest_imports + 1
+                self.ver_session = self.ver_session + 1
+                self.refresh_tasks()
+              }
+              Err(_) => ()
+            }
+          None => ()
+        }
+      } else if status == 404 {
+        self.clear_guest_import_marker()
+      }
+    }
+  }
 }

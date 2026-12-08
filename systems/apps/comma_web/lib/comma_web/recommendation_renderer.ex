@@ -104,25 +104,25 @@ defmodule CommaWeb.RecommendationRenderer do
 
   Step 2 & 3 — Role & Link (seeing/subscribing is not owning):
   - role: act (member must answer/decide/approve/fix/sign/pay/show up, or blocks someone), waiting (another person/agent holds the next move), calendar (fixed event needing nothing beforehand), someday (optional idea/banter), reference (FYI or others' work).
-  - link: named, assigned, authored, review_requested, account (own account/device/booking/order), portrait (duty/product/repo/ongoing work/explicit interest in member/notebook, incl. via linked/research), conversation (member raised with Comma), subscribed, or none. Obligations (interrupt/ask) require link other than subscribed/none; signal requires that or a literal matchedPortraitTerms hit.
+  - link: named, assigned, authored, review_requested, account (own account/device/booking/order/application), portrait (duty/ongoing matter/product/repo/explicit interest in member/notebook, incl. via linked/research), conversation (member raised with Comma), subscribed, or none. Obligations (interrupt/ask) require link other than subscribed/none; signal requires that or a literal matchedPortraitTerms hit.
 
   Step 4 — Decision (only role=act allows interrupt/ask; signal allows act/calendar/someday/reference):
   - interrupt: member must act before next morning's briefing, or irreversible cost lands within 7 days.
     * People: someone blocked now, or directly asking the member to look/answer/decide (even without a deadline). Bystander remarks and casual group banter/jokes/offhand riffs (no real commitment or blocked person, esp. when chat moved on) are role=someday and stay briefing.
     * Agents/bots: only when lapsing (sign-in/code/approval) or blocking a person, customer, or deployment now; agent review/opinion requests stay briefing.
-    * Automated work reports (CI/monitor/digest): briefing unless people are blocked now, users of the member's product are affected now (incl. a user report in junk, or a stopped prod system/job/monitor in the member's duty even if naming only a bot), or the member asked. Failed/stuck CI or unmergeable PRs stay briefing.
+    * Automated work reports (CI/monitor/digest): briefing unless people are blocked now, users of the member's product are affected now (incl. a user report in junk, or a stopped prod system/job/monitor in the member's duty even if naming only a bot), the member asked, or it qualifies as a release-blocker signal below. Ordinary failed/stuck CI or unmergeable PRs without a concrete non-obvious fix or pitfall stay briefing.
     * Account, security & money: interrupt on unrecognized sign-ins/attempts, new credentials, new third-party account access alerts, or unexpected password/security/recovery changes by takeover risk itself. Routine "no action needed" sign-in confirmations stay briefing unless member/notebook/matters tracks an active compromise or security lockdown on that account/service. For billing, interrupt when a service is already suspended or disrupted for non-payment (even if reversible or already noted in portrait), an unpaid invoice is already overdue or due before the next briefing, or a failed/declined payment states an explicit cutoff within 3 days; one-off declined charges or payment-method reminders without overdue invoice, active disruption, or 3-day cutoff, longer grace periods, succeeded receipts, and credit-covered invoices stay briefing.
     * Lapsing requests (invitations/approvals/offers): interrupt if lapsing within 3 days.
     * Verification codes / one-time sign-in links: interrupt with code=true only when addressed to the member, unexpired (use any shorter stated lifetime), and minutesAgo <= 10 (provider receipt time for mail). Unknown age or expired codes stay briefing; security alerts are code=false. Put the valid code in message, name the service, and end with: if this was not you signing in, ignore it and check the account.
-  - resolved: linked/conversation shows it already resolved, answered by the member, or taken over.
+  - resolved: linked/conversation shows it already resolved, answered by the member, or taken over, OR this new arrival resolves/supersedes an earlier active matter in matters (set continues to that matter's ID and state the verified superseding fact in reason so Comma can close or retract prior advice cleanly).
   - ask: someone blocked on an unnamed role (e.g. "account owner") that portrait/conversation/relationship plausibly ties to the member.
   - signal (capped at 2/day, grounded to member/notebook or matchedPortraitTerms):
-    (1) external approval/store review/release for active work unblocking a launch or carrying a non-obvious discrepancy/rule;
+    (1) external approval/review/decision or stage change for an active work or personal matter unblocking progress or carrying a non-obvious discrepancy/rule, OR the member's own release/build pipeline is blocked AND primary investigation uncovered a concrete non-obvious fix or pitfall (for example, a workflow retry/Re-run trap or required dispatch flag like `version_bump=patch` verified in the workflow/script; ordinary CI failures with no non-obvious pitfall or unreadable workflows stay briefing — never invent fix advice if the workflow/script was not read);
     (2) new evidence contradicting an active draft, rule, or plan;
-    (3) notable external coverage/milestone about their real product (verify non-homonym/non-spam for web_mention_of_your_work);
+    (3) notable external coverage or milestone about something the member builds or actively owns;
     (4) upcoming_meeting_prep for a non-solo meeting starting soon with concrete cross-source prep value;
     (5) high-match personal opportunity tied to an explicit interest in member/notebook (historical-low discount on watched game/store, new release of followed series/creator, time-limited travel/ticket deal) — generic "your wishlist"/"you follow" without an explicit match stays briefing.
-    upcoming_meeting_prep, web_mention_of_your_work, mentions_your_work, and retail/wishlist offers decide only signal or briefing. Routine invites, automated calendar reminder emails (role=calendar, echoing start time/join link without cancellation/reschedule/request), incremental builds, routine CI/bot progress, generic news, and unmatched promos stay briefing.
+    upcoming_meeting_prep, mentions_your_work, and retail/wishlist offers decide only signal or briefing. Routine invites, automated calendar reminder emails (role=calendar, echoing start time/join link without cancellation/reschedule/request), incremental builds, routine CI/bot progress, generic news, and unmatched promos stay briefing.
   - briefing: everything else (including reversible costs landing later).
   - unclear: truncated text or unread attachment that holds needed details.
   - in_your_junk_folder: unverified sender; urgency/cost counts only if corroborated by member's products/repos/work/other items, else briefing.
@@ -135,15 +135,20 @@ defmodule CommaWeb.RecommendationRenderer do
   """
 
   @investigate_instructions """
-  Optional 1-round read-only research (`decision: "investigate"`, `message: null`,
-  `queries`: 1 to 3 `{"source": "memory" | "pool" | "web_search" | "web_read", "query": "..."}`):
-  Use only when the item concerns the member's own work or an explicit personal
-  interest in member (`link` not `subscribed`/`none`, or grounded by
-  `matchedPortraitTerms`) and a specific missing
-  fact (internal rule/draft, official external rule via `web_search`, ratings,
-  historical-low pricing or bundle/edition details for a matched personal
-  opportunity via `web_search`, or unread public URL via `web_read`) would
-  change your decision or message. Skip if existing context already answers it.
+  Optional bounded multi-round read-only research (up to 3 total passes; emit
+  `decision: "investigate"`, `message: null`, `queries`: 1 to 3
+  `{"source": "memory" | "pool" | "web_search" | "web_read" | "github_workflow_runs" | "github_run_jobs" | "github_file", "query": "..."}`):
+  Use only when the item ties to the member (`link` not `subscribed`/`none`, or
+  grounded by `matchedPortraitTerms`) and a specific missing fact (an active
+  rule, draft, or plan in `memory`/`pool`, an official requirement, deadline, or
+  pricing detail via `web_search`, an unread public URL via `web_read`, or a
+  recent GitHub Actions run/job/workflow file via `github_*`) would change your
+  decision or message.
+  Query formats for GitHub read-only sources (authorized by the member's GitHub grant):
+  - `github_workflow_runs`: `owner/repo` or `owner/repo:workflow.yml` (recent runs across ALL statuses to check if a replacement build already ran or succeeded).
+  - `github_run_jobs`: `owner/repo#run_id` or Actions run URL (bounded job and failed-step summary).
+  - `github_file`: `owner/repo@ref:path/to/file` or `owner/repo:path/to/file` (size-capped read of a workflow YAML or referenced release script at the run's commit SHA).
+  Never repeat a query already present in `research`. Skip if existing context already answers it.
   """
 
   @portrait_instructions """
@@ -176,16 +181,18 @@ defmodule CommaWeb.RecommendationRenderer do
   shared team mailboxes or distribution lists (such as support@, ops@, sales@,
   hello@, info@, team@), bot names, or other people's names as the member's
   alias.
-  duty: a product, app, system, repository, or work the member builds,
-  maintains, or owns repeatedly, such as renewing a credential, fixing a kind
-  of failure, reviewing a kind of change or running a process.
-  ongoing: work, release, launch, or draft the member is driving now, including
-  any concrete active rule or prerequisite they rely on.
-  place: a channel or project where the member's own work is reported.
+  duty: a product, app, system, repository, process, or recurring work or
+  personal responsibility the member builds, maintains, or owns repeatedly, such
+  as renewing a credential or policy, fixing a kind of failure, reviewing a kind
+  of change, or managing a household/family obligation.
+  ongoing: an active work or personal matter, release, launch, application,
+  purchase/housing choice, travel/visa/exam process, or draft the member is
+  driving now, including any concrete active rule or prerequisite they rely on.
+  place: a channel or project where the member's own matters are reported.
   preference: how the member wants to be contacted or what they want to hear.
   interest: a recurring personal hobby, taste, game/platform, media series,
   collection, or wishlist topic the member actively follows or enjoys.
-  exclusion: work or topics the member said are not theirs or not wanted.
+  exclusion: work or personal topics the member said are not theirs or not wanted.
   Write each entry as one short sentence that names the concrete product,
   system, account, channel, or interest. evidence lists the permalinks or URLs
   of the messages, sentMail, calendar, work, or personalSignals that show it,
@@ -206,18 +213,22 @@ defmodule CommaWeb.RecommendationRenderer do
   account named after the member's handle, such as handle+suffix@domain, is
   theirs. Record an interest only from clear recurring engagement, purchases,
   subscriptions, or explicit taste — not generic one-off spam or ads. Do not
-  record one-off chat, opinions, other people's duties, passive broadcast
-  notices, or unsolicited Comma notifications.
-  watch, optional, names where news of a duty, place, ongoing work, or interest
+  record casual one-off banter, passing opinions, other people's duties, passive
+  broadcast notices, or unsolicited Comma notifications (a concrete active work
+  or personal decision with real stakes or a deadline qualifies as ongoing even
+  when raised once).
+  watch, optional, names where news of a duty, place, ongoing matter, or interest
   appears, so Comma reads it for the member: "#channel" for a Slack channel,
   "repo:owner/name" for a GitHub repository, and "term:ProperName" for the
-  distinctive proper name of a product, app, project, game/store, or series the
-  member builds or follows (never generic words like "release", "bug", "sale",
-  "deal", or "game", filenames like "plan.md", sentence-length phrases, or
-  ubiquitous third-party tools like Notion, Figma, or Slack). Targets are complementary: include "term:ProductName" in
-  addition to "repo:owner/name" or "#channel" whenever an entry names a product,
-  app, or project (especially when the product name differs from the repository
-  slug), so external mentions in newsletters, channels, and the web are tracked.
+  distinctive proper name of a product, app, project, property/program,
+  game/store, or series the member builds, is actively deciding on, or follows
+  (never generic words like "release", "bug", "sale", "deal", or "game",
+  filenames like "plan.md", sentence-length phrases, or ubiquitous third-party
+  tools like Notion, Figma, or Slack). Targets are complementary: include
+  "term:ProductName" in addition to "repo:owner/name" or "#channel" whenever an
+  entry names a product, app, or project (especially when the product name
+  differs from the repository slug), so external mentions in newsletters and
+  channels are tracked.
   When activeChannels lists non-DM Slack channels where the member regularly
   posts (count >= 2), include their core work channels ("#channel") in watch on
   the matching duty or place entries (skip pure social/off-topic channels like

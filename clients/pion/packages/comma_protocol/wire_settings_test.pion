@@ -122,14 +122,14 @@ test "labels, archive, task shares, briefing, voice, task-requests and models co
 
   // People / task-requests contacts_of deduplication and merging.
   let grants = [
-    RequestGrant::{ id: "g_inactive", active: false, auto: true, grantee: Some(RequestPerson::{ id: "u1", name: Some("Alice"), email: None }) },
-    RequestGrant::{ id: "g_active", active: true, auto: true, grantee: Some(RequestPerson::{ id: "u1", name: Some("Alice"), email: Some("alice@example.com") }) },
+    RequestGrant::{ id: "g_inactive", active: false, auto: true, from_invite: false, accepted_at: None, grantee: Some(RequestPerson::{ id: "u1", name: Some("Alice"), email: None, avatar_id: None }) },
+    RequestGrant::{ id: "g_active", active: true, auto: true, from_invite: false, accepted_at: None, grantee: Some(RequestPerson::{ id: "u1", name: Some("Alice"), email: Some("alice@example.com"), avatar_id: None }) },
   ]
   let targets = [
-    RequestTarget::{ grant_id: "t1", workspace_name: Some("W1"), owner: Some(RequestPerson::{ id: "u1", name: None, email: None }) },
-    RequestTarget::{ grant_id: "t2", workspace_name: Some("W2"), owner: Some(RequestPerson::{ id: "u1", name: Some("Later"), email: None }) },
+    RequestTarget::{ grant_id: "t1", workspace_name: Some("W1"), owner: Some(RequestPerson::{ id: "u1", name: None, email: None, avatar_id: None }), daily_limit: 5, pending_limit: 5, sent_today: 0, pending: 0 },
+    RequestTarget::{ grant_id: "t2", workspace_name: Some("W2"), owner: Some(RequestPerson::{ id: "u1", name: Some("Later"), email: None, avatar_id: None }), daily_limit: 5, pending_limit: 5, sent_today: 0, pending: 0 },
   ]
-  let blocked = [RequestPerson::{ id: "u1", name: None, email: None }, RequestPerson::{ id: "u2", name: Some("Bob"), email: None }]
+  let blocked = [RequestPerson::{ id: "u1", name: None, email: None, avatar_id: None }, RequestPerson::{ id: "u2", name: Some("Bob"), email: None, avatar_id: None }]
   let cs = contacts_of(grants, targets, blocked)
   debug_assert(cs.length() == 2, "two unique contacts")
   debug_assert(cs[0].id == "u1" && cs[0].name == "Later" && cs[0].email == "alice@example.com", "fills missing name/email")

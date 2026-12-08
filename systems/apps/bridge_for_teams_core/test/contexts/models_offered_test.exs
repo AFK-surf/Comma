@@ -53,11 +53,12 @@ defmodule BridgeForTeams.ModelsOfferedTest do
     org = %Organization{allowed_models: []}
     offered = offered(org)
 
+    # A model both a subscription and a key serve is offered once: plain,
+    # since the org does not let a used-up subscription hand over to keys.
     assert keys(offered) == [
              "catalog:gpt-5.5",
              "catalog:glm-5+paid",
              "catalog:claude-sonnet-5-5",
-             "catalog:claude-sonnet-5-5+paid",
              "catalog:team-model+paid"
            ]
 
@@ -65,7 +66,6 @@ defmodule BridgeForTeams.ModelsOfferedTest do
              "GPT-5.5",
              "GLM-5 (pay-per-use)",
              "Claude Sonnet 5.5",
-             "Claude Sonnet 5.5 (pay-per-use)",
              "Team model (pay-per-use)"
            ]
 
@@ -82,6 +82,17 @@ defmodule BridgeForTeams.ModelsOfferedTest do
 
     refute Models.allowed?(org, Map.put(choice("glm-5"), "platform", true), catalog())
     refute Models.allowed?(org, choice("glm-5"), {:error, :unavailable})
+  end
+
+  test "with no allowed list and the fallback on, a model both serve is pay-per-use" do
+    org = %Organization{allowed_models: [], pay_per_use_fallback: true}
+
+    assert keys(offered(org)) == [
+             "catalog:gpt-5.5",
+             "catalog:glm-5+paid",
+             "catalog:claude-sonnet-5-5+paid",
+             "catalog:team-model+paid"
+           ]
   end
 
   test "with an allowed list, offers only its served choices as the admins stored them" do
@@ -111,6 +122,15 @@ defmodule BridgeForTeams.ModelsOfferedTest do
     assert offered(org, {:error, :truncated}) == options
     assert Models.served?(choice("claude-opus-5-5"), {:error, :unavailable})
     refute Models.served?(choice("claude-opus-5-5"), @served)
-    refute Models.served?(choice("gpt-5.5", true), @served)
+    refute Models.served?(choice("glm-5"), @served)
+  end
+
+  test "a subscription serves the pay-per-use choice of its model, with no key left" do
+    # AccountPool runs a pay-per-use choice on the subscription first, so the
+    # choice stays offered and served after the org removes its last key.
+    assert Models.served?(choice("gpt-5.5", true), @served)
+
+    org = %Organization{allowed_models: [choice("gpt-5.5", true)]}
+    assert [%{"key" => "catalog:gpt-5.5+paid"}] = offered(org)
   end
 end

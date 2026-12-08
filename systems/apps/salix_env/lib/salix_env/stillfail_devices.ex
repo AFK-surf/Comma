@@ -15,6 +15,8 @@ defmodule SalixEnv.StillfailDevices do
   alias SalixEnv.{ConnectorTokens, Registry}
   alias SalixStore.{Ids, Keys, S3, StillfailStations}
 
+  # A CFT Agent Swarm connects one Monoid workspace (`connect_swarm_line/3`).
+  @swarm_stations 1
   @coding_sandbox_prefix "dev-sbx-"
   @coding_sandbox_end "dev-sbx."
 
@@ -23,15 +25,15 @@ defmodule SalixEnv.StillfailDevices do
   with; `meta`, what else the device says (who made it, for which product).
   The token is in the line only, never kept.
   """
-  def connect_line(group_id, tenant_id, meta \\ %{}) when is_map(meta) do
-    with :ok <- StillfailStations.room_for(tenant_id, group_id),
+  def connect_line(group_id, tenant_id, meta \\ %{}, opts \\ []) when is_map(meta) do
+    with :ok <- StillfailStations.room_for(tenant_id, group_id, opts),
          {:ok, token} <-
            ConnectorTokens.create_group_connector_token(group_id, tenant_id, %{
              # (not pinned: the station says which still.fail workspace it is as it connects)
              "default_name" => "Monoid",
              "meta" => Map.merge(meta, %{"surface" => "comma", "device_kind" => "stillfail"})
            }) do
-      case StillfailStations.register(tenant_id, group_id, token["device_id"]) do
+      case StillfailStations.register(tenant_id, group_id, token["device_id"], opts) do
         {:ok, _station} ->
           {:ok, "comma " <> token["server"] <> " " <> token["token"]}
 
@@ -41,6 +43,15 @@ defmodule SalixEnv.StillfailDevices do
       end
     end
   end
+
+  @doc """
+  The line of a CFT Agent Swarm's Monoid station (`connect_line/4`). A Swarm
+  connects one Monoid workspace: while its Group has a still.fail device, even
+  one that never connected, a new line is refused with
+  `:too_many_stillfail_stations`; removing the device makes room again.
+  """
+  def connect_swarm_line(group_id, tenant_id, meta) when is_map(meta),
+    do: connect_line(group_id, tenant_id, meta, max: @swarm_stations)
 
   @doc """
   Whether the Group has at least one still.fail device registered in its

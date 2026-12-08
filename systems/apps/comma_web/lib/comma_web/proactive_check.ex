@@ -26,8 +26,10 @@ defmodule CommaWeb.ProactiveCheck do
     ProactiveAttentionSource,
     ProactiveMatters,
     ProactiveNotebook,
+    ProactiveResolution,
     ProactiveRoutine,
-    ProactiveSourceError
+    ProactiveSourceError,
+    ProactiveUnreadFallback
   }
 
   alias CommaWeb.RecommendationRenderer
@@ -57,9 +59,11 @@ defmodule CommaWeb.ProactiveCheck do
   @provider_snooze_max_s 6 * 60 * 60
   @max_provider_snoozes 6
   # Cooldown after a billing-denied cancel (`:insufficient_credits` or denied
-  # billing status) so 15-minute polls and webhooks do not re-enqueue doomed
-  # checks 96+ times a day while still recovering automatically after top-ups.
+  # billing status) or a provider/model failure cancel/discard so 15-minute
+  # polls and webhooks do not re-enqueue doomed checks 96+ times a day while
+  # still recovering automatically after top-ups or provider recovery.
   @billing_denied_cooldown_s 2 * 60 * 60
+  @provider_cancel_cooldown_s 2 * 60 * 60
   # The judgment sees the owner's latest Home matters, so a later notice about
   # the same matter is judged with what happened to the earlier one.
   @matters_limit 20
@@ -90,10 +94,15 @@ defmodule CommaWeb.ProactiveCheck do
   }
 
   def enqueue(profile_id) when is_binary(profile_id) do
-    if billing_cooldown_active?(profile_id) do
-      {:ok, :billing_cooldown}
-    else
-      %{"profile_id" => profile_id} |> new() |> then(&Oban.insert(Comma.Oban, &1))
+    cond do
+      billing_cooldown_active?(profile_id) ->
+        {:ok, :billing_cooldown}
+
+      provider_cooldown_active?(profile_id) ->
+        {:ok, :provider_cooldown}
+
+      true ->
+        %{"profile_id" => profile_id} |> new() |> then(&Oban.insert(Comma.Oban, &1))
     end
   end
 
@@ -112,6 +121,23 @@ defmodule CommaWeb.ProactiveCheck do
     )
     |> Repo.all()
     |> Enum.any?(&ProactiveSourceError.billing_cancel_errors?/1)
+  end
+
+  @doc false
+  def provider_cooldown_active?(profile_id, now \\ SystemsClock.utc_now())
+      when is_binary(profile_id) do
+    cutoff = DateTime.add(now, -@provider_cancel_cooldown_s, :second)
+
+    from(j in Oban.Job,
+      where:
+        j.worker == "CommaWeb.ProactiveCheck" and
+          fragment("? @> ?", j.args, ^%{"profile_id" => profile_id}) and
+          ((j.state == "cancelled" and j.cancelled_at >= ^cutoff) or
+             (j.state == "discarded" and j.discarded_at >= ^cutoff)),
+      select: j.errors
+    )
+    |> Repo.all()
+    |> Enum.any?(&ProactiveSourceError.provider_cancel_errors?/1)
   end
 
   @impl Oban.Worker
@@ -250,30 +276,6 @@ defmodule CommaWeb.ProactiveCheck do
     end
   end
 
-  @doc """
-  Screens synthetic external-world candidates (such as `CommaWeb.ProactiveWebRadar`)
-  through the same attention judgment, local/research enrichment, and capped
-  `signal` Home delivery pipeline without altering `MemberSourceItems`.
-  """
-  def screen_external(workspace, ctx, home, profile, candidates, now)
-      when is_list(candidates) and is_integer(now) do
-    owner = profile.user_id
-
-    with {:ok, conversation} <- Conversations.get_group_conversation_record(ctx.group_id, home) do
-      cond do
-        candidates == [] ->
-          {:ok, :idle}
-
-        not MailInteraction.enabled?(conversation, owner) ->
-          {:ok, :off}
-
-        true ->
-          tagged = Enum.map(candidates, &Map.put_new(&1, "profile_id", profile.id))
-          screen_and_route(workspace, ctx, home, profile, conversation, tagged, now)
-      end
-    end
-  end
-
   defp screen_and_route(workspace, ctx, home, profile, conversation, matters, now) do
     at = DateTime.from_unix!(now, :millisecond)
 
@@ -337,7 +339,7 @@ defmodule CommaWeb.ProactiveCheck do
                   {:quiet, assessment} ->
                     {matter, {:ok, {:settle_local, "briefing", assessment}}}
 
-                  :escalate_to_llm ->
+                  {:escalate_to_llm, weak_signal_bp} ->
                     input =
                       attention_input(
                         [matter],
@@ -365,6 +367,12 @@ defmodule CommaWeb.ProactiveCheck do
                       )
 
                     if abort_batch_error?(result), do: :atomics.put(abort, 1, 1)
+
+                    matter =
+                      if is_integer(weak_signal_bp),
+                        do: Map.put(matter, "weak_signal_bp", weak_signal_bp),
+                        else: matter
+
                     {matter, result}
                 end
               end
@@ -466,61 +474,149 @@ defmodule CommaWeb.ProactiveCheck do
 
     input = if local == [], do: input, else: Map.put(input, "relatedContext", local)
 
+    deadline_ms =
+      SystemsClock.monotonic_time(:millisecond) + CommaWeb.ProactiveResearch.total_timeout_ms()
+
+    investigate_screen(
+      workspace,
+      model,
+      profile,
+      input,
+      matter,
+      now,
+      known,
+      env,
+      local,
+      effective_notebook,
+      identity,
+      allow_investigate?,
+      1,
+      CommaWeb.ProactiveResearch.max_rounds(),
+      deadline_ms,
+      MapSet.new(),
+      []
+    )
+  end
+
+  defp investigate_screen(
+         workspace,
+         model,
+         profile,
+         input,
+         matter,
+         now,
+         known,
+         env,
+         local,
+         effective_notebook,
+         identity,
+         allow_investigate?,
+         round,
+         max_rounds,
+         deadline_ms,
+         seen_queries,
+         all_findings
+       ) do
+    can_investigate? =
+      allow_investigate? and round < max_rounds and
+        deadline_ms - SystemsClock.monotonic_time(:millisecond) > 2_000
+
+    round_input =
+      input
+      |> then(&if(all_findings == [], do: &1, else: Map.put(&1, "research", all_findings)))
+      |> then(fn map ->
+        if round > 1,
+          do:
+            map
+            |> Map.put("investigationRound", round)
+            |> Map.put("maxInvestigationRounds", max_rounds),
+          else: map
+      end)
+
     with {:ok, answer} <-
            RecommendationRenderer.attention(
              workspace,
              model,
              profile,
-             input,
+             round_input,
              @judge_timeout_ms,
-             allow_investigate: allow_investigate?
+             allow_investigate: can_investigate?
            ),
          {:ok, decision} <-
            decide(answer, matter, now, known,
-             allow_investigate: allow_investigate?,
+             allow_investigate: can_investigate?,
              related_context: local,
+             research: all_findings,
              notebook: effective_notebook,
              member_identity: identity
            ) do
       case decision do
         {:investigate, queries} ->
-          findings =
-            CommaWeb.ProactiveResearch.run(queries, env,
-              allow_web_read: CommaWeb.ProactiveEvidence.unfurl_allowed_item?(matter)
+          fresh_queries =
+            Enum.reject(queries, fn q ->
+              MapSet.member?(seen_queries, {q["source"], String.downcase(q["query"])})
+            end)
+
+          remaining_ms = deadline_ms - SystemsClock.monotonic_time(:millisecond)
+
+          if fresh_queries == [] or remaining_ms <= 1_000 do
+            investigate_screen(
+              workspace,
+              model,
+              profile,
+              input,
+              matter,
+              now,
+              known,
+              env,
+              local,
+              effective_notebook,
+              identity,
+              false,
+              max_rounds,
+              max_rounds,
+              deadline_ms,
+              seen_queries,
+              all_findings
             )
+          else
+            findings =
+              CommaWeb.ProactiveResearch.run(fresh_queries, env,
+                allow_web_read: CommaWeb.ProactiveEvidence.unfurl_allowed_item?(matter),
+                timeout_ms: min(10_000, remaining_ms)
+              )
 
-          round2_input = Map.put(input, "research", findings)
+            next_seen =
+              Enum.reduce(fresh_queries, seen_queries, fn q, acc ->
+                MapSet.put(acc, {q["source"], String.downcase(q["query"])})
+              end)
 
-          with {:ok, answer2} <-
-                 RecommendationRenderer.attention(
-                   workspace,
-                   model,
-                   profile,
-                   round2_input,
-                   @judge_timeout_ms,
-                   allow_investigate: false
-                 ),
-               {:ok, final} <-
-                 decide(answer2, matter, now, known,
-                   allow_investigate: false,
-                   related_context: local,
-                   research: findings,
-                   notebook: effective_notebook,
-                   member_identity: identity
-                 ) do
-            case final do
-              {:handoff, item, message} ->
-                attached_local = if item["decision"] == "signal", do: local, else: []
-                {:ok, {:handoff, attach_research(item, attached_local, findings), message}}
+            merged_findings = CommaWeb.ProactiveResearch.merge_findings(all_findings, findings)
 
-              other ->
-                {:ok, other}
-            end
+            investigate_screen(
+              workspace,
+              model,
+              profile,
+              input,
+              matter,
+              now,
+              known,
+              env,
+              local,
+              effective_notebook,
+              identity,
+              allow_investigate?,
+              round + 1,
+              max_rounds,
+              deadline_ms,
+              next_seen,
+              merged_findings
+            )
           end
 
         {:handoff, item, message} ->
           attached_local = if item["decision"] == "signal", do: local, else: []
-          {:ok, {:handoff, attach_research(item, attached_local, []), message}}
+          {:ok, {:handoff, attach_research(item, attached_local, all_findings), message}}
 
         other ->
           {:ok, other}
@@ -597,9 +693,11 @@ defmodule CommaWeb.ProactiveCheck do
   # mentions or DMs, truncated or unread-attachment items, and verification/login
   # code candidates bypass directly to the full LLM screen. Any Decide error or
   # sub-threshold probability (< 9000 bp) also escalates to the full LLM screen.
+  # The same Decide call also collects a calibrated `weak_signal_bp` score with
+  # zero extra round trips for non-interrupting cross-source Notebook summaries.
   defp jev_pregate(ctx, matter, statements, notebook) do
     if bypass_jev_pregate?(matter) do
-      :escalate_to_llm
+      {:escalate_to_llm, nil}
     else
       args = pregate_request(matter, statements, notebook)
       deadline = SystemsClock.monotonic_time(:millisecond) + 3_000
@@ -611,36 +709,53 @@ defmodule CommaWeb.ProactiveCheck do
         {:ok, answer} ->
           choice = get_in(answer, ["answers", "gate", "choice"])
           prob_bp = get_in(answer, ["answers", "gate", "probabilities_bp", choice]) || 0
+          weak_signal_bp = extract_weak_signal_bp(answer)
 
           case SalixStore.ProactiveKernel.gate_jev_decision(%{
                  choice: choice,
                  probability_bp: prob_bp
                }) do
             :quiet ->
-              {:quiet,
-               %{
-                 "role" => "reference",
-                 "link" => "subscribed",
-                 "cost" => "",
-                 "due" => nil,
-                 "reversible" => true,
-                 "repeats" => false,
-                 "code" => false,
-                 "reason" => "Pre-gated by high-confidence Decide screen"
-               }}
+              assessment =
+                %{
+                  "role" => "reference",
+                  "link" => "subscribed",
+                  "cost" => "",
+                  "due" => nil,
+                  "reversible" => true,
+                  "repeats" => false,
+                  "code" => false,
+                  "reason" => "Pre-gated by high-confidence Decide screen"
+                }
+                |> then(fn map ->
+                  if is_integer(weak_signal_bp),
+                    do: Map.put(map, "weak_signal_bp", weak_signal_bp),
+                    else: map
+                end)
+
+              {:quiet, assessment}
 
             :escalate_to_llm ->
-              :escalate_to_llm
+              {:escalate_to_llm, weak_signal_bp}
           end
 
         {:error, _reason} ->
-          :escalate_to_llm
+          {:escalate_to_llm, nil}
       end
     end
   end
 
+  defp extract_weak_signal_bp(answer) when is_map(answer) do
+    case get_in(answer, ["answers", "weak_signal", "probability_bp"]) do
+      bp when is_integer(bp) and bp in 0..10_000 -> bp
+      _ -> nil
+    end
+  end
+
+  defp extract_weak_signal_bp(_answer), do: nil
+
   defp bypass_jev_pregate?(matter) do
-    if matter["meeting_prep"] == true or matter["web_radar"] == true do
+    if matter["meeting_prep"] == true do
       true
     else
       {direct_human?, code_hint?, incomplete?} = matter_bypass_flags(matter)
@@ -747,6 +862,17 @@ defmodule CommaWeb.ProactiveCheck do
               "Passive noise or generic promotions unrelated to the user's duties, interests, portrait, or notebook that needs nothing before the daily briefing",
             "escalate" =>
               "May need action, reply, code, or account/billing attention; relates to a duty, interest, or open item in portrait or notebook; or is uncertain"
+          }
+        },
+        "weak_signal" => %{
+          "type" => "noul",
+          "instructions" =>
+            "Does this item contain a subtle emerging risk, creeping problem, customer hesitation, schedule slippage, breaking dependency/policy change, or meaningful non-routine cue tied to the user's duties or ongoing matters — even if it does not require an immediate interrupt on its own? Return FALSE for routine green deploys, zero-incident digests, dependency bump bots, generic marketing/retail promotions, casual social banter, and unaddressed noise unrelated to the user.",
+          "criteria" => %{
+            "true" =>
+              "Subtle emerging risk, drift, customer friction, policy/deadline cue, or meaningful non-routine pattern relevant to the user's responsibilities or ongoing matters",
+            "false" =>
+              "Routine automated status/green digest, bot chatter, generic promotion/newsletter, casual banter, or passive noise with no emerging risk or action implication"
           }
         }
       }
@@ -894,6 +1020,7 @@ defmodule CommaWeb.ProactiveCheck do
         Logger.info("proactive_attention decision=#{decision} routed=false")
 
         {veto, assessment} = Map.pop(assessment, "veto")
+        {weak_signal_from_assessment, assessment} = Map.pop(assessment, "weak_signal_bp")
         if is_binary(veto), do: Logger.info("proactive_attention_veto reason=#{veto}")
 
         outcome =
@@ -902,10 +1029,12 @@ defmodule CommaWeb.ProactiveCheck do
         settle([matter], outcome, @urgency[decision], Map.delete(assessment, "reason"),
           decision: decision,
           reason: assessment["reason"],
-          due_at: due_wake_for(matter, assessment, now)
+          due_at: due_wake_for(matter, assessment, now),
+          weak_signal_bp: matter["weak_signal_bp"] || weak_signal_from_assessment
         )
 
-        if decision == "resolved" and not synthetic?(matter) do
+        if decision == "resolved" and not synthetic?(matter) and
+             veto != "superseded_by_newer_resolution" do
           reconcile_resolved_interaction(
             ctx,
             home,
@@ -978,15 +1107,42 @@ defmodule CommaWeb.ProactiveCheck do
        )
        when is_binary(group_id) and is_binary(agent_id) and is_binary(home) and is_binary(owner) and
               is_map(conversation) do
-    entries = MailInteraction.entries(conversation)
+    fresh_conversation =
+      case Conversations.get_group_conversation_record(group_id, home) do
+        {:ok, %{} = conv} -> conv
+        _ -> conversation
+      end
+
+    entries = MailInteraction.entries(fresh_conversation)
+    failure? = ProactiveResolution.failure_signal?(matter)
+
+    resolution_target =
+      if failure?,
+        do: nil,
+        else: ProactiveResolution.extract_resolution_target(matter, assessment)
 
     candidate_keys =
-      [
-        if(is_binary(matter["sourceId"]), do: item_key(matter)),
-        get_in(assessment, ["continues", "key"])
-      ]
+      ([
+         if(is_binary(matter["sourceId"]), do: item_key(matter)),
+         get_in(assessment, ["continues", "key"])
+       ] ++ ProactiveResolution.older_active_keys(entries, owner, resolution_target))
       |> Enum.filter(&is_binary/1)
       |> Enum.uniq()
+
+    resolution =
+      %{
+        "kind" => "resolved",
+        "title" => clip_resolution_text(matter["title"], 160),
+        "url" => matter["url"],
+        "summary" =>
+          clip_resolution_text(
+            assessment["reason"] || matter["excerpt"] || matter["title"],
+            300
+          ),
+        "target" => resolution_target
+      }
+      |> Enum.reject(fn {_k, v} -> v in [nil, ""] end)
+      |> Map.new()
 
     Enum.each(candidate_keys, fn key ->
       case entries[key] do
@@ -1006,13 +1162,56 @@ defmodule CommaWeb.ProactiveCheck do
               |> Base.encode16(case: :lower)
               |> binary_part(0, 24)
 
-            _ =
-              ConversationServer.mail_interaction(group_id, home, owner, agent_id, %{
-                "action" => "handled",
-                "key" => key,
-                "generation" => generation,
-                "request_id" => "resolved:" <> obs
-              })
+            case advised_owner_text(group_id, home, agent_id, key, entry) do
+              {:ok, prior_advice} ->
+                closure_text = closure_summary(matter, assessment, entry)
+
+                close_cmd = %{
+                  "action" => "close_advice",
+                  "key" => key,
+                  "generation" => generation,
+                  "request_id" => "close_advice:" <> obs,
+                  "text" => closure_text,
+                  "prior_advice" => clip_resolution_text(prior_advice, 400),
+                  "resolution" => resolution
+                }
+
+                case ConversationServer.mail_interaction(
+                       group_id,
+                       home,
+                       owner,
+                       agent_id,
+                       close_cmd
+                     ) do
+                  {:ok, _} ->
+                    Logger.info(
+                      "proactive_check closed_advice key=#{key} generation=#{generation}"
+                    )
+
+                  {:error, :proactive_disabled} ->
+                    _ =
+                      ConversationServer.mail_interaction(group_id, home, owner, agent_id, %{
+                        "action" => "handled",
+                        "key" => key,
+                        "generation" => generation,
+                        "request_id" => "resolved:" <> obs,
+                        "resolution" => resolution
+                      })
+
+                  _ ->
+                    :ok
+                end
+
+              :not_advised ->
+                _ =
+                  ConversationServer.mail_interaction(group_id, home, owner, agent_id, %{
+                    "action" => "handled",
+                    "key" => key,
+                    "generation" => generation,
+                    "request_id" => "resolved:" <> obs,
+                    "resolution" => resolution
+                  })
+            end
           end
 
         _ ->
@@ -1027,6 +1226,89 @@ defmodule CommaWeb.ProactiveCheck do
 
   defp reconcile_resolved_interaction(_ctx, _home, _owner, _conversation, _matter, _assessment),
     do: :ok
+
+  defp advised_owner_text(group_id, home, agent_id, key, entry) do
+    if get_in(entry, ["decision", "decision"]) == "notify" do
+      cond do
+        is_binary(entry["home_message_id"]) and entry["home_message_id"] != "" ->
+          {:ok,
+           lookup_home_message_text(group_id, home, entry["home_message_id"]) ||
+             entry["subject"] || ""}
+
+        is_integer(entry["presented_seq"]) and entry["presented_seq"] > 0 ->
+          case Conversations.list_group_conversation_message_page(group_id, home,
+                 after: entry["presented_seq"],
+                 limit: 30
+               ) do
+            {:ok, %{"messages" => messages}} when is_list(messages) ->
+              after_presented =
+                Enum.filter(
+                  messages,
+                  &(is_integer(&1["seq"]) and &1["seq"] > entry["presented_seq"])
+                )
+
+              case ProactiveUnreadFallback.find_reminder_message(after_presented, agent_id, key) do
+                {:ok, _seq, text} -> {:ok, text}
+                :not_found -> :not_advised
+              end
+
+            _ ->
+              :not_advised
+          end
+
+        true ->
+          :not_advised
+      end
+    else
+      :not_advised
+    end
+  end
+
+  defp lookup_home_message_text(group_id, home, message_id) do
+    case Conversations.list_group_conversation_messages(group_id, home, tail: 30, limit: 30) do
+      {:ok, messages} when is_list(messages) ->
+        case Enum.find(messages, &(&1["id"] == message_id or &1["message_id"] == message_id)) do
+          %{"content" => blocks} when is_list(blocks) ->
+            blocks
+            |> Enum.flat_map(fn
+              %{"type" => "text", "text" => text} when is_binary(text) -> [String.trim(text)]
+              _ -> []
+            end)
+            |> Enum.reject(&(&1 == ""))
+            |> Enum.join("\n\n")
+            |> case do
+              "" -> nil
+              text -> text
+            end
+
+          _ ->
+            nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp closure_summary(matter, assessment, entry) do
+    summary =
+      [assessment["reason"], matter["title"], matter["excerpt"], entry["subject"]]
+      |> Enum.find(&(is_binary(&1) and String.trim(&1) != ""))
+      |> Kernel.||("Previously advised matter is now resolved.")
+      |> String.trim()
+
+    clip_resolution_text(summary, 1_000)
+  end
+
+  defp clip_resolution_text(text, max) when is_binary(text) do
+    trimmed = String.trim(text)
+
+    if String.length(trimmed) > max,
+      do: String.slice(trimmed, 0, max - 1) <> "…",
+      else: trimmed
+  end
+
+  defp clip_resolution_text(_other, _max), do: nil
 
   defp summary(outcomes, screened) do
     results = Enum.map(outcomes, &elem(&1, 1))
@@ -1242,7 +1524,7 @@ defmodule CommaWeb.ProactiveCheck do
     end)
   end
 
-  defp synthetic?(item), do: item["meeting_prep"] == true or item["web_radar"] == true
+  defp synthetic?(item), do: item["meeting_prep"] == true
 
   defp signal_only?(item),
     do: synthetic?(item) or ProactiveAttentionSource.promotion_rescue?(item)
@@ -1482,9 +1764,6 @@ defmodule CommaWeb.ProactiveCheck do
             route(ctx, home, profile.user_id, conversation, item, message, evidence)
           end)
 
-        %{"web_radar" => true} ->
-          route(ctx, home, profile.user_id, conversation, item, message, evidence)
-
         %{"meeting_prep" => true} ->
           route(ctx, home, profile.user_id, conversation, item, message, evidence)
 
@@ -1603,7 +1882,6 @@ defmodule CommaWeb.ProactiveCheck do
   def reserve_eligible?(item, now \\ SystemsClock.utc_now())
 
   def reserve_eligible?(%{"meeting_prep" => true}, _now), do: false
-  def reserve_eligible?(%{"web_radar" => true}, _now), do: false
 
   def reserve_eligible?(item, now) do
     not ProactiveAttentionSource.promotion_rescue?(item) and
@@ -1798,15 +2076,7 @@ defmodule CommaWeb.ProactiveCheck do
           CommaWeb.ProactiveMeetingPrep.mark_checked(item, now_ms)
         end
 
-      %{"web_radar" => true, "profile_id" => profile_id, "url" => url}
-      when is_binary(profile_id) and is_binary(url) ->
-        if outcome != "deferred" do
-          CommaWeb.ProactiveWebRadar.mark_seen(profile_id, url)
-        end
-
-        :ok
-
-      _web_radar ->
+      _other ->
         :ok
     end)
 
@@ -1982,17 +2252,6 @@ defmodule CommaWeb.ProactiveCheck do
     }
   end
 
-  defp reference(%{"web_radar" => true} = item) do
-    hash = :crypto.hash(:sha256, item["url"] || "") |> Base.encode16(case: :lower)
-
-    %{
-      "source_ref" => hash,
-      "observation_id" => item["sourceVersion"] || hash,
-      "live_read" => nil,
-      "read" => %{"tool" => "recommendation.read", "arguments" => %{}}
-    }
-  end
-
   defp reference(item),
     do:
       ProactiveRoutine.reference(
@@ -2004,9 +2263,6 @@ defmodule CommaWeb.ProactiveCheck do
         item["sourceVersion"],
         item["toolkit"]
       )
-
-  defp item_key(%{"web_radar" => true, "url" => url}),
-    do: CommaWeb.ProactiveWebRadar.matter_key(url)
 
   defp item_key(item) do
     ref = reference(item)
@@ -2044,7 +2300,8 @@ defmodule CommaWeb.ProactiveCheck do
           value["changed_at"] |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601(),
         "cost" => get_in(value, ["assessment", "cost"]),
         "due" => get_in(value, ["assessment", "due"]),
-        "continues" => get_in(value, ["continues", "subject"])
+        "continues" => get_in(value, ["continues", "subject"]),
+        "resolution" => value["resolution"]
       }
       |> Map.reject(fn {_key, value} -> value in [nil, ""] end)
     end)
@@ -2071,7 +2328,7 @@ defmodule CommaWeb.ProactiveCheck do
           "conversation" => history(home_messages, now, items),
           "memberIdentity" => member_identity,
           "member" => CommaWeb.MemberPortrait.view(statements),
-          "matters" => Enum.map(matters, &Map.delete(&1, "key")),
+          "matters" => Enum.map(matters, &model_matter/1),
           "notebook" => notebook_for_items(notebook, items)
         }
         |> Map.reject(fn {key, value} ->
@@ -2099,7 +2356,7 @@ defmodule CommaWeb.ProactiveCheck do
   matter the Router may receive. An answer about another candidate, with an
   unknown decision, or a handoff without a usable message is
   `{:error, :invalid_attention_decision}`. The server enforces only narrow
-  routing guards: signal-only triggers (`meeting_prep`, `web_radar`, Gmail
+  routing guards: signal-only triggers (`meeting_prep`, Gmail
   `mentions_your_work`) cannot escalate above `signal`; already-started
   confirmed calendar events and automated routine calendar reminder emails
   settle as `briefing` (`role: "calendar"`); and watched-channel Slack bystander messages (`slackAudience` in `other_users`,
@@ -2180,7 +2437,7 @@ defmodule CommaWeb.ProactiveCheck do
       decision not in RecommendationRenderer.attention_decisions() ->
         {:error, :invalid_attention_decision}
 
-      # Synthetic triggers (`meeting_prep`, `web_radar`) and Gmail Promotions
+      # Synthetic triggers (`meeting_prep`) and Gmail Promotions
       # rescues (`mentions_your_work`) may never spend ordinary, reserve, or
       # code pools: only `signal` is routable.
       signal_only? and decision in ~w(interrupt ask) ->
@@ -2217,6 +2474,11 @@ defmodule CommaWeb.ProactiveCheck do
       # invariants (`other_users`, `other_thread`, `unaddressed_group`) in one place.
       (veto = slack_bystander_veto(matter, decision, answer, assessment, opts)) != nil ->
         {:ok, {:settle, "briefing", veto}}
+
+      # Monotonic business-target guard: a late failure for an older build/release
+      # never reopens a Home matter already closed by a newer version on the same track.
+      (veto = superseded_resolution_veto(matter, decision, assessment, matters)) != nil ->
+        {:ok, {:settle, "resolved", veto}}
 
       decision in ~w(interrupt ask signal) and routable?(item) ->
         cleaned =
@@ -2293,6 +2555,57 @@ defmodule CommaWeb.ProactiveCheck do
   end
 
   defp slack_bystander_veto(_matter, _decision, _answer, _assessment, _opts), do: nil
+
+  defp superseded_resolution_veto(matter, decision, assessment, matters)
+       when decision in ~w(interrupt ask signal) and is_list(matters) and matters != [] do
+    continues_key = get_in(assessment, ["continues", "key"])
+
+    case ProactiveResolution.superseded_by_closed_matter?(matter, matters, continues_key) do
+      {:superseded, closed} ->
+        label =
+          get_in(closed, ["resolution", "target", "label"]) ||
+            get_in(closed, ["resolution", "title"]) ||
+            closed["subject"] || "newer release"
+
+        assessment
+        |> Map.put("veto", "superseded_by_newer_resolution")
+        |> Map.put("reason", "Superseded by already-resolved #{label}.")
+        |> Map.put(
+          "continues",
+          Map.take(closed, ~w(key subject urgency decision reason changedAt))
+        )
+
+      false ->
+        nil
+    end
+  end
+
+  defp superseded_resolution_veto(_matter, _decision, _assessment, _matters), do: nil
+
+  defp model_matter(matter) when is_map(matter) do
+    matter
+    |> Map.delete("key")
+    |> then(fn map ->
+      case map["resolution"] do
+        %{} = res ->
+          compact =
+            %{
+              "title" => res["title"],
+              "summary" => res["summary"],
+              "target" => get_in(res, ["target", "label"])
+            }
+            |> Enum.reject(fn {_k, v} -> v in [nil, ""] end)
+            |> Map.new()
+
+          if compact == %{},
+            do: Map.delete(map, "resolution"),
+            else: Map.put(map, "resolution", compact)
+
+        _ ->
+          map
+      end
+    end)
+  end
 
   @sanitize_link_re ~r/\[([^\[\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)(?:\s+"[^"]*")?\)|<((?:https?|javascript|data):[^>\s]+)>|(https?:\/\/(?:[^\s<>\]\)\("'）】，。；、|]+|\([^\s<>\]\)\("'）】，。；、|]*\))+)/iu
 

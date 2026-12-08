@@ -243,6 +243,9 @@ COPY resources/salix-system-files/recommendation-template-catalog.v1.json /resou
 # ProactiveWatch embeds the Skill's Loop program from the same resource root.
 COPY resources/salix-system-files/skills/proactive/scripts/watch.c /resources/salix-system-files/skills/proactive/scripts/watch.c
 COPY --from=bft-dashboard-builder /src/systems/apps/bridge_for_teams_web/priv/static/bft apps/bridge_for_teams_web/priv/static/bft
+# BridgeForTeams.WhatsNew compares the dashboard's source with the previous
+# version's to tell people what changed. It is not served.
+COPY clients/apps/bft/src apps/bridge_for_teams_core/priv/dashboard_source
 # Build the bridge_for_teams dashboard assets (standalone tailwind+esbuild Hex
 # installers download their binaries here) into priv/static before the release,
 # which bundles each app's priv/. Harmless when the subsystem isn't run.

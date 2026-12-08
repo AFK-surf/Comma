@@ -2,11 +2,11 @@
 // on Invar's Web host only (hostapi's streaming HTTP: `fetch` with any method, header and body, the body read as it
 // arrives, so Server-Sent Events stream too; posted back on `hostapi::http_channel` and taken as a frame begins).
 //
-// - Credentials: the bearer a sign-in issues is kept here, in the page's memory, in comma_core's `VaultBook` (the same
-//   book the native vault and the test host keep): the core gets its reference, never the bearer, and a product
-//   request goes out with it only while its lease is the gate's. Nothing is written to the browser's storage, so a
-//   reload signs out.
-// - The cache (`StorePut`, ...) is the page's memory too; timers are the page's clock (`hostapi::wall_ms`), fired as a
+// - Credentials: Web sessions use the server's HttpOnly Cookie transport (`hostapi::http_open_with_credentials(..., true)`
+//   for the trusted Salix/Comma API origin, covering both HTTP and SSE). Third-party `Effect::WebGet` fetches stay on
+//   `hostapi::http_open` (`credentials: "same-origin"`). No bearer secret is ever written to browser storage; only the
+//   non-secret `comma.guestImportPending.v1:<origin>` handoff expiry marker is persisted in `localStorage`.
+// - The cache (`StorePut`, ...) is the page's memory; timers are the page's clock (`hostapi::wall_ms`), fired as a
 //   frame begins (`ui::wake_after` asks for that frame).
 // - Google sign-in runs through the host page's Google Identity Services (GIS) bridge when `__google_available` is
 //   exposed (`index.html`), delivering the GIS ID token `credential` back to `comma_core`; in headless tests without a
@@ -32,8 +32,10 @@ struct WebReq {
   mut status : Int
   mut headers : Array[(String, String)]
   mut body : Bytes
-  // The body passed RESPONSE_MAX: the request fails at its end rather than hand the core part of it.
+  // The body passed `max` (RESPONSE_MAX; a web picture's own bound): the request fails at its end rather than hand the
+  // core part of it.
   mut overflow : Bool
+  max : Int
 }
 
 // The largest answer body kept (comma_core reads a Drive file of at most 10 MB).
@@ -52,6 +54,7 @@ pub struct WebApp {
   inputs : Array[comma_core::Input]
   mut busy : Bool
   api : String
+  page_origin : String
   on_settings : (comma_core::Settings) -> Unit
   mut seen_settings : Int
   pub mut steps : Int
@@ -59,16 +62,74 @@ pub struct WebApp {
   mut after_step : () -> Unit
 }
 
+fn normalize_origin(s : String) -> String {
+  let mut norm = s.trim(" ").to_string()
+  while norm.ends_with("/") {
+    norm = norm.slice(0, norm.length() - 1)
+  }
+  comma_protocol::ascii_lower(norm)
+}
+
+fn is_ascii_digits(s : String) -> Bool {
+  if s.length() == 0 {
+    return false
+  }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return false
+    }
+  }
+  true
+}
+
+fn is_loopback_origin(norm : String) -> Bool {
+  if !norm.starts_with("http://") {
+    return false
+  }
+  let hostport = norm.slice(7, norm.length())
+  if hostport == "127.0.0.1" || hostport == "localhost" || hostport == "[::1]" {
+    return true
+  }
+  if hostport.starts_with("127.0.0.1:") {
+    return is_ascii_digits(hostport.slice(10, hostport.length()))
+  }
+  if hostport.starts_with("localhost:") {
+    return is_ascii_digits(hostport.slice(10, hostport.length()))
+  }
+  if hostport.starts_with("[::1]:") {
+    return is_ascii_digits(hostport.slice(6, hostport.length()))
+  }
+  false
+}
+
+///|
+/// Whether `origin` is explicitly allowed to receive browser HttpOnly Cookie credentials (`credentials: "include"`).
+/// Only trusted deployment API origins (Prod/Staging), same-origin as `page_origin`, or loopback-to-loopback local dev
+/// are permitted; arbitrary third-party `?api=` origins never receive credentials.
+pub fn is_trusted_cookie_api_origin(origin : String, page_origin~ : String = "") -> Bool {
+  let norm = normalize_origin(origin)
+  if norm == "" {
+    return false
+  }
+  let prod_url = comma_protocol::config_for(comma_protocol::CommaChannel::Prod).api_base_url
+  let staging_url = comma_protocol::config_for(comma_protocol::CommaChannel::Staging).api_base_url
+  if norm == prod_url || norm == staging_url {
+    return true
+  }
+  let page = normalize_origin(page_origin)
+  if page != "" && norm == page {
+    return true
+  }
+  is_loopback_origin(norm) && is_loopback_origin(page)
+}
+
 ///|
 /// Chooses the `CommaChannel` for a live browser session from `?api=` and optional `?channel=`:
 /// matches prod (`https://salix.comma.surf`) and staging (`https://salix-staging.comma.surf`), falling back to `Dev`
 /// whenever a custom API origin is supplied (since only `Dev` honors `devApi` overrides in `comma_protocol`).
 pub fn channel_for_api(api : String, explicit~ : String = "") -> comma_protocol::CommaChannel {
-  let mut norm = api.trim(" ").to_string()
-  while norm.ends_with("/") {
-    norm = norm.slice(0, norm.length() - 1)
-  }
-  let lower_api = comma_protocol::ascii_lower(norm)
+  let lower_api = normalize_origin(api)
   let prod_url = comma_protocol::config_for(comma_protocol::CommaChannel::Prod).api_base_url
   let staging_url = comma_protocol::config_for(comma_protocol::CommaChannel::Staging).api_base_url
   let ch = comma_protocol::ascii_lower(explicit.trim(" ").to_string())
@@ -93,7 +154,7 @@ pub fn google_available() -> Bool {
   ui::env("__google_available") == "1"
 }
 
-pub fn WebApp::new(api : String, seed : Int64, on_settings : (comma_core::Settings) -> Unit, channel~ : Option[comma_protocol::CommaChannel] = None, google~ : Option[Bool] = None) -> WebApp {
+pub fn WebApp::new(api : String, seed : Int64, on_settings : (comma_core::Settings) -> Unit, channel~ : Option[comma_protocol::CommaChannel] = None, google~ : Option[Bool] = None, bearer~ : Bool = false, page_origin~ : String = "") -> WebApp {
   let resolved = match channel {
     Some(c) => c
     None => channel_for_api(api)
@@ -102,7 +163,14 @@ pub fn WebApp::new(api : String, seed : Int64, on_settings : (comma_core::Settin
     Some(g) => g
     None => google_available()
   }
-  let core = comma_core::Core::new(comma_core::HostInfo::{ ..host_info(resolved, seed), google: google_enabled })
+  let resolved_page = if page_origin != "" { page_origin } else { ui::env("__origin") }
+  let base_info = host_info(resolved, seed)
+  let info = if bearer {
+    comma_core::HostInfo::{ ..base_info, client_kind: comma_protocol::ClientKind::Electron, google: google_enabled }
+  } else {
+    comma_core::HostInfo::{ ..base_info, google: google_enabled }
+  }
+  let core = comma_core::Core::new(info)
   WebApp::{
     core,
     signals: comma_core::CoreSignals::new(core),
@@ -116,6 +184,7 @@ pub fn WebApp::new(api : String, seed : Int64, on_settings : (comma_core::Settin
     inputs: [],
     busy: false,
     api,
+    page_origin: resolved_page,
     on_settings,
     seen_settings: -1,
     steps: 0,
@@ -141,10 +210,21 @@ pub fn WebApp::start(self : WebApp) -> Unit {
     }
   })
   let _ = ui::on_before_frame(fn() { self.fire_due() })
-  let init_store : Array[(String, String)] = if self.api != "" && self.core.config().channel == comma_protocol::CommaChannel::Dev {
-    [(comma_core::SETTINGS_KEY, comma_protocol::encode(json::Json::obj([("devApi", json::Json::Str(self.api))])))]
+  let init_store : Array[(String, String)] = []
+  let effective_api = if self.api != "" && self.core.config().channel == comma_protocol::CommaChannel::Dev {
+    init_store.push((comma_core::SETTINGS_KEY, comma_protocol::encode(json::Json::obj([("devApi", json::Json::Str(self.api))]))))
+    self.api
   } else {
-    []
+    self.core.config().api_base_url
+  }
+  let mkey = comma_protocol::guest_import_marker_key(effective_api)
+  let persisted_marker = match self.store.get(mkey) {
+    Some(v) => v
+    None => ui::env("__guest_marker_get:" + mkey)
+  }
+  if persisted_marker != "" {
+    self.store.set(mkey, persisted_marker)
+    init_store.push((mkey, persisted_marker))
   }
   self.input(comma_core::Input::Start(init_store))
 }
@@ -262,7 +342,7 @@ fn WebApp::run(self : WebApp, e : comma_core::Effect) -> Unit {
       self.inputs.push(comma_core::Input::VaultChanged(id, answer))
     }
     comma_core::Effect::Gate(lease) => self.gate = lease
-    comma_core::Effect::GoogleSignIn(id, client_id, nonce) =>
+    comma_core::Effect::GoogleSignIn(id, client_id, nonce, _) =>
       if self.google_enabled {
         self.google_pending.set(id, true)
         let payload = comma_protocol::encode(json::Json::obj([
@@ -281,8 +361,19 @@ fn WebApp::run(self : WebApp, e : comma_core::Effect) -> Unit {
     comma_core::Effect::GoogleDone(_, _) => ()
     // (a page keeps no downloads folder of its own: the bridge saves a file it read instead)
     comma_core::Effect::Download(id, _, _) => self.inputs.push(comma_core::Input::DownloadDone(id, Err("unsupported")))
-    comma_core::Effect::StorePut(k, v) => self.store.set(k, v)
-    comma_core::Effect::StoreDelete(k) => self.store.remove(k)
+    comma_core::Effect::WebGet(id, url, max) => self.web_get(id, url, max)
+    comma_core::Effect::StorePut(k, v) => {
+      self.store.set(k, v)
+      if k.starts_with(comma_protocol::GUEST_IMPORT_MARKER_PREFIX) {
+        let _ = ui::env("__guest_marker_set:" + k + "\n" + v)
+      }
+    }
+    comma_core::Effect::StoreDelete(k) => {
+      self.store.remove(k)
+      if k.starts_with(comma_protocol::GUEST_IMPORT_MARKER_PREFIX) {
+        let _ = ui::env("__guest_marker_del:" + k)
+      }
+    }
     comma_core::Effect::StoreDeletePrefix(p) => {
       let gone : Array[String] = []
       for k in self.store.keys() {
@@ -305,14 +396,32 @@ fn failed(id : Int, stream : Bool, why : String) -> comma_core::Input {
   }
 }
 
-// A request to the API: its credential put on (the gate's lease, or the auth request's named credential), then the
-// browser's fetch.
+// A request to the API: on Web Cookie transport, enforces the lease gate and opens with `credentials: "include"`
+// (for both ordinary HTTP and SSE); on Bearer transport, attaches the gate's bearer from `VaultBook`.
 fn WebApp::send(self : WebApp, id : Int, req : comma_core::HttpRequest, stream : Bool) -> Unit {
-  let auth = match self.book.authorization(self.gate, req) {
-    Ok(a) => a
-    Err(why) => {
-      self.inputs.push(failed(id, stream, why))
-      return
+  let web_cookie = self.core.is_web_cookie()
+  let auth : Option[String] = if web_cookie {
+    match req.lease {
+      Some(l) => {
+        let open = match self.gate {
+          Some(g) => comma_protocol::lease_eq(g, l)
+          None => false
+        }
+        if !open {
+          self.inputs.push(failed(id, stream, "Session lease changed"))
+          return
+        }
+        None
+      }
+      None => None
+    }
+  } else {
+    match self.book.authorization(self.gate, req) {
+      Ok(a) => a
+      Err(why) => {
+        self.inputs.push(failed(id, stream, why))
+        return
+      }
     }
   }
   let pairs : Array[(String, json::Json)] = []
@@ -347,12 +456,39 @@ fn WebApp::send(self : WebApp, id : Int, req : comma_core::HttpRequest, stream :
     }
     None => Bytes::new(0)
   }
-  let url = self.core.config().api_base_url + req.path
-  self.reqs.set(id, WebReq::{ path: req.path, stream, auth: req.lease.is_none(), status: 0, headers: [], body: Bytes::new(0), overflow: false })
-  let got = hostapi::http_open(id, req.method, url, comma_protocol::encode(json::Json::obj(pairs)), body)
+  let api_base = self.core.config().api_base_url
+  let is_public = req.is_public_credential_free()
+  let trusted_api = is_trusted_cookie_api_origin(api_base, page_origin=self.page_origin)
+  // Fail closed for untrusted `?api=` origins on ALL Comma API requests (including public share/IM-guest token routes).
+  if !trusted_api {
+    self.inputs.push(failed(id, stream, "untrusted API origin"))
+    return
+  }
+  let url = api_base + req.path
+  self.reqs.set(id, WebReq::{ path: req.path, stream, auth: req.lease.is_none(), status: 0, headers: [], body: Bytes::new(0), overflow: false, max: RESPONSE_MAX })
+  let headers_json = comma_protocol::encode(json::Json::obj(pairs))
+  // Public credential-free endpoints (e.g. task shares, IM guest preview) omit credentials so `ACAO: *` passes CORS.
+  let allow_creds = web_cookie && !is_public && trusted_api
+  let got = if allow_creds {
+    hostapi::http_open_with_credentials(id, req.method, url, headers_json, body, true)
+  } else {
+    hostapi::http_open(id, req.method, url, headers_json, body)
+  }
   if got != hostapi::http_started {
     self.reqs.remove(id)
     self.inputs.push(failed(id, stream, if got == hostapi::http_unsupported { "no HTTP in this host" } else { "request refused" }))
+  }
+}
+
+// A picture of the web (`Effect::WebGet`): the browser's fetch of its address with no header but `accept`, no
+// credential of the app's (the bearer stays in `book`); cross-origin it carries no cookie. One its server does not
+// allow this page to read (CORS) ends as a network failure; a body past `max` fails `too_large`.
+fn WebApp::web_get(self : WebApp, id : Int, url : String, max : Int) -> Unit {
+  self.reqs.set(id, WebReq::{ path: url, stream: false, auth: false, status: 0, headers: [], body: Bytes::new(0), overflow: false, max })
+  let got = hostapi::http_open(id, "GET", url, "{\"accept\":\"image/*\"}", Bytes::new(0))
+  if got != hostapi::http_started {
+    self.reqs.remove(id)
+    self.inputs.push(failed(id, false, if got == hostapi::http_unsupported { "no HTTP in this host" } else { "request refused" }))
   }
 }
 
@@ -396,7 +532,7 @@ fn WebApp::on_http(self : WebApp, ev : hostapi::HttpEvent) -> Unit {
     hostapi::HttpEvent::Chunk(_, data) =>
     if r.stream && ok {
       self.input(comma_core::Input::StreamChunk(id, data))
-    } else if r.body.length() + data.length() <= RESPONSE_MAX {
+    } else if r.body.length() + data.length() <= r.max {
       r.body = r.body.concat(data)
     } else {
       r.overflow = true
@@ -411,9 +547,11 @@ fn WebApp::on_http(self : WebApp, ev : hostapi::HttpEvent) -> Unit {
           self.input(comma_core::Input::StreamOpened(id, r.status, r.body))
         }
       } else if r.overflow {
-        self.input(comma_core::Input::HttpDone(id, comma_core::HttpResult::Failed("response too large")))
+        self.input(comma_core::Input::HttpDone(id, comma_core::HttpResult::Failed(if r.max < RESPONSE_MAX { "too_large" } else { "response too large" })))
+      } else if r.status >= 300 && r.status < 400 {
+        self.input(comma_core::Input::HttpDone(id, comma_core::HttpResult::Failed("redirect refused")))
       } else {
-        let body = if r.auth { self.book.strip_issued(self.core.config().api_base_url, r.body.to_string()).to_bytes() } else { r.body }
+        let body = if r.auth && !self.core.is_web_cookie() { self.book.strip_issued(self.core.config().api_base_url, r.body.to_string()).to_bytes() } else { r.body }
         self.input(comma_core::Input::HttpDone(id, comma_core::HttpResult::Answered(r.status, r.headers, body)))
       }
     }

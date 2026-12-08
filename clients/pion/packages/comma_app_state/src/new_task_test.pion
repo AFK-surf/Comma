@@ -16,7 +16,7 @@ fn nt_key(m : AppModel) -> String {
 }
 
 test "new task state: a place and a model kept as newTaskChoice.ts keeps them, read back the same" {
-  for t in [NewTaskTarget::TargetCloud, NewTaskTarget::TargetStation("dev_1", "st_2"), NewTaskTarget::TargetStation("dev_1", ""), NewTaskTarget::TargetRepo("acme", "site", "main"), NewTaskTarget::TargetRepo("acme", "site", ""), NewTaskTarget::TargetRepo("", "", "")] {
+  for t in [NewTaskTarget::TargetCloud, NewTaskTarget::TargetStation("dev_1", "st_2"), NewTaskTarget::TargetStation("dev_1", ""), NewTaskTarget::TargetRepo("acme", "site", "main"), NewTaskTarget::TargetRepo("acme", "site", ""), NewTaskTarget::TargetRepo("", "", ""), NewTaskTarget::TargetComputer("st_lab")] {
     debug_assert(new_task_place_of(new_task_place_code(t)) == Some(t), new_task_place_code(t))
   }
   debug_assert(new_task_place_of("plain_sandbox") == None && new_task_place_of("sandbox:acme") == None, "anything else is none")
@@ -130,6 +130,22 @@ test "new task state: the choice put back on opening; a station of a device no l
   let _ = m.dispatch(AppAction::NewTaskRestore("stillfail:dev_gone\tst_1", ""))
   match m.new_task.get() {
     Some(d) => debug_assert(d.target == NewTaskTarget::TargetRepo("acme", "site", "main"), "a device not listed is not taken")
+    None => debug_assert(false, "open")
+  }
+}
+
+test "new task state: a Comma Station chosen asks nothing (it is reached only over the device mesh)" {
+  let m = nt_model()
+  let _ = m.dispatch(AppAction::NewTaskType("Run the tests"))
+  let _ = m.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetComputer("st_lab")))
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [], "nothing asked")
+  match m.new_task.get() {
+    Some(d) => debug_assert(d.stage == NewTaskStage::NewTaskEditing && d.target == NewTaskTarget::TargetComputer("st_lab"), "the window stays as it is")
+    None => debug_assert(false, "open")
+  }
+  let _ = m.dispatch(AppAction::NewTaskRestore("station:st_mini", ""))
+  match m.new_task.get() {
+    Some(d) => debug_assert(d.target == NewTaskTarget::TargetComputer("st_mini"), "put back by its code")
     None => debug_assert(false, "open")
   }
 }

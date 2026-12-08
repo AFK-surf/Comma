@@ -7,7 +7,8 @@
 // rest behind Show all; a row stays where it is while its install or uninstall is asked of the server, its button
 // waiting, and moves once as the answer lists it); Skills: the workspace's skills (SkillCatalogItem rows with the cube glyph); MCPs: the
 // workspace's MCP servers (McpServers.tsx). And a plugin's page (PluginDetail: back, the header with its state and its
-// switch, Description, its tools as PluginResourceRow rows). The IM channels are Settings' (Settings › Work ›
+// switch, Description, its MCPs and Skills as PluginResourceRow rows, then an installed plugin's stations, tool groups
+// and personal sources). The IM channels are Settings' (Settings › Work ›
 // Channels), not a tab here. Until the catalog is read the page shows only that it is being read, or that it could not
 // be, with Retry (PluginsRouteStatus).
 
@@ -16,6 +17,7 @@ import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
 import "headless"
+import "motion"
 import "signals"
 import "ui"
 import "view"
@@ -133,14 +135,6 @@ fn status_words(s : comma_app_state::PluginStatus) -> String {
   }
 }
 
-// (the state badge: Connected success, Not connected warning)
-fn status_badge(parent : view::View, s : comma_app_state::PluginStatus) -> Unit {
-  if s == comma_app_state::PluginStatus::Available {
-    return
-  }
-  let _ = comma_ui::badge_node(parent, fn() { status_words(s) }, tone=if s == comma_app_state::PluginStatus::Connected { comma_ui::Tone::Success } else { comma_ui::Tone::Warning }, size=comma_ui::BadgeSize::BadgeSm, dot=true)
-}
-
 // (PluginInstalledCard: `w-[156px] min-h-[108px] flex-col items-start justify-center gap-md rounded-xl border
 // border-primary bg-primary p-md`: the md artwork, then the name `font-medium text-primary` over "Installed"
 // `text-quaternary`, `text-sm`; a press opens the plugin; styles.css:1159 `.comma-plugin-card:hover` bg-secondary)
@@ -161,31 +155,159 @@ fn installed_tile(parent : view::View, m : comma_app_state::AppModel, p : comma_
 // (PluginListItem: its whole row lit with the pointer over any of it, its button too: styles.css:1154
 // `.comma-plugin-list-item:hover` plugin-row-bg-hover. `pending`: the plugins asked of the server, each row told of its
 // own alone)
-fn list_item(parent : view::View, m : comma_app_state::AppModel, p : comma_app_state::Plugin, pending : signals::Keyed[String]) -> Unit {
+fn list_item(parent : view::View, m : comma_app_state::AppModel, p : comma_app_state::Plugin, pending : signals::Keyed[String], reveal~ : Option[Reveal] = None) -> Unit {
   let id = p.id
+  let art : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let rest : Array[view::View] = []
   let _ = parent.box(fn(row : view::View) -> Unit {
     // (the pointer over the row's own room, or over what it holds)
     let hand = comma_ui::eased_by(row, fn() { ui::pointing() == ui::Pointing::Mouse && (row.pointed() || row.pointed_in()) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
     let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_xl)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().plugin_row_bg_hover, hand.shown(row)) }))
     let _ = plain_button(row, fn() { msg("plugins_view_details", args=[("name", p.name)]) }, fn() { m.act(comma_app_state::AppAction::OpenPlugin(Some(id))) }, fn(b : view::View) {
       let _ = b.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
-      let _ = plugin_artwork(b, p.icon, comma_ui::tw(11.0), comma_tokens::space_3xl, fallback=p.name)
-      let _ = b.box(fn(w : view::View) -> Unit {
+      art.v = Some(plugin_artwork(b, p.icon, comma_ui::tw(11.0), comma_tokens::space_3xl, fallback=p.name))
+      rest.push(b.box(fn(w : view::View) -> Unit {
         let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
         let _ = words_node(w, fn() { p.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
         let _ = words_node(w, fn() { p.summary }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
-      })
-    })
-    // (what waits on the browser is not added yet: Add opens its page again)
+      }))
+    }, hover_ground=false)
+    // (what waits on the browser is not added yet: Add opens its page again. An installed plugin's row has no badge:
+    // PluginListItem carries none, its sources say how it is connected)
     let waits = signals::untracked(fn() { plugin_waits(m, id) })
-    if p.status != comma_app_state::PluginStatus::Available {
-      status_badge(row, p.status)
-    }
     if p.status == comma_app_state::PluginStatus::Available || waits {
       // (Add: secondary-gray sm `h-7 px-lg py-xs`)
-      let _ = plugin_row_button(row, msg("plugins_add"), comma_ui::Hierarchy::SecondaryGray, fn() { m.act(comma_app_state::AppAction::SetPlugin(id, true)) }, pending=fn() { pending.has(id) })
+      rest.push(plugin_row_button(row, msg("plugins_add"), comma_ui::Hierarchy::SecondaryGray, fn() { m.act(comma_app_state::AppAction::SetPlugin(id, true)) }, pending=fn() { pending.has(id) }))
+    }
+    match (reveal, art.v) {
+      (Some(rv), Some(a)) => reveal_row(row, a, rest, rv)
+      _ => ()
     }
   })
+}
+
+///|
+/// A row Show all reveals (Plugins.tsx `animatePluginRevealItems`, `animatePluginPreviewIcons`): its place among those
+/// revealed (`index` of `count`), and, for the first three, where its icon was in Show all's fan (its centre, its side,
+/// its turn in degrees).
+pub struct Reveal {
+  index : Int
+  count : Int
+  origin : Option[(Double, Double, Double, Double)]
+}
+
+// (what one Show all pressed reveals, until each row it hid has come in: the category, the rows (each "" once taken),
+// the fan's icons)
+struct RevealSet {
+  category : String
+  ids : Array[String]
+  origins : Array[(Double, Double, Double, Double)]
+}
+
+// (Plugins.tsx `maxMatchedPreviewItems`, `maxIndividuallyAnimatedRevealItems`, `pluginRevealTimelineDuration`)
+let reveal_matched : Int = 3
+
+let reveal_each_max : Int = 12
+
+let reveal_timeline_ms : Double = 300.0
+
+///|
+/// When revealed row `index` of `count` starts (Plugins.tsx `getPluginRevealItemDelay`): the fan's three a stagger
+/// apart, the rest after the icons have flown (`pluginRevealTailStartDelay`), spread so the last ends with the timeline.
+pub fn reveal_delay(index : Int, count : Int) -> Double {
+  let matched = if count < reveal_matched { count } else { reveal_matched }
+  if index < matched {
+    return index.to_double() * comma_tokens::ms_reveal_stagger
+  }
+  let tail_start = comma_tokens::ms_spatial_move - comma_tokens::ms_reveal_item + comma_tokens::ms_reveal_stagger
+  let tail_count = count - matched
+  if tail_count <= 1 {
+    return tail_start
+  }
+  let latest = reveal_timeline_ms - comma_tokens::ms_reveal_item
+  let spread = (latest - tail_start) / (tail_count - 1).to_double()
+  let stagger = if spread < comma_tokens::ms_reveal_stagger { spread } else { comma_tokens::ms_reveal_stagger }
+  tail_start + (index - matched).to_double() * stagger
+}
+
+// (the row of plugin `id` a Show all of `category` revealed, taken once: its place and its icon's origin; the twelfth
+// on as one, as React's `plugin-reveal-overflow` group is)
+fn take_reveal(sets : Array[RevealSet], category : String, id : String) -> Option[Reveal] {
+  for i, r in sets {
+    if r.category != category {
+      continue
+    }
+    for k, x in r.ids {
+      if x == id && x != "" {
+        r.ids[k] = ""
+        let mut more = false
+        for y in r.ids {
+          if y != "" {
+            more = true
+          }
+        }
+        if !more {
+          let left : Array[RevealSet] = []
+          for j, o in sets {
+            if j != i {
+              left.push(o)
+            }
+          }
+          sets.clear()
+          for o in left {
+            sets.push(o)
+          }
+        }
+        let n = r.ids.length()
+        let count = if n > reveal_each_max { reveal_each_max + 1 } else { n }
+        let index = if k < reveal_each_max { k } else { reveal_each_max }
+        return Some(Reveal::{ index, count, origin: if k < r.origins.length() { Some(r.origins[k]) } else { None } })
+      }
+    }
+  }
+  None
+}
+
+// (a revealed row comes in: one whose icon flies from the fan fades its words and Add in, a stagger after the one before,
+// its icon going from the fan to its place over spatial-move (turned and sized as it was there, upright and its own size
+// here); the others rise `motion-distance-reveal-item` as they fade in, after the icons. With motion reduced React
+// only fades them in over feedback-in; Invar's motion is at its end at once then, so each is simply there, unmoved)
+fn reveal_row(row : view::View, art : view::View, rest : Array[view::View], rv : Reveal) -> Unit {
+  if signals::untracked(fn() { ui::reduced_motion() }) {
+    return
+  }
+  let fade = motion::Eased::new(0.0)
+  let ms = comma_tokens::ms_reveal_item
+  let delay = reveal_delay(rv.index, rv.count)
+  // (set off as it is made, from the moment of the press that made it)
+  row.reacts(fn() { true }, fn(_on : Bool) { fade.go_by(row, 1.0, motion::tween_to(duration=ms, ease=comma_ui::curve(comma_tokens::ease_smooth_out), delay~)) })
+  match rv.origin {
+    Some((ox, oy, side, turn)) => {
+      for v in rest {
+        let _ = v.alpha(view::Live::By(fn() { fade.shown(row) }))
+      }
+      let fly = motion::Eased::new(1.0)
+      // (from the fan's icon to this one: its centre's way, and the fan's size to its own)
+      let from : signals::Ref[(Double, Double, Double)] = signals::ref_new((0.0, 0.0, 1.0))
+      let _ = art.at_moment(art.logic_at(), fn() {
+        let (x, y, w, h) = art.laid_window_now()
+        if w > 0.0 {
+          from.v = (ox - (x + w / 2.0), oy - (y + h / 2.0), side / w)
+          fly.put(0.0)
+          fly.go_by(art, 1.0, motion::tween_to(duration=comma_tokens::ms_spatial_move, ease=comma_ui::curve(comma_tokens::ease_spatial_move)))
+        }
+      })
+      let _ = art
+      .offset(view::Live::By(fn() { let q = fly.shown(art); let (dx, dy, _) = from.v; (dx * (1.0 - q), dy * (1.0 - q)) }))
+      .turn(view::Live::By(fn() { turn * (1.0 - fly.shown(art)) }))
+      .scale(view::Live::By(fn() { let (_, _, s0) = from.v; s0 + (1.0 - s0) * fly.shown(art) }))
+    }
+    None => {
+      let _ = row
+      .alpha(view::Live::By(fn() { fade.shown(row) }))
+      .offset(view::Live::By(fn() { (0.0, -comma_tokens::motion_distance_reveal_item * (1.0 - fade.shown(row))) }))
+    }
+  }
 }
 
 // (Plugins.tsx PluginCatalogTab: "plugins" | "skills" | "mcps")
@@ -197,11 +319,17 @@ let tab_mcps : Int = 2
 
 // (the tabs, `role=tablist gap-xl` (arrows move between them): each `text-xl font-medium`, the one shown text-primary,
 // the others text-quaternary (`hover:text-secondary`))
-fn catalog_tabs(parent : view::View, tab : signals::Signal[Int]) -> Unit {
+fn catalog_tabs(parent : view::View, m : comma_app_state::AppModel, tab : signals::Signal[Int]) -> Unit {
   let _ = parent.box(fn(h : view::View) -> Unit {
     // (`header flex flex-col px-md`)
     let _ = h.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
-    let _ = headless::radio_group(h, fn() { msg("plugins_title") }, fn() { tab.get() }, fn(at : Int) { comma_ui::cause(fn() { tab.set(at) }) }, kind=headless::GroupKind::Tab, fn(g : view::View, rg : headless::RadioGroup[Int]) -> Unit {
+    // (each tab searches its own list: a query never carries across, Plugins.tsx:1096)
+    let _ = headless::radio_group(h, fn() { msg("plugins_title") }, fn() { tab.get() }, fn(at : Int) {
+      if signals::untracked(fn() { tab.get() }) != at {
+        m.act(comma_app_state::AppAction::PluginsQuery(""))
+      }
+      comma_ui::cause(fn() { tab.set(at) })
+    }, kind=headless::GroupKind::Tab, fn(g : view::View, rg : headless::RadioGroup[Int]) -> Unit {
       let _ = g.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xl))
       for t in [(tab_plugins, "plugins_title"), (tab_skills, "plugins_skills"), (tab_mcps, "plugins_mcps")] {
         let (at, name) = t
@@ -230,8 +358,10 @@ fn mcp_status_words(x : comma_app_state::McpServerItem) -> String {
 // (MCPs: the workspace's MCP servers (McpServers.tsx: a PluginDetailSection "MCP servers" with Add MCP server
 // (secondary-gray sm `h-7 px-lg py-xs`) at its end), searched by their name, address and state: a PluginListItem each
 // (`gap-xs`), the cube glyph (`text-fg-tertiary`), its name and its state as the summary, then Sign in or Reconnect
-// (secondary-gray) while not connected and Disconnect (tertiary-gray), every change waited for)
-fn mcp_tab(body : view::View, m : comma_app_state::AppModel, servers : Array[comma_app_state::McpServerItem], q : String, add : () -> Unit) -> Unit {
+// (secondary-gray) while not connected and Disconnect (tertiary-gray), every change waited for. While they are read
+// nothing is said; a read that failed with nothing read says so (McpServers.tsx:89 `mx-md rounded-lg bg-secondary px-md
+// py-sm text-sm text-secondary`) with Retry; none at all, or none found, only once read)
+fn mcp_tab(body : view::View, m : comma_app_state::AppModel, servers : Array[comma_app_state::McpServerItem], load : String, q : String, add : () -> Unit) -> Unit {
   let query = q.trim(" ").to_string()
   let shown : Array[comma_app_state::McpServerItem] = []
   for x in servers {
@@ -240,7 +370,18 @@ fn mcp_tab(body : view::View, m : comma_app_state::AppModel, servers : Array[com
     }
   }
   detail_section(body, msg("plugins_mcp_servers"), fn(sec : view::View) {
+    if load == "failed" && servers.length() == 0 {
+      let _ = sec.box(fn(er : view::View) -> Unit {
+        let _ = er.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+        detail_output(er, msg("plugins_mcp_load_failed"))
+        let _ = plugin_row_button(er, msg("common_retry"), comma_ui::Hierarchy::TertiaryGray, fn() { more_do(m, comma_app_state::MoreCmd::ReloadMcp) })
+      })
+      return
+    }
     if shown.length() == 0 {
+      if load != "ready" && servers.length() == 0 {
+        return
+      }
       let _ = sec.box(fn(e : view::View) -> Unit {
         let _ = e.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_3xl, comma_tokens::space_md, comma_tokens::space_3xl)))
         let _ = words_node(e, fn() { if servers.length() == 0 { msg("plugins_mcp_empty") } else { msg("plugins_mcp_no_results") } }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary })
@@ -311,7 +452,8 @@ fn spins(icon : view::View) -> Unit {
 
 // (a row's action: a sm Button `h-7 px-lg py-xs`; `pending`: disabled, the loader turning before its words (`iconLeading`
 // LoaderIcon `animate-spin`, the button's `gap-1` after it))
-fn plugin_row_button(parent : view::View, words : String, hierarchy : comma_ui::Hierarchy, press : () -> Unit, disabled~ : () -> Bool = fn() { false }, pending~ : () -> Bool = fn() { false }) -> view::View {
+// (`aria`: its name where its words are not, said for the words)
+fn plugin_row_button(parent : view::View, words : String, hierarchy : comma_ui::Hierarchy, press : () -> Unit, disabled~ : () -> Bool = fn() { false }, pending~ : () -> Bool = fn() { false }, aria~ : String = "") -> view::View {
   let glyph = comma_ui::Size::Sm.icon()
   let b = comma_ui::button_node(parent, fn() { words }, press, hierarchy~, size=comma_ui::Size::Sm, disabled=fn() { disabled() || pending() }, adornment=fn(v : view::View) {
     v.show(pending, fn(x : view::View) -> Unit {
@@ -319,34 +461,10 @@ fn plugin_row_button(parent : view::View, words : String, hierarchy : comma_ui::
       spins(comma_ui::icon_node(x, ic("LoaderIcon"), glyph, fn() { comma_ui::colors().text_disabled }))
     })
   })
+  if aria != "" {
+    let _ = b.says(view::Live::Is(Some(view::said(view::Role::Button, label=aria))))
+  }
   b.height(view::Live::Is(Some(comma_ui::tw(7.0)))).padding(view::Live::By(fn() { (if pending() { comma_tokens::space_lg + glyph + comma_ui::tw(1.0) } else { comma_tokens::space_lg }, 0.0, comma_tokens::space_lg, 0.0) }))
-}
-
-// (Skills: the workspace's skills (SkillCatalogItem: a PluginListItem with the cube glyph, its name and description),
-// searched by their name and description, `gap-xs`; none: plugins_skills_no_results)
-fn skills_tab(body : view::View, skills : Array[comma_app_state::SkillRow], loading : Bool, q : String) -> Unit {
-  let query = q.trim(" ").to_string()
-  let shown : Array[comma_app_state::SkillRow] = []
-  for x in skills {
-    if query == "" || comma_app_state::title_matches(query, [x.name, x.description]) {
-      shown.push(x)
-    }
-  }
-  if shown.length() == 0 {
-    if !loading {
-      let _ = body.box(fn(e : view::View) -> Unit {
-        let _ = e.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_3xl, comma_tokens::space_md, comma_tokens::space_3xl)))
-        let _ = words_node(e, fn() { msg("plugins_skills_no_results") }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary })
-      })
-    }
-    return
-  }
-  let _ = body.box(fn(l : view::View) -> Unit {
-    let _ = l.gap(view::Live::Is(comma_tokens::space_xs)).says(view::Live::Is(Some(view::said(view::Role::List, label=msg("plugins_skills")))))
-    for x in shown {
-      plugin_list_row(l, "CubeIcon", x.name, x.description, fn(_r : view::View) { () }, glyph_ink=fn() { comma_ui::colors().fg_tertiary })
-    }
-  })
 }
 
 ///|
@@ -379,25 +497,45 @@ fn installed_strip(parent : view::View, m : comma_app_state::AppModel, installed
   })
 }
 
+// (Back over a page of the catalog's column: `px-md`, the tertiary-gray sm button `-ml-3` so its arrow sits on the
+// content's edge, where the header's artwork is: Plugins.tsx:1581, :1707)
+fn back_row(parent : view::View, press : () -> Unit, label~ : String = msg("plugins_back")) -> Unit {
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b.row(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
+    let back = comma_ui::button_node(b, fn() { label }, press, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm, leading=ic("ArrowLeftIcon"))
+    let _ = back.margin(view::Live::Is((-comma_ui::tw(3.0), 0.0, 0.0, 0.0)))
+  })
+}
+
+// (a plugin found by a search: its name, summary or description, PluginCatalog `matchesPlugin`, Plugins.tsx:1378)
+fn plugin_found(p : comma_app_state::Plugin, q : String) -> Bool {
+  q == "" || comma_app_state::title_matches(q, [p.name, p.summary, p.description])
+}
+
+///|
+/// A category's title as the catalog says it: one the server names none of (or `Integrations`) is Integrations in the
+/// reader's words (PluginsRoute.tsx:416, plugins.ts:286).
+pub fn plugin_category_title(category : String) -> String {
+  let c = category.trim(" ").to_string()
+  if c == "" || c == "Integrations" { msg("plugins_category_integrations") } else { msg(c) }
+}
+
 // (PluginInstalledList: back, "Installed" `text-xl font-medium`, its own search, every installed plugin as a list row)
 fn installed_list(parent : view::View, m : comma_app_state::AppModel, all_installed : signals::Signal[Bool], pending : signals::Keyed[String]) -> Unit {
   catalog_column(parent, comma_tokens::space_2xl, msg("plugins_installed"), fn(col : view::View) {
-    let _ = col.box(fn(b : view::View) -> Unit {
-      let _ = b.row(view::Live::Is(true)).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_md, 0.0)))
-      let _ = comma_ui::button_node(b, fn() { msg("plugins_back") }, fn() { comma_ui::cause(fn() { all_installed.set(false) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm, leading=ic("ArrowLeftIcon"))
-    })
+    back_row(col, fn() { comma_ui::cause(fn() { all_installed.set(false) }) })
     let _ = col.box(fn(h : view::View) -> Unit {
       let _ = h.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
       let _ = words_node(h, fn() { msg("plugins_installed") }, comma_tokens::type_scale_text_xl, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
     })
     let query = signals::signal("")
     let field = ui::Field::new()
-    let _ = comma_ui::input_node(col, field, placeholder=msg("plugins_search_placeholder"), label=msg("plugins_search"), size=comma_ui::ControlSize::ControlSm, leading=ic("SearchIcon"), edited=fn(q : String) { comma_ui::cause(fn() { query.set(q) }) })
+    let _ = comma_ui::input_node(col, field, placeholder=msg("plugins_search_placeholder"), label=msg("plugins_search"), size=comma_ui::ControlSize::ControlSm, leading=ic("SearchIcon"), edited=fn(q : String) { comma_ui::cause(fn() { query.set(q) }) }, quiet=true)
     col.switch_by(fn() { (m.plugins.get(), query.get()) }, fn(body : view::View, key : (Array[comma_app_state::Plugin], String)) -> Unit {
       let (ps, q) = key
       let shown : Array[comma_app_state::Plugin] = []
       for p in comma_app_state::parted_plugins(ps, signals::untracked(fn() { m.plugins_feed.get() })).0 {
-        if q.trim(" ").to_string() == "" || comma_app_state::title_matches(q.trim(" ").to_string(), [p.name, p.summary]) {
+        if plugin_found(p, q.trim(" ").to_string()) {
           shown.push(p)
         }
       }
@@ -415,39 +553,97 @@ fn installed_list(parent : view::View, m : comma_app_state::AppModel, all_instal
   })
 }
 
-fn catalog(parent : view::View, m : comma_app_state::AppModel, tab : signals::Signal[Int], all_installed : signals::Signal[Bool], pending : signals::Keyed[String], layer? : comma_ui::Layer) -> Unit {
-  catalog_column(parent, comma_tokens::space_2xl, msg("plugins_title"), fn(col : view::View) {
-    catalog_tabs(col, tab)
-    // (the search filters as it is typed: the plugins, or the MCP servers)
-    let field = ui::Field::new(text=signals::untracked(fn() { signals_now(m) }))
-    col.reacts(fn() { m.plugin_query.get() }, fn(q : String) -> Unit {
-      if field.text() != q {
-        field.set(q)
-      }
-    }, at_start=false)
-    let _ = col.box(fn(slot : view::View) -> Unit {
-      slot.switch_by(fn() { tab.get() }, fn(sv : view::View, at : Int) -> Unit {
-        let (holder, said) = if at == tab_mcps { ("plugins_mcp_search_placeholder", "plugins_mcp_search") } else if at == tab_skills { ("plugins_skills_search_placeholder", "plugins_skills_search") } else { ("plugins_search_placeholder", "plugins_search") }
-        let _ = comma_ui::input_node(sv, field, placeholder=msg(holder), label=msg(said), size=comma_ui::ControlSize::ControlSm, leading=ic("SearchIcon"), edited=fn(q : String) { m.act(comma_app_state::AppAction::PluginsQuery(q)) }, submitted=fn(q : String) { m.act(comma_app_state::AppAction::PluginsQuery(q)) })
-      })
+// (the catalog's tabs and its search over them (it filters as it is typed: the plugins, the skills or the MCP servers))
+fn catalog_head(col : view::View, m : comma_app_state::AppModel, tab : signals::Signal[Int]) -> Unit {
+  catalog_tabs(col, m, tab)
+  let field = ui::Field::new(text=signals::untracked(fn() { signals_now(m) }))
+  col.reacts(fn() { m.plugin_query.get() }, fn(q : String) -> Unit {
+    if field.text() != q {
+      field.set(q)
+    }
+  }, at_start=false)
+  let _ = col.box(fn(slot : view::View) -> Unit {
+    slot.switch_by(fn() { tab.get() }, fn(sv : view::View, at : Int) -> Unit {
+      let (holder, said) = if at == tab_mcps { ("plugins_mcp_search_placeholder", "plugins_mcp_search") } else if at == tab_skills { ("plugins_skills_search_placeholder", "plugins_skills_search") } else { ("plugins_search_placeholder", "plugins_search") }
+      // (a press leaves it quiet; the keyboard's focus rings it: Plugins.tsx:1225 `suppressFocusRing`)
+      let _ = comma_ui::input_node(sv, field, placeholder=msg(holder), label=msg(said), size=comma_ui::ControlSize::ControlSm, leading=ic("SearchIcon"), edited=fn(q : String) { m.act(comma_app_state::AppAction::PluginsQuery(q)) }, submitted=fn(q : String) { m.act(comma_app_state::AppAction::PluginsQuery(q)) }, quiet=true)
     })
-    let adding = signals::signal(false)
-    mcp_add_dialog(m, layer, adding)
-    // (each tab is made again only for what it lists; the categories shown whole, kept while the catalog shows)
-    let opened : signals::Signal[Array[String]] = signals::signal([])
-    col.switch_by(fn() { tab.get() }, fn(body : view::View, at : Int) -> Unit {
-      let _ = body.gap(view::Live::Is(comma_tokens::space_2xl))
-      if at == tab_mcps {
-        body.switch_by(fn() { (m.mcp_servers.get(), m.plugin_query.get()) }, fn(v : view::View, k : (Array[comma_app_state::McpServerItem], String)) -> Unit {
-          mcp_tab(v, m, k.0, k.1, fn() { comma_ui::cause(fn() { adding.set(true) }) })
+  })
+}
+
+// (the catalog: the Plugins and MCP servers tabs in the catalog's column, each tab made again only for what it lists,
+// the categories shown whole kept while the catalog shows; the Skills tab one scroller whose rows are its list, made as
+// they come to show and kept by their skill (Plugins.tsx `SkillCatalogItem` with `content-visibility: auto`), never
+// made all at once, the column (`px-xl`, `max-w-[700px] gap-2xl pb-3xl pt-7xl`) its head)
+fn catalog(parent : view::View, m : comma_app_state::AppModel, tab : signals::Signal[Int], all_installed : signals::Signal[Bool], pending : signals::Keyed[String], family : signals::Signal[String], skill_open : signals::Signal[Option[String]], layer? : comma_ui::Layer) -> Unit {
+  let opened : signals::Signal[Array[String]] = signals::signal([])
+  let adding = signals::signal(false)
+  parent.switch_by(fn() { tab.get() == tab_skills }, fn(v : view::View, skills : Bool) -> Unit {
+    let _ = v.fill()
+    if skills {
+      skills_catalog(v, m, tab, family, skill_open)
+    } else {
+      catalog_column(v, comma_tokens::space_2xl, msg("plugins_title"), fn(col : view::View) {
+        catalog_head(col, m, tab)
+        mcp_add_dialog(col, m, layer, adding)
+        col.switch_by(fn() { tab.get() }, fn(body : view::View, at : Int) -> Unit {
+          let _ = body.gap(view::Live::Is(comma_tokens::space_2xl))
+          if at == tab_mcps {
+            body.switch_by(fn() { (m.mcp_servers.get(), m.more.mcp_load.get(), m.plugin_query.get()) }, fn(w : view::View, k : (Array[comma_app_state::McpServerItem], String, String)) -> Unit {
+              mcp_tab(w, m, k.0, k.1, k.2, fn() { comma_ui::cause(fn() { adding.set(true) }) })
+            })
+          } else {
+            plugins_tab(body, m, opened, all_installed, pending)
+          }
         })
-      } else if at == tab_skills {
-        body.switch_by(fn() { (m.more.skills.get(), m.more.skills_loading.get(), m.plugin_query.get()) }, fn(v : view::View, k : (Array[comma_app_state::SkillRow], Bool, String)) -> Unit {
-          skills_tab(v, k.0, k.1, k.2)
-        })
-      } else {
-        plugins_tab(body, m, opened, all_installed, pending)
-      }
+      })
+    }
+  })
+}
+
+fn skills_catalog(parent : view::View, m : comma_app_state::AppModel, tab : signals::Signal[Int], family : signals::Signal[String], skill_open : signals::Signal[Option[String]]) -> Unit {
+  let open_skill = fn(id : String) {
+    more_do(m, comma_app_state::MoreCmd::OpenSkill(id))
+    comma_ui::cause(fn() { skill_open.set(Some(id)) })
+  }
+  let keys = fn() { skill_keys(m, family) }
+  let _ = parent.box(fn(page : view::View) -> Unit {
+    let _ = page.fill().clips(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().bg_primary })).says(view::Live::Is(Some(view::said(view::Role::ScrollArea, label=msg("plugins_title")))))
+    let scroll = view::Scroll::list()
+    // (ScrollArea `edgeEffect="mask"`: its edges fade as there is more past them)
+    let _ = page.fades(view::Live::By(fn() {
+      let at = scroll.drawn(page.tree)
+      let reach = scroll.reach()
+      let top = if at < 0.0 { 0.0 } else if at > comma_tokens::space_3xl { comma_tokens::space_3xl } else { at }
+      let rest = reach - at
+      let foot = if rest < 0.0 { 0.0 } else if rest > comma_tokens::space_3xl { comma_tokens::space_3xl } else { rest }
+      (0.0, top, 0.0, foot)
+    }))
+    let _ = page.scrolls_window(scroll, keys, fn(row : view::View, key : String) -> Unit {
+      catalog_centred(row, fn(c : view::View) { skill_block(c, key, open_skill) })
+    // (rows come and go at once, as React's list does: a search shows what matches, no row moves in)
+    }, est=skill_row_est, gap=comma_tokens::space_xs, at_once=true, slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), head=fn(h : view::View) {
+      // (`pt-7xl`; `gap-2xl` down to the rows)
+      let _ = h.padding(view::Live::By(fn() { (0.0, comma_tokens::space_7xl, 0.0, if keys().length() > 0 { comma_tokens::space_2xl } else { 0.0 }) }))
+      catalog_centred(h, fn(col : view::View) {
+        let _ = col.gap(view::Live::Is(comma_tokens::space_2xl))
+        catalog_head(col, m, tab)
+        skills_tab_head(col, m, family)
+      })
+    }, foot=fn(f : view::View) {
+      // (`pb-3xl`)
+      let _ = f.height(view::Live::Is(Some(comma_tokens::space_3xl)))
+    })
+  })
+}
+
+// (a part of the catalog's column: `px-xl`, then `mx-auto w-full max-w-[700px]`)
+fn catalog_centred(parent : view::View, body : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(wrap : view::View) -> Unit {
+    let _ = wrap.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+    let _ = wrap.box(fn(col : view::View) -> Unit {
+      let _ = col.width(view::Live::Is(Some(catalog_max_width))).max_width(view::Live::Is(Some(catalog_max_width)), within=true).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      body(col)
     })
   })
 }
@@ -457,7 +653,7 @@ fn listed_added(m : comma_app_state::AppModel) -> Array[comma_app_state::Plugin]
   let q = m.plugin_query.get().trim(" ").to_string()
   let out : Array[comma_app_state::Plugin] = []
   for p in comma_app_state::parted_plugins(m.plugins.get(), m.plugins_feed.get()).0 {
-    if q == "" || comma_app_state::title_matches(q, [p.name, p.summary]) {
+    if plugin_found(p, q) {
       out.push(p)
     }
   }
@@ -473,12 +669,40 @@ struct ListedCategory {
   rest : Array[comma_app_state::Plugin]
 }
 
+// (a search finds a category's plugins by its name too, `Design` all of Design's: Plugins.tsx:1038)
 fn listed_categories(m : comma_app_state::AppModel, opened : signals::Signal[Array[String]]) -> Array[ListedCategory] {
-  let q = m.plugin_query.get()
+  let q = m.plugin_query.get().trim(" ").to_string()
   let whole = opened.get()
   let out : Array[ListedCategory] = []
-  for c in comma_app_state::plugin_categories(comma_app_state::parted_plugins(m.plugins.get(), m.plugins_feed.get()).1, q) {
-    let (name, items) = c
+  // (by category in the catalog's order, one the server names none of with Integrations: plugins.ts:284 `listsOf`)
+  let groups : Array[(String, Array[comma_app_state::Plugin])] = []
+  for p in comma_app_state::parted_plugins(m.plugins.get(), m.plugins_feed.get()).1 {
+    let c = p.category.trim(" ").to_string()
+    let key = if c == "" { "Integrations" } else { c }
+    let mut placed = false
+    for g in groups {
+      if g.0 == key {
+        g.1.push(p)
+        placed = true
+        break
+      }
+    }
+    if !placed {
+      groups.push((key, [p]))
+    }
+  }
+  for c in groups {
+    let (name, all) = c
+    let by_name = q != "" && comma_app_state::title_matches(q, [plugin_category_title(name)])
+    let items : Array[comma_app_state::Plugin] = []
+    for p in all {
+      if by_name || plugin_found(p, q) {
+        items.push(p)
+      }
+    }
+    if items.length() == 0 {
+      continue
+    }
     let cut = if q == "" && items.length() > category_preview + 1 && !whole.contains(name) { category_preview } else { items.length() }
     let rows : Array[comma_app_state::Plugin] = []
     let rest : Array[comma_app_state::Plugin] = []
@@ -494,6 +718,7 @@ fn listed_categories(m : comma_app_state::AppModel, opened : signals::Signal[Arr
 // what changes of one plugin makes its own row alone again, so a category shown whole, the scroll and the pointer's row
 // stay)
 fn plugins_tab(body : view::View, m : comma_app_state::AppModel, opened : signals::Signal[Array[String]], all_installed : signals::Signal[Bool], pending : signals::Keyed[String]) -> Unit {
+  let reveals : Array[RevealSet] = []
   body.show(fn() { listed_added(m).length() > 0 }, fn(sec : view::View) -> Unit {
     let _ = sec.gap(view::Live::Is(comma_tokens::space_md))
     let _ = sec.box(fn(h : view::View) -> Unit {
@@ -511,7 +736,8 @@ fn plugins_tab(body : view::View, m : comma_app_state::AppModel, opened : signal
     })
     installed_strip(sec, m, fn() { listed_added(m) })
   })
-  body.show(fn() { listed_categories(m, opened).length() == 0 }, fn(e : view::View) -> Unit {
+  // (nothing found: neither an installed plugin nor another, PluginCatalog `hasResults`)
+  body.show(fn() { listed_categories(m, opened).length() == 0 && listed_added(m).length() == 0 }, fn(e : view::View) -> Unit {
     let _ = e.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, comma_tokens::space_3xl, 0.0, comma_tokens::space_3xl)))
     let _ = words_node(e, fn() { msg("plugins_no_results") }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary })
   })
@@ -520,16 +746,29 @@ fn plugins_tab(body : view::View, m : comma_app_state::AppModel, opened : signal
     let _ = sec.gap(view::Live::Is(comma_tokens::space_lg))
     let _ = sec.box(fn(h : view::View) -> Unit {
       let _ = h.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
-      let _ = words_node(h, fn() { msg(name) }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+      let _ = words_node(h, fn() { plugin_category_title(name) }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
     })
     let _ = sec.box(fn(l : view::View) -> Unit {
       let _ = l.gap(view::Live::Is(comma_tokens::space_xxs))
       l.each(fn() { item.get().rows }, fn(p : comma_app_state::Plugin) { p.id }, fn(slot : view::View, it : signals::Signal[comma_app_state::Plugin]) -> Unit {
-        slot.switch_by(fn() { it.get() }, fn(v : view::View, p : comma_app_state::Plugin) -> Unit { list_item(v, m, p, pending) })
+        // (a row Show all revealed comes in once, as it is first made)
+        let first : signals::Ref[Option[Reveal]] = signals::ref_new(take_reveal(reveals, name, signals::untracked(fn() { it.get().id })))
+        slot.switch_by(fn() { it.get() }, fn(v : view::View, p : comma_app_state::Plugin) -> Unit {
+          let rv = first.v
+          first.v = None
+          list_item(v, m, p, pending, reveal=rv)
+        })
       })
       l.show(fn() { item.get().rest.length() > 0 }, fn(slot : view::View) -> Unit {
         slot.switch_by(fn() { item.get().rest }, fn(v : view::View, rest : Array[comma_app_state::Plugin]) -> Unit {
-          show_all(v, rest, name, fn() { comma_ui::cause(fn() { let next = opened.get().copy(); next.push(name); opened.set(next) }) })
+          show_all(v, rest, name, fn(origins : Array[(Double, Double, Double, Double)]) {
+            let ids : Array[String] = []
+            for p in rest {
+              ids.push(p.id)
+            }
+            reveals.push(RevealSet::{ category: name, ids, origins })
+            comma_ui::cause(fn() { let next = opened.get().copy(); next.push(name); opened.set(next) })
+          })
         })
       })
     })
@@ -542,13 +781,24 @@ let category_preview : Int = 3
 // (PluginShowAll: `flex items-center gap-lg rounded-xl p-md`: the first three hidden plugins' xs artworks fanned in a
 // `h-[22px] w-11` slot (`-mr-xs`, turned 4.5°, -6.5°, 9°), then "Show all" `text-sm font-medium text-primary`;
 // styles.css:1155 `.comma-plugin-show-all:hover` plugin-row-bg-hover)
-fn show_all(parent : view::View, ps : Array[comma_app_state::Plugin], category : String, press : () -> Unit) -> Unit {
-  let _ = plain_button(parent, fn() { msg("plugins_show_all_category", args=[("category", msg(category))]) }, press, fn(b : view::View) {
+fn show_all(parent : view::View, ps : Array[comma_app_state::Plugin], category : String, press : (Array[(Double, Double, Double, Double)]) -> Unit) -> Unit {
+  // (the fan's icons and their turns, where each is as Show all is pressed: Plugins.tsx `capturePluginPreviewIconOrigins`)
+  let fan_icons : Array[(view::View, Double)] = []
+  let _ = plain_button(parent, fn() { msg("plugins_show_all_category", args=[("category", plugin_category_title(category))]) }, fn() {
+    let origins : Array[(Double, Double, Double, Double)] = []
+    for f in fan_icons {
+      let (a, turn) = f
+      let (x, y, w, h) = a.placed_window_now()
+      origins.push((x + w / 2.0, y + h / 2.0, w, turn))
+    }
+    press(origins)
+  }, fn(b : view::View) {
     let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
     let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_xl)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().plugin_row_bg_hover, hand.shown(b)) }))
     let _ = b.box(fn(fan : view::View) -> Unit {
       let _ = fan.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).width(view::Live::Is(Some(comma_ui::tw(11.0)))).height(view::Live::Is(Some(22.0))).shrink(view::Live::Is(0.0))
-      let turns = [4.5, -6.5, 9.0]
+      // (`rotate-[4.5deg]`, `-rotate-[6.5deg]`, `rotate-[9deg]`, in radians as View::turn takes them)
+      let turns = [4.5 * 3.141592653589793 / 180.0, -6.5 * 3.141592653589793 / 180.0, 9.0 * 3.141592653589793 / 180.0]
       for i, p in ps {
         if i >= 3 {
           break
@@ -556,11 +806,11 @@ fn show_all(parent : view::View, ps : Array[comma_app_state::Plugin], category :
         let side = if i == 2 { 18.0 } else { 17.0 }
         let _ = fan.box(fn(c : view::View) -> Unit {
           let _ = c.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, 0.0, if i < 2 { -comma_tokens::space_xs } else { 0.0 }, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).turn(view::Live::Is(turns[i]))
-          let _ = c.box(fn(a : view::View) -> Unit {
+          fan_icons.push((c.box(fn(a : view::View) -> Unit {
             let _ = a.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
             comma_ui::face(a, fn() { comma_tokens::radius_xs }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
             draw_plugin_glyph(a, p.icon, comma_tokens::space_lg, p.name)
-          })
+          }), turns[i]))
         })
       }
     })
@@ -593,241 +843,298 @@ pub fn detail_section(parent : view::View, title : String, body : (view::View) -
   })
 }
 
+// (PluginPersonalSources.tsx `sourceName`: a Composio toolkit is a product of its own inside the plugin (`toolkitNames`),
+// an MCP grant the plugin's MCP, an account pasted its own account; any other the plugin's)
 fn source_display_name(src : comma_app_state::PluginSourceRow, plugin_name : String) -> String {
-  match lower_ascii(src.toolkit) {
-    "gmail" => "Gmail"
-    "googlecalendar" => "Google Calendar"
-    "googledrive" => "Google Drive"
-    "slack" => "Slack"
-    _ => if src.toolkit != "" && src.kind == "composio" { src.toolkit } else { plugin_name }
+  match src.kind {
+    "composio" =>
+    match src.toolkit {
+      "gmail" => "Gmail"
+      "googlecalendar" => "Google Calendar"
+      "googledrive" => "Google Drive"
+      "slack" => "Slack"
+      _ => plugin_name
+    }
+    "native_mcp_oauth" => plugin_name + " MCP"
+    "oauth_code_paste" => if src.selected_account_id != "" { src.selected_account_id } else { plugin_name }
+    _ => plugin_name
   }
 }
 
+// (`sourceSubtitle`)
 fn source_subtitle_words(src : comma_app_state::PluginSourceRow) -> String {
   match src.state {
-    "needs_authorization" => msg("plugins_personal_source_needs_authorization")
-    "needs_reauthorization" =>
-      if src.missing_scopes.length() > 0 {
-        msg("plugins_personal_source_missing_scopes", args=[("scopes", src.missing_scopes.join(", "))])
-      } else {
-        msg("plugins_personal_source_needs_reauthorization")
+    "ready" => {
+      let labels : Array[String] = []
+      for raw in src.account_labels {
+        let t = raw.trim(" \t\r\n").to_string()
+        if t != "" {
+          labels.push(t)
+        }
       }
+      if labels.length() > 0 {
+        msg("plugins_personal_source_ready") + " · " + labels.join(", ")
+      } else {
+        msg("plugins_personal_source_ready")
+      }
+    }
     "needs_confirmation" => msg("plugins_personal_source_needs_confirmation")
-    _ => msg("plugins_personal_source_ready")
+    "needs_reauthorization" =>
+    if src.missing_scopes.length() > 0 {
+      msg("plugins_personal_source_missing_scopes", args=[("scopes", src.missing_scopes.join(", "))])
+    } else {
+      msg("plugins_personal_source_needs_reauthorization")
+    }
+    _ => msg("plugins_personal_source_needs_authorization")
   }
 }
 
-// (`PluginStations.tsx` 1:1): connected still.fail workspaces, online/offline indicator, `+` connect another,
-// `...` menu -> Disconnect confirmation dialog, and offline warning banner.
-fn plugin_stations_section(body : view::View, m : comma_app_state::AppModel, p : comma_app_state::Plugin, pd : Option[comma_app_state::PluginDetailFeed], layer : comma_ui::Layer) -> Unit {
-  // React `PluginDetail.tsx`: Stations section is only rendered for installed plugins (`status == Connected`).
-  if p.status != comma_app_state::PluginStatus::Connected {
-    return
+///|
+/// Why an install or a reconnect failed, in the reader's words (pluginInstall.tsx:70 `reasonDescription`).
+pub fn plugin_failure_words(reason : String) -> String {
+  match reason {
+    "busy" => msg("plugins_error_busy")
+    "not_configured" => msg("plugins_error_not_configured")
+    "forbidden" => msg("plugins_error_forbidden")
+    "not_found" => msg("plugins_error_not_found")
+    "unavailable" => msg("plugins_error_unavailable")
+    "credential_rejected" => msg("plugins_credentials_rejected")
+    _ => msg("plugins_error_generic")
   }
-  let has_stations = match pd { Some(d) => d.stations.length() > 0 || d.stations_error != "" || d.stations_loaded; None => false }
-  if !p.stations && !has_stations {
-    return
-  }
-  let stations = match pd { Some(d) => d.stations; None => [] }
-  let stations_loaded = match pd { Some(d) => d.stations_loaded; None => false }
-  let err = match pd { Some(d) => d.stations_error; None => "" }
-  let busy = match pd { Some(d) => d.stations_busy; None => false }
-  let pid = p.id
-  let ask_disconnect : signals::Signal[Option[(String, String)]] = signals::signal(None)
-  let ask_open = signals::signal(false)
-  comma_ui::dialog_node(
-    layer,
-    ask_open,
-    fn() {
-      let nm = match ask_disconnect.get() { Some((_, n)) => n; None => "" }
-      msg("plugins_station_disconnect_title", args=[("name", nm)])
-    },
-    description=fn() { msg("plugins_station_disconnect_description") },
-    actions=fn(a : view::View) {
-      let _ = comma_ui::dialog_action_node(a, fn() { msg("plugins_station_cancel") }, fn() {
-        comma_ui::cause(fn() { ask_open.set(false); ask_disconnect.set(None) })
-      })
-      let _ = comma_ui::dialog_action_node(a, fn() { msg("plugins_station_disconnect") }, fn() {
-        match signals::untracked(fn() { ask_disconnect.get() }) {
-          Some((sid, _)) => more_do(m, comma_app_state::MoreCmd::DisconnectPluginStation(pid, sid))
-          None => ()
-        }
-        comma_ui::cause(fn() { ask_open.set(false); ask_disconnect.set(None) })
-      }, hierarchy=comma_ui::Hierarchy::Destructive)
-    },
-  )
-  detail_section(body, msg("plugins_stations"), fn(sec : view::View) {
-    if err == "load_failed" && stations.length() == 0 {
-      let _ = sec.box(fn(box : view::View) -> Unit {
-        let _ = box.margin(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0))).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
-        let _ = words_node(box, fn() { msg("plugins_stations_load_failed") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
-      })
-      return
-    }
-    if stations_loaded && stations.length() == 0 {
-      let _ = sec.box(fn(empty : view::View) -> Unit {
-        let _ = empty.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
-        let _ = words_node(empty, fn() { msg("plugins_stations_none") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-      })
-      return
-    }
-    let _ = sec.box(fn(list : view::View) -> Unit {
-      let _ = list.gap(view::Live::Is(comma_tokens::space_xs))
-      let offline_names : Array[String] = []
-      for st in stations {
-        let st_id = st.id
-        let ws_name = if st.workspace != "" { st.workspace } else { msg("plugins_station_unnamed") }
-        if st.connected_at != "" && !st.connected {
-          offline_names.push(ws_name)
-        }
-        let menu_open = signals::signal(false)
-        let _ = list.box(fn(row : view::View) -> Unit {
-          let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_xl))
-          if st.emoji != "" {
-            let _ = row.box(fn(av : view::View) -> Unit {
-              let _ = av.width(view::Live::Is(Some(comma_tokens::space_4xl))).height(view::Live::Is(Some(comma_tokens::space_4xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-              comma_ui::face(av, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
-              let _ = words_node(av, fn() { st.emoji }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
-            })
-          } else {
-            let _ = comma_ui::avatar_node(row, fn() { ws_name }, size=comma_ui::AvatarSize::AvatarSm)
-          }
-          let _ = row.box(fn(info : view::View) -> Unit {
-            let _ = info.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
-            let _ = words_node(info, fn() { ws_name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
-            if st.connected_at == "" {
-              let _ = words_node(info, fn() { msg("plugins_station_waiting") }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
-            } else {
-              let _ = info.box(fn(sub : view::View) -> Unit {
-                let _ = sub.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
-                let _ = sub.box(fn(dot : view::View) -> Unit {
-                  let _ = dot.width(view::Live::Is(Some(6.0))).height(view::Live::Is(Some(6.0))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(3.0)).ground(view::Live::By(fn() { if st.connected { comma_ui::colors().fg_success_primary } else { comma_ui::colors().fg_quaternary } }))
-                })
-                let via = if st.station != "" { msg("plugins_station_via", args=[("station", st.station)]) } else { "" }
-                let after = if st.connected {
-                  if st.station_count > 1 { msg("plugins_station_count", args=[("count", st.station_count.to_string())]) } else { "" }
-                } else {
-                  msg("plugins_station_offline")
-                }
-                if via != "" {
-                  let _ = words_node(sub, fn() { via }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
-                }
-                if via != "" && after != "" {
-                  let _ = words_node(sub, fn() { "·" }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary })
-                }
-                if after != "" {
-                  let _ = words_node(sub, fn() { after }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
-                }
-              })
-            }
-          })
-          let more_btn = comma_ui::button_node(row, fn() { msg("plugins_station_more", args=[("name", ws_name)]) }, fn() {
-            comma_ui::cause(fn() { menu_open.set(!signals::untracked(fn() { menu_open.get() })) })
-          }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, leading=ic("MoreHorizontalIcon"), icon_only=true, disabled=fn() { busy })
-          comma_ui::menu_node(layer, more_btn, menu_open, fn() {
-            [
-              comma_ui::menu_item(msg("plugins_station_disconnect"), fn() {
-                comma_ui::cause(fn() { ask_disconnect.set(Some((st_id, ws_name))); ask_open.set(true) })
-              }, danger=true),
-            ]
-          }, label=msg("plugins_station_more", args=[("name", ws_name)]), width=comma_ui::tw(40.0), side=view::Side::Bottom)
-        })
-      }
-      if offline_names.length() > 0 {
-        let joined = StringBuilder::new()
-        for idx, nm in offline_names {
-          if idx > 0 {
-            joined.write_string(", ")
-          }
-          joined.write_string(nm)
-        }
-        let ws_joined = joined.to_string()
-        let _ = list.box(fn(banner : view::View) -> Unit {
-          let _ = banner.margin(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, 0.0))).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
-          let _ = words_node(banner, fn() { msg("plugins_station_offline_banner", args=[("workspaces", ws_joined)]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
-        })
-      }
-    })
-  }, action=fn(a : view::View) {
-    let _ = comma_ui::button_node(a, fn() { msg("plugins_station_connect_another") }, fn() {
-      m.act(comma_app_state::AppAction::SetPlugin(pid, true))
-    }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, leading=ic("PlusIcon"), icon_only=true, disabled=fn() { plugin_pending(m, pid) })
+}
+
+// (a block the page says something in: `mx-md block rounded-lg bg-secondary px-md py-sm text-sm text-secondary`)
+fn detail_output(parent : view::View, words : String) -> Unit {
+  let _ = parent.box(fn(box : view::View) -> Unit {
+    let _ = box.margin(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0))).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary })).says(view::Live::Is(Some(view::said(view::Role::Status, label=words))))
+    let _ = words_node(box, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
   })
 }
 
-// (`PluginToolGroups.tsx` 1:1): grouped MCP tool groups with toggle switches.
-fn plugin_tool_groups_section(body : view::View, m : comma_app_state::AppModel, p : comma_app_state::Plugin, pd : Option[comma_app_state::PluginDetailFeed]) -> Unit {
-  let groups = match pd { Some(d) => d.tool_groups; None => [] }
-  let err = match pd { Some(d) => d.tool_groups_error; None => "" }
-  let busy = match pd { Some(d) => d.tool_groups_busy; None => false }
-  if groups.length() == 0 {
-    if err == "load_failed" {
-      detail_section(body, msg("plugins_tool_groups"), fn(sec : view::View) {
-        let _ = sec.box(fn(box : view::View) -> Unit {
-          let _ = box.margin(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0))).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
-          let _ = words_node(box, fn() { msg("plugins_tool_groups_load_failed") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
-        })
+// (PluginResourceRow: `flex items-center gap-md rounded-xl px-md py-sm`, the sm artwork, the name `min-w-0 flex-1
+// truncate text-sm text-secondary`, then `trailing`)
+fn resource_row(parent : view::View, artwork : (view::View) -> Unit, name : String, trailing~ : (view::View) -> Unit = fn(_v : view::View) { () }) -> Unit {
+  let _ = parent.box(fn(r : view::View) -> Unit {
+    let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_xl))
+    artwork(r)
+    let _ = r.box(fn(w : view::View) -> Unit {
+      let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = words_node(w, fn() { name }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, max_lines=1)
+    })
+    trailing(r)
+  })
+}
+
+// (a skill's artwork: PluginArtwork sm with `<CubeIcon className="text-fg-tertiary" />`, Plugins.tsx:1637)
+fn cube_artwork(parent : view::View) -> Unit {
+  let _ = parent.box(fn(a : view::View) -> Unit {
+    let _ = a.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    comma_ui::face(a, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
+    let _ = comma_ui::icon_node(a, ic("CubeIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().fg_tertiary })
+  })
+}
+
+// (a 28px square icon button: `h-7 w-7` tertiary-gray xs, iconOnly)
+fn square_button(parent : view::View, label : String, icon : String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }) -> view::View {
+  let b = comma_ui::button_node(parent, fn() { label }, press, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, leading=ic(icon), icon_only=true, disabled~)
+  b.width(view::Live::Is(Some(comma_ui::tw(7.0)))).height(view::Live::Is(Some(comma_ui::tw(7.0))))
+}
+
+// (PluginStations.tsx: the Monoid workspaces the plugin connected, each with its emoji or initial, the station Comma reaches
+// it through and whether that one is connected (`size-1.5` dot), its menu's Disconnect asked first (`asked`); the
+// offline ones said under the list; + connects another. One disconnect at a time.)
+fn plugin_stations_section(body : view::View, m : comma_app_state::AppModel, p : comma_app_state::Plugin, d : comma_app_state::PluginDetailFeed, asked : signals::Signal[Option[(String, String)]], asking : signals::Signal[Bool], layer : comma_ui::Layer) -> Unit {
+  let pid = p.id
+  let name_of = fn(st : comma_app_state::PluginStationRow) { if st.workspace != "" { st.workspace } else { msg("plugins_station_unnamed") } }
+  detail_section(body, msg("plugins_stations"), fn(sec : view::View) {
+    if d.stations_error == "load_failed" && !d.stations_loaded {
+      detail_output(sec, msg("plugins_stations_load_failed"))
+    } else if d.stations_loaded && d.stations.length() == 0 {
+      // (`m-0 px-md text-sm text-tertiary`)
+      let _ = sec.box(fn(e : view::View) -> Unit {
+        let _ = e.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
+        let _ = words_node(e, fn() { msg("plugins_stations_none") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+      })
+    } else {
+      // (`flex list-none flex-col gap-xs`)
+      let _ = sec.box(fn(list : view::View) -> Unit {
+        let _ = list.gap(view::Live::Is(comma_tokens::space_xs)).says(view::Live::Is(Some(view::said(view::Role::List, label=msg("plugins_stations")))))
+        for st in d.stations {
+          let st_id = st.id
+          let ws_name = name_of(st)
+          let menu_open = signals::signal(false)
+          // (`flex items-center gap-lg rounded-xl px-md py-sm`)
+          let _ = list.box(fn(row : view::View) -> Unit {
+            let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_xl))
+            if st.emoji != "" {
+              // (Avatar sm with its emoji: `size-8` round, `bg-avatar-bg ring-1 ring-avatar-profile-photo-border`, the
+              // emoji `text-md`)
+              let _ = row.box(fn(av : view::View) -> Unit {
+                let _ = av.width(view::Live::Is(Some(comma_ui::tw(8.0)))).height(view::Live::Is(Some(comma_ui::tw(8.0)))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).radius(view::Live::Is(comma_ui::tw(4.0))).ground(view::Live::By(fn() { comma_ui::colors().avatar_bg })).ring(view::Live::By(fn() { (comma_tokens::border_width_default, 0.0, comma_ui::colors().avatar_profile_photo_border) })).says(view::Live::Is(Some(view::said(view::Role::Image, label=ws_name))))
+                let _ = words_node(av, fn() { st.emoji }, comma_tokens::type_regular, fn() { comma_ui::colors().text_tertiary })
+              })
+            } else {
+              let _ = comma_ui::avatar_node(row, fn() { ws_name }, size=comma_ui::AvatarSize::AvatarSm)
+            }
+            // (`flex min-w-0 flex-1 flex-col gap-xxs text-sm`: the name `truncate font-medium text-primary` over its detail
+            // `text-quaternary`)
+            let _ = row.box(fn(info : view::View) -> Unit {
+              let _ = info.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+              let _ = words_node(info, fn() { ws_name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+              if st.connected_at == "" {
+                let _ = words_node(info, fn() { msg("plugins_station_waiting") }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+              } else {
+                // (`flex min-w-0 items-center gap-sm`: the `size-1.5 rounded-full` dot, `bg-fg-success-primary` while
+                // connected, else `bg-fg-quaternary`; via its station `truncate text-tertiary`, `·`, then how many or
+                // Offline)
+                let _ = info.box(fn(sub : view::View) -> Unit {
+                  let _ = sub.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0)))
+                  let _ = sub.box(fn(dot : view::View) -> Unit {
+                    let _ = dot.width(view::Live::Is(Some(comma_ui::tw(1.5)))).height(view::Live::Is(Some(comma_ui::tw(1.5)))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_ui::tw(0.75))).ground(view::Live::By(fn() { if st.connected { comma_ui::colors().fg_success_primary } else { comma_ui::colors().fg_quaternary } }))
+                  })
+                  let via = if st.station != "" { msg("plugins_station_via", args=[("station", st.station)]) } else { "" }
+                  let after = if st.connected {
+                    if st.station_count > 1 { msg("plugins_station_count", args=[("count", st.station_count.to_string())]) } else { "" }
+                  } else {
+                    msg("plugins_station_offline")
+                  }
+                  if via != "" {
+                    let _ = words_node(sub, fn() { via }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+                  }
+                  if via != "" && after != "" {
+                    let _ = words_node(sub, fn() { "·" }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary })
+                  }
+                  if after != "" {
+                    let _ = words_node(sub, fn() { after }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+                  }
+                })
+              }
+            })
+            let more = square_button(row, msg("plugins_station_more", args=[("name", ws_name)]), "MoreHorizontalIcon", fn() {
+              comma_ui::cause(fn() { menu_open.set(!signals::untracked(fn() { menu_open.get() })) })
+            }, disabled=fn() { d.stations_busy })
+            comma_ui::menu_node(layer, more, menu_open, fn() {
+              [comma_ui::menu_item(msg("plugins_station_disconnect"), fn() { comma_ui::cause(fn() { asked.set(Some((st_id, ws_name))); asking.set(true) }) }, danger=true)]
+            }, label=msg("plugins_station_more", args=[("name", ws_name)]), width=comma_ui::tw(40.0), side=view::Side::Bottom)
+          })
+        }
       })
     }
+    let offline : Array[String] = []
+    for st in d.stations {
+      if st.connected_at != "" && !st.connected {
+        offline.push(name_of(st))
+      }
+    }
+    if offline.length() > 0 {
+      detail_output(sec, msg("plugins_station_offline_banner", args=[("workspaces", offline.join(", "))]))
+    }
+  }, action=fn(a : view::View) {
+    let _ = square_button(a, msg("plugins_station_connect_another"), "PlusIcon", fn() { m.act(comma_app_state::AppAction::SetPlugin(pid, true)) }, disabled=fn() { plugin_pending(m, pid) })
+  })
+}
+
+// (the station's Disconnect, asked first: its name in the title; Cancel, then Disconnect (destructive))
+fn station_disconnect_dialog(m : comma_app_state::AppModel, pid : String, asked : signals::Signal[Option[(String, String)]], open : signals::Signal[Bool], layer : comma_ui::Layer) -> Unit {
+  comma_ui::dialog_node(layer, open, fn() {
+    let name = match asked.get() { Some((_, n)) => n; None => "" }
+    msg("plugins_station_disconnect_title", args=[("name", name)])
+  }, description=fn() { msg("plugins_station_disconnect_description") }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("plugins_station_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) })
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("plugins_station_disconnect") }, fn() {
+      match signals::untracked(fn() { asked.get() }) {
+        Some((sid, _)) => more_do(m, comma_app_state::MoreCmd::DisconnectPluginStation(pid, sid))
+        None => ()
+      }
+      comma_ui::cause(fn() { open.set(false) })
+    }, hierarchy=comma_ui::Hierarchy::Destructive)
+  })
+}
+
+// (PluginToolGroups.tsx: the groups' switches under a heading for each category (`h3 pl-md text-xs font-medium
+// text-tertiary`), each run of one category a `gap-xs` list, the runs `gap-lg`; every switch waits while one change is
+// asked; a refusal is the toast)
+fn plugin_tool_groups_section(body : view::View, m : comma_app_state::AppModel, p : comma_app_state::Plugin, d : comma_app_state::PluginDetailFeed) -> Unit {
+  if d.tool_groups.length() == 0 {
+    if d.tool_groups_error == "load_failed" {
+      detail_section(body, msg("plugins_tool_groups"), fn(sec : view::View) { detail_output(sec, msg("plugins_tool_groups_load_failed")) })
+    }
     return
+  }
+  let runs : Array[(String, Array[comma_app_state::PluginToolGroupRow])] = []
+  for g in d.tool_groups {
+    if runs.length() > 0 && runs[runs.length() - 1].0 == g.category {
+      runs[runs.length() - 1].1.push(g)
+    } else {
+      runs.push((g.category, [g]))
+    }
   }
   let pid = p.id
   detail_section(body, msg("plugins_tool_groups"), fn(sec : view::View) {
-    let _ = sec.box(fn(wrap : view::View) -> Unit {
-      let _ = wrap.gap(view::Live::Is(comma_tokens::space_lg))
-      let mut last_cat : Option[String] = None
-      for g in groups {
-        if g.category != "" && last_cat != Some(g.category) {
-          last_cat = Some(g.category)
-          let cat_name = g.category
-          let _ = wrap.box(fn(ch : view::View) -> Unit {
-            let _ = ch.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
-            let _ = words_node(ch, fn() { cat_name }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium)
-          })
-        }
-        let gid = g.id
-        let gname = g.name
-        let enabled = g.enabled
-        let _ = wrap.box(fn(r : view::View) -> Unit {
-          let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_xl))
-          let _ = plugin_artwork(r, p.icon, comma_tokens::space_3xl, comma_ui::tw(3.5), fallback=p.name)
-          let _ = r.box(fn(tw : view::View) -> Unit {
-            let _ = tw.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-            let _ = words_node(tw, fn() { gname }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, max_lines=1)
-          })
-          let _ = comma_ui::toggle_node(r, fn() { enabled }, fn(next : Bool) {
-            more_do(m, comma_app_state::MoreCmd::SetPluginToolGroup(pid, gid, next))
-          }, fn() { msg("plugins_tool_group_toggle_named", args=[("name", gname)]) }, disabled=fn() { busy })
+    let _ = sec.box(fn(all : view::View) -> Unit {
+      let _ = all.gap(view::Live::Is(comma_tokens::space_lg))
+      for run in runs {
+        let (category, groups) = run
+        let _ = all.box(fn(part : view::View) -> Unit {
+          let _ = part.gap(view::Live::Is(comma_tokens::space_xs))
+          if category != "" {
+            let _ = part.says(view::Live::Is(Some(view::said(view::Role::Group, label=category))))
+            let _ = part.box(fn(h : view::View) -> Unit {
+              let _ = h.padding(view::Live::Is((comma_tokens::space_md, 0.0, 0.0, 0.0)))
+              let _ = words_node(h, fn() { category }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium)
+            })
+          }
+          for g in groups {
+            let gid = g.id
+            let gname = g.name
+            let enabled = g.enabled
+            resource_row(part, fn(r : view::View) { let _ = plugin_artwork(r, p.icon, comma_tokens::space_3xl, comma_ui::tw(3.5), fallback=p.name) }, gname, trailing=fn(r : view::View) {
+              let _ = comma_ui::toggle_node(r, fn() { enabled }, fn(next : Bool) { more_do(m, comma_app_state::MoreCmd::SetPluginToolGroup(pid, gid, next)) }, fn() { msg("plugins_tool_group_toggle_named", args=[("name", gname)]) }, disabled=fn() { d.tool_groups_busy })
+            })
+          }
         })
       }
     })
   })
 }
 
-// (`PluginPersonalSources.tsx` 1:1): personal connection sources & reconnect action.
-fn plugin_personal_sources_section(body : view::View, m : comma_app_state::AppModel, p : comma_app_state::Plugin, pd : Option[comma_app_state::PluginDetailFeed]) -> Unit {
-  let all = match pd { Some(d) => d.sources; None => [] }
-  let err = match pd { Some(d) => d.sources_error; None => "" }
-  let busy_id = match pd { Some(d) => d.sources_busy; None => "" }
+// (PluginPersonalSources.tsx: the owner's connections but the MCP grants, appearing with the first read: "Connected
+// accounts" where each is an account pasted, else "Personal sources", with what they are; a read or a confirmation
+// refused said with Retry; each source a row)
+fn plugin_personal_sources_section(body : view::View, m : comma_app_state::AppModel, p : comma_app_state::Plugin, d : comma_app_state::PluginDetailFeed) -> Unit {
   let sources : Array[comma_app_state::PluginSourceRow] = []
-  for s in all {
+  for s in d.sources {
     if s.kind != "native_mcp_oauth" {
       sources.push(s)
     }
   }
-  if sources.length() == 0 && err == "" {
+  let error = match d.sources_error {
+    "load_failed" => msg("plugins_personal_source_load_failed")
+    "not_personal" => msg("plugins_personal_source_not_personal")
+    "confirm_failed" => msg("plugins_personal_source_confirm_failed")
+    _ => ""
+  }
+  if sources.length() == 0 && error == "" {
     return
   }
+  let mut accounts_only = sources.length() > 0
+  for s in sources {
+    if s.kind != "oauth_code_paste" {
+      accounts_only = false
+    }
+  }
   let pid = p.id
-  detail_section(body, msg("plugins_personal_sources"), fn(sec : view::View) {
+  detail_section(body, if accounts_only { msg("plugins_connected_accounts") } else { msg("plugins_personal_sources") }, fn(sec : view::View) {
+    // (`m-0 px-md text-pretty text-sm text-quaternary`)
     let _ = sec.box(fn(desc : view::View) -> Unit {
       let _ = desc.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
-      let _ = words_node(desc, fn() { msg("plugins_personal_sources_description") }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true)
+      let _ = words_node(desc, fn() { if accounts_only { msg("plugins_connected_accounts_description") } else { msg("plugins_personal_sources_description") } }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true)
     })
-    if err != "" {
+    if error != "" {
+      // (`flex items-center gap-sm px-md`, role=alert: `text-sm text-error-primary`, Retry tertiary-gray)
       let _ = sec.box(fn(er : view::View) -> Unit {
-        let _ = er.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
-        let _ = words_node(er, fn() { msg("plugins_personal_source_load_failed") }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary })
+        let _ = er.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0))).says(view::Live::Is(Some(view::said(view::Role::Status, label=error))))
+        let _ = words_node(er, fn() { error }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary })
         let _ = plugin_row_button(er, msg("common_retry"), comma_ui::Hierarchy::TertiaryGray, fn() { more_do(m, comma_app_state::MoreCmd::OpenPluginDetail(pid)) })
       })
     }
@@ -835,25 +1142,437 @@ fn plugin_personal_sources_section(body : view::View, m : comma_app_state::AppMo
       let _ = sec.box(fn(list : view::View) -> Unit {
         let _ = list.gap(view::Live::Is(comma_tokens::space_xs))
         for src in sources {
-          let name = source_display_name(src, p.name)
-          let sub = source_subtitle_words(src)
-          let cid = src.connection_id
-          let bid = src.binding_id
-          let icon_key = if src.kind == "composio" && src.toolkit != "" { src.toolkit } else { p.icon }
-          let is_busy = busy_id != "" && (busy_id == cid || (bid != "" && busy_id == bid))
-          let needs_reauth = src.state == "needs_authorization" || src.state == "needs_reauthorization"
-          let _ = list.box(fn(r : view::View) -> Unit {
-            let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_xl))
-            let _ = plugin_artwork(r, icon_key, comma_tokens::space_3xl, comma_ui::tw(3.5), fallback=name)
-            summary_words(r, name, sub)
-            let _ = plugin_row_button(r, msg("plugins_reconnect"), if needs_reauth { comma_ui::Hierarchy::SecondaryGray } else { comma_ui::Hierarchy::TertiaryGray }, fn() {
-              more_do(m, comma_app_state::MoreCmd::ReauthorizePluginSource(pid, cid, bid))
-            }, disabled=fn() { is_busy })
-          })
+          personal_source_row(list, m, p, d, src)
         }
       })
     }
   })
+}
+
+// (PersonalSourceRow: `grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-md rounded-xl px-md py-sm`: the sm
+// artwork (a Composio source its toolkit's), its name `truncate text-primary` over what it has `text-pretty
+// text-quaternary`, then (`flex items-center gap-xs`) a button for each other account of a Composio source (secondary-gray:
+// switch to it while ready, else check it) and Connect or Reconnect (secondary-gray while it needs a sign-in, else
+// tertiary-gray); under them the account asked about, to confirm)
+fn personal_source_row(parent : view::View, m : comma_app_state::AppModel, p : comma_app_state::Plugin, d : comma_app_state::PluginDetailFeed, src : comma_app_state::PluginSourceRow) -> Unit {
+  let pid = p.id
+  let name = source_display_name(src, p.name)
+  let needs_authorization = src.state == "needs_authorization"
+  let reconnecting = d.sources_busy != "" && (d.sources_busy == src.connection_id || (src.binding_id != "" && d.sources_busy == src.binding_id))
+  let waiting = d.sources_pending.is_some()
+  let candidates : Array[String] = []
+  if src.kind == "composio" {
+    for c in src.candidates {
+      if c != src.selected_account_id {
+        candidates.push(c)
+      }
+    }
+  }
+  // (an account's id means nothing to its owner: its ending tells accounts apart)
+  let candidate_words = fn(account : String) {
+    let suffix = if account.length() > 4 { account.slice(account.length() - 4, account.length()).to_string() } else { account }
+    if src.state == "ready" {
+      msg("plugins_personal_source_switch_account", args=[("suffix", suffix)])
+    } else if candidates.length() > 1 {
+      msg("plugins_personal_source_check_account_ending", args=[("suffix", suffix)])
+    } else {
+      msg("plugins_personal_source_check_account")
+    }
+  }
+  let _ = parent.box(fn(li : view::View) -> Unit {
+    let _ = li.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_xl))
+    let _ = li.box(fn(r : view::View) -> Unit {
+      let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+      let _ = plugin_artwork(r, if src.kind == "composio" { src.toolkit } else { p.icon }, comma_tokens::space_3xl, comma_ui::tw(3.5), fallback=name)
+      let _ = r.box(fn(w : view::View) -> Unit {
+        let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+        let _ = words_node(w, fn() { name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+        let _ = words_node(w, fn() { source_subtitle_words(src) }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true)
+      })
+      let _ = r.box(fn(acts : view::View) -> Unit {
+        let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
+        for c in candidates {
+          let account = c
+          let _ = plugin_row_button(acts, candidate_words(account), comma_ui::Hierarchy::SecondaryGray, fn() {
+            more_do(m, comma_app_state::MoreCmd::PreparePluginSource(pid, src.toolkit, account))
+          }, disabled=fn() { waiting }, pending=fn() { d.sources_pending == Some(("prepare", account)) })
+        }
+        let words = if needs_authorization { msg("plugins_connect") } else { msg("plugins_reconnect") }
+        let aria = if needs_authorization { msg("plugins_connect_named", args=[("name", name)]) } else { msg("plugins_reconnect_named", args=[("name", name)]) }
+        let _ = plugin_row_button(acts, words, if needs_authorization || src.state == "needs_reauthorization" { comma_ui::Hierarchy::SecondaryGray } else { comma_ui::Hierarchy::TertiaryGray }, fn() {
+          more_do(m, comma_app_state::MoreCmd::ReauthorizePluginSource(pid, src.connection_id, src.binding_id))
+        }, disabled=fn() { waiting }, pending=fn() { reconnecting }, aria~)
+      })
+    })
+    // (ConfirmationPanel, under the name and the actions: `pt-sm`, `flex flex-col gap-md rounded-2xl bg-secondary p-md`,
+    // the account `text-pretty text-sm text-primary`, then Confirm (primary) and Cancel (tertiary-gray), `gap-sm`)
+    match d.confirmation {
+      Some(c) if src.kind == "composio" && c.toolkit == src.toolkit => {
+        let _ = li.box(fn(under : view::View) -> Unit {
+          let _ = under.padding(view::Live::Is((comma_tokens::space_3xl + comma_tokens::space_md, comma_tokens::space_sm, 0.0, 0.0)))
+          let _ = under.box(fn(panel : view::View) -> Unit {
+            let _ = panel.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_2xl)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+            let _ = words_node(panel, fn() { msg("plugins_personal_source_confirmation_note", args=[("identity", c.identity)]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
+            let _ = panel.box(fn(bs : view::View) -> Unit {
+              let _ = bs.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
+              let _ = plugin_row_button(bs, msg("plugins_personal_source_confirm"), comma_ui::Hierarchy::Primary, fn() { more_do(m, comma_app_state::MoreCmd::ConfirmPluginSource(pid)) }, disabled=fn() { waiting }, pending=fn() { d.sources_pending == Some(("confirm", "")) })
+              let _ = plugin_row_button(bs, msg("plugins_personal_source_cancel"), comma_ui::Hierarchy::TertiaryGray, fn() { more_do(m, comma_app_state::MoreCmd::CancelPluginSource(pid)) }, disabled=fn() { waiting })
+            })
+          })
+        })
+      }
+      _ => ()
+    }
+  })
+}
+
+// (an MCP's action: an installed plugin with a credential has Update key (PluginsRoute.tsx:325, tertiary-gray, waiting
+// while its install is asked); else the MCP grant that authorizes it its Reconnect (`withMcpGrants`, tertiary-gray,
+// disabled while a confirmation is asked, turning while it reconnects))
+fn mcp_action(r : view::View, m : comma_app_state::AppModel, p : comma_app_state::Plugin, d : Option[comma_app_state::PluginDetailFeed], mcp : String) -> Unit {
+  let pid = p.id
+  if p.credential != "" && p.status == comma_app_state::PluginStatus::Connected {
+    let _ = plugin_row_button(r, msg("plugins_credentials_update"), comma_ui::Hierarchy::TertiaryGray, fn() { m.act(comma_app_state::AppAction::SetPlugin(pid, true)) }, disabled=fn() { plugin_pending(m, pid) })
+    return
+  }
+  let feed = match d {
+    Some(f) => f
+    None => return
+  }
+  for g in feed.sources {
+    if g.kind == "native_mcp_oauth" && mcp != "" && g.mcp_ids.contains(mcp) {
+      let name = source_display_name(g, p.name)
+      let cid = g.connection_id
+      let _ = plugin_row_button(r, msg("plugins_reconnect"), comma_ui::Hierarchy::TertiaryGray, fn() {
+        more_do(m, comma_app_state::MoreCmd::ReauthorizePluginSource(pid, cid, ""))
+      }, disabled=fn() { feed.sources_pending.is_some() }, pending=fn() { feed.sources_busy == cid }, aria=msg("plugins_reconnect_named", args=[("name", name)]))
+      return
+    }
+  }
+}
+
+// (PluginColabUninstallDialog.tsx: Colab's uninstall asked first, with where its Google access is taken back)
+fn colab_uninstall_dialog(m : comma_app_state::AppModel, pid : String, open : signals::Signal[Bool], layer : comma_ui::Layer) -> Unit {
+  comma_ui::dialog_node(layer, open, fn() { msg("plugins_colab_uninstall_title") }, body=fn(b : view::View) {
+    // (`flex w-full flex-col gap-md`: the words `text-sm text-primary`; `gap-xs`: the hint `text-xs text-tertiary` over
+    // the link, link-color sm)
+    let _ = b.box(fn(c : view::View) -> Unit {
+      let _ = c.gap(view::Live::Is(comma_tokens::space_md))
+      let _ = words_node(c, fn() { msg("plugins_colab_uninstall_description") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
+      let _ = c.box(fn(h : view::View) -> Unit {
+        let _ = h.gap(view::Live::Is(comma_tokens::space_xs))
+        let _ = words_node(h, fn() { msg("plugins_colab_uninstall_revoke_hint") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+        let _ = h.box(fn(l : view::View) -> Unit {
+          let _ = l.row(view::Live::Is(true))
+          let _ = comma_ui::button_node(l, fn() { msg("plugins_colab_uninstall_revoke_link") }, fn() {
+            m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(google_permissions_url)))
+          }, hierarchy=comma_ui::Hierarchy::LinkColor, size=comma_ui::Size::Sm)
+        })
+      })
+    })
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("plugins_personal_source_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) })
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("plugins_uninstall") }, fn() {
+      comma_ui::cause(fn() { open.set(false) })
+      m.act(comma_app_state::AppAction::SetPlugin(pid, false))
+    }, hierarchy=comma_ui::Hierarchy::Destructive)
+  })
+}
+
+// (PluginColabUninstallDialog.tsx `GOOGLE_PERMISSIONS_URL`)
+let google_permissions_url : String = "https://myaccount.google.com/permissions"
+
+// (PluginCredentialsDialog.tsx:172: 1 to 4096 characters, no white space)
+fn credential_valid(v : String) -> Bool {
+  if v.length() == 0 || v.length() > 4096 {
+    return false
+  }
+  for i in 0..<v.length() {
+    let c = v.code_unit_at(i)
+    if c == 0x20 || (c >= 0x09 && c <= 0x0D) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// The dialogs an install shows while it waits on the person, wherever it was started (pluginInstall.tsx
+/// `PluginNotices`, PluginCredentialsDialog.tsx, PluginScanDialog.tsx): the credential it asks for (a secret typed, a
+/// connect line to copy, a code pasted back after a Google sign-in) or its scan's code. Made once, in `host`.
+pub fn plugin_install_dialogs(host : view::View, m : comma_app_state::AppModel, layer : comma_ui::Layer) -> Unit {
+  let feed = fn() { m.more.plugin_install.get() }
+  credentials_dialog(host, m, feed, layer)
+  connect_line_dialog(host, m, feed, layer)
+  oauth_code_dialog(host, m, feed, layer)
+  // (the scan, then the member's own sign-in: each its own dialog, the one leaving as the other comes)
+  scan_dialog(host, m, feed, layer, "")
+  scan_dialog(host, m, feed, layer, "member")
+}
+
+// (the install's dialog of `kind` open while the install waits on it; closed by the person (its Cancel, Escape, the
+// backdrop) it is let go with `close`, kept while what it sent is answered)
+// (`mine`: the install's, while it waits on this kind (a scan: at this step), its own cell: the dialog's many reads are of
+// it alone)
+fn install_dialog_open(host : view::View, feed : () -> Option[comma_app_state::PluginInstallFeed], kind : String, close : (comma_app_state::PluginInstallFeed) -> Unit, step~ : String = "") -> (signals::Signal[Bool], () -> Option[comma_app_state::PluginInstallFeed]) {
+  let open = signals::signal(false)
+  let cell = signals::computed_by(fn(_last : Option[Option[comma_app_state::PluginInstallFeed]]) { match feed() { Some(f) if f.kind == kind && f.step == step => Some(f); _ => None } }, same=fn(a, b) { a == b }, loc="plugins.pion:install_dialog")
+  let mine = fn() { cell.get() }
+  host.reacts(fn() { mine().is_some() }, fn(on : Bool) -> Unit { open.set(on) })
+  host.reacts(fn() { open.get() }, fn(on : Bool) -> Unit {
+    if !on {
+      match signals::untracked(mine) {
+        Some(f) => if f.pending { open.set(true) } else { close(f) }
+        None => ()
+      }
+    }
+  }, at_start=false)
+  (open, mine)
+}
+
+// (whether the install's credential is being sent, as a cell of its own for one control)
+fn install_pending(mine : () -> Option[comma_app_state::PluginInstallFeed]) -> () -> Bool {
+  let cell = signals::computed_by(fn(_last : Option[Bool]) { shown_install(mine).pending }, same=fn(a, b) { a == b }, loc="plugins.pion:install_pending")
+  fn() { cell.get() }
+}
+
+// (a control disabled while the credential is sent, or for `also`)
+fn install_waits(mine : () -> Option[comma_app_state::PluginInstallFeed], also : () -> Bool) -> () -> Bool {
+  let cell = signals::computed_by(fn(_last : Option[Bool]) { shown_install(mine).pending || also() }, same=fn(a, b) { a == b }, loc="plugins.pion:install_waits")
+  fn() { cell.get() }
+}
+
+fn shown_install(feed : () -> Option[comma_app_state::PluginInstallFeed]) -> comma_app_state::PluginInstallFeed {
+  match feed() {
+    Some(f) => f
+    None => comma_app_state::PluginInstallFeed::{ plugin_id: "", name: "", installed: false, kind: "", label: "", help_url: "", value: "", attempt: "", pending: false, refused: "", said: "" , url: "", step: "" }
+  }
+}
+
+// (what the credential's refusal says: why it was refused, else the server's own words, "" none)
+fn install_refusal(f : comma_app_state::PluginInstallFeed) -> String {
+  if f.refused != "" { plugin_failure_words(f.refused) } else { f.said }
+}
+
+// (its refusal under the fields, role=alert `m-0 text-sm text-error-primary`)
+fn install_refusal_node(parent : view::View, feed : () -> Option[comma_app_state::PluginInstallFeed]) -> Unit {
+  parent.show(fn() { install_refusal(shown_install(feed)) != "" }, fn(e : view::View) -> Unit {
+    let words = fn() { install_refusal(shown_install(feed)) }
+    let _ = e.says(view::Live::By(fn() { Some(view::said(view::Role::Alert, label=words())) }))
+    let _ = words_node(e, words, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+  })
+}
+
+// (PluginCredentialsDialog.tsx, a secret typed: Connect or Update {name}, what the credential is; the secret field
+// (`type=password`), what it reaches `text-sm text-secondary`, where to get it (a link), its refusal; Cancel and Connect
+// or Update, both waiting while it is sent, Connect until a credential is typed)
+fn credentials_dialog(host : view::View, m : comma_app_state::AppModel, feed : () -> Option[comma_app_state::PluginInstallFeed], layer : comma_ui::Layer) -> Unit {
+  let field = ui::Field::new()
+  let typed = signals::signal("")
+  let (open, mine) = install_dialog_open(host, feed, "credentials", fn(_f) { more_do(m, comma_app_state::MoreCmd::ClosePluginCredentials) })
+  let shown = fn() { shown_install(mine) }
+  host.reacts(fn() { open.get() }, fn(on : Bool) -> Unit {
+    if on {
+      field.set("")
+      typed.set("")
+    }
+  })
+  // (its words are the plugin's while it shows: read as it opens, not again with each answer, whose many words would
+  // each be told)
+  comma_ui::dialog_node(layer, open, fn() {
+    let f = signals::untracked(shown)
+    if f.installed { msg("plugins_credentials_update_title", args=[("name", f.name)]) } else { msg("plugins_credentials_title", args=[("name", f.name)]) }
+  }, description=fn() { let f = signals::untracked(shown); msg("plugins_credentials_description", args=[("name", f.name), ("credential", f.label)]) }, body=fn(b : view::View) {
+    let _ = b.box(fn(c : view::View) -> Unit {
+      let _ = c.gap(view::Live::Is(comma_tokens::space_md))
+      // (InputField's label over it: form/label.tsx `text-sm font-medium text-secondary`, `gap-1.5`)
+      let _ = c.box(fn(f : view::View) -> Unit {
+        let _ = f.gap(view::Live::Is(comma_ui::tw(1.5)))
+        let _ = words_node(f, fn() { signals::untracked(shown).label }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+        secret_input_node(f, field, label=signals::untracked(fn() { shown().label }), edited=fn(t : String) { typed.set(t) })
+      })
+      let _ = words_node(c, fn() { let f = signals::untracked(shown); msg("plugins_credentials_scope", args=[("name", f.name), ("credential", f.label)]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+      let _ = c.box(fn(l : view::View) -> Unit {
+        let _ = l.row(view::Live::Is(true))
+        let _ = comma_ui::button_node(l, fn() { msg("plugins_credentials_help", args=[("credential", signals::untracked(shown).label)]) }, fn() {
+          m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(signals::untracked(fn() { shown().help_url }))))
+        }, hierarchy=comma_ui::Hierarchy::LinkColor, size=comma_ui::Size::Sm)
+      })
+      install_refusal_node(c, mine)
+    })
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("plugins_personal_source_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) }, disabled=install_pending(mine))
+    let _ = comma_ui::dialog_action_node(a, fn() {
+      let f = shown()
+      if f.pending {
+        if f.installed { msg("plugins_credentials_updating") } else { msg("plugins_credentials_connecting") }
+      } else if f.installed {
+        msg("plugins_credentials_update")
+      } else {
+        msg("plugins_credentials_connect")
+      }
+    }, fn() {
+      let v = field.text().trim(" \t\n\r").to_string()
+      let f = signals::untracked(shown)
+      if credential_valid(v) && !f.pending {
+        more_do(m, comma_app_state::MoreCmd::SubmitPluginCredentials(f.plugin_id, v))
+      }
+    }, hierarchy=comma_ui::Hierarchy::Primary, disabled=install_waits(mine, fn() { !credential_valid(typed.get().trim(" \t\n\r").to_string()) }))
+  })
+}
+
+// (PluginCredentialsDialog.tsx `format: "show"`: the line to paste on the station (`InputField readOnly`, its label over
+// it, `ph-no-capture`) beside Copy (secondary-gray, Copied once copied), what it is for once `text-sm text-secondary`;
+// Done (primary) closes it and has the stations read again)
+fn connect_line_dialog(host : view::View, m : comma_app_state::AppModel, feed : () -> Option[comma_app_state::PluginInstallFeed], layer : comma_ui::Layer) -> Unit {
+  let copied = signals::signal(false)
+  let (open, mine) = install_dialog_open(host, feed, "show", fn(_f) { more_do(m, comma_app_state::MoreCmd::ClosePluginCredentials) })
+  let shown = fn() { shown_install(mine) }
+  host.reacts(fn() { open.get() }, fn(on : Bool) -> Unit { if on { copied.set(false) } })
+  comma_ui::dialog_node(layer, open, fn() { msg("plugins_show_title", args=[("name", signals::untracked(shown).name)]) }, description=fn() { msg("plugins_show_description", args=[("name", signals::untracked(shown).name)]) }, body=fn(b : view::View) {
+    let _ = b.box(fn(c : view::View) -> Unit {
+      let _ = c.gap(view::Live::Is(comma_tokens::space_md))
+      // (`flex w-full items-end gap-sm`)
+      let _ = c.box(fn(r : view::View) -> Unit {
+        let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(comma_tokens::space_sm))
+        // (the read-only field: its label `text-sm font-medium text-secondary` over it (`gap-1.5`), the line in InputBase's
+        // look (`min-h-10 px-3.5 rounded-md bg-primary shadow-xs ring-1 ring-primary`), one line)
+        let _ = r.box(fn(f : view::View) -> Unit {
+          let _ = f.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_ui::tw(1.5)))
+          let _ = words_node(f, fn() { signals::untracked(shown).label }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+          let _ = f.box(fn(w : view::View) -> Unit {
+            let _ = w.min_height(view::Live::Is(Some(comma_ui::tw(10.0)))).padding(view::Live::Is((comma_ui::tw(3.5), 0.0, comma_ui::tw(3.5), 0.0))).lies_along(view::Live::Is(view::Lies::Middle)).says(view::Live::By(fn() { Some(view::said(view::Role::TextField, label=signals::untracked(shown).label)) }))
+            comma_ui::face(w, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
+            let _ = words_node(w, fn() { signals::untracked(shown).value }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+          })
+        })
+        let _ = comma_ui::button_node(r, fn() { if copied.get() { msg("common_copied") } else { msg("common_copy") } }, fn() {
+          ui::clipboard_set(signals::untracked(fn() { shown().value }))
+          copied.set(true)
+        }, hierarchy=comma_ui::Hierarchy::SecondaryGray)
+      })
+      let _ = words_node(c, fn() { msg("plugins_show_once", args=[("name", signals::untracked(shown).name)]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+    })
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("plugins_show_done") }, fn() { comma_ui::cause(fn() { open.set(false) }) }, hierarchy=comma_ui::Hierarchy::Primary)
+  })
+}
+
+// (PluginCredentialsDialog.tsx `format: "oauth_code"`: two steps, each `flex flex-col gap-sm` with its words `text-sm
+// text-secondary`: sign in with Google (secondary-gray, `w-fit`) and what it asks `text-xs text-quaternary`; then the
+// code pasted (`maxLength 4096`); its refusal; Cancel and Connect, both waiting while it is sent. A new sign-in the server
+// started (its attempt or page) empties the field)
+fn oauth_code_dialog(host : view::View, m : comma_app_state::AppModel, feed : () -> Option[comma_app_state::PluginInstallFeed], layer : comma_ui::Layer) -> Unit {
+  let field = ui::Field::new()
+  let typed = signals::signal("")
+  let valid = fn(v : String) { v.length() > 0 && v.length() <= 4096 }
+  let (open, mine) = install_dialog_open(host, feed, "oauth_code", fn(_f) { more_do(m, comma_app_state::MoreCmd::ClosePluginCredentials) })
+  let shown = fn() { shown_install(mine) }
+  host.reacts(fn() { let f = shown(); (open.get(), f.attempt, f.help_url) }, fn(_k : (Bool, String, String)) -> Unit {
+    if field.text() != "" {
+      field.set("")
+    }
+    if signals::untracked(fn() { typed.get() }) != "" {
+      typed.set("")
+    }
+  })
+  comma_ui::dialog_node(layer, open, fn() { msg("plugins_oauth_code_title", args=[("name", signals::untracked(shown).name)]) }, description=fn() { msg("plugins_oauth_code_description", args=[("name", signals::untracked(shown).name)]) }, body=fn(b : view::View) {
+    let _ = b.box(fn(c : view::View) -> Unit {
+      let _ = c.gap(view::Live::Is(comma_tokens::space_md))
+      let _ = c.box(fn(one : view::View) -> Unit {
+        let _ = one.gap(view::Live::Is(comma_tokens::space_sm)).lines_up(view::Live::Is(Some(view::Along::Start)))
+        let _ = words_node(one, fn() { msg("plugins_oauth_code_step_1") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+        let _ = comma_ui::button_node(one, fn() { msg("plugins_oauth_code_sign_in_google") }, fn() {
+          m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(signals::untracked(fn() { shown().help_url }))))
+        }, hierarchy=comma_ui::Hierarchy::SecondaryGray, disabled=install_pending(mine))
+        let _ = words_node(one, fn() { msg("plugins_oauth_code_consent_hint") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, wrap=true)
+      })
+      let _ = c.box(fn(two : view::View) -> Unit {
+        let _ = two.gap(view::Live::Is(comma_tokens::space_sm))
+        let _ = words_node(two, fn() { msg("plugins_oauth_code_step_2") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+        let _ = two.box(fn(f : view::View) -> Unit {
+          let _ = f.gap(view::Live::Is(comma_ui::tw(1.5)))
+          let _ = words_node(f, fn() { signals::untracked(shown).label }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+          let _ = comma_ui::input_node(f, field, placeholder=msg("plugins_oauth_code_placeholder"), label=signals::untracked(fn() { shown().label }), edited=fn(t : String) { typed.set(t) }, disabled=install_pending(mine))
+        })
+      })
+      install_refusal_node(c, mine)
+    })
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("plugins_personal_source_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) }, disabled=install_pending(mine))
+    let _ = comma_ui::dialog_action_node(a, fn() { if shown().pending { msg("plugins_credentials_connecting") } else { msg("plugins_credentials_connect") } }, fn() {
+      let v = field.text().trim(" \t\n\r").to_string()
+      let f = signals::untracked(shown)
+      if valid(v) && !f.pending {
+        more_do(m, comma_app_state::MoreCmd::SubmitPluginCredentials(f.plugin_id, v))
+      }
+    }, hierarchy=comma_ui::Hierarchy::Primary, disabled=install_waits(mine, fn() { !valid(typed.get().trim(" \t\n\r").to_string()) }))
+  })
+}
+
+// (PluginScanDialog.tsx: the code an install by a scan (Lark, Feishu) waits on, then the member's own sign-in with the
+// app it made (`step` member: its own title and words, and Later for Cancel, the plugin being installed). `flex flex-col
+// items-center gap-lg`: the code 320 px on its white tile (`rounded-md bg-white`, `marginSize 2`), Open in {name}
+// (secondary-color sm) and Copy link (secondary-gray sm) `flex-wrap gap-md`, then that it waits `text-sm
+// text-secondary`. Closed, the scan ends.)
+fn scan_dialog(host : view::View, m : comma_app_state::AppModel, feed : () -> Option[comma_app_state::PluginInstallFeed], layer : comma_ui::Layer, step : String) -> Unit {
+  let (open, mine) = install_dialog_open(host, feed, "scan", fn(f) { more_do(m, comma_app_state::MoreCmd::CancelPluginInstall(f.plugin_id)) }, step~)
+  let shown = fn() { shown_install(mine) }
+  let member = fn() { step == "member" }
+  let name = fn() { signals::untracked(shown).name }
+  comma_ui::dialog_node(layer, open, fn() {
+    if member() { msg("plugins_scan_member_title", args=[("name", name())]) } else { msg("plugins_scan_title", args=[("name", name())]) }
+  }, description=fn() {
+    if member() { msg("plugins_scan_member_description", args=[("name", name())]) } else { msg("plugins_scan_description", args=[("name", name())]) }
+  }, body=fn(b : view::View) {
+    let _ = b.box(fn(c : view::View) -> Unit {
+      let _ = c.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
+      let _ = c.box(fn(fig : view::View) -> Unit {
+        let _ = fig.shrink(view::Live::Is(0.0)).clips(view::Live::Is(true))
+        comma_ui::face(fig, fn() { comma_tokens::radius_md }, fn() { 0xFFFFFFFFL })
+        qr_code_node(fig, fn() { shown().url }, scan_code_side, fn() { msg("plugins_scan_code", args=[("name", name())]) }, margin=2)
+      })
+      let _ = c.box(fn(r : view::View) -> Unit {
+        let _ = r.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_md)).lies_along(view::Live::Is(view::Lies::Middle))
+        let _ = comma_ui::button_node(r, fn() { msg("plugins_scan_open", args=[("name", name())]) }, fn() {
+          m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(signals::untracked(fn() { shown().url }))))
+        }, hierarchy=comma_ui::Hierarchy::SecondaryColor, size=comma_ui::Size::Sm)
+        let _ = comma_ui::button_node(r, fn() { msg("chat_copy_link") }, fn() {
+          ui::clipboard_set(signals::untracked(fn() { shown().url }))
+          m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("plugins_scan_link_copied"), "", comma_app_state::NoticeTone::NoticeDone)))
+        }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+      })
+      let _ = c.box(fn(o : view::View) -> Unit {
+        let words = fn() { msg("plugins_scan_waiting", args=[("name", name())]) }
+        let _ = o.says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=words())) }))
+        let _ = words_node(o, words, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+      })
+    })
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { if member() { msg("plugins_scan_member_later") } else { msg("plugins_personal_source_cancel") } }, fn() { comma_ui::cause(fn() { open.set(false) }) })
+  })
+}
+
+///|
+/// The side of an install's scan code (PluginScanDialog `QRCodeSVG size={320}`).
+pub let scan_code_side : Double = 320.0
+
+fn no_detail(id : String) -> comma_app_state::PluginDetailFeed {
+  comma_app_state::PluginDetailFeed::{
+    plugin_id: id,
+    stations: [],
+    stations_loaded: false,
+    stations_error: "",
+    stations_busy: false,
+    tool_groups: [],
+    tool_groups_error: "",
+    tool_groups_busy: false,
+    sources: [],
+    sources_error: "",
+    sources_busy: "",
+    confirmation: None,
+    sources_pending: None,
+  }
 }
 
 fn detail(parent : view::View, m : comma_app_state::AppModel, id : String, layer : comma_ui::Layer) -> Unit {
@@ -862,41 +1581,42 @@ fn detail(parent : view::View, m : comma_app_state::AppModel, id : String, layer
     col.reacts(fn() { comma_app_state::find_plugin(m.plugins.get(), id) }, fn(found : Option[comma_app_state::Plugin]) -> Unit {
       match found {
         Some(p) =>
-          if (p.status != comma_app_state::PluginStatus::Available || p.stations) && signals::untracked(fn() { loaded_for.get() }) != p.id {
+          if (p.status != comma_app_state::PluginStatus::Available || p.stations || p.credential != "") && signals::untracked(fn() { loaded_for.get() }) != p.id {
             loaded_for.set(p.id)
             more_do(m, comma_app_state::MoreCmd::OpenPluginDetail(p.id))
           }
         None => ()
       }
     })
-    col.switch_by(fn() {
-      let pd = match m.more.plugin_detail.get() {
+    let feed = fn() {
+      match m.more.plugin_detail.get() {
         Some(d) if d.plugin_id == id => Some(d)
         _ => None
       }
-      (comma_app_state::find_plugin(m.plugins.get(), id), pd, plugin_waits(m, id))
-    }, fn(body : view::View, state : (Option[comma_app_state::Plugin], Option[comma_app_state::PluginDetailFeed], Bool)) -> Unit {
+    }
+    // (the page's dialogs, made once: a station's disconnect asked, Colab's uninstall asked)
+    let asked : signals::Signal[Option[(String, String)]] = signals::signal(None)
+    let asking = signals::signal(false)
+    station_disconnect_dialog(m, id, asked, asking, layer)
+    let colab_open = signals::signal(false)
+    colab_uninstall_dialog(m, id, colab_open, layer)
+    col.switch_by(fn() { (comma_app_state::find_plugin(m.plugins.get(), id), feed(), plugin_waits(m, id)) }, fn(body : view::View, state : (Option[comma_app_state::Plugin], Option[comma_app_state::PluginDetailFeed], Bool)) -> Unit {
       let (found, pd, waits) = state
       let _ = body.gap(view::Live::Is(comma_tokens::space_2xl))
       let p = match found { Some(x) => x; None => return }
-      let _ = body.box(fn(b : view::View) -> Unit {
-        let _ = b.row(view::Live::Is(true)).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_md, 0.0)))
-        let _ = comma_ui::button_node(b, fn() { msg("plugins_back") }, fn() { m.act(comma_app_state::AppAction::OpenPlugin(None)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm, leading=ic("ArrowLeftIcon"))
-      })
+      let installed = p.status == comma_app_state::PluginStatus::Connected
+      back_row(body, fn() { m.act(comma_app_state::AppAction::OpenPlugin(None)) })
       // (PluginDetailHeader: `gap-lg rounded-xl p-md`, the artwork, name and summary, then its actions)
       let _ = body.box(fn(h : view::View) -> Unit {
         let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
         let _ = plugin_artwork(h, p.icon, comma_ui::tw(11.0), comma_tokens::space_3xl, fallback=p.name)
         let _ = h.box(fn(w : view::View) -> Unit {
           let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
-          let _ = w.box(fn(n : view::View) -> Unit {
-            let _ = n.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
-            let _ = words_node(n, fn() { p.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
-            status_badge(n, p.status)
-          })
+          // (PluginDetailHeader: its name alone, `truncate text-sm font-medium text-primary`)
+          let _ = words_node(w, fn() { p.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
           let _ = words_node(w, fn() { p.summary }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
         })
-        // (installed: Uninstall (hidden when locked) and Try in Chat (primary), `gap-md`; else Add to Comma (primary))
+        // (installed: Uninstall (none when locked) and Try in Chat (primary), `gap-md`; else Add to Comma (primary))
         let _ = h.box(fn(acts : view::View) -> Unit {
           let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
           if p.status == comma_app_state::PluginStatus::Available || waits {
@@ -904,55 +1624,70 @@ fn detail(parent : view::View, m : comma_app_state::AppModel, id : String, layer
           } else {
             let name = p.name
             if !p.locked {
-              let _ = plugin_row_button(acts, msg("plugins_uninstall"), comma_ui::Hierarchy::TertiaryGray, fn() { m.act(comma_app_state::AppAction::SetPlugin(p.id, false)) }, pending=fn() { plugin_pending(m, p.id) })
+              // (Colab's asked first: PluginsRoute.tsx:155)
+              let _ = plugin_row_button(acts, msg("plugins_uninstall"), comma_ui::Hierarchy::TertiaryGray, fn() {
+                if p.id == "google-colab" {
+                  comma_ui::cause(fn() { colab_open.set(true) })
+                } else {
+                  m.act(comma_app_state::AppAction::SetPlugin(p.id, false))
+                }
+              }, pending=fn() { plugin_pending(m, p.id) })
             }
             // (Try in Chat: Home's Router chat with "Use {name} to " in its composer)
             let _ = plugin_row_button(acts, msg("plugins_try_in_chat"), comma_ui::Hierarchy::Primary, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TryPluginInChat(msg("plugins_try_in_chat_prompt", args=[("name", name)])))) })
           }
         })
       })
-      // (its description, where it has one beyond its summary: `px-md text-sm text-secondary`)
-      if p.description != "" && p.description != p.summary {
+      // (its description, where it has one beyond its summary; a credential typed by the person said after it:
+      // PluginsRoute.tsx:317. `px-md text-sm text-secondary`)
+      let description = if p.credential != "" {
+        p.description + " " + msg("plugins_credentials_description", args=[("name", p.name), ("credential", p.credential)])
+      } else if p.description != p.summary {
+        p.description
+      } else {
+        ""
+      }
+      if description != "" {
         detail_section(body, msg("plugins_description"), fn(sec : view::View) {
           let _ = sec.box(fn(d : view::View) -> Unit {
             let _ = d.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
-            let _ = words_node(d, fn() { p.description }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+            let _ = words_node(d, fn() { description }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
           })
         })
       }
-      // React `PluginDetail.tsx` section order: Stations -> ToolGroups -> PersonalSources -> MCPs -> Skills.
-      plugin_stations_section(body, m, p, pd, layer)
-      plugin_tool_groups_section(body, m, p, pd)
-      plugin_personal_sources_section(body, m, p, pd)
-      // (its MCPs: PluginResourceRow `gap-md rounded-xl px-md py-sm`)
+      // (PluginDetail's own sections, MCPs then Skills (`gap-xs` lists of PluginResourceRow), then the installed plugin's:
+      // its stations, its tool groups, its personal sources (PluginsRoute.tsx:361))
       if p.tools.length() > 0 {
         detail_section(body, msg("plugins_mcps"), fn(sec : view::View) {
           let _ = sec.box(fn(l : view::View) -> Unit {
             let _ = l.gap(view::Live::Is(comma_tokens::space_xs))
-            for tool in p.tools {
-              let _ = l.box(fn(r : view::View) -> Unit {
-                let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_xl))
-                let _ = plugin_artwork(r, p.icon, comma_tokens::space_3xl, comma_ui::tw(3.5), fallback=p.name)
-                let _ = words_node(r, fn() { tool }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, max_lines=1)
-              })
+            for i, tool in p.tools {
+              let mcp = if i < p.mcp_ids.length() { p.mcp_ids[i] } else { "" }
+              resource_row(l, fn(r : view::View) { let _ = plugin_artwork(r, p.icon, comma_tokens::space_3xl, comma_ui::tw(3.5), fallback=p.name) }, tool, trailing=fn(r : view::View) { mcp_action(r, m, p, pd, mcp) })
             }
           })
         })
       }
-      // (its Skills, separate from MCPs)
       if p.skills.length() > 0 {
         detail_section(body, msg("plugins_skills"), fn(sec : view::View) {
           let _ = sec.box(fn(l : view::View) -> Unit {
             let _ = l.gap(view::Live::Is(comma_tokens::space_xs))
             for skill in p.skills {
-              let _ = l.box(fn(r : view::View) -> Unit {
-                let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_xl))
-                let _ = plugin_artwork(r, "CubeIcon", comma_tokens::space_3xl, comma_ui::tw(3.5), fallback=skill)
-                let _ = words_node(r, fn() { skill }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, max_lines=1)
-              })
+              resource_row(l, cube_artwork, skill)
             }
           })
         })
+      }
+      if installed {
+        // (nothing read yet: the stations' heading over no rows, the rest unseen until their first read)
+        let d = pd.unwrap_or(no_detail(p.id))
+        if p.stations {
+          plugin_stations_section(body, m, p, d, asked, asking, layer)
+        }
+        if p.tool_groups {
+          plugin_tool_groups_section(body, m, p, d)
+        }
+        plugin_personal_sources_section(body, m, p, d)
       }
     })
   })
@@ -987,8 +1722,35 @@ pub fn plugins_page(parent : view::View, f : Frame) -> Unit {
   }, at_start=false)
   // (the tab shown (above) and the installed list open: the page's own, kept while a plugin's page is open)
   let all_installed = signals::signal(false)
+  // (the Skills tab's family chosen and the skill whose page is open: the page's own, as PluginsRoute.tsx's state; a
+  // skill page left before is let go of)
+  let family = signals::signal("")
+  let skill_open : signals::Signal[Option[String]] = signals::signal(None)
+  if signals::untracked(fn() { m.more.skill_page.get() }) is Some(_) {
+    more_do(m, comma_app_state::MoreCmd::OpenSkill(""))
+  }
+  let skill_back = fn() {
+    more_do(m, comma_app_state::MoreCmd::OpenSkill(""))
+    comma_ui::cause(fn() { skill_open.set(None) })
+  }
+  // (the skill open, while the catalog lists it: PluginsRoute.tsx:396 `selectedSkill`)
+  let skill_shown = fn() -> Option[comma_app_state::SkillCatalogRow] {
+    match skill_open.get() {
+      Some(id) => {
+        for s in m.more.skill_catalog.get() {
+          if s.id == id {
+            return Some(s)
+          }
+        }
+        None
+      }
+      None => None
+    }
+  }
   // (the plugins asked of the server, by id: a change of one tells its own row)
   let pending : signals::Keyed[String] = signals::keyed()
+  // (what an install waits on from the person, over whichever of the page's views shows)
+  plugin_install_dialogs(parent, m, f.layer)
   parent.reacts(fn() { m.plugins_feed.get() }, fn(feed : comma_app_state::PluginsFeed) -> Unit {
     let ids : Array[String] = []
     for x in feed.acting {
@@ -998,14 +1760,15 @@ pub fn plugins_page(parent : view::View, f : Frame) -> Unit {
     }
     pending.set(ids)
   })
-  parent.switch_by(fn() { (m.plugins_feed.get().load, m.plugin_open.get(), all_installed.get()) }, fn(v : view::View, now : (comma_app_state::PluginsLoad, Option[String], Bool)) -> Unit {
+  parent.switch_by(fn() { (m.plugins_feed.get().load, m.plugin_open.get(), all_installed.get(), skill_shown()) }, fn(v : view::View, now : (comma_app_state::PluginsLoad, Option[String], Bool, Option[comma_app_state::SkillCatalogRow])) -> Unit {
     let _ = v.fill()
     match now {
-      (comma_app_state::PluginsLoad::PluginsLoading, _, _) => plugins_status(v, m, false)
-      (comma_app_state::PluginsLoad::PluginsFailed, _, _) => plugins_status(v, m, true)
-      (_, Some(id), _) => detail(v, m, id, f.layer)
-      (_, None, true) => installed_list(v, m, all_installed, pending)
-      (_, None, false) => catalog(v, m, tab, all_installed, pending, layer=f.layer)
+      (comma_app_state::PluginsLoad::PluginsLoading, _, _, _) => plugins_status(v, m, false)
+      (comma_app_state::PluginsLoad::PluginsFailed, _, _, _) => plugins_status(v, m, true)
+      (_, Some(id), _, _) => detail(v, m, id, f.layer)
+      (_, None, _, Some(s)) => skill_detail(v, m, s, f.layer, skill_back)
+      (_, None, true, None) => installed_list(v, m, all_installed, pending)
+      (_, None, false, None) => catalog(v, m, tab, all_installed, pending, family, skill_open, layer=f.layer)
     }
   })
 }
@@ -1016,15 +1779,42 @@ fn more_do(m : comma_app_state::AppModel, c : comma_app_state::MoreCmd) -> Unit 
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c)))
 }
 
-// (Add MCP server (McpServerFormDialog): Server URL (`https://example.com/mcp`) and Name, Cancel and Connect; its
-// refusal said under the fields `text-sm text-error-primary`)
-fn mcp_add_dialog(m : comma_app_state::AppModel, layer : Option[comma_ui::Layer], open : signals::Signal[Bool]) -> Unit {
+// (Add MCP server (McpServerFormDialog): Server URL (`https://example.com/mcp`) and Name, Cancel and Connect. Connect
+// asks the server and the dialog stays while it is asked (Connecting…, its fields and Cancel disabled, not dismissed);
+// added, it closes; refused, it stays with what was typed and says why under the fields (`text-sm text-error-primary`,
+// role=alert) by the server's code (McpServers.tsx:171). Opened again it says nothing of an add before.)
+fn mcp_add_dialog(host : view::View, m : comma_app_state::AppModel, layer : Option[comma_ui::Layer], open : signals::Signal[Bool]) -> Unit {
   let url = ui::Field::new()
   let name = ui::Field::new()
   // (Connect waits for a URL: `isDisabled: url.trim() === ""`)
   let url_typed : signals::Signal[String] = signals::signal("")
+  // (this dialog's own add asked: only its end is said here)
+  let asked = signals::signal(false)
+  let pending = fn() { asked.get() && m.more.mcp_adding.get() == comma_app_state::McpAdding::McpAddPending }
+  let refused = fn() {
+    match m.more.mcp_adding.get() {
+      comma_app_state::McpAdding::McpAddFailed(code) => if asked.get() { code } else { "" }
+      _ => ""
+    }
+  }
   match layer {
-    Some(l) =>
+    Some(l) => {
+      host.reacts(fn() { open.get() }, fn(on : Bool) -> Unit {
+        if on {
+          asked.set(false)
+        }
+      }, at_start=false)
+      host.reacts(fn() { asked.get() && m.more.mcp_adding.get() == comma_app_state::McpAdding::McpAddDone }, fn(done : Bool) -> Unit {
+        if done {
+          url.set("")
+          name.set("")
+          url_typed.set("")
+          asked.set(false)
+          comma_ui::cause(fn() { open.set(false) })
+        }
+      }, at_start=false)
+      // (dismissed while asked: shown again, the add is still followed)
+      host.reacts(fn() { pending() && !open.get() }, fn(back : Bool) -> Unit { if back { open.set(true) } }, at_start=false)
       comma_ui::dialog_node(l, open, fn() { msg("plugins_mcp_add") }, description=fn() { msg("plugins_mcp_add_description") }, body=fn(b : view::View) {
         // (McpServers.tsx: `flex w-full flex-col gap-md`, two InputFields `w-full`, each its label over it (form/label.tsx
         // `text-sm font-medium text-secondary`, `gap-1.5`))
@@ -1035,32 +1825,40 @@ fn mcp_add_dialog(m : comma_app_state::AppModel, layer : Option[comma_ui::Layer]
             let _ = c.box(fn(l : view::View) -> Unit {
               let _ = l.words(view::Live::Is(label), look=comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { comma_ui::colors().text_secondary }))
             })
-            let _ = comma_ui::input_node(c, field, placeholder=placeholder, label=label, edited=edited)
+            let _ = comma_ui::input_node(c, field, placeholder=placeholder, label=label, edited=edited, disabled=pending)
           })
         }
         labeled(url, msg("plugins_mcp_url"), "https://example.com/mcp", fn(t : String) { url_typed.set(t) })
         labeled(name, msg("plugins_mcp_name"), "", fn(_t : String) { () })
-        b.show(fn() { match m.more.channels.get().failed { Some((ch, _)) => ch == "mcp"; None => false } }, fn(e : view::View) -> Unit {
-          let code = match signals::untracked(fn() { m.more.channels.get().failed }) { Some((_, c)) => c; None => "" }
-          let words = if code == "invalid_url" { msg("plugins_mcp_error_invalid_url") } else if code == "exists" || code == "conflict" { msg("plugins_mcp_error_exists") } else if code == "unreachable" { msg("plugins_mcp_error_unreachable") } else { msg("plugins_mcp_error_other") }
+        b.show(fn() { refused() != "" }, fn(e : view::View) -> Unit {
+          let words = mcp_add_failure_words(signals::untracked(refused))
+          let _ = e.says(view::Live::Is(Some(view::said(view::Role::Alert, label=words))))
           let _ = words_node(e, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
         })
       }, actions=fn(a : view::View) {
-        let _ = comma_ui::dialog_action_node(a, fn() { msg("plugins_personal_source_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) })
+        let _ = comma_ui::dialog_action_node(a, fn() { msg("plugins_personal_source_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) }, disabled=pending)
         // (the dialog's primary action, its Enter keycap and Enter in the dialog; disabled while no URL is typed)
-        let _ = comma_ui::dialog_action_node(a, fn() { if m.more_busy("mcp:add") { msg("plugins_mcp_connecting") } else { msg("plugins_mcp_connect") } }, fn() {
-          let u = url.text().trim(" ").to_string()
-          if !(u.starts_with("http://") || u.starts_with("https://")) {
-            m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("plugins_mcp_error_invalid_url"), "", comma_app_state::NoticeTone::NoticeFailed)))
+        let _ = comma_ui::dialog_action_node(a, fn() { if pending() { msg("plugins_mcp_connecting") } else { msg("plugins_mcp_connect") } }, fn() {
+          if signals::untracked(pending) {
             return
           }
-          more_do(m, comma_app_state::MoreCmd::AddMcp(u, name.text().trim(" ").to_string()))
-          url.set("")
-          name.set("")
-          url_typed.set("")
-          comma_ui::cause(fn() { open.set(false) })
-        }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { url_typed.get().trim(" ").to_string() == "" })
+          asked.set(true)
+          more_do(m, comma_app_state::MoreCmd::AddMcp(url.text().trim(" ").to_string(), name.text().trim(" ").to_string()))
+        }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { pending() || url_typed.get().trim(" ").to_string() == "" })
       })
+    }
     None => ()
+  }
+}
+
+///|
+/// Why an MCP server was not added, by the server's code (McpServers.tsx:171 `failure`).
+pub fn mcp_add_failure_words(code : String) -> String {
+  match code {
+    "invalid_mcp_url" => msg("plugins_mcp_error_invalid_url")
+    "mcp_server_exists" => msg("plugins_mcp_error_exists")
+    "mcp_server_unreachable" => msg("plugins_mcp_error_unreachable")
+    "mcp_server_authorization_unavailable" => msg("plugins_mcp_error_authorization_unavailable")
+    _ => msg("plugins_mcp_error_other")
   }
 }

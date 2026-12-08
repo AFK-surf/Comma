@@ -13,6 +13,9 @@ import type {
   SettingsPanelSection,
 } from "@comma/ui/components/settings-panel";
 import { toast } from "@comma/ui/components/toast";
+import { useRouter } from "@tanstack/react-router";
+import { openTaskTarget } from "../tasks/openTaskTarget";
+import { useActiveWorkspace } from "../activeWorkspace";
 import { useMeetingRecorder } from "../useMeetingRecorder";
 import {
   isLocalOnlyRecording,
@@ -32,7 +35,13 @@ export function useMeetingRecordingRecovery({
 }): SettingsPanelSection | null {
   const m = useCommaMessages();
   const call = useCall();
+  const router = useRouter({ warn: false });
   const { state } = useMeetingRecorder();
+  const activeWorkspaceInfo = useActiveWorkspace();
+  const activeWorkspace = activeWorkspaceInfo?.lost
+    ? null
+    : (activeWorkspaceInfo?.workspace ?? null);
+  const activeUsable = activeWorkspace !== null && activeWorkspace.status === undefined;
   const { reveal } = useRecordingFileActions();
   const [openingFolder, setOpeningFolder] = useState(false);
   const [retrying, setRetrying] = useState(false);
@@ -63,17 +72,23 @@ export function useMeetingRecordingRecovery({
     }
   }, [m, openingFolder]);
 
-  const handleRetryAll = useCallback(async () => {
-    if (retrying) return;
-    setRetrying(true);
-    try {
-      await call("meetingRecorder.retryTaskSync", {});
-    } catch {
-      toast.error(m.recording_summary_failed(), { id: "meeting-recovery-retry" });
-    } finally {
-      setRetrying(false);
-    }
-  }, [call, m, retrying]);
+  const handleRetry = useCallback(
+    async (occurrenceId: string, rebindToActive = false) => {
+      if (retrying) return;
+      setRetrying(true);
+      try {
+        await call("meetingRecorder.retryTaskSync", {
+          occurrenceId,
+          ...(rebindToActive ? { rebindToActive: true } : {}),
+        });
+      } catch {
+        toast.error(m.recording_summary_failed(), { id: "meeting-recovery-retry" });
+      } finally {
+        setRetrying(false);
+      }
+    },
+    [call, m, retrying]
+  );
 
   if (!enabled) return null;
 
@@ -108,24 +123,47 @@ export function useMeetingRecordingRecovery({
             done: String(pending.uploadProgress.uploadedParts),
             total: String(pending.uploadProgress.totalParts),
           })
-        : pending.status === "error"
-          ? m.settings_meeting_recovery_status_error()
-          : m.settings_meeting_recovery_status_pending();
+        : pending.archive === "missing"
+          ? m.settings_meeting_recovery_status_archive_missing()
+          : pending.archive === "pending"
+            ? m.settings_meeting_recovery_status_archive_pending()
+            : pending.archive === "error"
+              ? m.settings_meeting_recovery_status_archive_error()
+              : pending.status === "error"
+                ? m.settings_meeting_recovery_status_error()
+                : m.settings_meeting_recovery_status_pending();
+    const statusColor =
+      pending.status === "uploading"
+        ? ("blue" as const)
+        : pending.archive === "missing" || pending.archive === "pending"
+          ? ("warning" as const)
+          : pending.status === "error"
+            ? ("error" as const)
+            : ("warning" as const);
+
+    const workspaceLabel =
+      pending.workspaceKind === "standard"
+        ? m.workspace_personal_label()
+        : pending.workspaceName;
+    const isWorkspaceMismatch = Boolean(
+      activeUsable &&
+      !pending.archive &&
+      pending.workspaceId &&
+      pending.workspaceId !== activeWorkspace.id
+    );
+    const description = workspaceLabel
+      ? `${workspaceLabel} · ${pending.recording.file.name}`
+      : pending.recording.file.name;
 
     items.push({
       id: `meeting.recovery.pending.${pending.occurrenceId}`,
       icon: <MicrophoneIcon className="size-4 text-secondary" />,
       title: pending.title,
-      description: pending.recording.file.name,
+      description,
       ...(pending.error ? { errorMessage: pending.error } : {}),
       status: {
         label: statusLabel,
-        color:
-          pending.status === "error"
-            ? "error"
-            : pending.status === "uploading"
-              ? "blue"
-              : "warning",
+        color: statusColor,
         loading: pending.status === "uploading",
       },
       control: {
@@ -134,10 +172,35 @@ export function useMeetingRecordingRecovery({
         icon: <MoreHorizontalIcon className="size-4" />,
         disabled: retrying,
         items: [
+          ...(pending.task && router
+            ? [
+                {
+                  id: "view-task",
+                  label: m.recording_check_summary(),
+                  onPress: () =>
+                    void router.navigate(
+                      openTaskTarget({
+                        conversationId: pending.task!.taskId,
+                        groupId: pending.task!.groupId,
+                        workspaceId: pending.task!.workspaceId,
+                      })
+                    ),
+                },
+              ]
+            : []),
+          ...(isWorkspaceMismatch
+            ? [
+                {
+                  id: "send-to-current-workspace",
+                  label: m.settings_meeting_recovery_send_to_current(),
+                  onPress: () => void handleRetry(pending.occurrenceId, true),
+                },
+              ]
+            : []),
           {
             id: "retry",
             label: m.common_retry(),
-            onPress: () => void handleRetryAll(),
+            onPress: () => void handleRetry(pending.occurrenceId, false),
           },
           {
             id: localOnly ? "open-folder" : "show-in-drive",

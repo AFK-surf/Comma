@@ -35,6 +35,8 @@
 @import "./styles/home-rail-handles.css";
 @import "./styles/task-context-and-inbox.css";
 @import "./styles/home-desk.css";
+@import "./styles/router-floating.css";
+@import "./styles/notifications-popover.css";
 
 @source "./";
 @source "../../../apps/web/src";
